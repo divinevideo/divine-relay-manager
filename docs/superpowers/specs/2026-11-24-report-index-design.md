@@ -40,7 +40,7 @@ Three more problems surfaced during the investigation, and this design addresses
 
 - Cloudflare Workers + D1 (SQLite): 100 bound parameters per statement, single writer, row reads are billed. Schema is created on demand (`ensureSchema`) with a matching migration file kept in sync.
 - The relay sends nothing until a query finishes, and keeps running a query up to 30s after the client hangs up. Never retry relay walks; never start a query nobody will wait for.
-- `created_at` is set by the reporter and can differ from relay arrival time. The current report reads expose only `created_at`. Catch-up uses the watcher's clock to plan read windows and the report timestamp to approximate the pause boundary.
+- `created_at` is set by the reporter, can be backdated, and differs from relay arrival time. The current report reads expose only `created_at`. Catch-up uses the watcher's clock to plan read windows and the report timestamp to approximate the pause boundary.
 - Handled-before logic (#324) depends on `report_arrivals` (first-seen time). The copy must keep that meaning.
 - No production access from agents during build; staging is gone, so validation is local plus a shadow period in prod.
 
@@ -100,7 +100,7 @@ Selection stays in TypeScript: the read path parses `event_json` and runs the un
 ### Writers
 
 1. **Live** (ReportWatcher, existing handler): after signature verification, insert into `report_index` in the same batch as `report_arrivals`. Non-critical: logged, never blocks auto-hide.
-2. **Catch-up on reconnect** (ships first): when the listener connects, it sends a paged REQ for reports since `watcher_last_alive_at` minus a 10-minute overlap. The listener's heartbeat defines the start of the recovery window. Catch-up skips reports already in the arrival log or index. It runs the live handler for other reports and records arrivals and index rows without moderation for reports in stopped periods. The 30-second heartbeat advances once the current live subscription reaches EOSE and the recovery window is saved.
+2. **Catch-up on reconnect** (ships first): when the listener connects, it sends a paged REQ for reports since `watcher_last_alive_at` minus a 10-minute overlap. The listener's heartbeat defines the start of the recovery window, and the cursor is the listener's own clock, never `max(created_at)`, because a future-dated report would push it past real gaps. Catch-up skips reports already in the arrival log or index. It runs the live handler for other reports and records arrivals and index rows without moderation for reports in stopped periods (Matt's decision). The 30-second heartbeat advances once the current live subscription reaches EOSE and the recovery window is saved.
 3. **Incremental** (existing */5 cron): read a recent window (since now minus 2h) and upsert. This covers anything the watcher missed while alive.
 4. **Full reconcile** (hourly, off the request path, patient timeouts, no retries): walk all reports; upsert every row seen; stamp `last_seen_at`. Only after a confirmed complete walk (every page EOSE, not truncated) does it consider rows it did not see.
 5. **Backfill**: the first full reconcile into an empty table; sets `backfill_certified_at`. It records no arrivals and runs no auto-hide.
@@ -110,7 +110,7 @@ Selection stays in TypeScript: the read path parses `event_json` and runs the un
 A confirmed full walk that doesn't see a row we hold means the relay is hiding or has removed it. Before changing anything, classify it:
 
 - reporter in the relay's banned or suspended list (NIP-86 `listbannedpubkeys` / `listsuspendedpubkeys`, which Relay Manager already reads): keep, set `hidden_reason`.
-- reporter deactivated or divine-only, or the report deleted, vanished, quarantined or expired: Relay Manager can't tell these apart from the relay today (the relay never stores or broadcasts a NIP-62 vanish request, and subscribing to kind 5 deletions would add relay load). The planned reconciliation keeps unknown rows for up to 30 days and drops them earlier once handled. The proposed report read identifies reporter visibility for rows it returns. Retiring the fallback for missing rows also needs an authoritative deletion or erasure signal.
+- reporter deactivated or divine-only, or the report deleted, vanished, quarantined or expired: Relay Manager can't tell these apart from the relay today (the relay never stores or broadcasts a NIP-62 vanish request, and subscribing to kind 5 deletions would add relay load). The planned reconciliation keeps unknown rows for up to 30 days and drops them earlier once handled (Matt's decision). The proposed report read identifies reporter visibility for rows it returns. Retiring the fallback for missing rows also needs an authoritative deletion or erasure signal.
 
 **Mass-absence guard:** if a walk sees fewer than about 90% of the rows we hold, or far fewer than last time, it marks nothing and alerts. A relay that caps `limit` below the page size would otherwise read as "nothing older" and empty the queue.
 
