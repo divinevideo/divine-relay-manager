@@ -2154,6 +2154,76 @@ describe('catch-up when the listener connects', () => {
     expect(w.data.get('report-catchup-windows')).toEqual([]);
   });
 
+  it('releases the claims of a failed non-actionable batch so the retry records every report', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const now = nowSec();
+    const targets = [hex(0x9c11), hex(0x9c12), hex(0x9c13)];
+    relay.corpus = targets.map((t, i) => signed([['e', t], ['report', 'spam']], now - 100 - i));
+    let batches = 0;
+    const flakyDb = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'batch') {
+          return async (stmts: D1PreparedStatement[]) => {
+            batches += 1;
+            // Batch 1 = findUnseenReportIds, batch 2 = the whole 3-report
+            // arrival+index write: it fails before any report is recorded.
+            if (batches === 2) throw new Error('synthetic D1 batch write failure');
+            return target.batch(stmts);
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const w = await newWatcher({ DB: flakyDb });
+    w.data.set('report-catchup-windows', [{ since: now - 400, until: now - 50 }]);
+    await w.post('/start');
+    await settle(w.pending);
+
+    expect((await DB.prepare('SELECT COUNT(*) AS n FROM report_index').first<{ n: number }>())?.n).toBe(0);
+    expect(w.data.get('report-catchup-windows')).toEqual([{ since: now - 400, until: now - 50 }]);
+
+    const clock = shiftClock(CATCHUP_MIN_ATTEMPT_INTERVAL_MS + 1000);
+    try {
+      const retried = await w.post('/internal/report-catchup');
+      expect(await retried.json()).toMatchObject({ ran: true, complete: true, handled: 3 });
+    } finally {
+      clock.mockRestore();
+    }
+    // A stranded claim would make the retry skip these as already handled.
+    expect((await DB.prepare('SELECT COUNT(*) AS n FROM report_index').first<{ n: number }>())?.n).toBe(3);
+    expect((await DB.prepare('SELECT COUNT(*) AS n FROM report_arrivals').first<{ n: number }>())?.n).toBe(3);
+    expect(w.data.get('report-catchup-windows')).toEqual([]);
+  });
+
+  it('sends an adult-alias report outside the default tiers through the full handler, not the index-only batch', async () => {
+    const snapshot = vi.fn(async (id: string) => ({ event: { id }, assets: [] }));
+    vi.mocked(createQuarantineIO).mockImplementation(() => ({
+      snapshot,
+      eventHold: vi.fn(async () => {}),
+      mediaHold: vi.fn(async () => {}),
+      verify: vi.fn(async () => true),
+      restorationStatus: vi.fn(async () => 'visible' as const),
+      review: vi.fn(async () => {}),
+      recordDecision: vi.fn(async () => {}),
+    }) as unknown as ReturnType<typeof createQuarantineIO>);
+    const now = nowSec();
+    const target = hex(0x9c21);
+    const reporterTwo = generateSecretKey();
+    const adult = (key: Uint8Array, at: number) =>
+      finalizeEvent({ kind: 1984, created_at: at, content: '', tags: [['e', target], ['report', 'nudity'], ['client', 'diVine']] }, key);
+    relay.corpus = [adult(reporterKey, now - 100), adult(reporterTwo, now - 90)];
+    const w = await newWatcher({ SEXUAL_QUARANTINE_ENABLED: 'true' });
+    w.data.set('report-catchup-windows', [{ since: now - 200, until: now - 50 }]);
+    await w.post('/start');
+    await settle(w.pending);
+
+    // Only the handler admits a reported video to the quarantine; the
+    // index-only batch records the reports and does nothing else.
+    expect(snapshot).toHaveBeenCalledWith(target);
+    expect((await DB.prepare('SELECT COUNT(*) AS n FROM report_index').first<{ n: number }>())?.n).toBe(2);
+  });
+
   it('batches non-actionable catch-up reports within a small D1 query count', async () => {
     const now = nowSec();
     relay.corpus = Array.from(
