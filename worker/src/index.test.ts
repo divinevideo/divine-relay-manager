@@ -2794,22 +2794,7 @@ describe('scheduled cron — restart catch-up', () => {
     expect(tick).toHaveBeenCalledTimes(1);
   });
 
-  it('a failing report cleanup does not stop catch-up', async () => {
-    vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
-    vi.spyOn(reportCleanup, 'maybeRunReportCleanup').mockRejectedValue(new Error('cleanup down'));
-    const { paths, binding } = watcherCalls(async () => Response.json({ ran: false }));
-    const env = {
-      ALLOWED_ORIGINS: 'https://app.divine.video', RELAY_URL: 'wss://relay.divine.video', ENVIRONMENT: 'test',
-      DB: tolerantDb(), REPORT_WATCHER: binding,
-    } as never;
-
-    await expect(worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx)).resolves.toBeUndefined();
-
-    expect(paths).toContain('POST /internal/report-catchup');
-    
-  });
-
-  it('a failing report cleanup logs no error detail', async () => {
+  it('a failing report cleanup does not stop catch-up and logs no error detail', async () => {
     vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
     vi.spyOn(reportCleanup, 'maybeRunReportCleanup').mockRejectedValue(new Error('secret detail'));
     const { paths, binding } = watcherCalls(async () => Response.json({ ran: false }));
@@ -2818,7 +2803,7 @@ describe('scheduled cron — restart catch-up', () => {
       DB: tolerantDb(), REPORT_WATCHER: binding,
     } as never;
 
-    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx);
+    await expect(worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx)).resolves.toBeUndefined();
 
     const calls = vi.mocked(console.error).mock.calls;
     expect(calls.some(c => String(c[0]).includes('Report copy cleanup failed'))).toBe(true);

@@ -1,3 +1,5 @@
+// ABOUTME: The live CleanupIo for the daily report-copy cleanup: confirmed relay point reads by id
+// ABOUTME: and the NIP-86 ban and suspension lists, over the worker's real env, logging error names only.
 import { queryRelay, RELAY_WALK_PAGE_TIMEOUT_MS } from './relay-profile';
 import { callNip86Rpc, type Nip86Env } from './nip86';
 import { parsePubkeyList, type CleanupIo } from './report-cleanup';

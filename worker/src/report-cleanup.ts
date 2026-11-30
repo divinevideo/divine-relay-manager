@@ -13,9 +13,21 @@ const IDS_PER_STATEMENT = 98;
 //
 // Chunk size is 250 because the production baseline returned up to 249 events for
 // a chunk of 250 ids, so the relay's result cap is at least that.
+//
+// Rows are walked in rowid order from a stored cursor, wrapping at the end, so
+// each run continues where the last one stopped. Served rows are never erased,
+// so the live set only grows; the per-run limit grows with it (see
+// cleanupRowLimit) so every live row, kept rows included, is checked at least
+// once every REPORT_CLEANUP_ROTATION_DAYS. report_index has a TEXT primary key,
+// so rowid is implicit: rows are never deleted (erasure keeps the row), so it is
+// never reused, but a VACUUM may renumber it. That only moves where the walk
+// resumes; the rotation carries on and no row is skipped for longer than one
+// extra pass.
 
 export const REPORT_CLEANUP_INTERVAL_SECONDS = 86_400;
+/** Floor of the per-run limit: at or under this many live rows, every row is checked daily. */
 export const REPORT_CLEANUP_MAX_ROWS_PER_RUN = 2_500;
+export const REPORT_CLEANUP_ROTATION_DAYS = 7;
 export const REPORT_CLEANUP_IDS_PER_CHUNK = 250;
 export const REPORT_CLEANUP_ERASE_AFTER_SECONDS = 30 * 86_400;
 
@@ -48,7 +60,15 @@ export interface CleanupCounts {
 export interface CleanupSummary extends CleanupCounts {
   checked: number;
   unconfirmedChunks: number;
-  capped: boolean;
+  /** Live rows counted at the start of the run. */
+  live: number;
+  /** True when the per-run limit is below `live`, so this run checked only part of the rotation. */
+  rotating: boolean;
+}
+
+/** Rows one run may check: the floor, or a seventh of the live rows when that is more. */
+export function cleanupRowLimit(liveRows: number, floor = REPORT_CLEANUP_MAX_ROWS_PER_RUN): number {
+  return Math.max(floor, Math.ceil(liveRows / REPORT_CLEANUP_ROTATION_DAYS));
 }
 
 export interface ChunkPlan {
@@ -144,7 +164,7 @@ export function formatCleanupLog(s: CleanupSummary): string {
   return (
     `[report-cleanup] checked=${s.checked} seen=${s.seen} cleared=${s.cleared} newly_absent=${s.newlyAbsent} ` +
     `banned=${s.banned} suspended=${s.suspended} unknown=${s.unknown} unmarked=${s.unmarked} ` +
-    `erased=${s.erased} unconfirmed_chunks=${s.unconfirmedChunks} capped=${s.capped}`
+    `erased=${s.erased} unconfirmed_chunks=${s.unconfirmedChunks} live=${s.live} rotating=${s.rotating}`
   );
 }
 
@@ -191,7 +211,11 @@ function planStatements(db: D1Database, plan: ChunkPlan, nowSec: number): D1Prep
     );
   }
   const byReason = new Map<AbsentReason, string[]>();
-  for (const m of plan.mark) byReason.set(m.reason, [...(byReason.get(m.reason) ?? []), m.reportId]);
+  for (const m of plan.mark) {
+    const ids = byReason.get(m.reason);
+    if (ids) ids.push(m.reportId);
+    else byReason.set(m.reason, [m.reportId]);
+  }
   for (const [reason, ids] of byReason) {
     for (const group of idGroups(ids)) {
       statements.push(
@@ -223,52 +247,94 @@ function planStatements(db: D1Database, plan: ChunkPlan, nowSec: number): D1Prep
   return statements;
 }
 
+export interface CleanupRunOptions {
+  /** Floor of the per-run limit (default REPORT_CLEANUP_MAX_ROWS_PER_RUN). */
+  minRowsPerRun?: number;
+  idsPerChunk?: number;
+}
+
+type CursorRow = CleanupRow & { rid: number };
+
+const ROW_COLUMNS = 'rowid AS rid, report_id, reporter_pubkey, hidden_reason, last_seen_at, indexed_at';
+
+function cursorStatement(db: D1Database, rid: number): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO report_index_meta (key, value) VALUES ('cleanup_cursor_rowid', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    )
+    .bind(rid);
+}
+
 export async function runReportCleanup(
   db: D1Database,
   io: CleanupIo,
   nowSec: number,
-  opts: { maxRows?: number; idsPerChunk?: number } = {},
+  opts: CleanupRunOptions = {},
 ): Promise<CleanupSummary> {
-  const maxRows = opts.maxRows ?? REPORT_CLEANUP_MAX_ROWS_PER_RUN;
   const idsPerChunk = opts.idsPerChunk ?? REPORT_CLEANUP_IDS_PER_CHUNK;
   const summary: CleanupSummary = {
     checked: 0, seen: 0, cleared: 0, newlyAbsent: 0, banned: 0, suspended: 0, unknown: 0,
-    unmarked: 0, erased: 0, unconfirmedChunks: 0, capped: false,
+    unmarked: 0, erased: 0, unconfirmedChunks: 0, live: 0, rotating: false,
   };
 
-  // Rows still on an erasure clock come before kept (banned/suspended) rows, so a
-  // capped run spends its budget where it can change something.
-  const { results } = await db
-    .prepare(
-      `SELECT report_id, reporter_pubkey, hidden_reason, last_seen_at, indexed_at FROM report_index
-       WHERE erased_at IS NULL
-       ORDER BY CASE WHEN hidden_reason IN ('reporter_banned', 'reporter_suspended') THEN 1 ELSE 0 END,
-                coalesce(last_seen_at, indexed_at), report_id
-       LIMIT ?`,
-    )
-    .bind(maxRows + 1)
-    .all<CleanupRow>();
-  const rows = results ?? [];
-  if (rows.length > maxRows) {
-    summary.capped = true;
-    rows.length = maxRows;
-  }
-  if (rows.length === 0) return summary;
+  const counted = await db
+    .prepare('SELECT count(*) AS n FROM report_index WHERE erased_at IS NULL')
+    .first<{ n: number }>();
+  summary.live = counted?.n ?? 0;
+  const limit = cleanupRowLimit(summary.live, opts.minRowsPerRun);
+  summary.rotating = limit < summary.live;
 
-  const lists = await io.readLists();
-  for (let i = 0; i < rows.length; i += idsPerChunk) {
-    const chunk = rows.slice(i, i + idsPerChunk);
+  const stored = await db
+    .prepare("SELECT value FROM report_index_meta WHERE key = 'cleanup_cursor_rowid'")
+    .first<{ value: number }>();
+  // Walk forward from the cursor to the end, then wrap and walk from the start up
+  // to the cursor, never past it, so no row is checked twice in one run.
+  const start = stored?.value ?? 0;
+  let after = start;
+  let wrapped = false;
+  let remaining = limit;
+  let lists: PubkeyLists | null | undefined;
+
+  while (remaining > 0) {
+    const take = Math.min(idsPerChunk, remaining);
+    const { results } = wrapped
+      ? await db
+          .prepare(
+            `SELECT ${ROW_COLUMNS} FROM report_index
+             WHERE erased_at IS NULL AND rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?`,
+          )
+          .bind(after, start, take)
+          .all<CursorRow>()
+      : await db
+          .prepare(`SELECT ${ROW_COLUMNS} FROM report_index WHERE erased_at IS NULL AND rowid > ? ORDER BY rowid LIMIT ?`)
+          .bind(after, take)
+          .all<CursorRow>();
+    const chunk = results ?? [];
+    if (chunk.length === 0) {
+      if (wrapped) break;
+      wrapped = true;
+      after = 0;
+      continue;
+    }
+
+    // Lists are read once, and only once there is a row to check.
+    if (lists === undefined) lists = await io.readLists();
     const ids = chunk.map((r) => r.report_id);
     const { confirmed, events } = await io.lookup(ids);
     if (!confirmed) {
+      // The cursor stays at the last committed chunk, so the next run retries these rows.
       summary.unconfirmedChunks = 1;
       break;
     }
     const plan = planChunk(chunk, servedIdsFrom(events, new Set(ids)), lists, nowSec);
-    const statements = planStatements(db, plan, nowSec);
-    if (statements.length > 0) await db.batch(statements);
+    const last = chunk[chunk.length - 1].rid;
+    // The cursor moves in the same transaction as the chunk's writes.
+    await db.batch([...planStatements(db, plan, nowSec), cursorStatement(db, last)]);
     summary.checked += chunk.length;
     for (const k of Object.keys(plan.counts) as Array<keyof CleanupCounts>) summary[k] += plan.counts[k];
+    remaining -= chunk.length;
+    after = last;
   }
   return summary;
 }
@@ -277,9 +343,10 @@ export async function maybeRunReportCleanup(
   db: D1Database,
   io: CleanupIo,
   nowSec: number,
+  opts: CleanupRunOptions = {},
 ): Promise<CleanupSummary | null> {
   if (!(await claimCleanupRun(db, nowSec))) return null;
-  const summary = await runReportCleanup(db, io, nowSec);
+  const summary = await runReportCleanup(db, io, nowSec, opts);
   console.log(formatCleanupLog(summary));
   return summary;
 }

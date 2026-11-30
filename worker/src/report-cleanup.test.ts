@@ -5,6 +5,9 @@ import { describe, expect, it } from 'vitest';
 import { finalizeEvent, generateSecretKey } from 'nostr-tools';
 import {
   REPORT_CLEANUP_ERASE_AFTER_SECONDS,
+  REPORT_CLEANUP_MAX_ROWS_PER_RUN,
+  claimCleanupRun,
+  cleanupRowLimit,
   formatCleanupLog,
   parsePubkeyList,
   planChunk,
@@ -160,10 +163,34 @@ describe('formatCleanupLog', () => {
     expect(
       formatCleanupLog({
         checked: 10, seen: 7, cleared: 1, newlyAbsent: 2, banned: 1, suspended: 0,
-        unknown: 2, unmarked: 0, erased: 1, unconfirmedChunks: 0, capped: true,
+        unknown: 2, unmarked: 0, erased: 1, unconfirmedChunks: 0, live: 12, rotating: true,
       }),
     ).toBe(
-      '[report-cleanup] checked=10 seen=7 cleared=1 newly_absent=2 banned=1 suspended=0 unknown=2 unmarked=0 erased=1 unconfirmed_chunks=0 capped=true',
+      '[report-cleanup] checked=10 seen=7 cleared=1 newly_absent=2 banned=1 suspended=0 unknown=2 unmarked=0 erased=1 unconfirmed_chunks=0 live=12 rotating=true',
     );
+  });
+});
+
+describe('cleanupRowLimit', () => {
+  it('checks every live row each run while they fit under the floor', () => {
+    expect(REPORT_CLEANUP_MAX_ROWS_PER_RUN).toBe(2_500);
+    expect(cleanupRowLimit(0)).toBe(2_500);
+    expect(cleanupRowLimit(2_500)).toBe(2_500);
+    expect(cleanupRowLimit(17_500)).toBe(2_500);
+  });
+
+  it('above seven times the floor, takes a seventh of the live rows, rounded up', () => {
+    expect(cleanupRowLimit(17_501)).toBe(2_501);
+    expect(cleanupRowLimit(70_000)).toBe(10_000);
+    expect(cleanupRowLimit(15, 2)).toBe(3);
+  });
+});
+
+describe('claimCleanupRun', () => {
+  // Cron test doubles in index.test.ts answer run() without meta; such a result
+  // must read as "not claimed" so a mock DB never sends the run to the relay.
+  it('a run() result without meta is not a claim', async () => {
+    const db = { prepare: () => ({ bind: () => ({ run: async () => ({}) }) }) } as unknown as D1Database;
+    expect(await claimCleanupRun(db, NOW)).toBe(false);
   });
 });

@@ -4,7 +4,7 @@
 
 **Goal:** Once a day, look up stored report copies by exact id on the relay; stamp the ones still served, mark the absent ones by why (reporter banned, suspended, or unknown), and erase unknown ones after 30 days with no confirmed sighting.
 
-**Architecture:** A pure planner (`planChunk`) decides seen / mark / erase for one relay chunk from plain inputs. A D1 runner selects live rows (erasure-clock rows first, kept rows last, each oldest first), reads the two NIP-86 lists once, looks each chunk up through an injected `CleanupIo`, and writes each chunk's plan in one `db.batch`. A small live IO module wires `queryRelay` and `callNip86Rpc`. The five-minute cron calls it after the timed-suspension tick and before catch-up, gated to once per 24 hours by an atomic meta claim.
+**Architecture:** A pure planner (`planChunk`) decides seen / mark / erase for one relay chunk from plain inputs. A D1 runner walks live rows in `rowid` order from a stored cursor (a weekly rotation, wrapping at the end), reads the two NIP-86 lists once, looks each chunk up through an injected `CleanupIo`, and writes each chunk's plan in one `db.batch`. A small live IO module wires `queryRelay` and `callNip86Rpc`. The five-minute cron calls it after the timed-suspension tick and before catch-up, gated to once per 24 hours by an atomic meta claim.
 
 **Tech Stack:** Cloudflare Workers, D1, nostr-tools `verifyEvent`, Vitest (unit) and Miniflare D1 (`*.d1.test.ts`).
 
@@ -12,15 +12,17 @@
 
 ## Global Constraints
 
+> Updated 2026-11-30 after the final review (Matt's decision, option B): selection is a weekly rotation, not an oldest-first capped selection. The task bodies below predate that decision; where they disagree, this section, the Decisions below and the spec win.
+
 - Gate key: `report_index_meta` key `cleanup_last_attempt_at`, stamped before the run, once per 24 hours.
-- Rows checked: `erased_at IS NULL`, capped per run. Rows with an erasure clock running (`hidden_reason` NULL or `unknown`) first, oldest `coalesce(last_seen_at, indexed_at)` first; kept rows (`reporter_banned`, `reporter_suspended`) after them in the same order.
+- Rows checked: `erased_at IS NULL`, walked in `rowid` order starting after the cursor in `report_index_meta` key `cleanup_cursor_rowid` (in `META_KEYS`), wrapping to the start at the end and stopping at the cursor's starting point, so no row is checked twice in a run. Per-run limit `max(REPORT_CLEANUP_MAX_ROWS_PER_RUN (2,500), ceil(live / 7))`, `live` counted at the start of the run (`cleanupRowLimit`). The cursor moves in the same `db.batch` as each confirmed chunk's writes; an unconfirmed chunk or a throw leaves it at the last committed chunk. No ordering by reason or age.
 - Lookup filter: `{ ids: [...], kinds: [1984], limit: n }` with `n` = the chunk's id count, chunks of 250, through `queryRelay`. A chunk counts only on `success: true` (EOSE). Returned events are signature-verified and kind-checked.
 - Any unconfirmed chunk ends the run with no marks or erasures for that chunk's rows.
 - Seen: `last_seen_at = now`, `hidden_reason = NULL`. Erased rows are never restored.
 - Lists: `listbannedpubkeys` and `listsuspendedpubkeys`, once each per run, matched exactly (byte for byte, no case folding). Either read failing, or an entry with no readable pubkey, means mark nothing and erase nothing this run; seen rows are still stamped.
 - Reasons: `reporter_banned` wins over `reporter_suspended`; otherwise `unknown`.
 - Erase: `unknown` rows whose `coalesce(last_seen_at, indexed_at)` is over 30 days old: `erased_at = now`, `erased_reason = 'unknown_expired'`, `event_json = NULL`, `reporter_pubkey = ''`, delete the row's `report_index_refs`. Banned and suspended rows are kept.
-- No mass-absence stop, no alert, no relay-cap heuristic. One log line per run, including `unmarked` and `capped`; no report bodies, ids or pubkeys in any log.
+- No mass-absence stop, no alert, no relay-cap heuristic. One log line per run, including `unmarked`, `live` and `rotating` (limit below `live`); no report bodies, ids or pubkeys in any log.
 - Relay reads: patient timeout (`RELAY_WALK_PAGE_TIMEOUT_MS`, 15 s), no retries.
 - D1: at most 100 bound parameters per statement.
 - No schema change: every column and the meta table already exist (`worker/src/db.ts:494-512`, migration 0022).
@@ -28,12 +30,12 @@
 
 ## Decisions (controller rulings 2026-11-30; recorded in the spec's "Calls I made")
 
-- **Chunk size 250, cap 2,500 rows per run (10 point reads).** The 2026-11-30 baseline against production, with `limit` = ids per chunk, got 248 and 249 events from chunks of 250 and 53 from 53, so the production per-REQ cap is at least 249 (funnelcake default `max_limit` 5,000, `crates/relay/src/config.rs:236`; no `MAX_LIMIT` override in `divine-iac-coreconfig`). No heuristic on returned counts.
-- **Kept rows last when capped.** Rows that can be erased are always checked first; the cost if wrong is that a kept row whose reporter is later unbanned stays marked longer. `capped` (live rows exceeded the cap) goes in the log line.
+- **Chunk size 250, per-run floor 2,500 rows (10 point reads until the table passes 17,500 live rows).** The 2026-11-30 baseline against production, with `limit` = ids per chunk, got 248 and 249 events from chunks of 250 and 53 from 53, so the production per-REQ cap is at least 249 (funnelcake default `max_limit` 5,000, `crates/relay/src/config.rs:236`; no `MAX_LIMIT` override in `divine-iac-coreconfig`). No heuristic on returned counts.
+- **Weekly rotation (Matt's decision 2026-11-30, replacing "kept rows last when capped").** Every live row, kept rows included, is checked at least weekly: at or under 2,500 live rows every row daily. Disposal within about 37 days. A served row is re-stamped at least weekly, so a relay fault would have to last more than about 23 days to erase a served report. The earlier call (oldest first, kept rows last, "2,500 covers about 30 days") was wrong: served rows are never erased, so the live set grows by about 58 a day, the cap would have become permanent within about six weeks, served rows would have been rechecked ever less often, and kept rows never. `rotating` and `live` replace `capped` in the log line.
 - **A failed or unreadable list read marks nothing and erases nothing;** seen rows are still stamped.
 - **Extra log field `unmarked`:** absent rows left unmarked because the lists could not be read.
 - **Atomic daily-gate claim** (one upsert with a `WHERE`), so overlapping cron invocations cannot both run.
-- **Lists are read once, up front, only when there is at least one row to check.**
+- **Lists are read once per run, just before the first lookup, only when there is at least one row to check.**
 - **`unconfirmed_chunks` is 0 or 1,** because the first unconfirmed chunk ends the run.
 
 ## Review Focus
@@ -41,7 +43,7 @@
 1. The relay returns an event we did not ask for, of another kind, with a bad signature, or twice: none of these may count as a sighting, and a duplicate counts once (Task 1 `servedIdsFrom` tests).
 2. A list entry in another case, or a non-hex legacy string: it is a readable value that never matches a stored lowercase pubkey, so it neither explains an absence nor makes the list unreadable (Task 1 `parsePubkeyList` and `planChunk` tests).
 3. Two cron invocations reaching the gate in the same second: exactly one claims the run (Task 2 claim test).
-4. More live rows than the cap: erasure-clock rows are checked before kept rows (which never get a fresh `last_seen_at` and would otherwise sit at the head of every run), the rest wait for the next run, nothing beyond the cap is touched, and the log says `capped=true` (Task 2 cap tests).
+4. More live rows than the per-run limit: successive runs together check every live row, kept rows included, none twice in a run; the cursor wraps and stops where the run began; an unconfirmed chunk, a throw or a failed batch leaves the cursor at the last committed chunk; erased rows are never selected or counted; the log says `rotating=true` (weekly rotation D1 tests).
 5. A cron test double whose `run()` result has no `meta`: the claim must read `meta?.changes` and treat it as not claimed, so existing `scheduled()` tests with mock DBs never reach the relay (Task 3).
 
 ---

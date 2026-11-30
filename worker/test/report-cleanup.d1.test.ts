@@ -1,5 +1,5 @@
 // ABOUTME: Daily report-copy cleanup against real D1: stamps served rows, marks or erases absent ones, never trusts an unconfirmed chunk.
-// ABOUTME: Also covers the atomic once-a-day gate, row ordering under the cap, and the counts-only log line.
+// ABOUTME: Also covers the atomic once-a-day gate, the weekly rotation cursor, and the counts-only log line.
 import { Miniflare } from 'miniflare';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools';
@@ -11,8 +11,8 @@ import {
   runReportCleanup,
   REPORT_CLEANUP_INTERVAL_SECONDS,
   type CleanupIo,
+  type PubkeyLists,
 } from '../src/report-cleanup';
-import type { PubkeyLists } from '../src/report-cleanup';
 
 const miniflareOptions = {
   modules: true,
@@ -61,6 +61,8 @@ async function seed(
 
 const rowOf = (id: string) =>
   DB.prepare('SELECT * FROM report_index WHERE report_id = ?').bind(id).first<Record<string, unknown>>();
+const rowidOf = async (id: string) =>
+  (await DB.prepare('SELECT rowid AS r FROM report_index WHERE report_id = ?').bind(id).first<{ r: number }>())!.r;
 const refsOf = async (id: string) =>
   ((await DB.prepare('SELECT ref_type, ref_value FROM report_index_refs WHERE report_id = ?').bind(id).all()).results ?? []);
 
@@ -70,18 +72,22 @@ function fakeIo(o: {
   served?: SignedReport[];
   lists?: PubkeyLists | null;
   unconfirmedCall?: number;
+  throwCall?: number;
   lookupThrows?: boolean;
 }) {
   const calls: string[][] = [];
-  const io: CleanupIo & { calls: string[][] } = {
+  const io: CleanupIo & { calls: string[][]; listReads: number } = {
     calls,
+    listReads: 0,
     async lookup(ids) {
       if (o.lookupThrows) throw new Error('relay down');
       const i = calls.length;
       calls.push([...ids]);
+      if (i === o.throwCall) throw new Error('relay down');
       return { confirmed: i !== o.unconfirmedCall, events: (o.served ?? []).filter((e) => ids.includes(e.id)) };
     },
     async readLists() {
+      io.listReads += 1;
       return o.lists === undefined ? emptyLists() : o.lists;
     },
   };
@@ -102,7 +108,7 @@ describe('runReportCleanup', () => {
   it('an unconfirmed chunk changes nothing for its rows and ends the run', async () => {
     const otherKey = generateSecretKey();
     const evs = [report(key, 'u1'), report(otherKey, 'u2'), report(key, 'u3'), report(key, 'u4'), report(key, 'u5')];
-    // Oldest first: rows 1-2 form chunk 0, rows 3-4 chunk 1 (rows 3-4 are past 30 days), row 5 chunk 2.
+    // Rowid order: rows 1-2 form chunk 0, rows 3-4 chunk 1 (rows 3-4 are past 30 days), row 5 chunk 2.
     for (let i = 0; i < 5; i++) await seed(evs[i], { indexedAt: NOW - 50 * DAY + i * 100 });
     await DB.prepare("UPDATE report_index SET hidden_reason = 'unknown' WHERE report_id = ?").bind(evs[2].id).run();
     // chunk 1 is unconfirmed but the relay "serves" row 3: it must not be stamped, nor row 4 erased.
@@ -177,46 +183,38 @@ describe('runReportCleanup', () => {
     expect(await rowOf(ev.id)).toEqual(before);
   });
 
-  it('checks the oldest rows first and stops at the cap', async () => {
-    const newest = report(key, 'n');
-    const oldest = report(key, 'o');
-    const mid = report(key, 'm');
-    await seed(newest, { indexedAt: 100, lastSeenAt: 300 });
-    await seed(oldest, { indexedAt: 100 });
-    await seed(mid, { indexedAt: 100, lastSeenAt: 200 });
-    const io = fakeIo({});
-    const s = await runReportCleanup(DB, io, NOW, { maxRows: 2 });
-    expect(io.calls.flat()).toEqual([oldest.id, mid.id]);
-    expect(s.capped).toBe(true);
-  });
-
-  it('checks erasure-clock rows before kept rows when capped', async () => {
-    const banned = report(key, 'b');
-    const suspended = report(key, 's');
-    const unknown = report(key, 'u');
-    const never = report(key, 'n');
-    await seed(banned, { indexedAt: 1, lastSeenAt: 10, hiddenReason: 'reporter_banned' });
-    await seed(suspended, { indexedAt: 1, lastSeenAt: 20, hiddenReason: 'reporter_suspended' });
-    await seed(unknown, { indexedAt: 1, lastSeenAt: 300, hiddenReason: 'unknown' });
-    await seed(never, { indexedAt: 400 });
-    const io = fakeIo({});
-    const s = await runReportCleanup(DB, io, NOW, { maxRows: 2 });
-    expect(io.calls.flat()).toEqual([unknown.id, never.id]);
-    expect(s.capped).toBe(true);
-  });
-
-  it('is not capped when live rows fit', async () => {
+  it('is not rotating when live rows fit under the per-run limit', async () => {
     for (let i = 0; i < 3; i++) await seed(report(key, `f${i}`), { indexedAt: 100 + i });
-    const s = await runReportCleanup(DB, fakeIo({}), NOW, { maxRows: 3 });
-    expect(s.capped).toBe(false);
-    expect(s.checked).toBe(3);
+    const s = await runReportCleanup(DB, fakeIo({}), NOW, { minRowsPerRun: 3 });
+    expect(s).toMatchObject({ checked: 3, live: 3, rotating: false });
+  });
+
+  it('raises the per-run limit to a seventh of the live rows, rounded up', async () => {
+    for (let i = 0; i < 15; i++) await seed(report(key, `w${i}`), { indexedAt: NOW });
+    const io = fakeIo({});
+    const s = await runReportCleanup(DB, io, NOW, { minRowsPerRun: 1, idsPerChunk: 2 });
+    expect(io.calls.flat()).toHaveLength(3);
+    expect(s).toMatchObject({ checked: 3, live: 15, rotating: true });
+  });
+
+  it('does not count erased rows as live or spend the limit on them', async () => {
+    const erased = report(key, 'e0');
+    const a = report(key, 'e1');
+    const b = report(key, 'e2');
+    for (const ev of [erased, a, b]) await seed(ev, { indexedAt: NOW });
+    await DB.prepare("UPDATE report_index SET erased_at = 5, erased_reason = 'unknown_expired' WHERE report_id = ?").bind(erased.id).run();
+    const io = fakeIo({ served: [a, b] });
+    const s = await runReportCleanup(DB, io, NOW, { minRowsPerRun: 2 });
+    expect(io.calls.flat()).toEqual([a.id, b.id]);
+    expect(s).toMatchObject({ live: 2, rotating: false });
   });
 
   it('returns a zero summary without touching io when there are no rows', async () => {
     const io = fakeIo({});
     const s = await runReportCleanup(DB, io, NOW);
     expect(io.calls).toHaveLength(0);
-    expect(s).toMatchObject({ checked: 0, capped: false, unconfirmedChunks: 0 });
+    expect(io.listReads).toBe(0);
+    expect(s).toMatchObject({ checked: 0, live: 0, rotating: false, unconfirmedChunks: 0 });
   });
 
   it('handles more than 98 ids in one chunk', async () => {
@@ -229,6 +227,143 @@ describe('runReportCleanup', () => {
     await runReportCleanup(DB, fakeIo({ served: evs }), NOW);
     const { results } = await DB.prepare('SELECT count(*) AS n FROM report_index WHERE last_seen_at = ?').bind(NOW).all<{ n: number }>();
     expect(results?.[0].n).toBe(120);
+  });
+});
+
+describe('weekly rotation', () => {
+  const quiet = () => vi.spyOn(console, 'log').mockImplementation(() => {});
+
+  it('successive daily runs check every live row, kept rows included, none twice in a run, wrapping at the end', async () => {
+    const evs: SignedReport[] = [];
+    for (let i = 0; i < 7; i++) evs.push(report(key, `r${i}`));
+    for (let i = 0; i < 7; i++) {
+      const hiddenReason = i === 1 ? 'reporter_banned' : i === 5 ? 'reporter_suspended' : null;
+      await seed(evs[i], { indexedAt: NOW - DAY, hiddenReason });
+    }
+    const lists = { banned: new Set([getPublicKey(key)]), suspended: new Set<string>() };
+    const log = quiet();
+    try {
+      const perRun: string[][] = [];
+      for (let day = 0; day < 3; day++) {
+        const io = fakeIo({ served: [evs[0], evs[2], evs[3], evs[4], evs[6]], lists });
+        const s = await maybeRunReportCleanup(DB, io, NOW + day * REPORT_CLEANUP_INTERVAL_SECONDS, { minRowsPerRun: 3, idsPerChunk: 2 });
+        expect(s).toMatchObject({ checked: 3, live: 7, rotating: true });
+        expect(io.calls).toHaveLength(2);
+        expect(io.listReads).toBe(1);
+        perRun.push(io.calls.flat());
+      }
+      const ids = evs.map((e) => e.id);
+      expect(perRun).toEqual([
+        [ids[0], ids[1], ids[2]],
+        [ids[3], ids[4], ids[5]],
+        [ids[6], ids[0], ids[1]],
+      ]);
+      for (const run of perRun) expect(new Set(run).size).toBe(run.length);
+      expect(new Set(perRun.flat())).toEqual(new Set(ids));
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('a wrapped run stops where it began, so no row is checked twice', async () => {
+    const evs: SignedReport[] = [];
+    for (let i = 0; i < 3; i++) {
+      evs.push(report(key, `s${i}`));
+      await seed(evs[i], { indexedAt: NOW });
+    }
+    await runReportCleanup(DB, fakeIo({ served: evs }), NOW, { minRowsPerRun: 2 });
+    // Cursor sits after row 2. A limit of 5 over 3 live rows must check row 3,
+    // wrap, check rows 1-2, and stop.
+    const io = fakeIo({ served: evs });
+    const s = await runReportCleanup(DB, io, NOW + DAY, { minRowsPerRun: 5, idsPerChunk: 2 });
+    expect(io.calls.flat()).toEqual([evs[2].id, evs[0].id, evs[1].id]);
+    expect(s).toMatchObject({ checked: 3, rotating: false });
+  });
+
+  it('skips erased rows on the wrapped part of the walk too', async () => {
+    const evs: SignedReport[] = [];
+    for (let i = 0; i < 3; i++) {
+      evs.push(report(key, `z${i}`));
+      await seed(evs[i], { indexedAt: NOW });
+    }
+    await runReportCleanup(DB, fakeIo({ served: evs }), NOW, { minRowsPerRun: 2 });
+    await DB.prepare("UPDATE report_index SET erased_at = 5, erased_reason = 'unknown_expired' WHERE report_id = ?").bind(evs[0].id).run();
+    const io = fakeIo({ served: evs });
+    await runReportCleanup(DB, io, NOW + DAY, { minRowsPerRun: 5 });
+    expect(io.calls.flat()).toEqual([evs[2].id, evs[1].id]);
+  });
+
+  it('stores the cursor at the last row checked', async () => {
+    const evs: SignedReport[] = [];
+    for (let i = 0; i < 3; i++) {
+      evs.push(report(key, `c${i}`));
+      await seed(evs[i], { indexedAt: NOW });
+    }
+    await runReportCleanup(DB, fakeIo({ served: evs }), NOW, { minRowsPerRun: 2 });
+    expect((await readMeta(DB)).cleanup_cursor_rowid).toBe(await rowidOf(evs[1].id));
+  });
+
+  it.each([
+    ['an unconfirmed chunk', { unconfirmedCall: 1 }],
+    ['a throw', { throwCall: 1 }],
+  ])('after %s, the next run resumes from the last committed chunk', async (_label, failure) => {
+    const evs: SignedReport[] = [];
+    for (let i = 0; i < 6; i++) {
+      evs.push(report(key, `x${i}`));
+      await seed(evs[i], { indexedAt: NOW });
+    }
+    const failing = fakeIo({ served: evs, ...failure });
+    await runReportCleanup(DB, failing, NOW, { minRowsPerRun: 6, idsPerChunk: 2 }).catch(() => undefined);
+    expect(failing.calls).toHaveLength(2);
+    expect((await readMeta(DB)).cleanup_cursor_rowid).toBe(await rowidOf(evs[1].id));
+    const next = fakeIo({ served: evs });
+    await runReportCleanup(DB, next, NOW + DAY, { minRowsPerRun: 2, idsPerChunk: 2 });
+    expect(next.calls.flat()).toEqual([evs[2].id, evs[3].id]);
+  });
+
+  it('a chunk whose writes fail leaves the cursor at the last committed chunk', async () => {
+    const evs: SignedReport[] = [];
+    for (let i = 0; i < 4; i++) {
+      evs.push(report(key, `b${i}`));
+      await seed(evs[i], { indexedAt: NOW });
+    }
+    let batches = 0;
+    const failingDb = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'batch') {
+          return async (statements: D1PreparedStatement[]) => {
+            batches += 1;
+            if (batches === 2) throw new Error('D1 down');
+            return target.batch(statements);
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    await expect(runReportCleanup(failingDb, fakeIo({ served: evs }), NOW, { minRowsPerRun: 4, idsPerChunk: 2 })).rejects.toThrow('D1 down');
+    expect((await readMeta(DB)).cleanup_cursor_rowid).toBe(await rowidOf(evs[1].id));
+    expect((await rowOf(evs[2].id))?.last_seen_at).toBeNull();
+  });
+
+  it('a kept row whose reporter was later unbanned and whose report is absent becomes unknown on its next check', async () => {
+    const a = report(key, 'k0');
+    const b = report(key, 'k1');
+    const otherKey = generateSecretKey();
+    const kept = report(otherKey, 'k2');
+    await seed(a, { indexedAt: NOW - DAY });
+    await seed(b, { indexedAt: NOW - DAY });
+    await seed(kept, { indexedAt: NOW - 20 * DAY, lastSeenAt: NOW - 10 * DAY, hiddenReason: 'reporter_banned' });
+    // The reporter is no longer on either list; the relay still does not serve the report.
+    const io = () => fakeIo({ served: [a, b] });
+    await runReportCleanup(DB, io(), NOW, { minRowsPerRun: 2 });
+    expect((await rowOf(kept.id))?.hidden_reason).toBe('reporter_banned');
+    const s = await runReportCleanup(DB, io(), NOW + DAY, { minRowsPerRun: 2 });
+    const row = await rowOf(kept.id);
+    expect(row?.hidden_reason).toBe('unknown');
+    expect(row?.erased_at).toBeNull();
+    expect(row?.event_json).not.toBeNull();
+    expect(s.unknown).toBe(1);
   });
 });
 
@@ -279,7 +414,7 @@ describe('daily gate', () => {
       await maybeRunReportCleanup(DB, fakeIo({ served: [served], lists }), NOW);
       expect(log).toHaveBeenCalledTimes(1);
       const line = String(log.mock.calls[0][0]);
-      expect(line).toMatch(/^\[report-cleanup\]( [a-z_]+=\d+)+ capped=(true|false)$/);
+      expect(line).toMatch(/^\[report-cleanup\]( [a-z_]+=\d+)+ rotating=(true|false)$/);
       for (const ev of seeded) for (const s of [ev.id, ev.pubkey, ev.content]) expect(line).not.toContain(s);
     } finally {
       log.mockRestore();

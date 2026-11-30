@@ -1,3 +1,5 @@
+// ABOUTME: Tests for the live report-cleanup IO: lookup filter, timeout and confirmation, and list reads
+// ABOUTME: that fail closed (null) on a refused, malformed or throwing NIP-86 call. Relay and RPC are mocked.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { liveCleanupIo } from './report-cleanup-io';
 import { queryRelay, RELAY_WALK_PAGE_TIMEOUT_MS } from './relay-profile';

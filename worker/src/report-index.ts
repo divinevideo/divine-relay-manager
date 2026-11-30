@@ -186,7 +186,8 @@ export async function findUnseenReportIds(db: D1Database, ids: readonly string[]
 export const META_KEYS = [
   'backfill_certified_at', 'last_full_ok_at', 'last_full_attempt_at', 'last_full_seen_count',
   'last_incremental_ok_at', 'watcher_last_alive_at', 'last_shadow_missing', 'last_shadow_extra',
-  'labels_certified_at', 'labels_last_attempt_at', 'labels_last_ok_at', 'reconcile_negentropy_disabled', 'cleanup_last_attempt_at',
+  'labels_certified_at', 'labels_last_attempt_at', 'labels_last_ok_at', 'reconcile_negentropy_disabled',
+  'cleanup_last_attempt_at', 'cleanup_cursor_rowid',
 ] as const;
 export type MetaKey = typeof META_KEYS[number];
 
