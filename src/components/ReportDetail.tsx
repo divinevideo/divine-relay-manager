@@ -1384,8 +1384,23 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                   action: (
                     <ToastAction altText="Undo delete" onClick={async () => {
                       // The undo is its own action, by whoever clicks it.
-                      const undo = api.asModerator(getModeratorToken()); // take the login at the click
-                      const result = await undo.restoreEvent(eventId, 'Deletion undone by moderator');
+                      // Only the restore call is guarded: a throw from the success
+                      // handling below must not be reported as a failed restore.
+                      let result: Awaited<ReturnType<ModeratorApi['restoreEvent']>>;
+                      try {
+                        const undo = api.asModerator(getModeratorToken()); // take the login at the click
+                        result = await undo.restoreEvent(eventId, 'Deletion undone by moderator');
+                      } catch (error) {
+                        // Without this the rejection is unhandled and the moderator
+                        // gets no sign of it (#448). A 5xx or timeout can follow an
+                        // applied restore, so the copy does not claim the state.
+                        toast({
+                          title: "Failed to restore event",
+                          description: `The post may still be deleted. Check it and try again. ${error instanceof Error ? error.message : String(error)}`,
+                          variant: "destructive",
+                        });
+                        return;
+                      }
                       handleActionComplete();
                       toast(result.recorded === true && result.reconciled !== false
                         ? { title: "Event restored" }
