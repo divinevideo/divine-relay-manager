@@ -311,16 +311,21 @@ describe('weekly rotation', () => {
   });
 
   it.each([
-    ['an unconfirmed chunk', { unconfirmedCall: 1 }],
-    ['a throw', { throwCall: 1 }],
-  ])('after %s, the next run resumes from the last committed chunk', async (_label, failure) => {
+    { label: 'an unconfirmed chunk', unconfirmedCall: 1 },
+    { label: 'a throw', throwCall: 1 },
+  ])('after $label, the next run resumes from the last committed chunk', async (failure) => {
     const evs: SignedReport[] = [];
     for (let i = 0; i < 6; i++) {
       evs.push(report(key, `x${i}`));
       await seed(evs[i], { indexedAt: NOW });
     }
     const failing = fakeIo({ served: evs, ...failure });
-    await runReportCleanup(DB, failing, NOW, { minRowsPerRun: 6, idsPerChunk: 2 }).catch(() => undefined);
+    const run = runReportCleanup(DB, failing, NOW, { minRowsPerRun: 6, idsPerChunk: 2 });
+    if (failure.throwCall !== undefined) {
+      await expect(run).rejects.toThrow('relay down');
+    } else {
+      await expect(run).resolves.toMatchObject({ checked: 2, unconfirmedChunks: 1 });
+    }
     expect(failing.calls).toHaveLength(2);
     expect((await readMeta(DB)).cleanup_cursor_rowid).toBe(await rowidOf(evs[1].id));
     const next = fakeIo({ served: evs });
@@ -393,8 +398,8 @@ describe('large erase', () => {
 
 describe('daily gate', () => {
   it('claims the gate atomically', async () => {
-    expect(await claimCleanupRun(DB, NOW)).toBe(true);
-    expect(await claimCleanupRun(DB, NOW)).toBe(false);
+    const claims = await Promise.all([claimCleanupRun(DB, NOW), claimCleanupRun(DB, NOW)]);
+    expect(claims.filter(Boolean)).toHaveLength(1);
     expect(await claimCleanupRun(DB, NOW + REPORT_CLEANUP_INTERVAL_SECONDS - 1)).toBe(false);
     expect(await claimCleanupRun(DB, NOW + REPORT_CLEANUP_INTERVAL_SECONDS)).toBe(true);
   });
@@ -412,7 +417,7 @@ describe('daily gate', () => {
   it('logs one line per run with counts only', async () => {
     const served = report(key, 'secret-served');
     const bannedAbsent = report(key, 'secret-banned');
-    const unknownAbsent = report(key, 'secret-unknown');
+    const unknownAbsent = report(generateSecretKey(), 'secret-unknown');
     const seeded = [served, bannedAbsent, unknownAbsent];
     for (const ev of seeded) await seed(ev, { indexedAt: 100 });
     const lists = { banned: new Set([getPublicKey(key)]), suspended: new Set<string>() };
@@ -422,6 +427,7 @@ describe('daily gate', () => {
       expect(log).toHaveBeenCalledTimes(1);
       const line = String(log.mock.calls[0][0]);
       expect(line).toMatch(/^\[report-cleanup\]( [a-z_]+=\d+)+ rotating=(true|false)$/);
+      expect(line).toMatch(/\bbanned=1\b.*\bunknown=1\b.*\berased=1\b/);
       for (const ev of seeded) for (const s of [ev.id, ev.pubkey, ev.content]) expect(line).not.toContain(s);
     } finally {
       log.mockRestore();
