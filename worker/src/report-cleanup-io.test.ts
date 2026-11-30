@@ -76,14 +76,14 @@ describe('liveCleanupIo.readLists', () => {
     }) as never);
     expect(await liveCleanupIo(env).readLists()).toBeNull();
     expect(err).toHaveBeenCalled();
-    expect(JSON.stringify(err.mock.calls)).not.toContain('secret detail');
+    expect(err).toHaveBeenCalledWith('[report-cleanup] list read threw:', 'Error');
   });
 
-  it('a thrown non-Error read logs only its type, not the value', async () => {
+  it('a thrown non-Error read omits the value from logs', async () => {
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.mocked(callNip86Rpc).mockRejectedValue('secret detail');
     expect(await liveCleanupIo(env).readLists()).toBeNull();
-    expect(err).toHaveBeenCalledWith('[report-cleanup] list read threw:', 'string');
+    expect(err).toHaveBeenCalledWith('[report-cleanup] list read threw:', 'non-Error value');
     expect(JSON.stringify(err.mock.calls)).not.toContain('secret detail');
   });
 });

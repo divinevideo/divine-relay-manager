@@ -3,6 +3,7 @@
 import { queryRelay, RELAY_WALK_PAGE_TIMEOUT_MS } from './relay-profile';
 import { callNip86Rpc, type Nip86Env } from './nip86';
 import { parsePubkeyList, type CleanupIo } from './report-cleanup';
+import { errorNameOnly } from './error-name';
 
 // One list, or null when it cannot be read as a whole. A throw (missing signing
 // key, unreadable body) is logged by error name only: no ids or bodies in logs.
@@ -11,7 +12,7 @@ async function readList(method: 'listbannedpubkeys' | 'listsuspendedpubkeys', en
     const read = await callNip86Rpc(method, [], env);
     return read.success ? parsePubkeyList(read.result) : null;
   } catch (err) {
-    console.error('[report-cleanup] list read threw:', err instanceof Error ? err.name : typeof err);
+    console.error('[report-cleanup] list read threw:', errorNameOnly(err));
     return null;
   }
 }
