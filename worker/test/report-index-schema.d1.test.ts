@@ -24,15 +24,18 @@ beforeAll(async () => {
 });
 afterAll(async () => { await mf?.dispose(); });
 
-// sqlite_master.sql keeps the original text, so strip only what is not semantic: line comments, whitespace
-// layout, identifier quoting. String literals (CHECK value lists) are left intact on purpose.
+// sqlite_master.sql retains source formatting. Keep quoted text verbatim because
+// whitespace, punctuation and comment markers inside it can change the schema.
+const quotedSql = /'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]/.source;
+const commentsOrQuotedSql = new RegExp(`${quotedSql}|--[^\\n]*|/\\*[\\s\\S]*?\\*/`, 'g');
+const sqlSpace = '[ \\t\\r\\n\\f]';
+const layoutOrQuotedSql = new RegExp(`${quotedSql}|${sqlSpace}*([(),])${sqlSpace}*|(${sqlSpace}+)`, 'g');
+
 const normalizeSql = (sql: string) =>
   sql
-    .replace(/--[^\n]*/g, '')
-    .replace(/["`]/g, '')
-    .replace(/\s+/g, ' ')
-    .replace(/\s*([(),])\s*/g, '$1')
-    .trim();
+    .replace(commentsOrQuotedSql, part => part.startsWith('--') || part.startsWith('/*') ? ' ' : part)
+    .replace(layoutOrQuotedSql, (part, punctuation, space) => punctuation ?? (space ? ' ' : part))
+    .replace(/^ | $/g, '');
 
 const loadMigration = async (db: D1Database) => {
   const sql = readFileSync(new URL('../migrations/0022_report_index.sql', import.meta.url), 'utf8');
@@ -102,11 +105,22 @@ describe('report index schema', () => {
     } finally { await fresh.dispose(); }
   });
 
-  it('normalizeSql ignores layout, quoting and comments but not semantics', () => {
-    expect(normalizeSql('CREATE TABLE t (\n  a TEXT NOT NULL, -- note\n  "b" INTEGER )'))
-      .toBe(normalizeSql('CREATE TABLE t(a TEXT NOT NULL,b INTEGER)'));
+  it('normalizeSql ignores layout and comments outside quoted SQL', () => {
+    expect(normalizeSql('CREATE TABLE t (\n  a TEXT /* note */ NOT NULL, -- note\n  "b" INTEGER )'))
+      .toBe(normalizeSql('CREATE TABLE t(a TEXT NOT NULL,"b" INTEGER)'));
     expect(normalizeSql(`CHECK (s IN ('a','b'))`)).not.toBe(normalizeSql(`CHECK (s IN ('a','c'))`));
     expect(normalizeSql('WHERE erased_at IS NULL')).not.toBe(normalizeSql('WHERE erased_at IS NOT NULL'));
+    expect(normalizeSql('CREATE TABLE t ("a  b" TEXT)')).not.toBe(normalizeSql('CREATE TABLE t ("a b" TEXT)'));
+  });
+
+  it.each([
+    ["'queued, retry'", "'queued,retry'"],
+    ["'two  spaces'", "'two spaces'"],
+    ["'tag--first'", "'tag--second'"],
+    ["'has\"quote'", "'hasquote'"],
+  ])('normalizeSql distinguishes defaults %s and %s', (left, right) => {
+    expect(normalizeSql(`CREATE TABLE t (value TEXT DEFAULT ${left})`))
+      .not.toBe(normalizeSql(`CREATE TABLE t (value TEXT DEFAULT ${right})`));
   });
 
   it('rejects an unknown source or hidden_reason', async () => {
