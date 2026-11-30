@@ -30,6 +30,8 @@ import {
   bannedEventQueryKey,
   bannedEventQueryPrefix,
   isBannedEventReadTainted,
+  notifyBannedEventRestored,
+  subscribeToBannedEventRestores,
   useBannedEventTaintVersion,
   refreshBannedEventReadsAfterUnsuspend,
   suspendBannedEventReads,
@@ -227,6 +229,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   useEffect(() => {
     setRetainedBanned(kept => (kept && kept.eventId !== targetEventId ? null : kept));
   }, [targetEventId]);
+  // A restore of the kept post, from this pane or one already closed, drops it:
+  // the post is not banned any more. Only for this pane's cache and environment.
+  useEffect(() => subscribeToBannedEventRestores((client, apiUrl, eventId) => {
+    if (client !== queryClient || apiUrl !== config.apiUrl) return;
+    setRetainedBanned(kept => (kept?.eventId === eventId ? null : kept));
+  }), [queryClient, config.apiUrl]);
   // Read for its subscription: an answer equal to the cached one leaves `data`
   // as it was, and only a new answer clears the taint the render below checks.
   void bannedEventReadAt;
@@ -300,8 +308,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
     void queryClient.cancelQueries(filters).then(() => queryClient.invalidateQueries(filters));
     rereadPost(eventId);
     // The post is not banned any more: a snapshot kept from a Suspend would
-    // keep saying it is.
-    setRetainedBanned(kept => (kept?.eventId === eventId ? null : kept));
+    // keep saying it is. Told to every mounted pane, not only this one: an
+    // Undo can complete after the pane that created its toast has closed.
+    notifyBannedEventRestored(queryClient, config.apiUrl, eventId);
   };
 
   // A read started before a ban can still answer "not banned". Replace it

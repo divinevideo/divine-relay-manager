@@ -1,4 +1,4 @@
-// ABOUTME: Cache keys for getbannedevent reads, and what a Suspend or an Unsuspend does to the cached ones.
+// ABOUTME: Cache keys for getbannedevent reads, and what a Suspend, an Unsuspend or a restore does to the cached ones.
 // ABOUTME: Scoped to the worker URL so pending actions only refresh their own environment.
 
 import { useContext, useSyncExternalStore } from 'react';
@@ -30,6 +30,22 @@ const subscribeToTaints = (listener: () => void) => {
 };
 export function useBannedEventTaintVersion(): number {
   return useSyncExternalStore(subscribeToTaints, () => taintVersion);
+}
+
+// A restore can finish after the pane that started it has closed (an Undo
+// outlives its pane in the toast). The pane open now may keep a snapshot of the
+// post from a Suspend, so a finished restore is announced to every mounted pane,
+// which drops a snapshot of that post kept for the same cache and environment.
+type BannedEventRestoreListener = (client: QueryClient, apiUrl: string, eventId: string) => void;
+const restoreListeners = new Set<BannedEventRestoreListener>();
+
+export function subscribeToBannedEventRestores(listener: BannedEventRestoreListener): () => void {
+  restoreListeners.add(listener);
+  return () => { restoreListeners.delete(listener); };
+}
+
+export function notifyBannedEventRestored(client: QueryClient, apiUrl: string, eventId: string): void {
+  restoreListeners.forEach(listener => listener(client, apiUrl, eventId));
 }
 
 // The read holds this author's post, or has no answer yet (its author is not
@@ -84,7 +100,13 @@ export function suspendBannedEventReads(
   });
 }
 
-/** After an Unsuspend the live read works again: read the author's posts, and those unread, again. */
+/**
+ * After an Unsuspend the live read works again: read the author's posts, and
+ * those unread, again. Cancel first: a read with no answer yet that started
+ * while the author was suspended would otherwise be joined, not replaced, and
+ * its refusal would land as the fresh answer.
+ */
 export function refreshBannedEventReadsAfterUnsuspend(client: QueryClient, apiUrl: string, pubkey: string): void {
-  void client.invalidateQueries({ queryKey: bannedEventQueryPrefix(apiUrl), predicate: authorOrUnread(pubkey) });
+  const filters = { queryKey: bannedEventQueryPrefix(apiUrl), predicate: authorOrUnread(pubkey) };
+  void client.cancelQueries(filters).then(() => client.invalidateQueries(filters));
 }

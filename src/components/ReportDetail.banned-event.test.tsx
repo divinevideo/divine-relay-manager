@@ -618,6 +618,92 @@ describe('ReportDetail banned-post reads and a Suspend', () => {
     await waitFor(() => expect(screen.queryByText(POST_TEXT)).not.toBeInTheDocument());
   });
 
+  // A first read started while the author was suspended is refused (no post).
+  // Still out when the Unsuspend lands, it must be replaced, not joined: joined,
+  // its refusal would be cached as fresh for five minutes and the still-banned
+  // post would read as missing.
+  it('Unsuspend: a banned-event read still out from the suspension is replaced, not joined', async () => {
+    let release!: () => void;
+    relay.hold = new Promise(resolve => { release = resolve; });
+    client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    render(pane(REPORT));
+    await waitFor(() => expect(relay.bannedReads).toBe(1));
+    relay.banned = POST;
+    fireEvent.click(screen.getByRole('button', { name: 'Unsuspend' }));
+    await act(async () => { release(); });
+    await waitFor(() => expect(relay.bannedReads).toBe(2));
+    expect(await screen.findByText(BANNED_VIEW)).toBeInTheDocument();
+    expect(client.getQueryData(bannedEventQueryKey(API_URL, EVENT_ID))).toEqual(POST);
+  });
+
+  // An Undo outlives the pane whose toast offered it. Finishing after that pane
+  // closed and another opened on the post and kept it through a Suspend, the
+  // open pane must drop its kept snapshot: the post is not banned any more.
+  it('an Undo finishing after its pane closed drops the reopened pane\'s kept post', async () => {
+    let finishRestore!: () => void;
+    api.restoreEvent.mockReturnValue(new Promise<void>(resolve => { finishRestore = resolve; })
+      .then(() => ({ recorded: true, reconciled: true })));
+    const { unmount } = await openBanned();
+    relay.banned = POST; // the deleted post stays banned until the Undo lands
+    await paths['Undo delete']();
+    unmount();
+
+    render(pane(REPORT));
+    expect(await screen.findByText(BANNED_VIEW)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Suspend' }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(screen.getByText(POST_TEXT)).toBeInTheDocument();
+
+    relay.banned = undefined;
+    await act(async () => { finishRestore(); });
+    // The kept snapshot is what showed the banned view; dropped, it goes.
+    await waitFor(() => expect(screen.queryByText(BANNED_VIEW)).not.toBeInTheDocument());
+  });
+
+  // A restore of another post leaves the kept one: it is still banned.
+  it('an Undo of another post leaves the kept post', async () => {
+    await openBanned();
+    fireEvent.click(screen.getByRole('button', { name: 'Suspend' }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(screen.getByText(POST_TEXT)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete other post' }));
+    await waitFor(() => expect(toasts.calls.some(t => t.action)).toBe(true));
+    const undo = render(toasts.calls.find(t => t.action)!.action!);
+    fireEvent.click(undo.getByText('Undo'));
+    await waitFor(() => expect(api.restoreEvent).toHaveBeenCalledWith(OTHER_ID, 'Deletion undone by moderator'));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+    expect(screen.getByText(POST_TEXT)).toBeInTheDocument();
+  });
+
+  // The announcement names its cache and environment. A pane on another one
+  // keeps its snapshot: the same post id there was not restored.
+  it.each([
+    ['environment', () => { client.clear(); relay.apiUrl = OTHER_API; }],
+    ['query cache', () => {
+      client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    }],
+  ] as const)('an Undo finishing in another %s leaves the open pane\'s kept post', async (_label, switchTo) => {
+    let finishRestore!: () => void;
+    api.restoreEvent.mockReturnValue(new Promise<void>(resolve => { finishRestore = resolve; })
+      .then(() => ({ recorded: true, reconciled: true })));
+    const { unmount } = await openBanned();
+    relay.banned = POST;
+    await paths['Undo delete']();
+    unmount();
+
+    switchTo();
+    render(pane(REPORT));
+    expect(await screen.findByText(BANNED_VIEW)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Suspend' }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(screen.getByText(POST_TEXT)).toBeInTheDocument();
+
+    relay.banned = undefined;
+    await act(async () => { finishRestore(); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+    expect(screen.getByText(POST_TEXT)).toBeInTheDocument();
+  });
+
   it('Unban: keeps the post and does not read again', async () => {
     await openBanned();
     fireEvent.click(screen.getByRole('button', { name: 'Suspend' }));

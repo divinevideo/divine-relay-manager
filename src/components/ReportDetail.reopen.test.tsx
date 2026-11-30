@@ -277,6 +277,24 @@ describe('ReportDetail recent-post delete undo', () => {
     expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event restored' }));
     expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to restore event' }));
   });
+
+  // The re-read of the restored post runs after the guarded restore call, so a
+  // throw from it is not a failed restore either.
+  it('does not report a throw from re-reading the restored post as a failed restore (#448)', async () => {
+    api.deleteEvent.mockResolvedValue({ success: true });
+    api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    const { qc } = renderDetail();
+
+    const undo = await deleteRecentPost();
+    const rereadError = new Error('Could not read the restored post again');
+    vi.spyOn(qc, 'cancelQueries').mockImplementationOnce(() => { throw rereadError; });
+    await act(async () => {
+      await expect(undo()).rejects.toBe(rereadError);
+    });
+
+    expect(api.restoreEvent).toHaveBeenCalledWith('7'.repeat(64), 'Deletion undone by moderator');
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to restore event' }));
+  });
 });
 
 describe('ReportDetail reopen reporting', () => {
