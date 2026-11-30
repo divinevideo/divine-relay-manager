@@ -65,26 +65,6 @@ describe('report index schema', () => {
     }
   });
 
-  it('migration 0022 produces the same columns as ensureSchema', async () => {
-    const fresh = new Miniflare(miniflareOptions);
-    try {
-      const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      await loadMigration(db2);
-      const info = async (d: D1Database, t: string) =>
-        (await d.prepare(`SELECT name, type, "notnull" AS nn, dflt_value, pk FROM pragma_table_info('${t}')`).all()).results;
-      for (const t of TABLES) {
-        const fromMigration = await info(db2, t);
-        expect(fromMigration.length).toBeGreaterThan(0);
-        expect(fromMigration).toEqual(await info(DB, t));
-      }
-      const idx = async (d: D1Database) =>
-        (await d.prepare(`SELECT name FROM pragma_index_list('report_index') ORDER BY name`).all()).results;
-      const names = (await idx(db2)).map(r => r.name);
-      expect(names).toEqual(expect.arrayContaining(['idx_report_index_created', 'idx_report_index_target', 'idx_report_index_live']));
-      expect(names).toEqual((await idx(DB)).map(r => r.name));
-    } finally { await fresh.dispose(); }
-  });
-
   it('migration 0022 and ensureSchema create identical normalized DDL for every table and index', async () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
@@ -100,8 +80,7 @@ describe('report index schema', () => {
         expect.arrayContaining(TABLES.map(t => `table:${t}`)));
       expect([...fromMigration.keys()].filter(k => k.startsWith('index:'))).toEqual(
         expect.arrayContaining(['index:idx_report_index_created', 'index:idx_report_index_target', 'index:idx_report_index_live']));
-      expect([...fromEnsure.keys()].sort()).toEqual([...fromMigration.keys()].sort());
-      expect(Object.fromEntries(fromEnsure)).toEqual(Object.fromEntries(fromMigration));
+      expect(fromEnsure).toEqual(fromMigration);
     } finally { await fresh.dispose(); }
   });
 
@@ -121,12 +100,6 @@ describe('report index schema', () => {
   ])('normalizeSql distinguishes defaults %s and %s', (left, right) => {
     expect(normalizeSql(`CREATE TABLE t (value TEXT DEFAULT ${left})`))
       .not.toBe(normalizeSql(`CREATE TABLE t (value TEXT DEFAULT ${right})`));
-  });
-
-  it('rejects an unknown source or hidden_reason', async () => {
-    await expect(insertReport('x')).rejects.toThrow();
-    await expect(insertReport('live', 'bogus')).rejects.toThrow();
-    await expect(insertReport('live', 'reporter_banned')).resolves.toBeDefined();
   });
 
   const CHECK = /CHECK constraint/;
