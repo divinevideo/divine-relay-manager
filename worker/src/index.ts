@@ -64,15 +64,16 @@ import { AUTO_HIDE_STATE_ACTIONS } from '../../shared/autohide';
 import { isAccountRestrictedAgeReviewState, type AgeReviewState } from '../../shared/age-review';
 import { canonicalHex64 } from '../../shared/hex-id';
 import { REOPENED_ACTION } from '../../shared/handling';
-import { getResolvedTargets, getAutoHideStates, getHandlingRows } from './resolution-state';
+import { getAutoHideStates, getHandlingRows } from './resolution-state';
 import { isHex64, isLowerHex64 } from './hex';
-import { readResolutionLabelTargets } from './resolution-labels';
+import { readResolutionLabelTargets, resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
 import { runRetentionDisposal } from './retention';
 import { errorNameOnly } from './error-name';
 import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
 import { secretsMatch } from './secret-compare';
+import { isResolutionLabel as isResolutionLabelEvent, recordResolutionLabel } from './resolution-label-index';
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
 import {
   applyUnbanChoice,
@@ -441,10 +442,6 @@ interface ApiResponse {
   recorded?: boolean;
   reconciled?: boolean;
   deleted?: number;
-  labelsDeleted?: number;
-  // Reopen's pre-#324 label cleanup fields. Reopen no longer touches labels,
-  // so it answers 0 and false; kept for a Pages build that reads them.
-  labelCleanupFailed?: boolean;
   // Realness proxy pass-through
   details?: string;
   // Zendesk parse-report responses
@@ -891,8 +888,14 @@ export default {
       if (path === '/api/reports' && request.method === 'GET') {
         const mode = reportsMode(url.searchParams);
         if (mode.kind === 'needs-attention') {
+          // Signer first: a missing key is the documented 502 and must not
+          // wait on (or be turned into a 500 by) D1 setup.
+          const labelSigner = await resolveLabelSigner(env);
+          if (!labelSigner) {
+            return jsonResponse({ success: false, error: SIGNER_UNAVAILABLE }, 502, corsHeaders);
+          }
           if (env.DB) await ensureSchemaOnce(env.DB);
-          const { status, body } = await getReportsNeedingAttention(env.DB, env.RELAY_URL);
+          const { status, body } = await getReportsNeedingAttention(env.DB, env.RELAY_URL, labelSigner);
           return proxyJsonResponse(body, status, corsHeaders);
         }
         if (mode.kind === 'target') {
@@ -915,8 +918,13 @@ export default {
       }
 
       if (path === '/api/reports/resolved' && request.method === 'GET') {
+        // Signer first, as on the needs-attention read above.
+        const labelSigner = await resolveLabelSigner(env);
+        if (!labelSigner) {
+          return jsonResponse({ success: false, error: SIGNER_UNAVAILABLE }, 502, corsHeaders);
+        }
         if (env.DB) await ensureSchemaOnce(env.DB);
-        const { status, body } = await getResolvedReportsPage(url.searchParams, env.DB, env.RELAY_URL);
+        const { status, body } = await getResolvedReportsPage(url.searchParams, env.DB, env.RELAY_URL, labelSigner);
         return proxyJsonResponse(body, status, corsHeaders);
       }
 
@@ -927,15 +935,27 @@ export default {
         // corpus of exactly RESOLUTION_LABEL_LIMIT over-warns by one case, which
         // is the safe direction to be wrong.
         const RESOLUTION_LABEL_LIMIT = 500;
+        // Only the worker's own labels count as resolutions (see
+        // readResolutionLabelTargets). An unresolved key means no label can be
+        // verified: a failed label source, so 502 like the others.
+        const labelSigner = await resolveLabelSigner(env);
+        if (!labelSigner) {
+          return jsonResponse({ success: false, error: SIGNER_UNAVAILABLE }, 502, corsHeaders);
+        }
         const result = await queryRelay(
-          { kinds: [1985], '#L': ['moderation/resolution'], limit: RESOLUTION_LABEL_LIMIT },
+          { kinds: [1985], authors: [labelSigner], '#L': ['moderation/resolution'], limit: RESOLUTION_LABEL_LIMIT },
           env.RELAY_URL
         );
         if (!result.success) {
           return jsonResponse({ success: false, error: result.error }, 502, corsHeaders);
         }
-        const events = (result.events || []) as Array<{ created_at?: number }>;
-        const timestamps = events
+        // Truncation is read off the relay's own page, before the signer
+        // filter: a page of 500 that the relay filled is truncated whatever
+        // survives. The relay checks signatures; the filter below re-checks
+        // that it honoured the `authors` filter.
+        const page = (result.events || []) as Array<{ created_at?: number; pubkey?: string }>;
+        const events = page.filter((e) => e.pubkey === labelSigner);
+        const timestamps = page
           .map((e) => e.created_at)
           .filter((t): t is number => typeof t === 'number');
         // Not jsonResponse(): its ApiResponse type is shared across every route,
@@ -944,8 +964,8 @@ export default {
         // without weakening jsonResponse's type guard.
         return proxyJsonResponse({
           success: true,
-          events: result.events,
-          truncated: events.length >= RESOLUTION_LABEL_LIMIT,
+          events,
+          truncated: page.length >= RESOLUTION_LABEL_LIMIT,
           oldest_covered: timestamps.length > 0 ? Math.min(...timestamps) : null,
         }, 200, corsHeaders);
       }
@@ -1141,8 +1161,9 @@ export default {
         }
       }
 
-      // Lift timed suspensions whose end has passed. Last, so no other job waits on its relay,
-      // notify and Keycast calls; its own try/catch, so a failure here stops nothing else.
+      // Lift timed suspensions whose end has passed. Last of the D1 jobs (only restart catch-up
+      // follows), so no other job waits on its relay, notify and Keycast calls; its own
+      // try/catch, so a failure here stops nothing else.
       try {
         await ensureSchemaOnce(env.DB);
         const io = liveSuspensionIo(env, (pk, action, text, endsAt) =>
@@ -1173,6 +1194,24 @@ export default {
         await sendDbUnavailableAlert(env.SLACK_WEBHOOK_URL, env.ENVIRONMENT ?? 'unknown');
       } catch (error) {
         console.error('[scheduled] Failed to send DB-unavailable Slack alert:', errorNameOnly(error));
+      }
+    }
+
+    // Resume restart catch-up windows a connect could not finish (a failed
+    // page waits out the attempt interval). Last of all: a pass can read many
+    // relay pages, and age-review deadlines, retention and the suspension tick
+    // must not wait on it. Its own try/catch.
+    if (env.REPORT_WATCHER) {
+      try {
+        const stub = env.REPORT_WATCHER.get(env.REPORT_WATCHER.idFromName('singleton'));
+        const response = await stub.fetch(new Request('https://do/internal/report-catchup', { method: 'POST' }));
+        if (!response.ok) throw new Error(`ReportWatcher catch-up failed (${response.status})`);
+        const summary = await response.json() as { ran?: boolean; found?: number; handled?: number; complete?: boolean };
+        if (summary.ran) {
+          console.log(`[scheduled] Report catch-up: found=${summary.found} handled=${summary.handled} complete=${summary.complete}`);
+        }
+      } catch (error) {
+        console.error('[scheduled] Report catch-up failed:', error);
       }
     }
   },
@@ -1327,6 +1366,18 @@ async function handlePublish(
     return jsonResponse({ success: false, error: publishResult.error,
       ...(resolutionVisibility ? { recorded: resolutionVisibility.recorded, reconciled: resolutionVisibility.success && resolutionVisibility.recorded === true } : {}),
     }, 500, corsHeaders);
+  }
+
+  // Keep Relay Manager's own copy of the resolution label, after the relay accepted
+  // it. Non-critical: a failed write is logged and never changes the answer. A label
+  // missing here is repaired by the later backfill and reconcile writes.
+  if (env.DB && isResolutionLabelEvent(event)) {
+    try {
+      await ensureSchemaOnce(env.DB);
+      await recordResolutionLabel(env.DB, event, Math.floor(Date.now() / 1000));
+    } catch (err) {
+      console.error('[handlePublish] Failed to record resolution label:', err);
+    }
   }
 
   // If this is a moderation/resolution label (kind 1985), sync to Zendesk
@@ -2522,10 +2573,9 @@ async function handleGetAllDecisions(
   }
 }
 
-// The resolution projection /api/decisions cannot give the queue: every target
-// the decisions table has ever resolved, with no row cap and so no coverage
-// boundary to disclose. /api/decisions is deliberately left as it is -- a
-// frontend deployed before this one still reads it.
+// The resolution projection /api/decisions cannot give the queue: every
+// handling row (dated, or `at: null` for an older row) and auto-hide state in
+// the decisions table, with no row cap and so no coverage boundary to disclose.
 async function handleGetResolutionState(
   env: Env,
   corsHeaders: Record<string, string>
@@ -2537,18 +2587,16 @@ async function handleGetResolutionState(
 
     await ensureSchemaOnce(env.DB);
 
-    // handling_rows (#324) is new beside resolved and states, which keep their
-    // shape for a Pages build that predates it. The screen runs the same
-    // handlingByTarget over these rows and /api/resolution-label-targets as the
-    // worker feed does; raw rows, not per-target results, because the labels
-    // arrive separately and only the rows let a later Reopen cancel a label.
-    const [resolved, states, handlingRows] = await Promise.all([
-      getResolvedTargets(env.DB),
+    // The screen runs the same handlingByTarget over handling_rows and
+    // /api/resolution-label-targets as the worker feed does; raw rows, not
+    // per-target results, because the labels arrive separately and only the
+    // rows let a later Reopen cancel a label.
+    const [states, handlingRows] = await Promise.all([
       getAutoHideStates(env.DB),
       getHandlingRows(env.DB),
     ]);
 
-    return proxyJsonResponse({ success: true, resolved, states, handling_rows: handlingRows }, 200, corsHeaders);
+    return proxyJsonResponse({ success: true, states, handling_rows: handlingRows }, 200, corsHeaders);
   } catch (error) {
     console.error('Get resolution state error:', error);
     return jsonResponse(
@@ -2575,7 +2623,7 @@ async function handleGetResolutionLabelTargets(
     // what stops a timed-out page from being folded into the result as
     // "nothing older" -- which would hand the queue a short list of resolved
     // targets and un-hide handled work (#221).
-    const { targets, truncated, oldestCovered } = await readResolutionLabelTargets(env.RELAY_URL);
+    const { targets, truncated, oldestCovered } = await readResolutionLabelTargets(env.RELAY_URL, await resolveLabelSigner(env));
 
     return proxyJsonResponse({
       success: true,
@@ -2650,11 +2698,8 @@ async function handleGetDecisions(
 // moderation_targets.ever_human_reviewed, which keeps auto-hide off a target a
 // person has looked at.
 //
-// The path, query and response fields are unchanged for a Pages build that
-// predates this. `deleted` now counts the reopen rows written. labelsDeleted
-// and labelCleanupFailed stay as 0 and false, which is what they mean when no
-// label is touched; true would raise an older build's "labels may remain,
-// retry" toast on every reopen.
+// The path and query keep their old names. `deleted` counts the reopen rows
+// written.
 //
 // Without a type (a frontend from before targetType, added in 2026-08) the id
 // is reopened under both types, as the old delete matched target_id alone. A
@@ -2695,9 +2740,6 @@ async function handleReopenTarget(
     return jsonResponse({
       success: true,
       deleted: types.length,
-      // TODO(#409): drop labelsDeleted and labelCleanupFailed; kept only for older frontends.
-      labelsDeleted: 0,
-      labelCleanupFailed: false,
     }, 200, corsHeaders);
   } catch (error) {
     console.error('[reopen] recording the reopen failed:', error);

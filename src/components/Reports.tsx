@@ -3,7 +3,7 @@
 
 import { useState, useMemo, useEffect, useRef, useCallback, useLayoutEffect } from "react";
 
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, type RefetchOptions } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useAppContext } from "@/hooks/useAppContext";
 import { getEnvironmentById, getCurrentEnvironment } from "@/lib/environments";
@@ -56,9 +56,9 @@ import { classifyTargetedFetch, reportsMatchingTarget, type DeepLinkStatus } fro
 import { useAdminApi } from "@/hooks/useAdminApi";
 import { isLoadMoreFailure, rememberLoadMoreFailure } from "@/lib/loadMoreFailure";
 import { useResolvedHistory } from "@/hooks/useResolvedHistory";
-import { useBannedPubkeys, useBannedEvents } from "@/hooks/useRelayBanLists";
+import { useBannedPubkeys, useBannedEvents, BAN_LIST_POLL_MS } from "@/hooks/useRelayBanLists";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { HIGH_PRIORITY_CATEGORIES, RESOLUTION_READ_TIMEOUT_MS, getCategoryLabel, getReportCategory, hasCsamSignal } from "@/lib/constants";
+import { HIGH_PRIORITY_CATEGORIES, RESOLUTION_LABEL_READ_TIMEOUT_MS, RESOLUTION_READ_TIMEOUT_MS, getCategoryLabel, getReportCategory, hasCsamSignal } from "@/lib/constants";
 import { categoryChips, categoryMatchesChip } from "@/lib/categoryChips";
 import { consolidateReports, reportTargetKeys, type ConsolidatedReport } from "@/lib/consolidateReports";
 import { historyCount } from "@/lib/historyCount";
@@ -66,18 +66,16 @@ import {
   bannedAuthor,
   confirmedAutoHideTargets,
   datedHandling,
-  groupResolutionVerdict,
+  consolidatedHandling,
   handledBeforeBanText,
   handledBeforeView,
   newestReport,
   queueResolution,
   reportHandling,
-  reportResolutionStatus,
-  reportResolutionVerdict,
+  reportHandlingStatus,
   sortsLowest,
   type HandledBeforeView,
   type HandlingVerdict,
-  type QueueResolution,
 } from "@/lib/reportResolution";
 import type { ReportStatus } from "../../shared/handling";
 import { SWITCH_STATE_LABELS, buildSwitchMembership, humanHandledAutoHideTargets, type SwitchState } from "@/lib/sensitiveSwitch";
@@ -177,16 +175,16 @@ const MEDIUM_PRIORITY_CATEGORIES = ['doxxing_pii', 'malware_scam', 'illegal_good
 // walks every report on the relay and, inside the worker, every resolution
 // label and both decision projections, so it runs once a minute: new reports
 // reach the queue within a minute. Handled work still leaves sooner, because
-// the resolution reads below keep their own cadence (decisions and both ban
-// lists every 15s).
+// the resolution reads below keep their own cadence (decisions every 15s,
+// both ban lists every minute).
 // A moderator's own resolve or reopen refreshes this read at once
 // (invalidateResolutionState).
 const QUEUE_POLL_MS = 60 * 1000;
 
 const NO_REPORTS: NostrEvent[] = [];
 
-// The four polled reads that build resolvedTargets. Named at module scope so the
-// acknowledged-override state can be keyed by it.
+// The four polled reads the queue's resolution rests on. Named at module scope
+// so the acknowledged-override state can be keyed by it.
 type ResolutionSourceKey = 'labels' | 'banned-pubkeys' | 'banned-events' | 'decisions';
 
 // Category priority for sorting
@@ -494,7 +492,6 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   const [searchParams] = useSearchParams();
   const { getDecisions, fetchReportsNeedingAttention, fetchReportsByTarget, fetchResolutionState, fetchResolutionLabelTargets } = useAdminApi();
   const { config, updateConfig } = useAppContext();
-  const queryClient = useQueryClient();
   const isMobile = useIsMobile();
   const [selectedReport, setSelectedReport] = useState<NostrEvent | null>(null);
   // The report whose target the queue has called "left", held until its
@@ -617,6 +614,10 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     queryFn: fetchReportsNeedingAttention,
     refetchInterval: QUEUE_POLL_MS,
     retry: false,
+    // Each read is a full relay walk. While the blocked pane is up, focus
+    // refetches of a failed query would start another walk on every alt-tab;
+    // the poll and the pane's Retry still refresh it.
+    refetchOnWindowFocus: false,
   });
 
   // Reports a deep link found through the targeted lookup, held beside the
@@ -639,8 +640,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   );
 
   // The reports query itself failing is the more fundamental problem: if the
-  // relay read is down, resolution state is beside the point, and the
-  // resolution pane's Retry can't fix it anyway. Report this first (#221) --
+  // relay read is down, resolution state is beside the point. Report this first (#221) --
   // but only full-pane when there is nothing to show. When a REFRESH fails
   // (e.g. the worker 502s on a relay timeout), the last good list stays
   // rendered with a stale-data warning below, so one slow poll does not look
@@ -716,11 +716,12 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     history.fetchNextPage();
   };
 
-  // resolvedTargets is subtractive: these labels HIDE work already handled, so
-  // a failed fetch makes the queue bigger and wrong rather than smaller and
-  // safe (#221). One retry, because a single slow relay read should not cost a
-  // moderator their whole resolution filter -- this is the only polling query
-  // here that retries, for that reason.
+  // The resolution sources are subtractive: these labels HIDE work already
+  // handled, so a failed fetch makes the queue bigger and wrong rather than
+  // smaller and safe (#221). NOT retried: a retry re-runs the worker's whole
+  // relay walk, and the relay keeps running an abandoned query for up to 30s,
+  // so retrying a slow read doubles the database load. The 60s poll and the
+  // blocked pane's Retry button are the recovery paths.
   const {
     data: labelsResult,
     error: labelsError,
@@ -728,10 +729,11 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     isPending: labelsPending,
     fetchStatus: labelsFetchStatus,
     errorUpdateCount: labelsErrorUpdateCount,
+    refetch: refetchLabels,
   } = useQuery({
     queryKey: ['resolution-label-targets', relayUrl],
-    queryFn: () => fetchResolutionLabelTargets({ timeoutMs: RESOLUTION_READ_TIMEOUT_MS }),
-    // 60s, not the 15s the other sources use. This one walks every page of
+    queryFn: () => fetchResolutionLabelTargets({ timeoutMs: RESOLUTION_LABEL_READ_TIMEOUT_MS }),
+    // 60s, not the 15s resolution-state uses. This one walks every page of
     // resolution labels on the relay (two today, and one more every few
     // months), so a 15s poll opens a socket per page per tab per interval to
     // re-derive a set that barely moves. A moderator's OWN action still clears
@@ -740,7 +742,9 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     // actions, this query -- not because of either poll. Only another
     // moderator's label-only resolution can lag, by at most a minute.
     refetchInterval: 60 * 1000,
-    retry: 1,
+    retry: false,
+    // As for the feed: a full relay walk, so never on window focus.
+    refetchOnWindowFocus: false,
   });
   const labelTargets = labelsResult?.targets;
 
@@ -753,11 +757,12 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     isPending: bannedPubkeysPending,
     fetchStatus: bannedPubkeysFetchStatus,
     errorUpdateCount: bannedPubkeysErrorUpdateCount,
+    refetch: refetchBannedPubkeys,
   } = useBannedPubkeys({
     // 0 on a deep link so an arriving report reads current ban status rather
     // than a cached one.
     staleTime: hasDeepLinkParams ? 0 : 30 * 1000,
-    refetchInterval: 15 * 1000,
+    refetchInterval: BAN_LIST_POLL_MS,
   });
 
   // Query banned/deleted events from relay (NIP-86 RPC)
@@ -768,12 +773,13 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     isPending: bannedEventsPending,
     fetchStatus: bannedEventsFetchStatus,
     errorUpdateCount: bannedEventsErrorUpdateCount,
-  } = useBannedEvents({ refetchInterval: 15 * 1000 });
+    refetch: refetchBannedEvents,
+  } = useBannedEvents({ refetchInterval: BAN_LIST_POLL_MS });
 
   // Query all moderation decisions from our D1 database.
   // retry: 1, not 0. The original reasoning still holds (stacking retries on a
   // cold-start timeout compounds latency), but it no longer justifies zero:
-  // resolvedTargets is subtractive, so a source that gives up immediately does
+  // the sources are subtractive, so a source that gives up immediately does
   // not fail safe, it un-hides work already handled (#221). One retry buys back
   // most of the single-timeout case without stacking.
   const {
@@ -783,6 +789,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     isPending: decisionsPending,
     fetchStatus: decisionsFetchStatus,
     errorUpdateCount: decisionsErrorUpdateCount,
+    refetch: refetchDecisions,
   } = useQuery({
     queryKey: ['resolution-state'],
     queryFn: async () => {
@@ -797,7 +804,6 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     refetchInterval: 15 * 1000,
     retry: 1,
   });
-  const resolvedDecisionTargets = decisionsResult?.resolved;
   const autoHideStates = decisionsResult?.states;
   // The switch's auto-hidden members come only from this read, so membership
   // is known once it has answered. A read that failed, or one paused because
@@ -865,101 +871,22 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     return () => clearInterval(interval);
   }, [dataUpdatedAt]);
 
-  // Build set of resolved target keys (from labels, bans, deletions, and decisions)
-  //
-  // resolvedTargets is the membership rule's set. The queue reads it only
-  // against a worker that sends no handling dates; otherwise it applies the
-  // dated rule (`resolution` below, #324).
-  //
-  // handledTargets is the same set without the decisions only the worker wrote
-  // (`automated`, today an age-review case it opened on a reported account).
-  // The sensitive switch reads it under the membership rule (switchResolution
-  // below): no person has looked at those targets.
-  const { resolvedTargets, handledTargets } = useMemo(() => {
-    const resolved = new Set<string>();
-
-    // Add from resolution labels. The worker now walks every page of labels and
-    // reduces them to target keys, so this no longer re-derives tags in the
-    // browser over a single capped page.
-    //
-    // Every source is keyed as stored, though getReportTarget lowercases a
-    // report's hex id (#315). Labels and decisions: the pane's history and
-    // Reopen read them exactly, so one in another spelling leaves its report
-    // in front of a person rather than hiding it where Reopen can't reach.
-    // Ban lists are relay state: the relay matches a ban exactly, so an
-    // uppercase entry never hid the real, lowercase target. Records written
-    // now are lowercase: decisions are stored that way, labels name the
-    // lowercase target, and the moderation actions ban through the relay-rpc
-    // route or the event coordinator, which refuse any other. Age-review
-    // enforcement bans a case's stored pubkey, lowercase for every case
-    // opened since #313.
-    if (labelTargets) {
-      for (const target of labelTargets) {
-        resolved.add(reportTargetKey(target));
-      }
-    }
-
-    // Add banned pubkeys (now returns BannedPubkeyEntry objects)
-    if (bannedPubkeys) {
-      for (const entry of bannedPubkeys) {
-        resolved.add(`pubkey:${entry.pubkey}`);
-      }
-    }
-
-    // Add deleted events
-    if (bannedEvents) {
-      for (const event of bannedEvents) {
-        resolved.add(`event:${event.id}`);
-      }
-    }
-
-    const handled = new Set(resolved);
-
-    // Targets only the worker's own decisions resolved: from this read's
-    // `automated` flag, and from the feed, which keeps these targets and marks
-    // them so Hide resolved does not depend on this read having landed.
-    const automated = new Set<string>(queueFeed?.automatedTargets);
-
-    // Add from moderation decisions (ban_user, delete_event, etc.). The worker
-    // already excluded auto-hide actions and collapsed the table to distinct
-    // targets, so what arrives here is the resolved set itself rather than a
-    // capped window of decision rows to filter down.
-    if (resolvedDecisionTargets) {
-      for (const target of resolvedDecisionTargets) {
-        if (target.target_type === 'pubkey' || target.target_type === 'event') {
-          const key = `${target.target_type}:${target.target_id}`;
-          if (target.automated) {
-            automated.add(key);
-          } else {
-            resolved.add(key);
-            handled.add(key);
-          }
-        }
-      }
-    }
-
-    // The membership rule counts a target only automation resolved, as it
-    // always has, so a Pages build ahead of its worker shows what it showed
-    // before. The dated rule does not (#332): handlingByTarget counts only what
-    // a person did. The switch counts neither.
-    // TODO(#409): remove with the membership rule; only it reads these.
-    for (const key of automated) resolved.add(key);
-
-    return { resolvedTargets: resolved, handledTargets: handled };
-  }, [labelTargets, bannedPubkeys, bannedEvents, resolvedDecisionTargets, queueFeed?.automatedTargets]);
-
   // Set of relay-banned pubkeys, used to cross-resolve an event-scoped report
   // whose author has been banned. banpubkey purges the account's events without
-  // registering each in listbannedevents, so the event's own key never lands in
-  // resolvedTargets; this bridges that gap. See lib/reportResolution.
+  // registering each in listbannedevents, so the event's own key never appears
+  // among the banned events; this bridges that gap. See lib/reportResolution.
   //
   // Kept as written, while the predicate lowercases the report's side. The
   // relay does not canonicalise this list (funnelcake stores whatever
   // `banpubkey` was given) but matches it exactly, so an entry spelled in
   // uppercase (from a ban placed before #217 began refusing that spelling, or
   // from age-review enforcement on a case opened before #313) never banned the
-  // lowercase account, and the reports on its posts still need a person. How
-  // bans are placed now: see resolvedTargets.
+  // lowercase account, and the reports on its posts still need a person.
+  // Records written now are lowercase: decisions are stored that way, labels
+  // name the lowercase target, and the moderation actions ban through the
+  // relay-rpc route or the event coordinator, which refuse any other.
+  // Age-review enforcement bans a case's stored pubkey, lowercase for every
+  // case opened since #313.
   // Runtime-guarded for the same reason getReportTargetIds is: this is a relay
   // payload, and a malformed entry must not take the whole queue down.
   const bannedPubkeySet = useMemo(
@@ -1001,11 +928,16 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
 
   // The dated rule's reading of the decision log and labels (#324), with the
   // worker's own handlingByTarget, so the screen dates every target as the
-  // feed does. Null against a worker without handling_rows or label dates,
-  // which keeps the membership rule. Kept apart from `resolution` so feed and
-  // ban-list polls do not rebuild it over the whole decision log.
+  // feed does. Empty until the reads land. The decisions read gates every view
+  // below; labels and ban lists gate all but pending review, where a label that
+  // has not landed only keeps a target behind the switch. Kept apart from
+  // `resolution` so feed and ban-list polls do not rebuild it over the whole
+  // decision log.
   const handlingRows = decisionsResult?.handlingRows;
-  const dated = useMemo(() => datedHandling(handlingRows, labelTargets), [handlingRows, labelTargets]);
+  const dated = useMemo(
+    () => datedHandling(handlingRows ?? [], labelTargets ?? []),
+    [handlingRows, labelTargets],
+  );
 
   // When a person last confirmed each target's auto-hide, after any reopen. A
   // confirm leaves the post banned on the relay, and it dates that ban: reports
@@ -1015,15 +947,14 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     [autoHideStates, handlingRows],
   );
 
-  // Which rule decides whether a report is handled, and what it reads.
+  // What the dated rule reads to decide whether a report is handled.
   const resolution = useMemo(() => queueResolution({
     dated,
     arrivals,
     bannedPubkeys: bannedPubkeySet,
     bannedEvents: bannedEventSet,
-    resolvedTargets,
     confirmedAutoHide,
-  }), [dated, arrivals, bannedPubkeySet, bannedEventSet, resolvedTargets, confirmedAutoHide]);
+  }), [dated, arrivals, bannedPubkeySet, bannedEventSet, confirmedAutoHide]);
 
   // Targets auto-hidden and still waiting for a human, keyed to their latest
   // auto-hide state so a row can say when a hide needs a check
@@ -1043,7 +974,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     [autoHideStates, handlingRows],
   );
 
-  // The four sources that build resolvedTargets, described once so the gate,
+  // The four sources the resolution rests on, described once so the gate,
   // the banners, and the blocked pane read from one list and cannot drift
   // apart from EACH OTHER the way the queries themselves did. This does not
   // guarantee the list itself stays complete: a new resolution query has to
@@ -1060,9 +991,12 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     // true throughout a paused wait and cannot tell "loading" from "stuck
     // offline" on its own.
     isPaused: boolean;
+    // A read of this source is in flight right now (fetchStatus 'fetching').
+    isFetching: boolean;
     // Monotonic count of settled failures. The ONLY failure signal that survives
     // a refetch: see hasColdFailed below.
     errorUpdateCount: number;
+    refetch: (options: RefetchOptions) => Promise<unknown>;
     gatesAlways: boolean;
   }
 
@@ -1075,7 +1009,9 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
       updatedAt: labelsUpdatedAt,
       isPending: labelsPending,
       isPaused: labelsFetchStatus === 'paused',
+      isFetching: labelsFetchStatus === 'fetching',
       errorUpdateCount: labelsErrorUpdateCount,
+      refetch: refetchLabels,
       gatesAlways: false,
     },
     {
@@ -1086,7 +1022,9 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
       updatedAt: bannedPubkeysUpdatedAt,
       isPending: bannedPubkeysPending,
       isPaused: bannedPubkeysFetchStatus === 'paused',
+      isFetching: bannedPubkeysFetchStatus === 'fetching',
       errorUpdateCount: bannedPubkeysErrorUpdateCount,
+      refetch: refetchBannedPubkeys,
       gatesAlways: false,
     },
     {
@@ -1097,36 +1035,40 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
       updatedAt: bannedEventsUpdatedAt,
       isPending: bannedEventsPending,
       isPaused: bannedEventsFetchStatus === 'paused',
+      isFetching: bannedEventsFetchStatus === 'fetching',
       errorUpdateCount: bannedEventsErrorUpdateCount,
+      refetch: refetchBannedEvents,
       gatesAlways: false,
     },
     {
       // Decisions feeds the switch membership (through pendingReviewTargets)
-      // as well as resolvedTargets, and the membership is applied on every
+      // as well as the handling dates, and the membership is applied on every
       // path (filtered TO it in the pending view, filtered OUT of it
       // otherwise). So it gates regardless of the hide-resolved toggle, which
       // is what the old decisionsLoading guard did for loading and failed to
       // do for errors.
       key: 'decisions',
       label: 'Moderation decisions',
-      hasData: !!resolvedDecisionTargets,
+      hasData: !!handlingRows,
       error: decisionsError,
       updatedAt: decisionsUpdatedAt,
       isPending: decisionsPending,
       isPaused: decisionsFetchStatus === 'paused',
+      isFetching: decisionsFetchStatus === 'fetching',
       errorUpdateCount: decisionsErrorUpdateCount,
+      refetch: refetchDecisions,
       gatesAlways: true,
     },
   ], [
-    labelTargets, labelsError, labelsUpdatedAt, labelsPending, labelsFetchStatus, labelsErrorUpdateCount,
-    bannedPubkeys, bannedPubkeysError, bannedPubkeysUpdatedAt, bannedPubkeysPending, bannedPubkeysFetchStatus, bannedPubkeysErrorUpdateCount,
-    bannedEvents, bannedEventsError, bannedEventsUpdatedAt, bannedEventsPending, bannedEventsFetchStatus, bannedEventsErrorUpdateCount,
-    resolvedDecisionTargets, decisionsError, decisionsUpdatedAt, decisionsPending, decisionsFetchStatus, decisionsErrorUpdateCount,
+    labelTargets, labelsError, labelsUpdatedAt, labelsPending, labelsFetchStatus, labelsErrorUpdateCount, refetchLabels,
+    bannedPubkeys, bannedPubkeysError, bannedPubkeysUpdatedAt, bannedPubkeysPending, bannedPubkeysFetchStatus, bannedPubkeysErrorUpdateCount, refetchBannedPubkeys,
+    bannedEvents, bannedEventsError, bannedEventsUpdatedAt, bannedEventsPending, bannedEventsFetchStatus, bannedEventsErrorUpdateCount, refetchBannedEvents,
+    handlingRows, decisionsError, decisionsUpdatedAt, decisionsPending, decisionsFetchStatus, decisionsErrorUpdateCount, refetchDecisions,
   ]);
 
   // Whether the list filter (Hide resolved on, outside the pending-review
-  // view) subtracts resolvedTargets. Only the label truncation bound below
-  // still keys on it.
+  // view) subtracts what the resolution sources handled. Only the label
+  // truncation bound below still keys on it.
   const resolvedFilterActive = hideResolved && !showPendingReview;
   // Labels and the ban lists gate every view but pending review. The default
   // view subtracts them from the list; the history view counts resolved rows
@@ -1214,7 +1156,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // uncapped, so it has no bound to contribute.
   //
   // Still gated on resolvedFilterActive: a bounded LABELS read only matters
-  // where resolvedTargets is actually being subtracted. It contributes nothing
+  // where resolved work is actually being subtracted. It contributes nothing
   // to pendingReviewTargets, which is built entirely from the decisions source.
   // It does feed the switch's not-hidden group, but only subtractively: a
   // label missing from a bounded read keeps a CSAM target behind the switch
@@ -1275,21 +1217,21 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
 
   // Each listed target's standing, by `resolution`: 'new' (no one has handled
   // it), 'handled' (every report predates the latest handling) or
-  // 'handled_before' (a person handled it, and a report has come since; only
-  // the dated rule answers this). With Hide resolved on, the main list keeps
-  // only 'new' targets. The 'handled_before' ones outside the switch are the
-  // targets the queue sets apart as already handled; switch members keep their
-  // place behind the switch, whatever their standing. Kept as the whole
-  // verdict: a handled-before row also shows and sorts by its ban.
+  // 'handled_before' (a person handled it, and a report has come since). With
+  // Hide resolved on, the main list keeps only 'new' targets. The
+  // 'handled_before' ones outside the switch are the targets the queue sets
+  // apart as already handled; switch members keep their place behind the
+  // switch, whatever their standing. Kept as the whole verdict: a
+  // handled-before row also shows and sorts by its ban.
   const groupVerdictByTarget = useMemo(
     () => new Map<string, HandlingVerdict>(
-      allConsolidated.map(c => [reportTargetKey(c.target), groupResolutionVerdict(c, resolution)]),
+      allConsolidated.map(c => [reportTargetKey(c.target), consolidatedHandling(c, resolution)]),
     ),
     [allConsolidated, resolution],
   );
   const groupVerdictOf = useCallback(
     (c: ConsolidatedReport): HandlingVerdict =>
-      groupVerdictByTarget.get(reportTargetKey(c.target)) ?? groupResolutionVerdict(c, resolution),
+      groupVerdictByTarget.get(reportTargetKey(c.target)) ?? consolidatedHandling(c, resolution),
     [groupVerdictByTarget, resolution],
   );
   const groupStatusOf = useCallback(
@@ -1317,23 +1259,13 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   //
   // It reads the queue's own rule, so a CSAM-signal report that is 'new' or
   // 'handled_before' makes its target a member, and an answered one keeps
-  // nothing here (#324). Only against a worker without
-  // handling dates does it differ: the membership rule then reads
-  // handledTargets, which leaves out targets only the worker decided on.
-  // TODO(#409): once no worker without handling dates can be live, this is
-  // `resolution` itself.
-  const switchResolution = useMemo<QueueResolution>(
-    () => resolution.rule === 'dated'
-      ? resolution
-      : { rule: 'membership', resolvedTargets: handledTargets, bannedPubkeys: bannedPubkeySet },
-    [resolution, handledTargets, bannedPubkeySet],
-  );
+  // nothing here (#324).
   const switchMembership = useMemo(() => buildSwitchMembership({
     consolidated: switchCandidates,
     pendingReview: pendingReviewTargets,
     humanHandled: humanHandledTargets,
-    resolution: switchResolution,
-  }), [switchCandidates, pendingReviewTargets, humanHandledTargets, switchResolution]);
+    resolution,
+  }), [switchCandidates, pendingReviewTargets, humanHandledTargets, resolution]);
 
   // Where each target goes, in this order (#324): behind the switch if it is a
   // member, whatever its standing; otherwise, with Hide resolved on, 'new' to
@@ -1472,10 +1404,9 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // opens the group's newest report (newestReport), which is handled before
   // whenever the group is, so the pane and the row agree; a report reached
   // otherwise, such as an older one by a deep link, shows what it is itself.
-  // Undefined for any other report, and always against a worker without
-  // handling dates.
+  // Undefined for any other report.
   const selectedHandledBefore = useMemo<HandledBeforeView | undefined>(() => {
-    if (resolution.rule !== 'dated' || !selectedReport) return undefined;
+    if (!selectedReport) return undefined;
     const target = getReportTarget(selectedReport);
     if (!target) return undefined;
     return handledBeforeView(reportHandling(
@@ -1485,18 +1416,18 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
         id: selectedReport.id,
         created_at: selectedReport.created_at,
       },
-      resolution.ctx,
+      resolution,
     ));
   }, [resolution, selectedReport, authorByTarget]);
 
   // Whether the dated rule has a person's handling on the open report's own
   // target since its last reopen, labels included. The pane offers Reopen on
   // it, as it does on its decision log, so a target only a label handled can
-  // be reopened. False against a worker without handling dates.
+  // be reopened.
   const selectedQueueHandled = useMemo(() => {
-    if (resolution.rule !== 'dated' || !selectedReport) return false;
+    if (!selectedReport) return false;
     const target = getReportTarget(selectedReport);
-    return target ? resolution.ctx.handling.has(reportTargetKey(target)) : false;
+    return target ? resolution.handling.has(reportTargetKey(target)) : false;
   }, [resolution, selectedReport]);
 
   // Whether the queue's author rule applies to the open report (#432): its
@@ -1510,7 +1441,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // (one kept open after it left the loaded reports): the queue has no author
   // for it, which is not the same as its having none.
   // False for a post with no agreed author, where the rule cannot apply. The
-  // pane reads it only on a post's report. Both rules read the same set
+  // pane reads it only on a post's report. The dated rule reads the same set
   // (queueResolution).
   const selectedAuthorBanned = useMemo<boolean | null>(() => {
     if (!selectedReport) return false;
@@ -1532,7 +1463,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     for (const report of listReports ?? []) {
       const target = getReportTarget(report);
       if (!target) continue;
-      verdicts.set(report.id, reportResolutionVerdict(
+      verdicts.set(report.id, reportHandling(
         {
           target,
           authorPubkey: authorByTarget.get(reportTargetKey(target)),
@@ -1775,7 +1706,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     const target = getReportTarget(selectedReport);
     if (!target) return;
     const key = reportTargetKey(target);
-    const status = groupVerdictByTarget.get(key)?.status ?? reportResolutionStatus(
+    const status = groupVerdictByTarget.get(key)?.status ?? reportHandlingStatus(
       { target, authorPubkey: authorByTarget.get(key), id: selectedReport.id, created_at: selectedReport.created_at },
       resolution,
     );
@@ -2079,19 +2010,18 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     });
   };
 
-  // Shared by both the offline pane and the cold-error pane below so the two
-  // retry paths cannot drift apart.
-  //
-  // These keys are hand-written and must match the queryKey of every source in
-  // resolutionSources. Nothing type-checks that: a renamed key leaves Retry
-  // invalidating a query that no longer exists, so the button appears to do
-  // nothing and the blocked pane never clears.
+  // The offline and cold-error panes retry only sources with missing or errored
+  // data. Join a refresh already in flight, even if it starts before React
+  // renders the disabled button. The worker can keep walking after cancellation.
+  const feedWouldRerun = !reports || !!error;
+  const sourcesToRetry = resolutionSources.filter(source => !source.hasData || source.error);
+  const retryingResolutionSources =
+    (feedWouldRerun && isFetching) || sourcesToRetry.some(source => source.isFetching);
   const retryResolutionSources = () => {
-    refetch();
-    queryClient.invalidateQueries({ queryKey: ['resolution-label-targets'] });
-    queryClient.invalidateQueries({ queryKey: ['banned-pubkeys'] });
-    queryClient.invalidateQueries({ queryKey: ['banned-events'] });
-    queryClient.invalidateQueries({ queryKey: ['resolution-state'] });
+    if (feedWouldRerun) void refetch({ cancelRefetch: false });
+    for (const source of sourcesToRetry) {
+      void source.refetch({ cancelRefetch: false });
+    }
   };
 
   // Purely offline-blocked (a gating source is paused, not merely slow) and
@@ -2109,15 +2039,16 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
         sources={blockingLoadPaused.map(s => ({ key: s.key, label: s.label }))}
         decisionsUnavailable={decisionsUnavailable}
         onRetry={retryResolutionSources}
+        retrying={retryingResolutionSources}
         onOverride={() => acknowledgeBlockedSources(blockingLoadPaused)}
       />
     );
   }
 
   // Wait for reports AND every gating resolution source. A source that has not
-  // landed contributes nothing to resolvedTargets, so rendering here would show
-  // handled work as pending, and would show auto-hidden content in the default
-  // view (#221).
+  // landed contributes nothing to what is subtracted, so rendering here would
+  // show handled work as pending, and would show auto-hidden content in the
+  // default view (#221).
   if ((isLoading && !queueFailedCold) || blockingLoadStillBlocking.length > 0) {
     return (
       <Card className="h-[calc(100vh-200px)]">
@@ -2181,6 +2112,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
         sources={blockingErrors.map(s => ({ key: s.key, label: s.label }))}
         decisionsUnavailable={decisionsUnavailable}
         onRetry={retryResolutionSources}
+        retrying={retryingResolutionSources}
         onOverride={() => acknowledgeBlockedSources(blockingErrors)}
       />
     );
@@ -2301,13 +2233,9 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     </div>
   );
 
-  // The handled-before section shows with Hide resolved on in the default view.
-  // Under the dated rule it shows even at none (spec decision 6: the count
-  // always shows). Against a worker without handling dates nothing is ever
-  // handled before, so a count of none would say nothing, and it stays away.
-  // TODO(#409): drop the rule check with the membership rule.
-  const showHandledBeforeSection = (count: number) =>
-    !showPendingReview && hideResolved && (count > 0 || resolution.rule === 'dated');
+  // The handled-before section shows with Hide resolved on in the default view,
+  // even at none (spec decision 6: the count always shows).
+  const showHandledBeforeSection = () => !showPendingReview && hideResolved;
 
   // One row each, wherever it is listed: the main list, the handled-before
   // section, or behind the switch. The tag follows the row's own standing.
@@ -2669,7 +2597,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
                   ) : (
                     consolidated.map(renderConsolidatedRow)
                   )}
-                  {showHandledBeforeSection(handledBeforeConsolidated.length) && (
+                  {showHandledBeforeSection() && (
                     <HandledBeforeSection
                       count={handledBeforeConsolidated.length}
                       open={handledBeforeOpen}
@@ -2686,7 +2614,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
                   ) : (
                     filteredReports.map(renderIndividualRow)
                   )}
-                  {showHandledBeforeSection(handledBeforeReports.length) && (
+                  {showHandledBeforeSection() && (
                     <HandledBeforeSection
                       count={handledBeforeReports.length}
                       open={handledBeforeOpen}

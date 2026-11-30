@@ -86,7 +86,7 @@ vi.mock('@/hooks/useDecisionLog', () => ({
   }),
 }));
 vi.mock('@/hooks/useModerationStatus', () => ({
-  useModerationStatus: () => moderationStatusMock({ recheck: recheck.fn }),
+  useModerationStatus: () => moderationStatusMock({ recheck: recheck.fn, recheckAfterContentAction: recheck.fn }),
 }));
 // The thread read, keyed and cached as useThread does (staleTime 60s).
 vi.mock('@/hooks/useThread', () => ({

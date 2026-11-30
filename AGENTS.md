@@ -273,6 +273,7 @@ When a moderation action completes, `handleModerate()` triggers side effects:
 - Never auto-hides a list report: one whose `a` tag is a `30000` or `30005` coordinate (`shared/list-report.ts`). It logs `auto_hide_skipped` ("list report, human review") and leaves the list to a moderator. This check runs before the trusted-client gate, so it applies to every tier
 - Dedup: checks `moderation_decisions` table before acting
 - Health check: cron trigger every 5 minutes, internal heartbeat every 30 seconds
+- A deliberate `/stop` sticks until `/start`: the DO records `deliberatelyStoppedAt` (epoch milliseconds, persisted, cleared by `/start`) in its status. The GitHub `report-watcher-health` workflow sees it, does not nudge it (the nudge is `POST /api/report-watcher/recover`, which the DO itself refuses while a stop is recorded, so even an unreadable `/status` cannot undo a stop; `/start` is the explicit resume), does not count it as a failure, and logs a `::notice::` with the environment and stop time (UTC). To keep a forgotten stop from going unnoticed, in production only, the run is failed (GitHub emails the person who last edited the workflow's schedule, per GitHub's scheduled-workflow notification rule; delivery also depends on that person's GitHub notification settings, and disabling and re-enabling the schedule can change who receives it, see https://docs.github.com/en/actions/concepts/workflows-and-actions/notifications-for-workflow-runs) the first time a given stop is seen and once every 24 h while it persists, tracked in the `RW_STOP_ALERTED_PRODUCTION` repo variable; staging only logs the notice. This never feeds the Slack alert. A stop saved before the marker existed (stored `running: false` with no `deliberatelyStoppedAt`) carries over: the DO stamps it with its load time on first load, so nobody re-sends `/stop` after a deploy. A not-running watcher with no marker (never started) is still treated as unhealthy.
 - Known limitation: same-second concurrent reports can bypass dedup (idempotent, no user impact)
 
 ### Timed suspensions
@@ -343,8 +344,12 @@ Schema is created on-demand via `ensureDecisionsTable()` and `ensureZendeskTable
 | `zendesk_tickets` | Maps Zendesk ticket IDs to Nostr event IDs and pubkeys |
 | `private_report_intake` | One row per private DM report moderation-service handed over; the idempotency record for `POST /api/internal/private-reports` |
 | `suspended_content_views` | Append-only audit of moderator views of suspended content (verified moderator, target account, event or account page, surface). Triggers refuse UPDATE, DELETE and an insert over an existing id. Created on demand by `ensureSuspendedContentViewsTable()` in `worker/src/suspended-content.ts`; never written to `moderation_decisions` |
-| `report_arrivals` | One row per report ReportWatcher first saw live: the report id and its first-seen time. The handled-before rule compares a report by it, falling back to the report's `created_at` when there is no row |
+| `report_arrivals` | The report id and the first time ReportWatcher recorded it, from the live subscription or reconnect catch-up. The handled-before rule uses this time, falling back to the report's `created_at` when there is no row |
 | `timed_suspensions` | One row per suspended account: optional end time and the auto-lift state machine (`active`, `lifting`, `keycast_pending`, terminal states), versioned for compare-and-swap. Store in `worker/src/timed-suspensions.ts`; end-time compares use `datetime(ends_at)` |
+| `report_index` | Relay Manager's own copy of kind 1984 reports (event JSON, target, source, hide and erase state). Migration 0022 |
+| `report_index_refs` | Every `e` and `p` tag value of an indexed report, so target lookups match any tag as the relay does |
+| `report_index_meta` | Integer key/value state for the report index (catch-up cursors) |
+| `resolution_labels` | Local record of resolution label events (kind 1985) by signer and target, with how each was recorded |
 
 ## Local Development
 
