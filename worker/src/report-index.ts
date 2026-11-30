@@ -92,7 +92,7 @@ export function reportIndexRowStatements(
   return statements;
 }
 
-/** The report_index_refs statements alone: 33 refs each, and unbounded in count for a tag-stuffed report. */
+/** Write up to 33 refs per statement, only for reports that are still live. */
 export function reportIndexRefStatements(
   db: D1Database,
   reports: readonly SignedReport[],
@@ -119,7 +119,13 @@ export function reportIndexRefStatements(
     const values = chunk.map(() => '(?, ?, ?)').join(', ');
     statements.push(
       db
-        .prepare(`INSERT OR IGNORE INTO report_index_refs (ref_type, ref_value, report_id) VALUES ${values}`)
+        .prepare(
+          `WITH incoming(ref_type, ref_value, report_id) AS (VALUES ${values})
+           INSERT OR IGNORE INTO report_index_refs (ref_type, ref_value, report_id)
+           SELECT incoming.ref_type, incoming.ref_value, incoming.report_id
+           FROM incoming JOIN report_index ON report_index.report_id = incoming.report_id
+           WHERE report_index.erased_at IS NULL`,
+        )
         .bind(...chunk.flat()),
     );
   }

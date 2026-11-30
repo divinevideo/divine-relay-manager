@@ -233,7 +233,7 @@ function planStatements(db: D1Database, plan: ChunkPlan, nowSec: number): D1Prep
       db
         .prepare(
           `UPDATE report_index SET hidden_reason = 'unknown', erased_at = ?, erased_reason = 'unknown_expired',
-             event_json = NULL, reporter_pubkey = ''
+             event_json = NULL, reporter_pubkey = '', target_type = NULL, target_id = NULL
            WHERE erased_at IS NULL AND report_id IN (${inList(group)})`,
         )
         .bind(nowSec, ...group),

@@ -142,7 +142,7 @@ describe('runReportCleanup', () => {
     expect(s.unmarked).toBe(1);
   });
 
-  it('erases an unknown row past 30 days: clears event_json, reporter_pubkey and its refs only', async () => {
+  it('clears the expired report and its target lookups, including when the report is indexed again', async () => {
     const shared = hex(777);
     const a = report(key, 'old', shared, hex(778));
     const b = report(key, 'kept', shared, hex(779));
@@ -152,8 +152,15 @@ describe('runReportCleanup', () => {
     const row = await rowOf(a.id);
     expect(row).toMatchObject({
       erased_at: NOW, erased_reason: 'unknown_expired', event_json: null, reporter_pubkey: '', hidden_reason: 'unknown',
+      target_type: null, target_id: null,
     });
     expect(await refsOf(a.id)).toEqual([]);
+
+    // The index row remains for deduplication, but another writer cannot restore its refs.
+    await indexReports(DB, [a, b], 'live', NOW + DAY);
+    expect(await rowOf(a.id)).toEqual(row);
+    expect(await refsOf(a.id)).toEqual([]);
+
     const bRefs = await refsOf(b.id);
     expect(bRefs).toHaveLength(2);
     expect(bRefs).toContainEqual({ ref_type: 'e', ref_value: shared });
