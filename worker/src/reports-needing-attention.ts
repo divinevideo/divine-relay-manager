@@ -8,8 +8,8 @@ import { pendingReviewTargetKeys } from '../../shared/autohide';
 import {
   handlingByTarget, reportStatus, reportTime, REOPENED_ACTION, type HandlingEntry, type ReportStatus,
 } from '../../shared/handling';
-import { getAutoHideStates, getHandlingRows, resolvedTargetsFromRows } from './resolution-state';
-import { readResolutionLabelTargets } from './resolution-labels';
+import { getAutoHideStates, getHandlingRows } from './resolution-state';
+import { readResolutionLabelTargets, SIGNER_UNAVAILABLE } from './resolution-labels';
 import { readReportArrivals } from './report-arrivals';
 import { REPORT_KIND, REPORTS_MAX_PAGES, REPORTS_PAGE_SIZE } from './reports-filter';
 
@@ -17,43 +17,6 @@ export interface RelayReport {
   id: string;
   created_at: number;
   tags: string[][];
-}
-
-// The targets the worker can call resolved, split by who resolved them. Only
-// `automated` is read now; whether a report is handled is the dated rule in
-// shared/handling.ts (#324). `resolved` (labels and a person's decisions) is
-// what takes a target out of `automated`.
-//
-// `automated`: resolved only by decisions the worker wrote itself (today
-// age_review_case_created), with no label either. No person has looked at
-// these, so they are not handled: the needs-attention read keeps them, where
-// the sensitive switch can take a CSAM-signal one, and resolved history leaves
-// them out. Under the dated rule the queue's Hide resolved does not count them
-// either (#332). Only its membership fallback, for a pre-#324 Pages build or a
-// worker that sends no dates, still counts them as resolved.
-//
-// Other target types (media) never match a report, which is why the client's
-// resolvedTargets ignores them too.
-export function resolvedKeysFrom(
-  decisions: readonly { target_type: string; target_id: string; automated?: true }[],
-  labels: readonly { type: string; value: string }[],
-): { resolved: Set<string>; automated: Set<string> } {
-  const resolved = new Set<string>();
-  const automated = new Set<string>();
-  // Keyed as stored, not lowercased as getReportTarget keys a report: the
-  // pane's history and Reopen read records exactly, so one in another
-  // spelling leaves its report in front of a person.
-  for (const label of labels) resolved.add(`${label.type}:${label.value}`);
-  for (const decision of decisions) {
-    if (decision.target_type === 'pubkey' || decision.target_type === 'event') {
-      const key = `${decision.target_type}:${decision.target_id}`;
-      if (decision.automated) automated.add(key);
-      else resolved.add(key);
-    }
-  }
-  // A label takes a target out of here, as it takes it out of the switch.
-  for (const key of resolved) automated.delete(key);
-  return { resolved, automated };
 }
 
 // The complement invariant selectReportsNeedingAttention and
@@ -96,7 +59,6 @@ function statusOf(
 // failure handling in the queue (#221).
 //
 // A target only automation touched has no handling, so its reports are kept.
-// automatedTargets lists the kept ones that are, for the client's Hide resolved.
 //
 // counts.targets, counts.resolved and counts.handled_before are counts of
 // distinct TARGETS, never of report events. counts.resolved is the targets
@@ -108,12 +70,10 @@ export function selectReportsNeedingAttention<T extends RelayReport>(
   reports: readonly T[],
   handling: ReadonlyMap<string, HandlingEntry>,
   pendingReview: ReadonlySet<string>,
-  automated: ReadonlySet<string> = new Set(),
   arrivals: ReadonlyMap<string, number> = new Map(),
 ): {
   events: T[];
   counts: { targets: number; resolved: number; handled_before: number };
-  automatedTargets: string[];
   handledBefore: string[];
 } {
   const events: T[] = [];
@@ -144,7 +104,6 @@ export function selectReportsNeedingAttention<T extends RelayReport>(
   return {
     events,
     counts: { targets: keptTargets.size, resolved, handled_before: handledBefore.size },
-    automatedTargets: [...keptTargets].filter(key => automated.has(key)),
     handledBefore: [...handledBefore],
   };
 }
@@ -170,8 +129,6 @@ export interface ResolutionKeys {
   // When a person last handled each target, and the history behind it: the
   // dated rule's input (#324). Keyed `${type}:${id}` as stored.
   handling: Map<string, HandlingEntry>;
-  // Resolved only by decisions the worker wrote itself. See resolvedKeysFrom.
-  automated: Set<string>;
   pendingReview: Set<string>;
   labelsTruncated: boolean;
 }
@@ -185,8 +142,7 @@ export interface PagingOptions {
 }
 
 // Everything the worker knows about which targets are handled: decisions and
-// auto-hide states from D1, resolution labels from the relay. The worker's own
-// automated decisions come back apart, in `automated`.
+// auto-hide states from D1, resolution labels from the relay.
 // getAutoHideStates returns newest first, which pendingReviewTargetKeys needs.
 //
 // The handling map comes from the same handlingByTarget the screen runs over
@@ -195,20 +151,16 @@ export interface PagingOptions {
 export async function readResolutionKeys(
   db: D1Database,
   relayUrl: string,
+  labelSigner: string | null,
   labelsPaging?: PagingOptions,
 ): Promise<ResolutionKeys> {
   const [autoHideStates, labels, handlingRows] = await Promise.all([
     getAutoHideStates(db),
-    readResolutionLabelTargets(relayUrl, labelsPaging),
+    readResolutionLabelTargets(relayUrl, labelSigner, labelsPaging),
     getHandlingRows(db),
   ]);
-  // `automated` comes from the handling rows, which hold every row
-  // getResolvedTargets reads for an event or pubkey target, in the same order,
-  // so the decision log is walked once rather than twice.
-  const { automated } = resolvedKeysFrom(resolvedTargetsFromRows(handlingRows), labels.targets);
   return {
     handling: handlingByTarget(handlingRows, labels.targets),
-    automated,
     pendingReview: pendingReviewTargetKeys(autoHideStates),
     labelsTruncated: labels.truncated,
   };
@@ -252,11 +204,18 @@ function failure(status: number, error: unknown) {
 export async function getReportsNeedingAttention(
   db: D1Database | undefined,
   relayUrl: string,
+  // The pubkey resolution labels must be signed by, or null when it could not
+  // be resolved (no label is then trusted). See readResolutionLabelTargets.
+  labelSigner: string | null,
   opts?: { reportsPaging?: PagingOptions; labelsPaging?: PagingOptions },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   if (!db) return failure(503, 'Database not configured');
   const reportsPageSize = opts?.reportsPaging?.pageSize ?? REPORTS_PAGE_SIZE;
   const reportsMaxPages = opts?.reportsPaging?.maxPages ?? REPORTS_MAX_PAGES;
+  // No signer means no label can be verified: fail now, before any relay walk
+  // or data read whose result would be thrown away. The route checks first,
+  // ahead of its schema step; this is the backstop for direct callers.
+  if (!labelSigner) return failure(502, SIGNER_UNAVAILABLE);
   try {
     // Arrivals need the report ids, so they follow the report walk, alongside
     // the resolution reads rather than after them.
@@ -265,10 +224,10 @@ export async function getReportsNeedingAttention(
         relayPageFetcher<RelayReport>(relayUrl, { kinds: [REPORT_KIND] }, reportsPageSize),
         { pageSize: reportsPageSize, maxPages: reportsMaxPages },
       ).then(async paged => ({ reports: paged, arrivals: await readArrivalsFor(db, paged.events) })),
-      readResolutionKeys(db, relayUrl, opts?.labelsPaging),
+      readResolutionKeys(db, relayUrl, labelSigner, opts?.labelsPaging),
     ]);
-    const { events, counts, automatedTargets, handledBefore } = selectReportsNeedingAttention(
-      reports.events, keys.handling, keys.pendingReview, keys.automated, arrivals,
+    const { events, counts, handledBefore } = selectReportsNeedingAttention(
+      reports.events, keys.handling, keys.pendingReview, arrivals,
     );
     // One line per build, counts only: no target or report ids. An upper
     // bound: the worker leaves relay bans and the banned-author rule to the
@@ -285,12 +244,6 @@ export async function getReportsNeedingAttention(
         events,
         // counts.handled_before is new beside targets and resolved (#324).
         counts,
-        // Keys ("pubkey:<hex>", "event:<hex>") of the returned targets that only
-        // the worker's own decisions resolved. Kept for the sensitive switch.
-        // Under the dated rule the queue's Hide resolved does not hide them
-        // (#332); only its membership fallback (a pre-#324 Pages build, or a
-        // worker that sends no dates) still does.
-        automated_targets: automatedTargets,
         // Keys of the returned targets a person handled before some of their
         // reports arrived (#324). Those reports are returned; older ones are not,
         // so the screen does not count these targets as read in full.
@@ -374,6 +327,7 @@ export async function getResolvedReportsPage(
   params: URLSearchParams,
   db: D1Database | undefined,
   relayUrl: string,
+  labelSigner: string | null,
   // Test-only: lets a fixture shrink the label walk to exercise
   // resolution_truncated without a large corpus. The route never passes this.
   labelsPaging?: PagingOptions,
@@ -384,6 +338,9 @@ export async function getResolvedReportsPage(
   if (cursorParam !== null && !/^\d+$/.test(cursorParam)) {
     return failure(400, 'cursor must be a unix timestamp in seconds');
   }
+  // As in getReportsNeedingAttention: fail before any relay walk or data read.
+  // The route checks first; this is the backstop for direct callers.
+  if (!labelSigner) return failure(502, SIGNER_UNAVAILABLE);
   const cursor = cursorParam === null ? undefined : Number(cursorParam);
   const requested = Number.parseInt(params.get('limit') ?? '', 10);
   const limit = Number.isFinite(requested) && requested > 0
@@ -394,7 +351,7 @@ export async function getResolvedReportsPage(
     const [{ page, arrivals }, keys] = await Promise.all([
       relayPageFetcher<RelayReport>(relayUrl, { kinds: [REPORT_KIND] }, limit)(cursor)
         .then(async fetched => ({ page: fetched, arrivals: await readArrivalsFor(db, fetched) })),
-      readResolutionKeys(db, relayUrl, labelsPaging),
+      readResolutionKeys(db, relayUrl, labelSigner, labelsPaging),
     ]);
 
     const events = page.filter(report => {
