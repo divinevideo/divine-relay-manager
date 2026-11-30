@@ -233,6 +233,46 @@ describe('ReportDetail recent-post delete undo', () => {
     expect(api.restoreEvent).toHaveBeenCalledWith('7'.repeat(64), 'Deletion undone by moderator');
     expect(tokensFor(moderatorApi, 'restoreEvent')).toEqual(['undo-token']);
   });
+
+  // #448: the Undo handler had no catch, so a failed restore was an unhandled
+  // rejection with no toast and the moderator thought the post was back.
+  it('shows a destructive toast saying the post was not restored when the Undo fails (#448)', async () => {
+    api.deleteEvent.mockResolvedValue({ success: true });
+    api.restoreEvent.mockRejectedValue(new Error('relay unreachable'));
+    renderDetail();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete recent post' }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event deleted' })));
+    const { action } = toast.mock.calls.find(([arg]) => arg.title === 'Event deleted')![0] as {
+      action: React.ReactElement<{ onClick: () => Promise<void> }>;
+    };
+    // The handler must absorb the failure itself; a rethrow is the bug.
+    await act(async () => { await action.props.onClick(); });
+
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Failed to restore event',
+      description: expect.stringContaining('The post may still be deleted'),
+      variant: 'destructive',
+    }));
+    expect(toast).not.toHaveBeenCalledWith({ title: 'Event restored' });
+  });
+
+  it('does not report a throw from the success handling as a failed restore (#448)', async () => {
+    api.deleteEvent.mockResolvedValue({ success: true });
+    api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    renderDetail();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete recent post' }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event deleted' })));
+    const { action } = toast.mock.calls.find(([arg]) => arg.title === 'Event deleted')![0] as {
+      action: React.ReactElement<{ onClick: () => Promise<void> }>;
+    };
+    toast.mockImplementationOnce(() => { throw new Error('toast blew up'); });
+    await act(async () => { await action.props.onClick().catch(() => {}); });
+
+    expect(api.restoreEvent).toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to restore event' }));
+  });
 });
 
 describe('ReportDetail reopen reporting', () => {
