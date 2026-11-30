@@ -1163,9 +1163,8 @@ export default {
         }
       }
 
-      // Lift timed suspensions whose end has passed. Only the daily report-copy cleanup and
-      // restart catch-up follow it, so no other job waits on its relay, notify and Keycast calls; its own
-      // try/catch, so a failure here stops nothing else.
+      // Lift timed suspensions after the deadline-driven D1 jobs. The daily report-copy cleanup
+      // and restart catch-up still run if the relay, notify or Keycast calls fail.
       try {
         await ensureSchemaOnce(env.DB);
         const io = liveSuspensionIo(env, (pk, action, text, endsAt) =>

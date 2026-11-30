@@ -15,13 +15,13 @@
 > Updated 2026-11-30 after the final review (Matt's decision, option B): selection is a weekly rotation, not an oldest-first capped selection. The task bodies below predate that decision; where they disagree, this section, the Decisions below and the spec win.
 
 - Gate key: `report_index_meta` key `cleanup_last_attempt_at`, stamped before the run, once per 24 hours.
-- Rows checked: `erased_at IS NULL`, walked in `rowid` order starting after the cursor in `report_index_meta` key `cleanup_cursor_rowid` (in `META_KEYS`), wrapping to the start at the end and stopping at the cursor's starting point, so no row is checked twice in a run. Per-run limit `max(REPORT_CLEANUP_MAX_ROWS_PER_RUN (2,500), ceil(live / 7))`, `live` counted at the start of the run (`cleanupRowLimit`). The cursor moves in the same `db.batch` as each confirmed chunk's writes; an unconfirmed chunk or a throw leaves it at the last committed chunk. No ordering by reason or age.
+- Rows checked: `erased_at IS NULL`, walked in `rowid` order starting after the cursor in `report_index_meta` key `cleanup_cursor_rowid` (in `META_KEYS`), wrapping to the start at the end and stopping at the cursor's starting point, so no row is checked twice in a run. Per-run limit `max(REPORT_CLEANUP_MIN_ROWS_PER_RUN (2,500), ceil(live / 7))`, `live` counted at the start of the run (`cleanupRowLimit`). The cursor moves in the same `db.batch` as each confirmed chunk's writes; an unconfirmed chunk or a throw leaves it at the last committed chunk. No ordering by reason or age.
 - Lookup filter: `{ ids: [...], kinds: [1984], limit: n }` with `n` = the chunk's id count, chunks of 250, through `queryRelay`. A chunk counts only on `success: true` (EOSE). Returned events are signature-verified and kind-checked.
 - Any unconfirmed chunk ends the run with no marks or erasures for that chunk's rows.
 - Seen: `last_seen_at = now`, `hidden_reason = NULL`. Erased rows are never restored.
 - Lists: `listbannedpubkeys` and `listsuspendedpubkeys`, once each per run, matched exactly (byte for byte, no case folding). Either read failing, or an entry with no readable pubkey, means mark nothing and erase nothing this run; seen rows are still stamped.
 - Reasons: `reporter_banned` wins over `reporter_suspended`; otherwise `unknown`.
-- Erase: `unknown` rows whose `coalesce(last_seen_at, indexed_at)` is over 30 days old: `erased_at = now`, `erased_reason = 'unknown_expired'`, `event_json = NULL`, `reporter_pubkey = ''`, delete the row's `report_index_refs`. Banned and suspended rows are kept.
+- Erase: `unknown` rows whose `coalesce(last_seen_at, indexed_at)` is over 30 days old: `erased_at = now`, `erased_reason = 'unknown_expired'`, `event_json = NULL`, `reporter_pubkey = ''`, clear the target lookup columns and delete the row's `report_index_refs`. Index writers skip refs for erased rows. Banned and suspended rows are kept.
 - No mass-absence stop, no alert, no relay-cap heuristic. One log line per run, including `unmarked`, `live` and `rotating` (limit below `live`); no report bodies, ids or pubkeys in any log.
 - Relay reads: patient timeout (`RELAY_WALK_PAGE_TIMEOUT_MS`, 15 s), no retries.
 - D1: at most 100 bound parameters per statement.
@@ -390,13 +390,13 @@ Expected: all exit 0; `test:d1` failures, if any, only the known macOS `EADDRNOT
 |---|---|
 | Daily gate, `cleanup_last_attempt_at`, stamped before the run | 2 (claim, gate tests), 3 (wiring) |
 | After other D1 jobs, before catch-up | 3 (order test) |
-| Live rows, erasure-clock rows first, oldest `coalesce` first, capped | 2 (cap tests) |
+| Live rows in a weekly rotation, with an atomic cursor per chunk | 2 (rotation tests added after the plan changed) |
 | `ids` + kind 1984 lookup, `limit` = ids, chunks of 250, EOSE only, verified and kind-checked | 1 (`servedIdsFrom`), 3 (`lookup`) |
 | Unconfirmed chunk: no marks or erasures for its rows | 2 |
 | Seen: stamp, clear; erased never restored | 1, 2 |
 | Lists once each, exact match, unreadable entry fails the list, mark nothing | 1, 3 |
 | Banned wins, suspended, unknown | 1 |
-| Erase unknown over 30 days: all four fields, refs; kept rows stay | 1, 2 |
+| Erase unknown over 30 days: clear the report, target columns and refs; kept rows stay | 1, 2 |
 | No mass-absence stop, no alert | nothing built (by design) |
-| One log line, counts only, unconfirmed chunk count, `unmarked`, `capped` | 1 (format), 2 (one line, no ids) |
+| One counts-only summary, including unconfirmed chunk count, `unmarked`, `live`, and `rotating` | 1 (format), 2 (one summary, no ids) |
 | List failure: mark nothing, erase nothing, still stamp seen | 1 (planChunk), 2 (D1) |

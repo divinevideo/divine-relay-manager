@@ -5,7 +5,6 @@ import { describe, expect, it } from 'vitest';
 import { finalizeEvent, generateSecretKey } from 'nostr-tools';
 import {
   REPORT_CLEANUP_ERASE_AFTER_SECONDS,
-  REPORT_CLEANUP_MAX_ROWS_PER_RUN,
   claimCleanupRun,
   cleanupRowLimit,
   formatCleanupLog,
@@ -172,8 +171,7 @@ describe('formatCleanupLog', () => {
 });
 
 describe('cleanupRowLimit', () => {
-  it('checks every live row each run while they fit under the floor', () => {
-    expect(REPORT_CLEANUP_MAX_ROWS_PER_RUN).toBe(2_500);
+  it('uses the floor until a seventh of live rows exceeds it', () => {
     expect(cleanupRowLimit(0)).toBe(2_500);
     expect(cleanupRowLimit(2_500)).toBe(2_500);
     expect(cleanupRowLimit(17_500)).toBe(2_500);

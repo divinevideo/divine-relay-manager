@@ -2,7 +2,7 @@
 // ABOUTME: Plans stamps, absence marks and erasures, parses relay events and ban lists, and claims the once-a-day slot atomically.
 
 import { verifyEvent, type NostrEvent } from 'nostr-tools';
-import type { HiddenReason } from './report-index';
+import { metaStatement, type HiddenReason } from './report-index';
 
 /** D1 caps bound parameters at 100 per statement; stay under it with room for one leading bind. */
 const IDS_PER_STATEMENT = 98;
@@ -26,7 +26,7 @@ const IDS_PER_STATEMENT = 98;
 
 export const REPORT_CLEANUP_INTERVAL_SECONDS = 86_400;
 /** Floor of the per-run limit: at or under this many live rows, every row is checked daily. */
-export const REPORT_CLEANUP_MAX_ROWS_PER_RUN = 2_500;
+export const REPORT_CLEANUP_MIN_ROWS_PER_RUN = 2_500;
 export const REPORT_CLEANUP_ROTATION_DAYS = 7;
 export const REPORT_CLEANUP_IDS_PER_CHUNK = 250;
 export const REPORT_CLEANUP_ERASE_AFTER_SECONDS = 30 * 86_400;
@@ -67,7 +67,7 @@ export interface CleanupSummary extends CleanupCounts {
 }
 
 /** Rows one run may check: the floor, or a seventh of the live rows when that is more. */
-export function cleanupRowLimit(liveRows: number, floor = REPORT_CLEANUP_MAX_ROWS_PER_RUN): number {
+export function cleanupRowLimit(liveRows: number, floor = REPORT_CLEANUP_MIN_ROWS_PER_RUN): number {
   return Math.max(floor, Math.ceil(liveRows / REPORT_CLEANUP_ROTATION_DAYS));
 }
 
@@ -248,7 +248,7 @@ function planStatements(db: D1Database, plan: ChunkPlan, nowSec: number): D1Prep
 }
 
 export interface CleanupRunOptions {
-  /** Floor of the per-run limit (default REPORT_CLEANUP_MAX_ROWS_PER_RUN). */
+  /** Floor of the per-run limit (default REPORT_CLEANUP_MIN_ROWS_PER_RUN). */
   minRowsPerRun?: number;
   idsPerChunk?: number;
 }
@@ -256,15 +256,6 @@ export interface CleanupRunOptions {
 type CursorRow = CleanupRow & { rid: number };
 
 const ROW_COLUMNS = 'rowid AS rid, report_id, reporter_pubkey, hidden_reason, last_seen_at, indexed_at';
-
-function cursorStatement(db: D1Database, rid: number): D1PreparedStatement {
-  return db
-    .prepare(
-      `INSERT INTO report_index_meta (key, value) VALUES ('cleanup_cursor_rowid', ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    )
-    .bind(rid);
-}
 
 export async function runReportCleanup(
   db: D1Database,
@@ -330,7 +321,7 @@ export async function runReportCleanup(
     const plan = planChunk(chunk, servedIdsFrom(events, new Set(ids)), lists, nowSec);
     const last = chunk[chunk.length - 1].rid;
     // The cursor moves in the same transaction as the chunk's writes.
-    await db.batch([...planStatements(db, plan, nowSec), cursorStatement(db, last)]);
+    await db.batch([...planStatements(db, plan, nowSec), metaStatement(db, 'cleanup_cursor_rowid', last)]);
     summary.checked += chunk.length;
     for (const k of Object.keys(plan.counts) as Array<keyof CleanupCounts>) summary[k] += plan.counts[k];
     remaining -= chunk.length;
