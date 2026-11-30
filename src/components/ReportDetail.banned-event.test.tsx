@@ -51,7 +51,7 @@ const api = vi.hoisted(() => ({
     return answer;
   }),
 }));
-const recheck = vi.hoisted(() => ({ fn: vi.fn() }));
+const recheck = vi.hoisted(() => ({ fn: vi.fn(), afterContentAction: vi.fn() }));
 
 vi.mock('@/components/AccountTypeBadge', () => ({ AccountTypeLabel: () => null }));
 vi.mock('react-router-dom', async (orig) => ({
@@ -86,7 +86,7 @@ vi.mock('@/hooks/useDecisionLog', () => ({
   }),
 }));
 vi.mock('@/hooks/useModerationStatus', () => ({
-  useModerationStatus: () => moderationStatusMock({ recheck: recheck.fn, recheckAfterContentAction: recheck.fn }),
+  useModerationStatus: () => moderationStatusMock({ recheck: recheck.fn, recheckAfterContentAction: recheck.afterContentAction }),
 }));
 // The thread read, keyed and cached as useThread does (staleTime 60s).
 vi.mock('@/hooks/useThread', () => ({
@@ -441,7 +441,9 @@ describe('ReportDetail after a restore', () => {
   it('Age Restrict All leaves the banned-event read fresh', async () => {
     await openOnBannedPost();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Age Restrict All' })); });
-    expect(recheck.fn).toHaveBeenCalledTimes(1);
+    // A content action re-checks through recheckAfterContentAction, not the plain Re-check.
+    expect(recheck.afterContentAction).toHaveBeenCalledTimes(1);
+    expect(recheck.fn).not.toHaveBeenCalled();
     expect(client.getQueryState(bannedEventQueryKey(API_URL, EVENT_ID))?.isInvalidated).toBe(false);
     expect(relay.bannedReads).toBe(1);
   });
