@@ -4,7 +4,7 @@
 
 **Goal:** Once a day, look up stored report copies by exact id on the relay; stamp the ones still served, mark the absent ones by why (reporter banned, suspended, or unknown), and erase unknown ones after 30 days with no confirmed sighting.
 
-**Architecture:** A pure planner (`planChunk`) decides seen / mark / erase for one relay chunk from plain inputs. A D1 runner walks live rows in `rowid` order from a stored cursor (a weekly rotation, wrapping at the end), reads the two NIP-86 lists once, looks each chunk up through an injected `CleanupIo`, and writes each chunk's plan in one `db.batch`. A small live IO module wires `queryRelay` and `callNip86Rpc`. The five-minute cron calls it after the timed-suspension tick and before catch-up, gated to once per 24 hours by an atomic meta claim.
+**Architecture:** A pure planner (`planChunk`) decides seen / mark / erase for one relay chunk from plain inputs. A D1 runner walks live rows in `rowid` order from a stored cursor (a weekly rotation, wrapping at the end), looks each chunk up through an injected `CleanupIo`, and writes each chunk's plan in one `db.batch`. It reads both NIP-86 lists before the first lookup and again before any erasure. A small live IO module wires `queryRelay` and `callNip86Rpc`. The five-minute cron calls it after the timed-suspension tick and before catch-up, gated to once per 24 hours by an atomic meta claim.
 
 **Tech Stack:** Cloudflare Workers, D1, nostr-tools `verifyEvent`, Vitest (unit) and Miniflare D1 (`*.d1.test.ts`).
 
@@ -12,16 +12,16 @@
 
 ## Global Constraints
 
-> Updated 2026-11-30 after the final review (Matt's decision, option B): selection is a weekly rotation, not an oldest-first capped selection. The task bodies below predate that decision; where they disagree, this section, the Decisions below and the spec win.
+> The task bodies below record the original implementation plan. The constraints here and the design spec describe the current weekly rotation, first-miss guard and fresh list checks before erasure.
 
 - Gate key: `report_index_meta` key `cleanup_last_attempt_at`, stamped before the run, once per 24 hours.
 - Rows checked: `erased_at IS NULL`, walked in `rowid` order starting after the cursor in `report_index_meta` key `cleanup_cursor_rowid` (in `META_KEYS`), wrapping to the start at the end and stopping at the cursor's starting point, so no row is checked twice in a run. Per-run limit `max(REPORT_CLEANUP_MIN_ROWS_PER_RUN (2,500), ceil(live / 7))`, `live` counted at the start of the run (`cleanupRowLimit`). The cursor moves in the same `db.batch` as each confirmed chunk's writes; an unconfirmed chunk or a throw leaves it at the last committed chunk. No ordering by reason or age.
 - Lookup filter: `{ ids: [...], kinds: [1984], limit: n }` with `n` = the chunk's id count, chunks of 250, through `queryRelay`. A chunk counts only on `success: true` (EOSE). Returned events are signature-verified and kind-checked.
 - Any unconfirmed chunk ends the run with no marks or erasures for that chunk's rows.
 - Seen: `last_seen_at = now`, `hidden_reason = NULL`. Erased rows are never restored.
-- Lists: `listbannedpubkeys` and `listsuspendedpubkeys`, once each per run, matched exactly (byte for byte, no case folding). Either read failing, or an entry with no readable pubkey, means mark nothing and erase nothing this run; seen rows are still stamped.
+- Lists: read `listbannedpubkeys` and `listsuspendedpubkeys` before the first lookup and after the lookup for any chunk that would erase. Match reporter pubkeys exactly across all lists read so far. If either list becomes unreadable, skip marks and erasures for the rest of the run. Continue stamping seen rows.
 - Reasons: `reporter_banned` wins over `reporter_suspended`; otherwise `unknown`.
-- Erase: `unknown` rows whose `coalesce(last_seen_at, indexed_at)` is over 30 days old: `erased_at = now`, `erased_reason = 'unknown_expired'`, `event_json = NULL`, `reporter_pubkey = ''`, clear the target lookup columns and delete the row's `report_index_refs`. Index writers skip refs for erased rows. Banned and suspended rows are kept.
+- Erase only when an earlier check already marked the row `unknown`, the row is still absent after the fresh list checks, and `coalesce(last_seen_at, indexed_at)` is over 30 days old. Set `erased_at = now`, `erased_reason = 'unknown_expired'`, `event_json = NULL` and `reporter_pubkey = ''`. Clear the target lookup columns and delete the row's `report_index_refs`. Index writers skip refs for erased rows. Banned and suspended rows are kept.
 - No mass-absence stop, no alert, no relay-cap heuristic. One log line per run, including `unmarked`, `live` and `rotating` (limit below `live`); no report bodies, ids or pubkeys in any log.
 - Relay reads: patient timeout (`RELAY_WALK_PAGE_TIMEOUT_MS`, 15 s), no retries.
 - D1: at most 100 bound parameters per statement.
@@ -30,12 +30,12 @@
 
 ## Decisions (controller rulings 2026-11-30; recorded in the spec's "Calls I made")
 
-- **Chunk size 250, per-run floor 2,500 rows (10 point reads until the table passes 17,500 live rows).** The 2026-11-30 baseline against production, with `limit` = ids per chunk, got 248 and 249 events from chunks of 250 and 53 from 53, so the production per-REQ cap is at least 249 (funnelcake default `max_limit` 5,000, `crates/relay/src/config.rs:236`; no `MAX_LIMIT` override in `divine-iac-coreconfig`). No heuristic on returned counts.
-- **Weekly rotation (Matt's decision 2026-11-30, replacing "kept rows last when capped").** Every live row, kept rows included, is checked at least weekly: at or under 2,500 live rows every row daily. Disposal within about 37 days. A served row is re-stamped at least weekly, so a relay fault would have to last more than about 23 days to erase a served report. The earlier call (oldest first, kept rows last, "2,500 covers about 30 days") was wrong: served rows are never erased, so the live set grows by about 58 a day, the cap would have become permanent within about six weeks, served rows would have been rechecked ever less often, and kept rows never. `rotating` and `live` replace `capped` in the log line.
-- **A failed or unreadable list read marks nothing and erases nothing;** seen rows are still stamped.
+- **Chunk size 250, per-run floor 2,500 rows (about 10 point reads until the table passes 17,500 live rows).** The 2026-11-30 baseline against production, with `limit` = ids per chunk, got 248 and 249 events from chunks of 250 and 53 from 53, so the production per-REQ cap is at least 249 (funnelcake default `max_limit` 5,000, `crates/relay/src/config.rs:236`; no `MAX_LIMIT` override in `divine-iac-coreconfig`). No heuristic on returned counts.
+- **Weekly rotation (Matt's decision 2026-11-30).** Every live row, kept rows included, is checked about weekly, or daily when there are at most 2,500 live rows. In a healthy rotation, disposal is usually within about 37 days of the last confirmed sighting. The first-miss guard can add another check when the row is already past the age threshold. After healthy checks a false absence has to persist for about 23 days to erase a served report. Two false misses can suffice after a long gap without a confirmed sighting. `rotating` and `live` replace `capped` in the log line.
+- **A failed or unreadable list read stops marks and erasures for the rest of the run.** Seen rows are still stamped.
 - **Extra log field `unmarked`:** absent rows left unmarked because the lists could not be read.
 - **Atomic daily-gate claim** (one upsert with a `WHERE`), so overlapping cron invocations cannot both run.
-- **Lists are read once per run, just before the first lookup, only when there is at least one row to check.**
+- **Extra list reads happen only when a chunk could erase a row.** The first read happens only when there is at least one row to check.
 - **`unconfirmed_chunks` is 0 or 1,** because the first unconfirmed chunk ends the run.
 
 ## Review Focus
@@ -394,9 +394,9 @@ Expected: all exit 0; `test:d1` failures, if any, only the known macOS `EADDRNOT
 | `ids` + kind 1984 lookup, `limit` = ids, chunks of 250, EOSE only, verified and kind-checked | 1 (`servedIdsFrom`), 3 (`lookup`) |
 | Unconfirmed chunk: no marks or erasures for its rows | 2 |
 | Seen: stamp, clear; erased never restored | 1, 2 |
-| Lists once each, exact match, unreadable entry fails the list, mark nothing | 1, 3 |
+| Initial lists and fresh reads before erasure, exact match, unreadable entry stops marks and erasures | 1 (parse), 2 (runner), 3 (live IO) |
 | Banned wins, suspended, unknown | 1 |
-| Erase unknown over 30 days: clear the report, target columns and refs; kept rows stay | 1, 2 |
+| Erase after a prior `unknown` mark and over 30 days unseen: clear the report, target columns and refs; kept rows stay | 1 (plan), 2 (writes) |
 | No mass-absence stop, no alert | nothing built (by design) |
 | One counts-only summary, including unconfirmed chunk count, `unmarked`, `live`, and `rotating` | 1 (format), 2 (one summary, no ids) |
-| List failure: mark nothing, erase nothing, still stamp seen | 1 (planChunk), 2 (D1) |
+| List failure skips further marks and erasures and still stamps seen rows | 1 (planChunk), 2 (D1) |
