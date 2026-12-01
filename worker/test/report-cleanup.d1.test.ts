@@ -146,7 +146,7 @@ describe('runReportCleanup', () => {
     const shared = hex(777);
     const a = report(key, 'old', shared, hex(778));
     const b = report(key, 'kept', shared, hex(779));
-    await seed(a, { indexedAt: 100, lastSeenAt: NOW - 31 * DAY });
+    await seed(a, { indexedAt: 100, lastSeenAt: NOW - 31 * DAY, hiddenReason: 'unknown' });
     await seed(b, { indexedAt: 100 });
     await runReportCleanup(DB, fakeIo({ served: [b] }), NOW);
     const row = await rowOf(a.id);
@@ -164,6 +164,18 @@ describe('runReportCleanup', () => {
     const bRefs = await refsOf(b.id);
     expect(bRefs).toHaveLength(2);
     expect(bRefs).toContainEqual({ ref_type: 'e', ref_value: shared });
+  });
+
+  it('marks an expired row on its first miss and erases it only on the next run', async () => {
+    const ev = report(key, 'unchecked');
+    await seed(ev, { indexedAt: 100 });
+    const first = await runReportCleanup(DB, fakeIo({}), NOW);
+    expect(first).toMatchObject({ unknown: 1, erased: 0 });
+    expect(await rowOf(ev.id)).toMatchObject({ hidden_reason: 'unknown', erased_at: null });
+    expect((await rowOf(ev.id))?.event_json).not.toBeNull();
+    const second = await runReportCleanup(DB, fakeIo({}), NOW + DAY);
+    expect(second).toMatchObject({ unknown: 1, erased: 1 });
+    expect(await rowOf(ev.id)).toMatchObject({ erased_at: NOW + DAY, event_json: null });
   });
 
   it('keeps a banned reporter row past 30 days, marked reporter_banned', async () => {
@@ -385,7 +397,7 @@ describe('large erase', () => {
     for (let i = 0; i < 120; i++) {
       const ev = report(key, `old${i}`);
       evs.push(ev);
-      await seed(ev, { indexedAt: 100 + i, lastSeenAt: NOW - 40 * DAY });
+      await seed(ev, { indexedAt: 100 + i, lastSeenAt: NOW - 40 * DAY, hiddenReason: 'unknown' });
     }
     const s = await runReportCleanup(DB, fakeIo({}), NOW);
     expect(s.erased).toBe(120);
@@ -419,7 +431,7 @@ describe('daily gate', () => {
     const bannedAbsent = report(key, 'secret-banned');
     const unknownAbsent = report(generateSecretKey(), 'secret-unknown');
     const seeded = [served, bannedAbsent, unknownAbsent];
-    for (const ev of seeded) await seed(ev, { indexedAt: 100 });
+    for (const ev of seeded) await seed(ev, { indexedAt: 100, hiddenReason: ev === unknownAbsent ? 'unknown' : null });
     const lists = { banned: new Set([getPublicKey(key)]), suspended: new Set<string>() };
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {

@@ -118,7 +118,15 @@ export function planChunk(
     else if (reason === 'reporter_suspended') c.suspended += 1;
     else c.unknown += 1;
 
-    if (reason === 'unknown' && nowSec - (r.last_seen_at ?? r.indexed_at) > REPORT_CLEANUP_ERASE_AFTER_SECONDS) {
+    // Erase only a row an earlier run already marked 'unknown', so one miss never
+    // erases: a row not yet checked (last_seen_at NULL, clock from indexed_at) or
+    // one whose reporter was just unbanned is marked first and erased no sooner
+    // than its next check. In steady state the earlier check marked it already.
+    if (
+      reason === 'unknown' &&
+      r.hidden_reason === 'unknown' &&
+      nowSec - (r.last_seen_at ?? r.indexed_at) > REPORT_CLEANUP_ERASE_AFTER_SECONDS
+    ) {
       plan.erase.push(r.report_id);
       c.erased += 1;
     } else if (reason !== r.hidden_reason) {

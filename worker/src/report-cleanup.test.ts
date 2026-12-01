@@ -75,14 +75,28 @@ describe('planChunk', () => {
   });
 
   it('erases unknown only when over 30 days since coalesce(last_seen_at, indexed_at)', () => {
-    const at = (indexed_at: number, last_seen_at: number | null) => row({ indexed_at, last_seen_at });
+    const at = (indexed_at: number, last_seen_at: number | null) =>
+      row({ indexed_at, last_seen_at, hidden_reason: 'unknown' });
     const exact = at(NOW - REPORT_CLEANUP_ERASE_AFTER_SECONDS, null);
     const over = at(NOW - REPORT_CLEANUP_ERASE_AFTER_SECONDS - 1, null);
     const seenRecently = at(NOW - 90 * 86_400, NOW - 86_400);
     const plan = planChunk([exact, over, seenRecently], none, lists(), NOW);
     expect(plan.erase).toEqual([over.report_id]);
-    expect(plan.mark.map((m) => m.reportId)).toEqual([exact.report_id, seenRecently.report_id]);
+    expect(plan.mark).toEqual([]);
     expect(plan.counts).toMatchObject({ unknown: 3, erased: 1 });
+  });
+
+  it('never erases on the first miss: an expired row not yet marked unknown is only marked', () => {
+    const old = NOW - REPORT_CLEANUP_ERASE_AFTER_SECONDS - 1;
+    const unchecked = row({ indexed_at: old, last_seen_at: null });
+    const unbanned = row({ indexed_at: old, last_seen_at: old, hidden_reason: 'reporter_banned' });
+    const plan = planChunk([unchecked, unbanned], none, lists(), NOW);
+    expect(plan.erase).toEqual([]);
+    expect(plan.mark).toEqual([
+      { reportId: unchecked.report_id, reason: 'unknown' },
+      { reportId: unbanned.report_id, reason: 'unknown' },
+    ]);
+    expect(plan.counts).toMatchObject({ unknown: 2, erased: 0 });
   });
 
   it('does not re-mark an unknown row whose reason is unchanged, but still counts it', () => {
