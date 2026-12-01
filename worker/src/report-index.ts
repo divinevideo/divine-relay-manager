@@ -92,7 +92,7 @@ export function reportIndexRowStatements(
   return statements;
 }
 
-/** The report_index_refs statements alone: 33 refs each, and unbounded in count for a tag-stuffed report. */
+/** Write up to 33 refs per statement, only for reports that are still live. */
 export function reportIndexRefStatements(
   db: D1Database,
   reports: readonly SignedReport[],
@@ -119,7 +119,13 @@ export function reportIndexRefStatements(
     const values = chunk.map(() => '(?, ?, ?)').join(', ');
     statements.push(
       db
-        .prepare(`INSERT OR IGNORE INTO report_index_refs (ref_type, ref_value, report_id) VALUES ${values}`)
+        .prepare(
+          `WITH incoming(ref_type, ref_value, report_id) AS (VALUES ${values})
+           INSERT OR IGNORE INTO report_index_refs (ref_type, ref_value, report_id)
+           SELECT incoming.ref_type, incoming.ref_value, incoming.report_id
+           FROM incoming JOIN report_index ON report_index.report_id = incoming.report_id
+           WHERE report_index.erased_at IS NULL`,
+        )
         .bind(...chunk.flat()),
     );
   }
@@ -187,6 +193,7 @@ export const META_KEYS = [
   'backfill_certified_at', 'last_full_ok_at', 'last_full_attempt_at', 'last_full_seen_count',
   'last_incremental_ok_at', 'watcher_last_alive_at', 'last_shadow_missing', 'last_shadow_extra',
   'labels_certified_at', 'labels_last_attempt_at', 'labels_last_ok_at', 'reconcile_negentropy_disabled',
+  'cleanup_last_attempt_at', 'cleanup_cursor_rowid',
 ] as const;
 export type MetaKey = typeof META_KEYS[number];
 

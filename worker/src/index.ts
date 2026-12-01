@@ -89,6 +89,8 @@ import {
   suspensionAsShown,
   type AccountNoticeAction,
 } from './timed-suspensions';
+import { maybeRunReportCleanup } from './report-cleanup';
+import { liveCleanupIo } from './report-cleanup-io';
 import { liveSuspensionIo } from './timed-suspensions-io';
 import {
   checkSuspensionDuration, DURATION_ERROR, isUnbanSuspensionChoice, SUSPENSION_ACTIONS, suspensionEndsAt,
@@ -1161,9 +1163,8 @@ export default {
         }
       }
 
-      // Lift timed suspensions whose end has passed. Last of the D1 jobs (only restart catch-up
-      // follows), so no other job waits on its relay, notify and Keycast calls; its own
-      // try/catch, so a failure here stops nothing else.
+      // Lift timed suspensions after the deadline-driven D1 jobs. The daily report-copy cleanup
+      // and restart catch-up still run if the relay, notify or Keycast calls fail.
       try {
         await ensureSchemaOnce(env.DB);
         const io = liveSuspensionIo(env, (pk, action, text, endsAt) =>
@@ -1177,6 +1178,18 @@ export default {
         }
       } catch (error) {
         console.error('[scheduled] Timed suspension tick failed:', error);
+      }
+
+      // Once a day, look up stored report copies on the relay and mark or erase the
+      // ones it stopped serving. Last of the D1 jobs (only restart catch-up follows);
+      // the gate is claimed before the run (claimCleanupRun in report-cleanup.ts), so a failure
+      // waits a day. Claimed at the cron's scheduled time (always on the 5-minute mark), not the
+      // wall clock, so variable-length earlier jobs cannot push the daily slot later. Own try/catch; logs the error name only, never ids.
+      try {
+        await ensureSchemaOnce(env.DB);
+        await maybeRunReportCleanup(env.DB, liveCleanupIo(env), Math.floor(event.scheduledTime / 1000));
+      } catch (error) {
+        console.error('[scheduled] Report copy cleanup failed:', errorNameOnly(error));
       }
     } else if (env.SLACK_WEBHOOK_URL) {
       // #197: D1 binding unavailable — moderation-status is failing open (returning
@@ -1199,8 +1212,8 @@ export default {
 
     // Resume restart catch-up windows a connect could not finish (a failed
     // page waits out the attempt interval). Last of all: a pass can read many
-    // relay pages, and age-review deadlines, retention and the suspension tick
-    // must not wait on it. Its own try/catch.
+    // relay pages, and age-review deadlines, retention, the suspension tick
+    // and the report copy cleanup must not wait on it. Its own try/catch.
     if (env.REPORT_WATCHER) {
       try {
         const stub = env.REPORT_WATCHER.get(env.REPORT_WATCHER.idFromName('singleton'));

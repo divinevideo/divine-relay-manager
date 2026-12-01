@@ -7,6 +7,7 @@ import * as ageReview from './age-review';
 import * as accountStatus from './account-status';
 import * as retention from './retention';
 import * as timedSuspensions from './timed-suspensions';
+import * as reportCleanup from './report-cleanup';
 import { __clearModeratorLoginCache } from './moderator-identity';
 import { relayFake } from './test-helpers/relay-fake';
 
@@ -2763,6 +2764,10 @@ describe('scheduled cron — restart catch-up', () => {
       order.push('tick');
       return zeroSummary;
     });
+    vi.spyOn(reportCleanup, 'maybeRunReportCleanup').mockImplementation(async () => {
+      order.push('cleanup');
+      return null;
+    });
     const { paths, binding } = watcherCalls(async () => Response.json({ ran: false }), order);
     const env = {
       ALLOWED_ORIGINS: 'https://app.divine.video', RELAY_URL: 'wss://relay.divine.video', ENVIRONMENT: 'test',
@@ -2771,8 +2776,30 @@ describe('scheduled cron — restart catch-up', () => {
 
     await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx);
 
-    expect(order).toEqual(['/internal/sexual-quarantine-maintenance', 'tick', '/internal/report-catchup']);
+    expect(order).toEqual(['/internal/sexual-quarantine-maintenance', 'tick', 'cleanup', '/internal/report-catchup']);
     expect(paths).toEqual(['POST /internal/sexual-quarantine-maintenance', 'POST /internal/report-catchup']);
+  });
+
+  it('claims the daily report cleanup at the cron scheduled time, not the later wall clock', async () => {
+    vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+    const cleanup = vi.spyOn(reportCleanup, 'maybeRunReportCleanup').mockResolvedValue(null);
+    const { binding } = watcherCalls(async () => Response.json({ ran: false }));
+    const env = {
+      ALLOWED_ORIGINS: 'https://app.divine.video', RELAY_URL: 'wss://relay.divine.video', ENVIRONMENT: 'test',
+      DB: tolerantDb(), REPORT_WATCHER: binding,
+    } as never;
+    const scheduledTime = Date.UTC(2026, 10, 20, 14, 5);
+    // Earlier cron jobs take a variable time, so the wall clock is later than the cron mark.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(scheduledTime + 37_000);
+    try {
+      await worker.scheduled({ scheduledTime } as ScheduledEvent, env, ctx);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(cleanup.mock.calls[0][2]).toBe(Math.floor(scheduledTime / 1000));
   });
 
   it('a failed catch-up call does not fail the cron', async () => {
@@ -2787,6 +2814,25 @@ describe('scheduled cron — restart catch-up', () => {
 
     expect(paths).toContain('POST /internal/report-catchup');
     expect(tick).toHaveBeenCalledTimes(1);
+  });
+
+  it('a failing report cleanup does not stop catch-up and logs no error detail', async () => {
+    vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+    vi.spyOn(reportCleanup, 'maybeRunReportCleanup').mockRejectedValue(new Error('secret detail'));
+    const { paths, binding } = watcherCalls(async () => Response.json({ ran: false }));
+    const env = {
+      ALLOWED_ORIGINS: 'https://app.divine.video', RELAY_URL: 'wss://relay.divine.video', ENVIRONMENT: 'test',
+      DB: tolerantDb(), REPORT_WATCHER: binding,
+    } as never;
+
+    await expect(worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx)).resolves.toBeUndefined();
+
+    const calls = vi.mocked(console.error).mock.calls;
+    expect(calls.some(c => String(c[0]).includes('Report copy cleanup failed'))).toBe(true);
+    // JSON.stringify(new Error(..)) is '{}', so render each argument's message explicitly.
+    const logged = calls.flat().map(a => (a instanceof Error ? `${a.name} ${a.message}` : String(a))).join(' ');
+    expect(logged).not.toContain('secret detail');
+    expect(paths).toContain('POST /internal/report-catchup');
   });
 });
 
@@ -2835,7 +2881,7 @@ describe('scheduled cron — timed-suspension tick', () => {
     expect(tick).toHaveBeenCalledTimes(1);
   });
 
-  it('runs the tick last, after the retention scan has finished', async () => {
+  it('runs the tick after the retention scan has finished', async () => {
     const order: string[] = [];
     vi.spyOn(retention, 'runRetentionDisposal').mockImplementation(async () => {
       order.push('retention');
