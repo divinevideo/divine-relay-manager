@@ -71,6 +71,8 @@ const emptyLists = (): PubkeyLists => ({ banned: new Set(), suspended: new Set()
 function fakeIo(o: {
   served?: SignedReport[];
   lists?: PubkeyLists | null;
+  /** Per-read answers, in order; the last repeats. Overrides `lists`. */
+  listsSeq?: Array<PubkeyLists | null>;
   unconfirmedCall?: number;
   throwCall?: number;
   lookupThrows?: boolean;
@@ -88,6 +90,7 @@ function fakeIo(o: {
     },
     async readLists() {
       io.listReads += 1;
+      if (o.listsSeq) return o.listsSeq[Math.min(io.listReads, o.listsSeq.length) - 1];
       return o.lists === undefined ? emptyLists() : o.lists;
     },
   };
@@ -176,6 +179,34 @@ describe('runReportCleanup', () => {
     const second = await runReportCleanup(DB, fakeIo({}), NOW + DAY);
     expect(second).toMatchObject({ unknown: 1, erased: 1 });
     expect(await rowOf(ev.id)).toMatchObject({ erased_at: NOW + DAY, event_json: null });
+  });
+
+  it('re-reads the lists before erasing and keeps a row whose reporter was suspended since the first read', async () => {
+    const ev = report(key, 'suspended-mid-run');
+    await seed(ev, { indexedAt: 100, lastSeenAt: NOW - 31 * DAY, hiddenReason: 'unknown' });
+    const suspended = { banned: new Set<string>(), suspended: new Set([getPublicKey(key)]) };
+    const io = fakeIo({ listsSeq: [emptyLists(), suspended] });
+    const s = await runReportCleanup(DB, io, NOW);
+    expect(io.listReads).toBe(2);
+    expect(s).toMatchObject({ erased: 0, suspended: 1 });
+    expect(await rowOf(ev.id)).toMatchObject({ hidden_reason: 'reporter_suspended', erased_at: null });
+  });
+
+  it('erases nothing when the re-read before erasing fails', async () => {
+    const ev = report(key, 'reread-fails');
+    await seed(ev, { indexedAt: 100, lastSeenAt: NOW - 31 * DAY, hiddenReason: 'unknown' });
+    const io = fakeIo({ listsSeq: [emptyLists(), null] });
+    const s = await runReportCleanup(DB, io, NOW);
+    expect(s).toMatchObject({ erased: 0, unmarked: 1 });
+    expect(await rowOf(ev.id)).toMatchObject({ hidden_reason: 'unknown', erased_at: null });
+  });
+
+  it('does not re-read the lists when a chunk erases nothing', async () => {
+    const ev = report(key, 'fresh-absent');
+    await seed(ev, { indexedAt: NOW - DAY });
+    const io = fakeIo({});
+    await runReportCleanup(DB, io, NOW);
+    expect(io.listReads).toBe(1);
   });
 
   it('keeps a banned reporter row past 30 days, marked reporter_banned', async () => {

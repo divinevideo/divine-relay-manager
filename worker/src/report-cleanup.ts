@@ -197,6 +197,15 @@ export async function claimCleanupRun(db: D1Database, nowSec: number): Promise<b
   return result.meta?.changes === 1;
 }
 
+/** Both reads' entries, or null when the later read is unreadable. */
+function unionLists(earlier: PubkeyLists, later: PubkeyLists | null): PubkeyLists | null {
+  if (!later) return null;
+  return {
+    banned: new Set([...earlier.banned, ...later.banned]),
+    suspended: new Set([...earlier.suspended, ...later.suspended]),
+  };
+}
+
 function inList(ids: readonly string[]): string {
   return ids.map(() => '?').join(', ');
 }
@@ -317,7 +326,7 @@ export async function runReportCleanup(
       continue;
     }
 
-    // Lists are read once, and only once there is a row to check.
+    // Lists are read once there is a row to check, and again before any erasure.
     if (lists === undefined) lists = await io.readLists();
     const ids = chunk.map((r) => r.report_id);
     const { confirmed, events } = await io.lookup(ids);
@@ -326,7 +335,16 @@ export async function runReportCleanup(
       summary.unconfirmedChunks = 1;
       break;
     }
-    const plan = planChunk(chunk, servedIdsFrom(events, new Set(ids)), lists, nowSec);
+    const served = servedIdsFrom(events, new Set(ids));
+    let plan = planChunk(chunk, served, lists, nowSec);
+    if (plan.erase.length > 0 && lists) {
+      // Erasure is irreversible, and the lists were read before this lookup: a
+      // reporter banned or suspended since then would look unrestricted. Read the
+      // lists again and plan against both reads, so a row is erased only when
+      // neither names its reporter. An unreadable re-read marks and erases nothing.
+      lists = unionLists(lists, await io.readLists());
+      plan = planChunk(chunk, served, lists, nowSec);
+    }
     const last = chunk[chunk.length - 1].rid;
     // The cursor moves in the same transaction as the chunk's writes.
     await db.batch([...planStatements(db, plan, nowSec), metaStatement(db, 'cleanup_cursor_rowid', last)]);
