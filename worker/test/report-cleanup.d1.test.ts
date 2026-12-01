@@ -383,29 +383,29 @@ describe('weekly rotation', () => {
     expect(next.calls.flat()).toEqual([evs[2].id, evs[3].id]);
   });
 
-  it('a chunk whose writes fail leaves the cursor at the last committed chunk', async () => {
+  it('rolls back erasure and sightings when the same batch cannot advance the cursor', async () => {
     const evs: SignedReport[] = [];
     for (let i = 0; i < 4; i++) {
       evs.push(report(key, `b${i}`));
-      await seed(evs[i], { indexedAt: NOW });
+      await seed(evs[i], { indexedAt: NOW - 40 * DAY, hiddenReason: i === 2 ? 'unknown' : null });
     }
-    let batches = 0;
-    const failingDb = new Proxy(DB, {
-      get(target, prop) {
-        if (prop === 'batch') {
-          return async (statements: D1PreparedStatement[]) => {
-            batches += 1;
-            if (batches === 2) throw new Error('D1 down');
-            return target.batch(statements);
-          };
-        }
-        const value = Reflect.get(target, prop);
-        return typeof value === 'function' ? value.bind(target) : value;
-      },
-    });
-    await expect(runReportCleanup(failingDb, fakeIo({ served: evs }), NOW, { minRowsPerRun: 4, idsPerChunk: 2 })).rejects.toThrow('D1 down');
+    const expiredBefore = await rowOf(evs[2].id);
+    const expiredRefs = await refsOf(evs[2].id);
+    // The first chunk inserts the cursor. Fail the second chunk's update after its row writes.
+    await DB.prepare(`CREATE TRIGGER test_reject_cleanup_cursor_update
+      BEFORE UPDATE OF value ON report_index_meta WHEN OLD.key = 'cleanup_cursor_rowid'
+      BEGIN SELECT RAISE(ABORT, 'cursor update rejected'); END`).run();
+    try {
+      const io = fakeIo({ served: [evs[0], evs[1], evs[3]] });
+      await expect(runReportCleanup(DB, io, NOW, { minRowsPerRun: 4, idsPerChunk: 2 })).rejects.toThrow('cursor update rejected');
+    } finally {
+      await DB.prepare('DROP TRIGGER test_reject_cleanup_cursor_update').run();
+    }
     expect((await readMeta(DB)).cleanup_cursor_rowid).toBe(await rowidOf(evs[1].id));
-    expect((await rowOf(evs[2].id))?.last_seen_at).toBeNull();
+    expect((await rowOf(evs[1].id))?.last_seen_at).toBe(NOW);
+    expect(await rowOf(evs[2].id)).toEqual(expiredBefore);
+    expect(await refsOf(evs[2].id)).toEqual(expiredRefs);
+    expect((await rowOf(evs[3].id))?.last_seen_at).toBeNull();
   });
 
   it('a kept row whose reporter was later unbanned and whose report is absent becomes unknown on its next check', async () => {
