@@ -1183,10 +1183,11 @@ export default {
       // Once a day, look up stored report copies on the relay and mark or erase the
       // ones it stopped serving. Last of the D1 jobs (only restart catch-up follows);
       // the gate is claimed before the run (claimCleanupRun in report-cleanup.ts), so a failure
-      // waits a day. Own try/catch; logs the error name only, never ids.
+      // waits a day. Claimed at the cron's scheduled time (always on the 5-minute mark), not the
+      // wall clock, so variable-length earlier jobs cannot push the daily slot later. Own try/catch; logs the error name only, never ids.
       try {
         await ensureSchemaOnce(env.DB);
-        await maybeRunReportCleanup(env.DB, liveCleanupIo(env), Math.floor(Date.now() / 1000));
+        await maybeRunReportCleanup(env.DB, liveCleanupIo(env), Math.floor(event.scheduledTime / 1000));
       } catch (error) {
         console.error('[scheduled] Report copy cleanup failed:', errorNameOnly(error));
       }

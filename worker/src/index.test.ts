@@ -2780,6 +2780,28 @@ describe('scheduled cron — restart catch-up', () => {
     expect(paths).toEqual(['POST /internal/sexual-quarantine-maintenance', 'POST /internal/report-catchup']);
   });
 
+  it('claims the daily report cleanup at the cron scheduled time, not the later wall clock', async () => {
+    vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+    const cleanup = vi.spyOn(reportCleanup, 'maybeRunReportCleanup').mockResolvedValue(null);
+    const { binding } = watcherCalls(async () => Response.json({ ran: false }));
+    const env = {
+      ALLOWED_ORIGINS: 'https://app.divine.video', RELAY_URL: 'wss://relay.divine.video', ENVIRONMENT: 'test',
+      DB: tolerantDb(), REPORT_WATCHER: binding,
+    } as never;
+    const scheduledTime = Date.UTC(2026, 10, 20, 14, 5);
+    // Earlier cron jobs take a variable time, so the wall clock is later than the cron mark.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(scheduledTime + 37_000);
+    try {
+      await worker.scheduled({ scheduledTime } as ScheduledEvent, env, ctx);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(cleanup.mock.calls[0][2]).toBe(Math.floor(scheduledTime / 1000));
+  });
+
   it('a failed catch-up call does not fail the cron', async () => {
     const tick = vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
     const { paths, binding } = watcherCalls(async () => { throw new Error('catch-up down'); });
