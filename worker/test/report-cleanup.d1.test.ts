@@ -78,18 +78,21 @@ function fakeIo(o: {
   lookupThrows?: boolean;
 }) {
   const calls: string[][] = [];
-  const io: CleanupIo & { calls: string[][]; listReads: number } = {
+  const io: CleanupIo & { calls: string[][]; listReads: number; order: string[] } = {
     calls,
     listReads: 0,
+    order: [],
     async lookup(ids) {
       if (o.lookupThrows) throw new Error('relay down');
       const i = calls.length;
       calls.push([...ids]);
+      io.order.push('lookup');
       if (i === o.throwCall) throw new Error('relay down');
       return { confirmed: i !== o.unconfirmedCall, events: (o.served ?? []).filter((e) => ids.includes(e.id)) };
     },
     async readLists() {
       io.listReads += 1;
+      io.order.push('lists');
       if (o.listsSeq) return o.listsSeq[Math.min(io.listReads, o.listsSeq.length) - 1];
       return o.lists === undefined ? emptyLists() : o.lists;
     },
@@ -187,7 +190,7 @@ describe('runReportCleanup', () => {
     const suspended = { banned: new Set<string>(), suspended: new Set([getPublicKey(key)]) };
     const io = fakeIo({ listsSeq: [emptyLists(), suspended] });
     const s = await runReportCleanup(DB, io, NOW);
-    expect(io.listReads).toBe(2);
+    expect(io.order).toEqual(['lists', 'lookup', 'lists']);
     expect(s).toMatchObject({ erased: 0, suspended: 1 });
     expect(await rowOf(ev.id)).toMatchObject({ hidden_reason: 'reporter_suspended', erased_at: null });
   });
