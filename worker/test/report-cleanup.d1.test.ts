@@ -208,6 +208,36 @@ describe('runReportCleanup', () => {
     expect(await rowOf(ev.id)).toMatchObject({ hidden_reason: 'unknown', erased_at: null });
   });
 
+  it('keeps a row whose reporter is named only in the first list read, absent from the re-read', async () => {
+    // The re-read only happens when the first plan erases something, so a second
+    // row's reporter (banned on the first read, unbanned by the re-read) rides along.
+    const otherKey = generateSecretKey();
+    const erasable = report(key, 'erasable');
+    const protectedRow = report(otherKey, 'unbanned-mid-run');
+    for (const ev of [erasable, protectedRow]) {
+      await seed(ev, { indexedAt: 100, lastSeenAt: NOW - 31 * DAY, hiddenReason: 'unknown' });
+    }
+    const banned = { banned: new Set([getPublicKey(otherKey)]), suspended: new Set<string>() };
+    const io = fakeIo({ listsSeq: [banned, emptyLists()] });
+    const s = await runReportCleanup(DB, io, NOW);
+    expect(io.listReads).toBe(2);
+    expect(s).toMatchObject({ erased: 1, banned: 1 });
+    expect(await rowOf(erasable.id)).toMatchObject({ erased_at: NOW });
+    expect(await rowOf(protectedRow.id)).toMatchObject({ hidden_reason: 'reporter_banned', erased_at: null });
+  });
+
+  it('after a failed re-read, later chunks read no lists and mark and erase nothing', async () => {
+    const evs = [report(key, 'f1'), report(key, 'f2'), report(key, 'f3'), report(key, 'f4')];
+    for (const ev of evs) await seed(ev, { indexedAt: 100, lastSeenAt: NOW - 31 * DAY, hiddenReason: 'unknown' });
+    // Reads: the run's first, then chunk 1's re-read (fails). A retry in chunk 2 would get a readable list.
+    const io = fakeIo({ listsSeq: [emptyLists(), null, emptyLists()] });
+    const s = await runReportCleanup(DB, io, NOW, { minRowsPerRun: 4, idsPerChunk: 2 });
+    expect(io.calls).toHaveLength(2);
+    expect(io.listReads).toBe(2);
+    expect(s).toMatchObject({ checked: 4, erased: 0, unmarked: 4 });
+    for (const ev of evs) expect(await rowOf(ev.id)).toMatchObject({ hidden_reason: 'unknown', erased_at: null });
+  });
+
   it('does not re-read the lists when a chunk erases nothing', async () => {
     const ev = report(key, 'fresh-absent');
     await seed(ev, { indexedAt: NOW - DAY });
