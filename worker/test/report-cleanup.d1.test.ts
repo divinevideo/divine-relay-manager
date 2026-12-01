@@ -114,10 +114,10 @@ describe('runReportCleanup', () => {
   it('an unconfirmed chunk changes nothing for its rows and ends the run', async () => {
     const otherKey = generateSecretKey();
     const evs = [report(key, 'u1'), report(otherKey, 'u2'), report(key, 'u3'), report(key, 'u4'), report(key, 'u5')];
-    // Rowid order: rows 1-2 form chunk 0, rows 3-4 chunk 1 (rows 3-4 are past 30 days), row 5 chunk 2.
-    for (let i = 0; i < 5; i++) await seed(evs[i], { indexedAt: NOW - 50 * DAY + i * 100 });
-    await DB.prepare("UPDATE report_index SET hidden_reason = 'unknown' WHERE report_id = ?").bind(evs[2].id).run();
-    // chunk 1 is unconfirmed but the relay "serves" row 3: it must not be stamped, nor row 4 erased.
+    // Chunk 1 contains a returned row and an absent row that would otherwise be erased.
+    for (let i = 0; i < 5; i++) {
+      await seed(evs[i], { indexedAt: NOW - 50 * DAY + i * 100, hiddenReason: i === 3 ? 'unknown' : null });
+    }
     const io = fakeIo({
       served: [evs[0], evs[2]],
       lists: { banned: new Set([getPublicKey(otherKey)]), suspended: new Set() },
@@ -137,15 +137,19 @@ describe('runReportCleanup', () => {
   it('a failed list read marks and erases nothing but still stamps seen rows', async () => {
     const served = report(key, 'served');
     const absent = report(key, 'absent');
+    const expired = report(key, 'expired-unknown');
     await seed(served, { indexedAt: 100 });
-    await seed(absent, { indexedAt: 100, lastSeenAt: NOW - 40 * DAY });
+    await seed(absent, { indexedAt: 100 });
+    await seed(expired, { indexedAt: 100, lastSeenAt: NOW - 40 * DAY, hiddenReason: 'unknown' });
+    const absentBefore = await rowOf(absent.id);
+    const expiredBefore = await rowOf(expired.id);
+    const expiredRefs = await refsOf(expired.id);
     const s = await runReportCleanup(DB, fakeIo({ served: [served], lists: null }), NOW);
     expect((await rowOf(served.id))?.last_seen_at).toBe(NOW);
-    const a = await rowOf(absent.id);
-    expect(a?.hidden_reason).toBeNull();
-    expect(a?.erased_at).toBeNull();
-    expect(a?.event_json).not.toBeNull();
-    expect(s.unmarked).toBe(1);
+    expect(await rowOf(absent.id)).toEqual(absentBefore);
+    expect(await rowOf(expired.id)).toEqual(expiredBefore);
+    expect(await refsOf(expired.id)).toEqual(expiredRefs);
+    expect(s).toMatchObject({ unmarked: 2, erased: 0 });
   });
 
   it('clears the expired report and its target lookups, including when the report is indexed again', async () => {
