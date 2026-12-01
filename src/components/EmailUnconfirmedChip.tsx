@@ -15,8 +15,16 @@ function isEmailUnconfirmed(accountStatus: AccountStatusResponse | undefined): b
   return accountStatus?.success === true && accountStatus.email_unconfirmed === true;
 }
 
-export function EmailUnconfirmedChip({ accountStatus }: { accountStatus: AccountStatusResponse | undefined }) {
-  if (!isEmailUnconfirmed(accountStatus)) return null;
+// `accountStatusError` is required: TanStack keeps the last good `data` when a refresh
+// fails, so data alone would present a stale restriction as current.
+export function EmailUnconfirmedChip({
+  accountStatus,
+  accountStatusError,
+}: {
+  accountStatus: AccountStatusResponse | undefined;
+  accountStatusError: boolean;
+}) {
+  if (accountStatusError || !isEmailUnconfirmed(accountStatus)) return null;
   return (
     // Focusable so keyboard users reach the explanation; its own provider so the
     // chip works wherever it's placed.
@@ -39,6 +47,6 @@ export function EmailUnconfirmedChip({ accountStatus }: { accountStatus: Account
 
 /** The chip for one pubkey, through the shared account-status query (same cache as the badge). */
 export function EmailUnconfirmedChipFor({ pubkey }: { pubkey: string | null | undefined }) {
-  const { data } = useAccountStatus(pubkey ?? undefined);
-  return <EmailUnconfirmedChip accountStatus={data} />;
+  const { data, isError } = useAccountStatus(pubkey ?? undefined);
+  return <EmailUnconfirmedChip accountStatus={data} accountStatusError={isError} />;
 }

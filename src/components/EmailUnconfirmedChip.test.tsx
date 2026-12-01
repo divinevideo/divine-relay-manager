@@ -8,7 +8,7 @@ import type { AccountStatusResponse } from '@/lib/adminApi';
 
 describe('EmailUnconfirmedChip', () => {
   it('shows the chip for an explicit true', () => {
-    render(<EmailUnconfirmedChip accountStatus={{ success: true, status: 'active', email_unconfirmed: true }} />);
+    render(<EmailUnconfirmedChip accountStatus={{ success: true, status: 'active', email_unconfirmed: true }} accountStatusError={false} />);
     expect(screen.getByText('Email not confirmed')).toBeInTheDocument();
   });
 
@@ -21,9 +21,16 @@ describe('EmailUnconfirmedChip', () => {
   });
 
   it('opens the explanation on keyboard focus', () => {
-    render(<EmailUnconfirmedChip accountStatus={{ success: true, email_unconfirmed: true }} />);
+    render(<EmailUnconfirmedChip accountStatus={{ success: true, email_unconfirmed: true }} accountStatusError={false} />);
     act(() => { fireEvent.focus(screen.getByText('Email not confirmed').closest('[tabindex="0"]')!); });
     expect(screen.getAllByText(EMAIL_UNCONFIRMED_TITLE).length).toBeGreaterThan(0);
+  });
+
+  it('shows nothing for an unconfirmed account when the lookup is in error', () => {
+    const { container } = render(
+      <EmailUnconfirmedChip accountStatus={{ success: true, status: 'active', email_unconfirmed: true }} accountStatusError />,
+    );
+    expect(container).toBeEmptyDOMElement();
   });
 
   it.each<[string, AccountStatusResponse | undefined]>([
@@ -36,7 +43,7 @@ describe('EmailUnconfirmedChip', () => {
     ['self-custody (not found)', { success: false, not_found: true }],
     ['no data yet', undefined],
   ])('shows nothing for %s', (_label, accountStatus) => {
-    const { container } = render(<EmailUnconfirmedChip accountStatus={accountStatus} />);
+    const { container } = render(<EmailUnconfirmedChip accountStatus={accountStatus} accountStatusError={false} />);
     expect(container).toBeEmptyDOMElement();
   });
 });

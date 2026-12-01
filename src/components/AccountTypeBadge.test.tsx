@@ -38,6 +38,13 @@ describe('AccountTypeBadge', () => {
     expect(screen.queryByText(/sign-in/i)).not.toBeInTheDocument();
   });
 
+  it('hides the email chip, but keeps the badge and Keycast line, when the lookup is in error', () => {
+    renderBadge({ success: true, status: 'active', email_unconfirmed: true }, { error: true });
+    expect(screen.queryByText('Email not confirmed')).not.toBeInTheDocument();
+    expect(screen.getByText('Divine login account')).toBeInTheDocument();
+    expect(screen.getByText('Keycast active')).toBeInTheDocument();
+  });
+
   it('does not claim the account is active when Keycast omits the status', () => {
     renderBadge({ success: true });
     expect(screen.getByText('Keycast status unavailable')).toBeInTheDocument();

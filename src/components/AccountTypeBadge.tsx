@@ -54,7 +54,7 @@ export function AccountTypeBadge({ accountStatus, accountStatusError, accountSta
         </Tooltip>
       </TooltipProvider>
       {keycastLine ? <span className="text-xs text-muted-foreground">{keycastLine}</span> : null}
-      <EmailUnconfirmedChip accountStatus={accountStatus} />
+      <EmailUnconfirmedChip accountStatus={accountStatus} accountStatusError={accountStatusError} />
     </span>
   );
 }
