@@ -428,6 +428,20 @@ describe('POST /api/suspensions/end', () => {
     expect(fake.keycastPuts).toEqual([]);
   });
 
+  // A record still aimed at an older relay suspension (a failed lift's target) while the relay
+  // lists a newer one whose record write failed: the new end is for the newer one, so the old
+  // target is cleared and the timer lifts the suspension the moderator gave this end to.
+  it('binds the new end to the suspension it read on the relay, clearing an older lift target', async () => {
+    setup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord('active', '2030-01-01T00:00:00.000Z');
+    await DB.prepare('UPDATE timed_suspensions SET attempts = 1, lift_suspended_at = ? WHERE pubkey = ?')
+      .bind('2026-11-30T12:00:00.000Z', PK).run();
+    const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });
+
+    expect(res.status).toBe(200);
+    expect(await record()).toMatchObject({ status: 'active', ends_at: res.json.endsAt, lift_suspended_at: null });
+  });
+
   it('adds an end date to a suspended account with no record', async () => {
     const fake = setup({ suspended: new Map([[PK, suspension(null)]]) });
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });

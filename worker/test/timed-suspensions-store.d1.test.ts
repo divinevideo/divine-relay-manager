@@ -252,6 +252,27 @@ describe('lift target (lift_suspended_at)', () => {
     expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD })).toMatchObject({ kind: 'changed', created: true });
     expect(await target()).toBeNull();
   });
+
+  // The end-date route passes the suspended_at it read on the relay. A different one is a newer
+  // suspension the record never saw (its record write failed): the new end is for that one.
+  it('a same-period end change clears the target when the relay lists a different suspension', async () => {
+    await force(PK, 'active');
+    await setTarget('active');
+    expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD, relaySuspendedAt: '2026-11-30T13:00:00.000Z' }))
+      .toMatchObject({ kind: 'changed', created: false });
+    expect(await target()).toBeNull();
+  });
+
+  it.each([
+    ['the same suspended_at', SA],
+    ['no suspended_at', null],
+  ])('a same-period end change keeps the target when the relay lists %s', async (_label, read) => {
+    await force(PK, 'active');
+    await setTarget('active');
+    expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD, relaySuspendedAt: read }))
+      .toMatchObject({ kind: 'changed', created: false });
+    expect(await target()).toBe(SA);
+  });
 });
 
 describe('casSuspensionRecord', () => {

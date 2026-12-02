@@ -113,7 +113,11 @@ export type ChangeEndResult =
 // that read; every write below compares against the version it checked.
 export async function changeSuspensionEnd(
   db: D1Database,
-  a: { pubkey: string; endsAt: string | null; moderator: string | null; ifShown?: number | null },
+  a: {
+    pubkey: string; endsAt: string | null; moderator: string | null; ifShown?: number | null;
+    // The relay's suspended_at for the suspension the caller read, when it read one.
+    relaySuspendedAt?: string | null;
+  },
 ): Promise<ChangeEndResult> {
   const row = await getSuspensionRecord(db, a.pubkey);
   const now = new Date().toISOString();
@@ -124,13 +128,18 @@ export async function changeSuspensionEnd(
   if (row && (row.status === 'lifting' || row.status === 'keycast_pending')) return { kind: 'ending' };
 
   // The same relay suspension with a new end, so its lift target (lift_suspended_at) stays.
+  // Unless the caller read a different suspension on the relay (a newer one whose record write
+  // failed): the new end is for that one, so the old target is cleared and the next lift
+  // targets the suspension the moderator gave this end to, instead of closing as replaced.
   if (row && (row.status === 'active' || row.status === 'cancelled_ban')) {
+    const target = row.lift_suspended_at !== null && a.relaySuspendedAt
+      && a.relaySuspendedAt !== row.lift_suspended_at ? null : row.lift_suspended_at;
     const res = await db.prepare(`
       UPDATE timed_suspensions
       SET ends_at = ?, changed_by = ?, changed_at = ?, status = 'active', attempts = 0, last_error = NULL,
-          last_attempt_at = NULL, last_alerted_at = NULL, version = version + 1
+          last_attempt_at = NULL, last_alerted_at = NULL, lift_suspended_at = ?, version = version + 1
       WHERE pubkey = ? AND version = ?
-    `).bind(a.endsAt, a.moderator, now, a.pubkey, row.version).run();
+    `).bind(a.endsAt, a.moderator, now, target, a.pubkey, row.version).run();
     return res.meta.changes > 0
       ? { kind: 'changed', previousEndsAt: row.ends_at, created: false }
       : { kind: 'conflict' };
@@ -682,7 +691,9 @@ export async function handleChangeSuspensionEnd(
   const endsAt = suspensionEndsAt(checked.duration, new Date());
   let changed: ChangeEndResult;
   try {
-    changed = await changeSuspensionEnd(db, { pubkey, endsAt, moderator: moderator ?? null });
+    changed = await changeSuspensionEnd(db, {
+      pubkey, endsAt, moderator: moderator ?? null, relaySuspendedAt: entry.suspendedAt,
+    });
   } catch (error) {
     console.error('[handleChangeSuspensionEnd] save failed:', error);
     return refuse(corsHeaders, 503, 'db_unavailable', 'Could not save the suspension end date. Try again.');
