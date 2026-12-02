@@ -1366,6 +1366,36 @@ describe('unbanpubkey with the timer version the dialog showed', () => {
 });
 
 // ---------------------------------------------------------------------------
+// The timer's Keycast activate is conditional on Keycast still reading suspended, so a change
+// landing after the tick's reads is never written over (decision 2).
+// ---------------------------------------------------------------------------
+
+describe('the timer\'s conditional Keycast activate', () => {
+  it('a Keycast ban landing between the tick\'s reads and its activate answers 409, and the row settles with Keycast still banned', async () => {
+    const fake = setup({ suspended: new Map([[PK, suspension('policy')]]), keycast: new Map([[PK, 'suspended']]) });
+    expect(fake.state.legacyKeycast).toBeFalsy();
+    // After the tick read Keycast as suspended, before its activate: during the relay lift.
+    fake.state.before = { unsuspendpubkeyif: async () => { fake.state.keycast.set(PK, 'banned'); } };
+    await seedRecord('active', PAST_END);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const tickNotifies: string[] = [];
+    const io = liveSuspensionIo(env() as never, async (_pk, action) => { tickNotifies.push(action); });
+
+    const summary = await runTimedSuspensionTick({ DB, ENVIRONMENT: 'test', TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'true' }, io);
+
+    expect(summary).toMatchObject({ lifted: 1, failed: 0 });
+    expect(fake.state.suspended.has(PK)).toBe(false);
+    expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', expected_status: 'suspended' }]);
+    expect(fake.state.keycast.get(PK)).toBe('banned');
+    expect(await record()).toMatchObject({ status: 'lifted' });
+    // The restored message starts alongside the activate, so it still went out (a residual the
+    // design accepts; the Keycast write no longer undoes the ban).
+    expect(tickNotifies).toEqual(['ACCOUNT_RESTORED']);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Automatic lifting switched off: everything else ships, and the person is never told an end
 // date nothing will act on. Moderator-facing ends and decision rows are unchanged.
 // ---------------------------------------------------------------------------
