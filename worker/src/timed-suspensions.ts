@@ -905,6 +905,35 @@ export async function runTimedSuspensionTick(
     return true;
   };
 
+  // What follows a relay lift that has landed: record it, re-check, then the one restored
+  // message and Keycast. Phase 1 calls it after its own lift, and for a late-landed one (an
+  // earlier attempt's lift that showed up after its read-back). From here a throw leaves the
+  // row as it is: 'lifting' (Phase 0 recovers it after STALE_CLAIM_MINUTES and alerts),
+  // 'active' for a late-landed lift (the next tick finds it again), or 'keycast_pending'
+  // (Phase 2 retries Keycast). Never back to 'active' once recorded: the relay lift has landed.
+  const finishLift = async (cur: RowCursor): Promise<void> => {
+    const pubkey = cur.pubkey;
+    // Losing this CAS means a manual Unsuspend ended the record during the relay call and
+    // sent its own restored message, so stop with none. The opposite ordering, a manual
+    // Unsuspend just after this CAS, sends a second restored message: accepted (F13; manual
+    // Unsuspend does not consult the timer record, only the ban list).
+    if (!(await cas(cur, { status: 'keycast_pending', attempts: 0, last_error: null, claimed_at: null }))) {
+      console.log(`[timedSuspensionTick] ${pubkey} was ended by a moderator during the lift; no message sent`);
+      return;
+    }
+    summary.lifted += 1;
+    await recordSuspensionDecision(db, {
+      pubkey, action: SUSPENSION_ACTIONS.autoUnsuspend, reason: TIMER_REASON, moderator: null, human: false,
+    });
+    // A ban or a moderator change since the first reads: no message, no Keycast. The row
+    // stays keycast_pending; Phase 2 settles a ban without a call on a later tick.
+    if (!(await clearToRestore(cur, { messageWithheld: true }))) return;
+    // Start the restored notice and Keycast activation together.
+    const leg = await restoreAfterLift(io, pubkey, { reason: TIMER_REASON });
+    if (leg === 'failed') return fail(cur, 'Keycast activate failed');
+    await cas(cur, { status: 'lifted' });
+  };
+
   // Phase 0: release 'lifting' claims a crashed or timed-out tick left behind. A claim whose
   // time cannot be read counts as stale, so a row is never stuck in 'lifting' for good.
   try {
@@ -985,9 +1014,23 @@ export async function runTimedSuspensionTick(
 
       const entry = await io.readSuspension(pubkey);
       if (entry === 'unknown') return fail(cur, 'relay suspended list unreadable');
-      // Lifted some other way (age review cleared it, say): done, with no message and no
-      // Keycast change (spec decision 12).
-      if (!entry.suspended) return closeAlreadyLifted(cur, NOT_SUSPENDED_REASON);
+      if (!entry.suspended) {
+        // The timer's own earlier attempt (counted, with its target recorded) was reported
+        // failed, but its read-back still showed the target: that lift can land later (Matt's
+        // ruling). Finish it like any landed lift, rather than leave Keycast suspended and the
+        // person untold. The ban and age-review checks above have already run, and
+        // clearToRestore re-checks both, so a ban or an open case still wins. No claim: there
+        // is no relay call to guard, and finishLift's CAS compares the version read here.
+        // Switched off, the timer sends no message and writes no Keycast: it closes as before.
+        if (autoLift && row.attempts > 0 && row.lift_suspended_at !== null) {
+          console.log(`[timedSuspensionTick] ${pubkey}: an earlier lift of suspended_at ${row.lift_suspended_at} `
+            + 'landed after it was reported failed; finishing the lift');
+          return finishLift(cur);
+        }
+        // Lifted some other way (age review cleared it, say): done, with no message and no
+        // Keycast change (spec decision 12).
+        return closeAlreadyLifted(cur, NOT_SUSPENDED_REASON);
+      }
       // An age-review suspension is the age-review flow's to lift, never the timer's.
       if (entry.reason === 'age_review') return fail(cur, 'age_review row');
 
@@ -1079,29 +1122,7 @@ export async function runTimedSuspensionTick(
           return;
         }
       }
-      // From here a throw leaves the row as it is: 'lifting' (Phase 0 recovers it after
-      // STALE_CLAIM_MINUTES and alerts) or 'keycast_pending' (Phase 2 retries Keycast).
-      // Never back to 'active': the relay lift has landed.
-
-      // Losing this CAS means a manual Unsuspend ended the record during the relay call and
-      // sent its own restored message, so stop with none. The opposite ordering, a manual
-      // Unsuspend just after this CAS, sends a second restored message: accepted (F13; manual
-      // Unsuspend does not consult the timer record, only the ban list).
-      if (!(await cas(cur, { status: 'keycast_pending', attempts: 0, last_error: null, claimed_at: null }))) {
-        console.log(`[timedSuspensionTick] ${pubkey} was ended by a moderator during the lift; no message sent`);
-        return;
-      }
-      summary.lifted += 1;
-      await recordSuspensionDecision(db, {
-        pubkey, action: SUSPENSION_ACTIONS.autoUnsuspend, reason: TIMER_REASON, moderator: null, human: false,
-      });
-      // A ban or a moderator change since the first reads: no message, no Keycast. The row
-      // stays keycast_pending; Phase 2 settles a ban without a call on a later tick.
-      if (!(await clearToRestore(cur, { messageWithheld: true }))) return;
-      // Start the restored notice and Keycast activation together.
-      const leg = await restoreAfterLift(io, pubkey, { reason: TIMER_REASON });
-      if (leg === 'failed') return fail(cur, 'Keycast activate failed');
-      await cas(cur, { status: 'lifted' });
+      return finishLift(cur);
     });
   } catch (error) {
     console.error('[timedSuspensionTick] due-lift phase failed:', errorText(error));

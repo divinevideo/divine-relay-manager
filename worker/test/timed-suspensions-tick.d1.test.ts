@@ -621,6 +621,66 @@ describe('conditional lift (Phase 1)', () => {
     expect(await decisions()).toEqual([REPLACED]);
     expect(summary).toMatchObject({ alreadyLifted: 1, failed: 0 });
   });
+
+  // Matt's ruling: a lift reported failed whose read-back still showed the target may land
+  // later. The next tick then finds the account not suspended; with the timer's own attempt on
+  // record, that is the timer's lift, so it is finished (restored message, Keycast) rather than
+  // closed quietly with Keycast still suspended and nobody told.
+  it('a failed lift that landed after its read-back is finished on the next tick', async () => {
+    await seed(PK);
+    const io = fakeIo({
+      relayUnsuspendIf: async () => ({ outcome: 'failed' as const, error: 'timeout after 15000ms' }),
+      readSuspension: inTurn<Read>(at1, at1, { suspended: false }),
+    });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(await record()).toMatchObject({ status: 'active', attempts: 1, lift_suspended_at: SA1 });
+    expect(io.notify).not.toHaveBeenCalled();
+
+    const second = await runTimedSuspensionTick(env(), io, at(5));
+
+    expect(io.relayUnsuspendIf).toHaveBeenCalledTimes(1);
+    expect(io.notify).toHaveBeenCalledTimes(1);
+    expect(io.notify.mock.calls[0].slice(0, 2)).toEqual([PK, 'ACCOUNT_RESTORED']);
+    expect(io.keycastActivate).toHaveBeenCalledTimes(1);
+    expect(await record()).toMatchObject({ status: 'lifted', attempts: 0, last_error: null, claimed_at: null });
+    expect(await decisions()).toEqual([
+      { action: 'auto_unsuspend_user', reason: 'Timed suspension ended', moderator_pubkey: null },
+    ]);
+    expect(second).toMatchObject({ lifted: 1, alreadyLifted: 0, failed: 0 });
+  });
+
+  // Both halves are needed: attempts alone can be other failures (an unreadable ban list), and a
+  // target alone survives a same-period end change that reset the attempts.
+  it.each([
+    ['no earlier attempt and no target', { attempts: 0 }],
+    ['earlier failures but no target', { attempts: 2 }],
+    ['a target but no earlier attempt', { attempts: 0, lift_suspended_at: SA1 }],
+  ])('not suspended with %s still closes quietly', async (_label, s) => {
+    await seed(PK, s);
+    const io = fakeIo({ readSuspension: async () => ({ suspended: false }) });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    expect((await record())!.status).toBe('already_lifted');
+    expect(await decisions()).toEqual([
+      { action: 'cancel_suspension_timer', reason: 'Account was no longer suspended', moderator_pubkey: null },
+    ]);
+    expect(summary).toMatchObject({ alreadyLifted: 1, lifted: 0 });
+  });
+
+  it('an age-review case holds a late-landed lift too: nothing is finished', async () => {
+    await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
+    const io = fakeIo({ hasOpenAgeReviewCase: async () => true, readSuspension: async () => ({ suspended: false }) });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    expect(io.readSuspension).not.toHaveBeenCalled();
+    expect(await record()).toMatchObject({ status: 'active', attempts: 1 });
+    expect(summary.waiting).toBe(1);
+  });
 });
 
 describe('failures and retries', () => {
@@ -1248,6 +1308,18 @@ describe('automatic lifting switched off', () => {
 
     expectNoLift(io);
     expect(io.alert).not.toHaveBeenCalled();
+    expect((await record())!.status).toBe('already_lifted');
+  });
+
+  // Switched off, the timer sends no message and makes no Keycast write, so a late-landed lift
+  // closes as it did before the late-lift ruling.
+  it('a late-landed lift still closes as already_lifted, with no message or Keycast', async () => {
+    await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: false }) });
+
+    await runTimedSuspensionTick(envOff(), io, NOW);
+
+    expectNoLift(io);
     expect((await record())!.status).toBe('already_lifted');
   });
 
