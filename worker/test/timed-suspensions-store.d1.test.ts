@@ -226,6 +226,34 @@ describe('changeSuspensionEnd', () => {
   });
 });
 
+// The lift target is the relay suspension a lift claimed (decision B). A new suspension period
+// is a different relay suspension, so its target must not carry over; a changed end of the
+// same period is the same relay suspension, so it keeps it.
+describe('lift target (lift_suspended_at)', () => {
+  const SA = '2026-11-30T12:00:00.000Z';
+  const target = async () => (await getSuspensionRecord(DB, PK))!.lift_suspended_at;
+  const setTarget = (status: string) =>
+    DB.prepare('UPDATE timed_suspensions SET status = ?, lift_suspended_at = ? WHERE pubkey = ?').bind(status, SA, PK).run();
+
+  it('a moderator re-suspend clears the lift target', async () => {
+    await force(PK, 'active');
+    await setTarget('active');
+    expect(await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: END2, moderator: MOD2 })).toBe(true);
+    expect(await target()).toBeNull();
+  });
+
+  it('a new period from Change end date clears it; a same-period end change keeps it', async () => {
+    await force(PK, 'active');
+    await setTarget('active');
+    expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD })).toMatchObject({ kind: 'changed', created: false });
+    expect(await target()).toBe(SA);
+
+    await setTarget('already_lifted');
+    expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD })).toMatchObject({ kind: 'changed', created: true });
+    expect(await target()).toBeNull();
+  });
+});
+
 describe('casSuspensionRecord', () => {
   it('applies the fields and bumps version when the version matches', async () => {
     await force(PK, 'active');

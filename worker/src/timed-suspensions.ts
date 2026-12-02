@@ -58,7 +58,8 @@ export function suspensionAsShown(row: SuspensionRecord | null, shown: number | 
   return row?.version === shown;
 }
 
-// A new suspension (or re-suspension) starts a clean active record. Refused (false) while a
+// A new suspension (or re-suspension) starts a clean active record, with no lift target: the
+// relay suspension a failed lift aimed at is not this one. Refused (false) while a
 // lift is in flight: the tick's 'lifting' claim must not be overwritten mid-relay-call, or the
 // lift would complete against a suspension the moderator just renewed (F12). One statement, so
 // the status check and the write cannot be split by a claim.
@@ -73,7 +74,7 @@ export async function replaceSuspensionRecord(
     ON CONFLICT(pubkey) DO UPDATE SET
       ends_at = excluded.ends_at, status = 'active', set_by = excluded.set_by, set_at = excluded.set_at,
       changed_by = NULL, changed_at = NULL, attempts = 0, last_error = NULL, last_attempt_at = NULL,
-      last_alerted_at = NULL, claimed_at = NULL, version = timed_suspensions.version + 1
+      last_alerted_at = NULL, claimed_at = NULL, lift_suspended_at = NULL, version = timed_suspensions.version + 1
     WHERE timed_suspensions.status <> 'lifting'
   `).bind(a.pubkey, a.endsAt, a.moderator, now).run();
   return res.meta.changes > 0;
@@ -122,6 +123,7 @@ export async function changeSuspensionEnd(
   if (a.ifShown !== undefined && !suspensionAsShown(row, a.ifShown)) return { kind: 'conflict' };
   if (row && (row.status === 'lifting' || row.status === 'keycast_pending')) return { kind: 'ending' };
 
+  // The same relay suspension with a new end, so its lift target (lift_suspended_at) stays.
   if (row && (row.status === 'active' || row.status === 'cancelled_ban')) {
     const res = await db.prepare(`
       UPDATE timed_suspensions
@@ -135,12 +137,13 @@ export async function changeSuspensionEnd(
   }
 
   if (row) {
-    // lifted / already_lifted / cancelled_unsuspend: a new suspension period starts here.
+    // lifted / already_lifted / cancelled_unsuspend: a new suspension period starts here, so the
+    // lift target from the old one is cleared.
     const res = await db.prepare(`
       UPDATE timed_suspensions
       SET ends_at = ?, status = 'active', set_by = ?, set_at = ?, changed_by = NULL, changed_at = NULL,
           attempts = 0, last_error = NULL, last_attempt_at = NULL, last_alerted_at = NULL, claimed_at = NULL,
-          version = version + 1
+          lift_suspended_at = NULL, version = version + 1
       WHERE pubkey = ? AND version = ?
     `).bind(a.endsAt, a.moderator, now, a.pubkey, row.version).run();
     return res.meta.changes > 0 ? { kind: 'changed', previousEndsAt: null, created: true } : { kind: 'conflict' };
@@ -726,6 +729,8 @@ const ALERT_MAX_LINES = 50;
 const STORED_ERROR_CHARS = 1000;
 const TIMER_REASON = 'Timed suspension ended';
 const RECOVERED_REASON = 'Timed suspension ended (recovered; restored message may not have gone out)';
+const NOT_SUSPENDED_REASON = 'Account was no longer suspended';
+const REPLACED_REASON = 'Suspension was replaced before the timer lifted it';
 
 // lifted counts relay lifts that this tick completed, even if the step after them (the
 // pre-restore re-check, or Keycast) then failed; that row is also counted in failed. failed can
@@ -780,6 +785,28 @@ export async function runTimedSuspensionTick(
     } catch (casError) {
       console.error(`[timedSuspensionTick] could not record the failed attempt for ${cur.pubkey}:`, errorText(casError));
     }
+  };
+
+  // Ends the timer without lifting: no message, no Keycast change, no retry. For an account the
+  // relay no longer suspends, and for one whose relay suspension was replaced by a newer one
+  // (the relay's suspended_at differs from the lift target). Either way the timer's own
+  // suspension is gone; a newer one, if any, stays listed with no end, and Change end date can
+  // start a new timer from this row. The claim is released, the lift target kept. Losing the
+  // compare-and-swap means a moderator changed the record first: they win.
+  const closeAlreadyLifted = async (cur: RowCursor, reason: string): Promise<void> => {
+    if (!(await cas(cur, { status: 'already_lifted', claimed_at: null }))) {
+      console.log(`[timedSuspensionTick] ${cur.pubkey} changed before the timer could close it; skipped`);
+      return;
+    }
+    summary.alreadyLifted += 1;
+    await recordSuspensionDecision(db, {
+      pubkey: cur.pubkey, action: SUSPENSION_ACTIONS.cancelTimer, reason, moderator: null, human: false,
+    });
+  };
+  const closeReplaced = async (cur: RowCursor, target: string, seen?: string): Promise<void> => {
+    console.log(`[timedSuspensionTick] ${cur.pubkey}: the relay suspension the timer targets (suspended_at ${target}) `
+      + `was replaced by a newer one${seen ? ` (suspended_at ${seen})` : ''}; closing the timer without lifting it`);
+    await closeAlreadyLifted(cur, REPLACED_REASON);
   };
 
   // Each row in its own try/catch: a throw is a failed attempt for that row only.
@@ -958,24 +985,17 @@ export async function runTimedSuspensionTick(
 
       const entry = await io.readSuspension(pubkey);
       if (entry === 'unknown') return fail(cur, 'relay suspended list unreadable');
-      if (!entry.suspended) {
-        // Lifted some other way (age review cleared it, say): done, with no message and no
-        // Keycast change (spec decision 12).
-        if (await cas(cur, { status: 'already_lifted' })) {
-          summary.alreadyLifted += 1;
-          await recordSuspensionDecision(db, {
-            pubkey, action: SUSPENSION_ACTIONS.cancelTimer, reason: 'Account was no longer suspended',
-            moderator: null, human: false,
-          });
-        }
-        return;
-      }
+      // Lifted some other way (age review cleared it, say): done, with no message and no
+      // Keycast change (spec decision 12).
+      if (!entry.suspended) return closeAlreadyLifted(cur, NOT_SUSPENDED_REASON);
       // An age-review suspension is the age-review flow's to lift, never the timer's.
       if (entry.reason === 'age_review') return fail(cur, 'age_review row');
 
       // Automatic lifting off: everything above said this row would be lifted now. No claim,
       // no relay or Keycast write, no message; a moderator is asked to unsuspend it by hand.
       // last_attempt_at moves either way, so an undelivered alert still yields its batch slot.
+      // The stored-target check below applies only to claims, so a row whose target was replaced
+      // without a record write (after the switch went off) is still alerted here (residual).
       if (!autoLift) {
         let sent = false;
         try {
@@ -990,23 +1010,44 @@ export async function runTimedSuspensionTick(
         return;
       }
 
-      // Claim. Losing means a moderator changed the record since it was read: they win.
-      if (!(await cas(cur, { status: 'lifting', claimed_at: nowIso }))) {
+      // The lift is conditional on the relay suspension it targets (decision B), named by the
+      // relay's suspended_at, so a newer suspension landing before it is never lifted at this
+      // timer's end. Without a suspended_at there is nothing to condition on: a failed attempt,
+      // with no claim (the alert after LIFT_ALERT_AFTER_ATTEMPTS asks a person to look).
+      if (entry.suspendedAt === null) return fail(cur, 'relay listed no suspended_at, so the lift cannot be conditional');
+      // A row with a target already (a retry after a failed attempt) lifts only that suspension.
+      // A different one now means it was replaced: close, with no claim and no lift.
+      if (row.lift_suspended_at !== null && row.lift_suspended_at !== entry.suspendedAt) {
+        return closeReplaced(cur, row.lift_suspended_at, entry.suspendedAt);
+      }
+      const target = row.lift_suspended_at ?? entry.suspendedAt;
+
+      // Claim, recording the target before the relay call, so a crash after it leaves the
+      // value a recovered or retried lift may aim at. Losing means a moderator changed the
+      // record since it was read: they win.
+      if (!(await cas(cur, { status: 'lifting', claimed_at: nowIso, lift_suspended_at: target }))) {
         console.log(`[timedSuspensionTick] ${pubkey} changed before the claim; skipped`);
         return;
       }
 
-      let lift: { success: boolean; error?: string } | undefined;
+      // The io never throws, but a throw or an answer outside the four outcomes is still a
+      // failure, never a lift.
+      let lift: ConditionalLift | undefined;
       try {
-        lift = await io.relayUnsuspend(pubkey);
+        lift = await io.relayUnsuspendIf(pubkey, target);
       } catch (error) {
-        lift = { success: false, error: errorText(error) };
+        lift = { outcome: 'failed', error: errorText(error) };
       }
-      if (lift?.success !== true) {
+      const outcome = lift?.outcome;
+      if (outcome === 'not_suspended') return closeAlreadyLifted(cur, NOT_SUSPENDED_REASON);
+      if (outcome === 'changed') return closeReplaced(cur, target);
+      if (outcome !== 'lifted') {
+        const liftError = (lift?.outcome === 'failed' && lift.error) || 'no error given';
         // A failure report (a timeout, say) does not prove the unsuspend did not land. Read the
         // suspended list back: reverting a lift that did land would leave the next tick to mark
         // it already_lifted, with Keycast still suspended and nobody told. A confirmed "not
-        // suspended" continues; a confirmed "still suspended" reverts to active and retries.
+        // suspended" continues. Still suspended at the target reverts to active and retries,
+        // keeping the target. Suspended at another suspended_at means the target was replaced.
         // Unreadable (or a throw) leaves the row 'lifting': Phase 0 settles it by a relay read
         // once the claim is STALE_CLAIM_MINUTES old, and alerts.
         let back: SuspensionEntry | 'unknown';
@@ -1017,14 +1058,19 @@ export async function runTimedSuspensionTick(
           back = 'unknown';
         }
         if (back !== 'unknown' && back.suspended === false) {
-          console.log(`[timedSuspensionTick] unsuspend of ${pubkey} reported failure (${lift?.error ?? 'no error given'}) `
+          console.log(`[timedSuspensionTick] unsuspend of ${pubkey} reported failure (${liftError}) `
             + 'but the suspended list shows it landed; continuing the lift');
         } else if (back === 'unknown') {
           // fail() keeps the status, so the claim and its claimed_at stand for Phase 0.
-          return fail(cur, `relay unsuspend failed: ${lift?.error ?? 'no error given'} (read-back unreadable)`);
+          return fail(cur, `relay unsuspend failed: ${liftError} (read-back unreadable)`);
+        } else if (back.suspendedAt !== null && back.suspendedAt !== target) {
+          return closeReplaced(cur, target, back.suspendedAt);
         } else {
+          // At the target, or with no suspended_at to compare: the lift did not land on the
+          // target, and a retry is conditional on it, so going back to active is safe.
           summary.failed += 1;
-          const error = `relay unsuspend failed: ${lift?.error ?? 'no error given'} (read-back still suspended)`;
+          const seen = back.suspendedAt === null ? 'still suspended, no suspended_at listed' : 'still suspended';
+          const error = `relay unsuspend failed: ${liftError} (read-back ${seen})`;
           console.error(`[timedSuspensionTick] attempt failed for ${pubkey}: ${error}`);
           await cas(cur, {
             status: 'active', attempts: cur.attempts + 1, last_error: error.slice(0, STORED_ERROR_CHARS),
