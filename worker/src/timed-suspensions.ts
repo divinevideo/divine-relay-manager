@@ -233,7 +233,7 @@ export interface SuspensionIo {
   relayUnsuspend(pubkey: string): Promise<{ success: boolean; error?: string }>;
   // Lifts only if the relay's current suspension is still `expectedSuspendedAt`. Never throws.
   relayUnsuspendIf(pubkey: string, expectedSuspendedAt: string): Promise<ConditionalLift>;
-  keycastActivate(pubkey: string, actor?: string): Promise<KeycastResult>;
+  keycastActivate(pubkey: string, actor?: string, opts?: { expectedStatus?: 'suspended' }): Promise<KeycastResult>;
   keycastSuspend(pubkey: string, actor?: string): Promise<KeycastResult>;
   notify(pubkey: string, action: AccountNoticeAction, reason: string, endsAt?: string): Promise<void>;
   alert(text: string): Promise<boolean>;

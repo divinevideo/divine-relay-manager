@@ -20,6 +20,11 @@ export interface KeycastResult {
    * (409 account_unclaimed). A retry cannot succeed until the account is claimed.
    */
   unclaimed?: boolean;
+  /**
+   * Keycast refused a conditional status write because the account is not in the
+   * `expected_status` the caller named (409 status_mismatch). Nothing was written.
+   */
+  conflict?: boolean;
 }
 
 export type KeycastReason =
@@ -62,6 +67,20 @@ function isKeycastAccountUnclaimed(text: string): boolean {
   }
 }
 
+/**
+ * True only for keycast's conditional-write refusal (409 status_mismatch). Match
+ * the JSON error prefix, never a bare 409: account_unclaimed is also a 409 and
+ * means something else.
+ */
+function isKeycastStatusMismatch(text: string): boolean {
+  try {
+    const data = JSON.parse(text.trim()) as Record<string, unknown>;
+    return typeof data.error === 'string' && data.error.startsWith('status_mismatch');
+  } catch {
+    return false;
+  }
+}
+
 async function resolveToken(binding: string | SecretStoreSecret | undefined): Promise<string | null> {
   if (!binding) return null;
   const value = typeof binding === 'string' ? binding : await binding.get();
@@ -70,7 +89,7 @@ async function resolveToken(binding: string | SecretStoreSecret | undefined): Pr
 
 async function callKeycast(
   pubkey: string,
-  body: { status: string; reason?: KeycastReason },
+  body: { status: string; reason?: KeycastReason; expected_status?: 'suspended' },
   env: KeycastEnv,
   actor?: string,
 ): Promise<KeycastResult> {
@@ -92,7 +111,7 @@ async function callKeycast(
   // keycast#279). A malformed actor is dropped (keycast 400s on it, which would
   // fail the whole status change) so keycast falls back to log-only. Mirrors
   // clearVerifiedMinor.
-  const payload: { status: string; reason?: KeycastReason; actor?: string } = { ...body };
+  const payload: { status: string; reason?: KeycastReason; expected_status?: 'suspended'; actor?: string } = { ...body };
   if (actor) {
     if (HEX_64.test(actor)) {
       payload.actor = actor;
@@ -119,6 +138,10 @@ async function callKeycast(
         // that only log the error would otherwise print `undefined`.
         return { success: false, status: 404, notFound: true, error: `404: ${text}` };
       }
+      if (res.status === 409 && isKeycastStatusMismatch(text)) {
+        console.log(`[keycast] ${body.status} not written: account is not in the expected status`);
+        return { success: false, status: 409, conflict: true, error: `409: ${text}` };
+      }
       console.error(`[keycast] ${body.status} failed: ${res.status}`);
       return { success: false, status: res.status, error: `${res.status}: ${text}` };
     }
@@ -140,8 +163,16 @@ export async function suspendUser(pubkey: string, reason: KeycastReason, env: Ke
  * (Keycast uses a single status transition), so this is the restore path for
  * unsuspend AND unban.
  */
-export async function unsuspendUser(pubkey: string, env: KeycastEnv, actor?: string): Promise<KeycastResult> {
-  return callKeycast(pubkey, { status: 'active' }, env, actor);
+export async function unsuspendUser(
+  pubkey: string,
+  env: KeycastEnv,
+  actor?: string,
+  opts?: { expectedStatus?: 'suspended' },
+): Promise<KeycastResult> {
+  // Only the timer passes expectedStatus; moderator lifts stay unconditional.
+  const body: { status: string; expected_status?: 'suspended' } = { status: 'active' };
+  if (opts?.expectedStatus) body.expected_status = opts.expectedStatus;
+  return callKeycast(pubkey, body, env, actor);
 }
 
 export async function banUser(pubkey: string, reason: KeycastReason, env: KeycastEnv, actor?: string): Promise<KeycastResult> {

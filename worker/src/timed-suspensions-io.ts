@@ -68,7 +68,7 @@ export function liveSuspensionIo(env: SuspensionIoEnv, notify: SuspensionIo['not
       }
     },
 
-    keycastActivate: (pubkey, actor) => unsuspendUser(pubkey, env, actor),
+    keycastActivate: (pubkey, actor, opts) => unsuspendUser(pubkey, env, actor, opts),
     keycastSuspend: (pubkey, actor) => suspendUser(pubkey, 'moderation', env, actor),
     notify,
 

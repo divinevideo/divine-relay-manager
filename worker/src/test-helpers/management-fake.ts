@@ -23,6 +23,8 @@ export interface ManagementState {
   // An older relay that does not know the conditional lift: it answers
   // `Unknown method: unsuspendpubkeyif`.
   legacyRelay?: boolean;
+  // An older Keycast that ignores `expected_status` on the status write.
+  legacyKeycast?: boolean;
 }
 
 export interface SuspendedRow { reason: string | null; suspendedAt: string }
@@ -40,7 +42,7 @@ export function suspendIn(state: ManagementState, pubkey: string, reason: string
 }
 
 export interface RpcCall { method: string; params: unknown[] }
-export interface KeycastPut { pubkey: string; status: string; actor?: string }
+export interface KeycastPut { pubkey: string; status: string; actor?: string; expected_status?: string }
 export type NotifyBody = { recipientPubkey: string; action: string; reason: string; endsAt?: string } & Record<string, unknown>;
 
 export function emptyManagementState(): ManagementState {
@@ -89,10 +91,17 @@ export function managementFake(state: ManagementState) {
         const current = state.keycast.get(pubkey);
         return current === undefined ? json({ error: 'user not found' }, 404) : json({ pubkey, status: current });
       }
-      const body = await req.json() as { status: string; actor?: string };
-      keycastPuts.push({ pubkey, status: body.status, ...(body.actor && { actor: body.actor }) });
+      const body = await req.json() as { status: string; actor?: string; expected_status?: string };
+      keycastPuts.push({
+        pubkey, status: body.status,
+        ...(body.actor && { actor: body.actor }),
+        ...(body.expected_status && { expected_status: body.expected_status }),
+      });
       if (state.fail?.keycast_put) return new Response('keycast down', { status: 500 });
       if (!state.keycast.has(pubkey)) return json({ error: 'user not found' }, 404);
+      if (body.expected_status && !state.legacyKeycast && state.keycast.get(pubkey) !== body.expected_status) {
+        return json({ error: 'status_mismatch: account status is not the expected_status' }, 409);
+      }
       state.keycast.set(pubkey, body.status);
       return new Response('', { status: 200 });
     }

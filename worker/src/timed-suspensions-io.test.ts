@@ -176,6 +176,27 @@ describe('liveSuspensionIo relay and Keycast calls', () => {
     ]);
   });
 
+  describe('keycastActivate expected_status', () => {
+    it('sends expected_status only when asked, and a mismatch is a conflict that writes nothing', async () => {
+      const fake = managementFake({ ...emptyManagementState(), keycast: new Map([[PK, 'banned']]) });
+      const io = liveSuspensionIo(env(), noNotify);
+      const res = await io.keycastActivate(PK, MOD, { expectedStatus: 'suspended' });
+      expect(res).toMatchObject({ success: false, status: 409, conflict: true });
+      expect(fake.state.keycast.get(PK)).toBe('banned');
+      expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', actor: MOD, expected_status: 'suspended' }]);
+      fake.keycastPuts.length = 0;
+      expect((await io.keycastActivate(PK, MOD)).success).toBe(true);
+      expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', actor: MOD }]);
+    });
+
+    it('an old Keycast ignores the field and writes', async () => {
+      const fake = managementFake({ ...emptyManagementState(), keycast: new Map([[PK, 'banned']]), legacyKeycast: true });
+      const res = await liveSuspensionIo(env(), noNotify).keycastActivate(PK, MOD, { expectedStatus: 'suspended' });
+      expect(res.success).toBe(true);
+      expect(fake.state.keycast.get(PK)).toBe('active');
+    });
+  });
+
   it('notify is the injected notifier', async () => {
     const notify = vi.fn(async () => {});
     await liveSuspensionIo(env(), notify).notify(PK, 'ACCOUNT_SUSPENDED', 'r', '2030-01-01T00:00:00.000Z');
