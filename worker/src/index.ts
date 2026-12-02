@@ -79,6 +79,7 @@ import {
   applyUnbanChoice,
   autoLiftEnabled, END_WITHDRAWN, markEndTold, type NoticeEnd, WITHDRAWN_REASON,
   endSuspensionRecord,
+  clearEndedEndTold,
   getSuspensionRecord,
   handleChangeSuspensionEnd,
   handleListSuspensions,
@@ -299,10 +300,16 @@ export async function notifyModerationService(
     console.error(`[notifyModerationService] Failed: ${response.status} - ${errorText}`);
     return false;
   }
-  // Only an explicit dm_sent true counts as sent; a body we cannot read is not a send.
+  // Only an explicit dm_sent true counts as sent; a body we cannot read is not a send, and
+  // neither is valid JSON that is not an object (null, say).
   let result: { dm_sent?: unknown; reason?: string };
   try {
-    result = await response.json() as { dm_sent?: unknown; reason?: string };
+    const body: unknown = await response.json();
+    if (body === null || typeof body !== 'object') {
+      console.error('[notifyModerationService] Response body is not an object');
+      return false;
+    }
+    result = body as { dm_sent?: unknown; reason?: string };
   } catch {
     console.error('[notifyModerationService] Unreadable response body');
     return false;
@@ -2209,6 +2216,7 @@ async function runRelayRpc(
           notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', reason || 'Account suspended by moderator', ctx,
             endsAt, () => markEndTold(db, key, 1));
         } else if (db && replaced.recorded && replaced.endToldBefore && (endsAt === null || !autoLiftEnabled(env))) {
+          // The last clause restates what the branch order already implies, to keep the rule readable.
           const key = { pubkey, setAt: replaced.setAt, endsAt };
           notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, ctx,
             END_WITHDRAWN, () => markEndTold(db, key, 0));
@@ -2227,19 +2235,22 @@ async function runRelayRpc(
         // send a second "restored" notice (spec decision 14).
         if (ctx) {
           ctx.waitUntil(restoreAfterManualUnsuspend(io, pubkey, {
-            reason: reason || 'Account restored by moderator', moderator, environment: env.ENVIRONMENT, db: env.DB,
+            reason: reason || 'Account restored by moderator', moderator, environment: env.ENVIRONMENT,
           }));
         } else {
           console.warn(`[handleRelayRpc] No ExecutionContext; skipping restore notice and Keycast unsuspend for ${pubkey}`);
         }
         // A lost cancel is harmless: the timer later finds the account unsuspended and marks
         // the record already_lifted, with no message and no Keycast change.
+        // The suspension really ended, banned or not: the cancel forgets a live record's told end
+        // date, and clearEndedEndTold (never throws) a record that had already ended.
         if (env.DB) {
           try {
             await endSuspensionRecord(env.DB, pubkey, 'cancelled_unsuspend');
           } catch (err) {
             console.error(`[handleRelayRpc] cancelling the suspension timer failed for ${pubkey}:`, err);
           }
+          await clearEndedEndTold(env.DB, pubkey);
         }
         break;
     }

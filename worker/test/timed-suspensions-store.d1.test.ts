@@ -5,7 +5,7 @@ import { ensureSchema } from '../src/db';
 import {
   getSuspensionRecord, listInForceSuspensions, replaceSuspensionRecord, endSuspensionRecord,
   changeSuspensionEnd, casSuspensionRecord, recordSuspensionDecision, toSuspensionView,
-  markEndTold, clearEndTold,
+  markEndTold, clearEndTold, clearEndedEndTold,
 } from '../src/timed-suspensions';
 
 const PK = 'a'.repeat(64);
@@ -158,6 +158,29 @@ describe('end_told flag store functions', () => {
     expect(await flag()).toBe(0);
   });
 
+  // A late dated acknowledgement must not mark a suspension that has already ended: its key
+  // (set_at, ends_at) survives every write that ends a record.
+  it.each(['lifted', 'already_lifted', 'cancelled_unsuspend', 'keycast_pending'])(
+    'markEndTold(1) marks nothing on a %s row', async (status) => {
+      await force(PK, status);
+      const key = { pubkey: PK, setAt: '2026-01-01T00:00:00.000Z', endsAt: END };
+      expect(await markEndTold(DB, key, 1)).toBe(false);
+      expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(0);
+    });
+
+  it.each(['active', 'lifting', 'cancelled_ban'])('markEndTold(1) marks a live %s row', async (status) => {
+    await force(PK, status);
+    expect(await markEndTold(DB, { pubkey: PK, setAt: '2026-01-01T00:00:00.000Z', endsAt: END }, 1)).toBe(true);
+    expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(1);
+  });
+
+  it('markEndTold(0) still clears an ended row', async () => {
+    await force(PK, 'cancelled_unsuspend');
+    await setEndTold(PK, 1);
+    expect(await markEndTold(DB, { pubkey: PK, setAt: '2026-01-01T00:00:00.000Z', endsAt: END }, 0)).toBe(true);
+    expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(0);
+  });
+
   it('clearEndTold with a setAt leaves a replaced record\'s flag alone', async () => {
     await force(PK, 'active');
     await setEndTold(PK, 1);
@@ -171,7 +194,30 @@ describe('end_told flag store functions', () => {
   it('clearEndTold resolves without throwing when the database throws', async () => {
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     const broken = { prepare: () => { throw new Error('D1 down'); } } as unknown as D1Database;
-    await expect(clearEndTold(broken, PK)).resolves.toBeUndefined();
+    await expect(clearEndTold(broken, PK, '2026-01-01T00:00:00.000Z')).resolves.toBeUndefined();
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+
+  // Clears only ended records: a re-suspend makes the record active again, so a flag set for
+  // the newer suspension is never wiped.
+  it('clearEndedEndTold clears ended records only, without bumping version', async () => {
+    const statuses = ['lifted', 'already_lifted', 'cancelled_unsuspend', 'active', 'lifting', 'keycast_pending', 'cancelled_ban'];
+    for (const [i, status] of statuses.entries()) {
+      const pk = String(i).repeat(64);
+      await force(pk, status);
+      await setEndTold(pk, 1);
+      await clearEndedEndTold(DB, pk);
+      const row = (await getSuspensionRecord(DB, pk))!;
+      expect({ status, end_told: row.end_told, version: row.version })
+        .toEqual({ status, end_told: i < 3 ? 0 : 1, version: 3 });
+    }
+  });
+
+  it('clearEndedEndTold resolves without throwing when the database throws', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const broken = { prepare: () => { throw new Error('D1 down'); } } as unknown as D1Database;
+    await expect(clearEndedEndTold(broken, PK)).resolves.toBeUndefined();
     expect(err).toHaveBeenCalled();
     err.mockRestore();
   });
@@ -180,7 +226,7 @@ describe('end_told flag store functions', () => {
     await force(PK, 'active');
     await markEndTold(DB, { pubkey: PK, setAt: '2026-01-01T00:00:00.000Z', endsAt: END }, 1);
     expect((await getSuspensionRecord(DB, PK))!).toMatchObject({ version: 3, end_told: 1 });
-    await clearEndTold(DB, PK);
+    await clearEndTold(DB, PK, '2026-01-01T00:00:00.000Z');
     expect((await getSuspensionRecord(DB, PK))!).toMatchObject({ version: 3, end_told: 0 });
   });
 
@@ -213,6 +259,25 @@ describe('endSuspensionRecord', () => {
 
   it('returns false for an absent row', async () => {
     expect(await endSuspensionRecord(DB, PK, 'cancelled_unsuspend')).toBe(false);
+  });
+
+  // Every real end forgets the told end date in the same write that ends the record.
+  it.each(['cancelled_unsuspend', 'already_lifted'] as const)('%s clears end_told in the same write', async (status) => {
+    await force(PK, 'active');
+    await DB.prepare('UPDATE timed_suspensions SET end_told = 1 WHERE pubkey = ?').bind(PK).run();
+    expect(await endSuspensionRecord(DB, PK, status)).toBe(true);
+    expect((await getSuspensionRecord(DB, PK))!).toMatchObject({ status, end_told: 0, version: 4 });
+  });
+
+  it('a close that does not apply keeps end_told', async () => {
+    await force(PK, 'lifting');
+    await DB.prepare('UPDATE timed_suspensions SET end_told = 1 WHERE pubkey = ?').bind(PK).run();
+    expect(await endSuspensionRecord(DB, PK, 'already_lifted')).toBe(false);
+    await force(PK2, 'active');
+    await DB.prepare('UPDATE timed_suspensions SET end_told = 1 WHERE pubkey = ?').bind(PK2).run();
+    expect(await endSuspensionRecord(DB, PK2, 'cancelled_unsuspend', 99)).toBe(false);
+    expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(1);
+    expect((await getSuspensionRecord(DB, PK2))!.end_told).toBe(1);
   });
 
   it.each(['active', 'cancelled_ban'])('already_lifted ends a %s row', async (status) => {

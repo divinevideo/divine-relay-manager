@@ -320,6 +320,8 @@ describe('notifyModerationService sent report', () => {
     // A real Response would also fail to re-read its consumed body, hiding a missing status check.
     ['a 400', { ok: false, status: 400, text: async () => 'bad', json: async () => ({ dm_sent: true }) } as unknown as Response, false],
     ['non-JSON 200', new Response('<html>ok</html>', { status: 200 }), false],
+    // Valid JSON that is not an object: no dm_sent to read, so not a send (and no throw).
+    ['JSON null 200', new Response('null', { status: 200 }), false],
   ])('resolves %s', async (_name, res, expected) => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});

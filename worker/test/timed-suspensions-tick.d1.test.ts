@@ -1132,4 +1132,70 @@ describe('the told-end flag on the tick\'s paths', () => {
     expect(io.notify).not.toHaveBeenCalled();
     expect(await record()).toMatchObject({ status: 'keycast_pending', end_told: 1 });
   });
+
+  // Every real end clears the flag in the write that ends the record: Phase 2's settle too.
+  it('a ban hold-back that Phase 2 later settles lifted clears end_told', async () => {
+    await seed(PK, { end_told: 1 });
+    await runTimedSuspensionTick(env(), fakeIo({ readBan: inTurn<boolean | 'unknown'>(false, true) }), NOW);
+    expect(await record()).toMatchObject({ status: 'keycast_pending', end_told: 1 });
+    const io = fakeIo({ readBan: async () => true });
+    await runTimedSuspensionTick(env(), io, at(1));
+    expect(io.notify).not.toHaveBeenCalled();
+    expect(await record()).toMatchObject({ status: 'lifted', end_told: 0 });
+  });
+
+  it('a Phase 0 recovery that Phase 2 settles lifted clears end_told', async () => {
+    await seed(PK, { status: 'lifting', claimed_at: '2026-11-20T13:00:00.000Z', end_told: 1 });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: false }) });
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+    expect(summary).toMatchObject({ recovered: 1, keycastSettled: 1 });
+    expect(io.keycastActivate).toHaveBeenCalledTimes(1);
+    expect(io.notify).not.toHaveBeenCalled();
+    expect(await record()).toMatchObject({ status: 'lifted', end_told: 0 });
+  });
+
+  it('a Phase 2 settle on Keycast already active clears end_told', async () => {
+    await seed(PK, { status: 'keycast_pending', end_told: 1 });
+    const io = fakeIo({ readKeycastStatus: async () => 'active' });
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(io.keycastActivate).not.toHaveBeenCalled();
+    expect(await record()).toMatchObject({ status: 'lifted', end_told: 0 });
+  });
+
+  // The restored message has gone out but the row is still keycast_pending (re-suspendable), so
+  // the clear cannot wait for the 'lifted' write.
+  it('a Phase 1 restore whose Keycast leg fails clears end_told while keycast_pending', async () => {
+    await seed(PK, { end_told: 1 });
+    const io = fakeIo({ keycastActivate: async () => ({ success: false, error: 'down' }) });
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(io.notify).toHaveBeenCalledTimes(1);
+    expect(await record()).toMatchObject({ status: 'keycast_pending', end_told: 0 });
+  });
+
+  // The clear before the restore is best effort; the 'lifted' write still forgets the date.
+  it('a timed lift whose separate clear fails still ends at end_told 0', async () => {
+    await seed(PK, { end_told: 1 });
+    const failingClear = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            if (/SET end_told = 0 WHERE pubkey = \? AND set_at = \?/.test(sql)) throw new Error('D1 blip');
+            return target.prepare(sql);
+          };
+        }
+        const v = Reflect.get(target, prop, target);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const io = fakeIo();
+    await runTimedSuspensionTick({ ...env(), DB: failingClear }, io, NOW);
+    expect(io.notify).toHaveBeenCalledTimes(1);
+    expect(await record()).toMatchObject({ status: 'lifted', end_told: 0 });
+  });
+
+  it('a Phase 2 retry that cannot settle keeps end_told', async () => {
+    await seed(PK, { status: 'keycast_pending', end_told: 1 });
+    await runTimedSuspensionTick(env(), fakeIo({ keycastActivate: async () => ({ success: false, error: 'down' }) }), NOW);
+    expect(await record()).toMatchObject({ status: 'keycast_pending', end_told: 1 });
+  });
 });

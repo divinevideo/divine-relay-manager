@@ -1758,17 +1758,68 @@ describe('automatic lifting switched off', () => {
 });
 
 describe('the told-end flag when the suspension really ends', () => {
-  it('manual Unsuspend of an unbanned account clears end_told, of a banned account keeps it', async () => {
+  it('manual Unsuspend of an unbanned account clears end_told', async () => {
     setup({ keycast: new Map([[PK, 'suspended']]), suspended: new Map([[PK, 'policy']]) });
     await seedRecord('active', FUTURE_END, 1);
     await rpc({ method: 'unsuspendpubkey', params: [PK] });
     expect(await record()).toMatchObject({ status: 'cancelled_unsuspend', end_told: 0 });
+  });
 
-    await DB.prepare('DELETE FROM timed_suspensions').run();
-    setup({ banned: new Set([PK]), keycast: new Map([[PK, 'banned']]), suspended: new Map([[PK, 'policy']]) });
+  // The suspension ended even though the ban stands: the ended record must not carry the told
+  // date into a later undated suspend (after an unban, nothing else would ever clear it).
+  it('manual Unsuspend of a banned account clears end_told too, with no restored message', async () => {
+    const fake = setup({ banned: new Set([PK]), keycast: new Map([[PK, 'banned']]), suspended: new Map([[PK, 'policy']]) });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
     await seedRecord('cancelled_ban', FUTURE_END, 1);
     await rpc({ method: 'unsuspendpubkey', params: [PK] });
-    expect(await record()).toMatchObject({ status: 'cancelled_unsuspend', end_told: 1 });
+    expect(fake.notifies).toHaveLength(0);
+    expect(await record()).toMatchObject({ status: 'cancelled_unsuspend', end_told: 0 });
+  });
+
+  // An ended record can still hold 1 when a stand-down closed it while a newer suspension stood
+  // on the relay (the conditional-lift change does this on purpose). Lifting that newer
+  // suspension really ends it, so the ended record's flag is cleared too.
+  it.each(['lifted', 'already_lifted', 'cancelled_unsuspend'])(
+    'manual Unsuspend clears end_told left on an ended %s record', async (status) => {
+      const fake = setup({ keycast: new Map([[PK, 'suspended']]), suspended: new Map([[PK, 'policy']]) });
+      await seedRecord(status, FUTURE_END, 1);
+      const before = (await record())!;
+      await rpc({ method: 'unsuspendpubkey', params: [PK] });
+      expect(fake.notifies.map(n => n.action)).toEqual(['ACCOUNT_RESTORED']);
+      expect(await record()).toMatchObject({ status, end_told: 0, version: before.version });
+    });
+
+  it.each([undefined, null])('End now clears end_told left on an ended record (dialog version %s)', async (shown) => {
+    const fake = suspendedSetup();
+    await seedRecord('already_lifted', FUTURE_END, 1);
+    const before = (await record())!;
+    const res = await rpc({
+      method: 'unbanpubkey', params: [PK], suspensionChoice: 'end_now',
+      ...(shown !== undefined && { suspensionVersion: shown }),
+    });
+    expect(res.json.suspension).toMatchObject({ state: 'ended' });
+    expect(fake.notifies.map(n => n.action)).toEqual(['ACCOUNT_RESTORED']);
+    expect(await record()).toMatchObject({ status: 'already_lifted', end_told: 0, version: before.version });
+  });
+
+  it('a late dated acknowledgement after a manual Unsuspend marks nothing, so a later undated suspend is plain', async () => {
+    const fake = setup({ keycast: new Map([[PK, 'suspended']]) });
+    const first = await rpc({ method: 'suspendpubkey', params: [PK, 'policy'], suspension: { duration: { value: 3, unit: 'days' } } });
+    const firstEnds = (first.json.suspension as { endsAt: string }).endsAt;
+    const firstRow = (await record())!;
+    // The dated notice's acknowledgement has not landed yet: undo the suspend first.
+    await DB.prepare('UPDATE timed_suspensions SET end_told = 0 WHERE pubkey = ?').bind(PK).run();
+    await rpc({ method: 'unsuspendpubkey', params: [PK] });
+    expect(await record()).toMatchObject({ status: 'cancelled_unsuspend', end_told: 0 });
+
+    expect(await markEndTold(DB, { pubkey: PK, setAt: firstRow.set_at, endsAt: firstEnds }, 1)).toBe(false);
+    expect((await record())?.end_told).toBe(0);
+
+    fake.notifies.length = 0;
+    await rpc({ method: 'suspendpubkey', params: [PK, 'policy'], suspension: { duration: null } });
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0].action).toBe('ACCOUNT_SUSPENDED');
+    expect('endDateWithdrawn' in fake.notifies[0]).toBe(false);
   });
 
   it('End now clears end_told', async () => {
