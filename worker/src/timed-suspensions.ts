@@ -129,8 +129,10 @@ export async function changeSuspensionEnd(
 
   // The same relay suspension with a new end, so its lift target (lift_suspended_at) stays.
   // Unless the caller read a different suspension on the relay (a newer one whose record write
-  // failed): the new end is for that one, so the old target is cleared and the next lift
-  // targets the suspension the moderator gave this end to, instead of closing as replaced.
+  // failed): the old target is cleared, so the end is not closed as replaced. The next lift then
+  // targets whichever suspension the due tick reads, as for a row with no target, so a still
+  // newer suspension whose record write also failed would be lifted on this end. The suspension
+  // read is not stored as the target: a target means a lift was claimed, which this edit is not.
   if (row && (row.status === 'active' || row.status === 'cancelled_ban')) {
     const target = row.lift_suspended_at !== null && a.relaySuspendedAt
       && a.relaySuspendedAt !== row.lift_suspended_at ? null : row.lift_suspended_at;
