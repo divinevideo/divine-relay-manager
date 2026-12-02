@@ -239,7 +239,7 @@ export interface SuspensionIo {
   alert(text: string): Promise<boolean>;
 }
 
-export type KeycastLeg = 'ok' | 'not_applicable' | 'failed';
+export type KeycastLeg = 'ok' | 'not_applicable' | 'failed' | 'conflict';
 
 // A synchronous throw becomes a rejection, so allSettled sees it like any other failure.
 function started<T>(fn: () => Promise<T>): Promise<T> {
@@ -256,14 +256,18 @@ function started<T>(fn: () => Promise<T>): Promise<T> {
 // moderation-service must not hold the Keycast step back, and neither leg's failure stops
 // the other. Send-once does not depend on the ordering: Phase 2 never notifies. The Keycast
 // result is returned because the timer retries a failed leg without sending the notice again.
+// expectedStatus is for the timer only: Keycast then activates only an account still suspended
+// and answers 'conflict' for one a moderator has since changed. Moderator paths leave it unset.
 export async function restoreAfterLift(
   io: SuspensionIo,
   pubkey: string,
-  a: { reason: string; moderator?: string },
+  a: { reason: string; moderator?: string; expectedStatus?: 'suspended' },
 ): Promise<KeycastLeg> {
   const [notice, keycast] = await Promise.allSettled([
     started(() => io.notify(pubkey, 'ACCOUNT_RESTORED', a.reason)),
-    started(() => io.keycastActivate(pubkey, a.moderator)),
+    started(() => a.expectedStatus
+      ? io.keycastActivate(pubkey, a.moderator, { expectedStatus: a.expectedStatus })
+      : io.keycastActivate(pubkey, a.moderator)),
   ]);
   if (notice.status === 'rejected') {
     console.error(`[restoreAfterLift] restored notice failed for ${pubkey}:`, notice.reason);
@@ -274,6 +278,10 @@ export async function restoreAfterLift(
   }
   const res = keycast.value;
   if (res.success) return 'ok';
+  if (res.conflict) {
+    console.error(`[restoreAfterLift] Keycast activate for ${pubkey} found a status other than suspended: ${res.error}`);
+    return 'conflict';
+  }
   if (res.notFound) {
     // Self-custody: no Keycast account, and the relay lift is the whole restore (#269).
     console.log(`[restoreAfterLift] Keycast activate not applicable for ${pubkey}: no keycast account`);

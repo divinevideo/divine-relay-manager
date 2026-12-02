@@ -1,7 +1,7 @@
 // ABOUTME: Unit tests for restoreAfterLift, the shared "restored" notice plus Keycast
 // ABOUTME: reactivation that both the manual unsuspend and the timer run after a relay lift.
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { restoreAfterLift, type SuspensionIo } from './timed-suspensions';
+import { restoreAfterLift, restoreAfterManualUnsuspend, applyUnbanChoice, type SuspensionIo } from './timed-suspensions';
 import type { KeycastResult } from './keycast-client';
 
 const PK = 'e5'.repeat(32);
@@ -10,8 +10,8 @@ const MOD = 'f6'.repeat(32);
 function fakeIo(keycast: () => Promise<KeycastResult>, notify: SuspensionIo['notify'] = vi.fn(async () => {})) {
   const order: string[] = [];
   const io = {
-    readBan: vi.fn(), readSuspension: vi.fn(), readKeycastStatus: vi.fn(), hasOpenAgeReviewCase: vi.fn(),
-    relayUnsuspend: vi.fn(), keycastSuspend: vi.fn(), alert: vi.fn(),
+    readBan: vi.fn(async () => false), readSuspension: vi.fn(), readKeycastStatus: vi.fn(), hasOpenAgeReviewCase: vi.fn(),
+    relayUnsuspend: vi.fn(async () => ({ success: true })), keycastSuspend: vi.fn(), alert: vi.fn(),
     notify: vi.fn(async (...args: Parameters<SuspensionIo['notify']>) => { order.push('notify'); return notify(...args); }),
     keycastActivate: vi.fn(async () => { order.push('keycast'); return keycast(); }),
   } as unknown as SuspensionIo;
@@ -66,5 +66,46 @@ describe('restoreAfterLift', () => {
     expect(await restoreAfterLift(io, PK, { reason: 'r' })).toBe('ok');
     expect(order).toEqual(['notify', 'keycast']);
     expect(errors.mock.calls.some(c => String(c[0]).includes('restored notice'))).toBe(true);
+  });
+
+  describe('expectedStatus (the timer only)', () => {
+    it('passes expectedStatus to Keycast when the caller sets it, and answers ok', async () => {
+      const { io } = fakeIo(async () => ({ success: true }));
+      expect(await restoreAfterLift(io, PK, { reason: 'r', expectedStatus: 'suspended' })).toBe('ok');
+      expect(io.keycastActivate).toHaveBeenCalledWith(PK, undefined, { expectedStatus: 'suspended' });
+    });
+
+    it('maps a Keycast status_mismatch to conflict and logs it', async () => {
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { io } = fakeIo(async () => ({ success: false, conflict: true, error: '409: status_mismatch: active' }));
+      expect(await restoreAfterLift(io, PK, { reason: 'r', expectedStatus: 'suspended' })).toBe('conflict');
+      expect(errors.mock.calls.some(c => String(c[0]).includes(PK))).toBe(true);
+    });
+  });
+
+  it('restoreAfterManualUnsuspend never sends expectedStatus', async () => {
+    const { io } = fakeIo(async () => ({ success: true }));
+    await restoreAfterManualUnsuspend(io, PK, { reason: 'r', moderator: MOD });
+    expect(io.keycastActivate).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(io.keycastActivate).mock.calls[0]).toEqual([PK, MOD]);
+  });
+
+  it('unban and End now never send expectedStatus', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    // Unban of an account the relay no longer lists as suspended.
+    const unban = fakeIo(async () => ({ success: true }));
+    vi.mocked(unban.io.readSuspension).mockResolvedValue({ suspended: false });
+    const res = await applyUnbanChoice(undefined, unban.io, PK, undefined, { moderator: MOD, now: new Date() });
+    await Promise.all(res.waitUntil);
+    expect(unban.io.keycastActivate).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(unban.io.keycastActivate).mock.calls[0]).toEqual([PK, MOD]);
+
+    // End now on a suspended account.
+    const endNow = fakeIo(async () => ({ success: true }));
+    vi.mocked(endNow.io.readSuspension).mockResolvedValue({ suspended: true, reason: 'policy', suspendedAt: '2026-11-30T12:00:00.000Z' });
+    const res2 = await applyUnbanChoice(undefined, endNow.io, PK, 'end_now', { moderator: MOD, now: new Date() });
+    await Promise.all(res2.waitUntil);
+    expect(endNow.io.keycastActivate).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(endNow.io.keycastActivate).mock.calls[0]).toEqual([PK, MOD]);
   });
 });
