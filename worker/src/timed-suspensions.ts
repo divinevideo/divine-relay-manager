@@ -793,24 +793,25 @@ export async function runTimedSuspensionTick(
   // suspension is gone; a newer one, if any, stays listed with no end, and Change end date can
   // start a new timer from this row. The claim is released, the lift target kept. Losing the
   // compare-and-swap means a moderator changed the record first: they win.
-  const closeAlreadyLifted = async (cur: RowCursor, reason: string): Promise<void> => {
+  const closeAlreadyLifted = async (cur: RowCursor, reason: string): Promise<boolean> => {
     if (!(await cas(cur, { status: 'already_lifted', claimed_at: null }))) {
       console.log(`[timedSuspensionTick] ${cur.pubkey} changed before the timer could close it; skipped`);
-      return;
+      return false;
     }
     summary.alreadyLifted += 1;
     await recordSuspensionDecision(db, {
       pubkey: cur.pubkey, action: SUSPENSION_ACTIONS.cancelTimer, reason, moderator: null, human: false,
     });
+    return true;
   };
-  const closeReplaced = async (cur: RowCursor, target: string, seen?: string): Promise<void> => {
+  const closeReplaced = async (cur: RowCursor, target: string, seen?: string): Promise<boolean> => {
     console.log(`[timedSuspensionTick] ${cur.pubkey}: the relay suspension the timer targets (suspended_at ${target}) `
       + `was replaced by a newer one${seen ? ` (suspended_at ${seen})` : ''}; closing the timer without lifting it`);
-    await closeAlreadyLifted(cur, REPLACED_REASON);
+    return closeAlreadyLifted(cur, REPLACED_REASON);
   };
 
   // Each row in its own try/catch: a throw is a failed attempt for that row only.
-  const eachRow = async (rows: SuspensionRecord[], step: (row: SuspensionRecord, cur: RowCursor) => Promise<void>) => {
+  const eachRow = async (rows: SuspensionRecord[], step: (row: SuspensionRecord, cur: RowCursor) => Promise<unknown>) => {
     for (const row of rows) {
       const cur: RowCursor = { pubkey: row.pubkey, version: row.version, attempts: row.attempts };
       try {
@@ -946,8 +947,25 @@ export async function runTimedSuspensionTick(
       const entry = await io.readSuspension(row.pubkey);
       if (entry === 'unknown') return fail(cur, 'relay suspended list unreadable (stale claim)');
       if (entry.suspended) {
-        // The lift never landed: back to active, and Phase 1 retries it.
-        if (await cas(cur, { status: 'active', claimed_at: null })) {
+        // The claim targeted a relay suspension (lift_suspended_at). Read against it now:
+        // a different suspended_at means that suspension was replaced, so the timer closes
+        // without lifting. No suspended_at on this read proves nothing either way, and no
+        // target stored means an older build's claim: neither writes a null over a stored
+        // target nor closes as replaced.
+        if (row.lift_suspended_at !== null && entry.suspendedAt !== null && entry.suspendedAt !== row.lift_suspended_at) {
+          if (await closeReplaced(cur, row.lift_suspended_at, entry.suspendedAt)) {
+            summary.recovered += 1;
+            eventLines.set(row.pubkey,
+              `• ${row.pubkey}: relay step, stale lift claim closed; the suspension it targeted was replaced by a newer one, so nothing was lifted`);
+          }
+          return;
+        }
+        // The lift never landed: back to active, and Phase 1 retries it. The target is kept,
+        // or taken from this read when the claim has none (an older build's), so the retry
+        // lifts only that suspension. A null read never overwrites a stored target.
+        if (await cas(cur, {
+          status: 'active', claimed_at: null, lift_suspended_at: row.lift_suspended_at ?? entry.suspendedAt,
+        })) {
           summary.recovered += 1;
           eventLines.set(row.pubkey,
             `• ${row.pubkey}: relay step, stale lift claim recovered; the lift had not landed, so it was returned to active for retry`);

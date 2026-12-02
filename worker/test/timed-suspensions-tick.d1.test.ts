@@ -1067,6 +1067,61 @@ describe('recovery and alerts', () => {
     expect(io.alert.mock.calls[0][0]).toContain(PK);
   });
 
+  it('a stale claim still suspended at the same suspended_at returns to active with the target kept', async () => {
+    await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: SA1 });
+    const io = fakeIo({ hasOpenAgeReviewCase: async () => true });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    expect(await record()).toMatchObject({ status: 'active', claimed_at: null, lift_suspended_at: SA1 });
+    expect(summary.recovered).toBe(1);
+    expect(summary.alreadyLifted).toBe(0);
+  });
+
+  it('a stale claim suspended at a different suspended_at closes already_lifted with an event line and no lift', async () => {
+    await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: SA1 });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: SA2 }) });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    expect(await record()).toMatchObject({ status: 'already_lifted', claimed_at: null, lift_suspended_at: SA1 });
+    expect(summary.recovered).toBe(1);
+    expect(summary.alreadyLifted).toBe(1);
+    expect(await decisions()).toEqual([{
+      action: 'cancel_suspension_timer', reason: 'Suspension was replaced before the timer lifted it', moderator_pubkey: null,
+    }]);
+    expect(io.alert).toHaveBeenCalledTimes(1);
+    expect(io.alert.mock.calls[0][0]).toContain(PK);
+    expect(io.alert.mock.calls[0][0]).toContain('replaced');
+  });
+
+  it('a stale claim with no target returns to active targeting the value it read', async () => {
+    await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString() });
+    const io = fakeIo({ hasOpenAgeReviewCase: async () => true,
+      readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: SA2 }) });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expect(await record()).toMatchObject({ status: 'active', claimed_at: null, lift_suspended_at: SA2 });
+    expect(summary.recovered).toBe(1);
+  });
+
+  it('a stale claim whose fresh read has no suspended_at keeps the stored target and is not closed as replaced', async () => {
+    await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: SA1 });
+    const io = fakeIo({ hasOpenAgeReviewCase: async () => true,
+      readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: null }) });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    expect(await record()).toMatchObject({ status: 'active', claimed_at: null, lift_suspended_at: SA1 });
+    expect(summary.recovered).toBe(1);
+    expect(summary.alreadyLifted).toBe(0);
+    expect(await decisions()).toEqual([]);
+  });
+
   it('recovers a stale lifting claim whose lift landed to the Keycast step, and says the message may be missing', async () => {
     await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString() });
     const io = fakeIo({ readSuspension: async () => ({ suspended: false }) });
