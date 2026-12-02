@@ -538,6 +538,21 @@ describe('POST /api/suspensions/end', () => {
     expect(fake.keycastPuts).toEqual([]);
   });
 
+  it('Change end date marks end_told once the notice is accepted', async () => {
+    setup({ suspended: new Map([[PK, 'policy']]) });
+    await seedRecord('active', '2030-01-01T00:00:00.000Z', 0);
+    const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });
+    expect(await record()).toMatchObject({ end_told: 1, ends_at: res.json.endsAt });
+  });
+
+  it('Change end date answered dm_sent false leaves end_told 0', async () => {
+    const fake = setup({ suspended: new Map([[PK, 'policy']]), notifyAnswer: { dm_sent: false } });
+    await seedRecord('active', '2030-01-01T00:00:00.000Z', 0);
+    await changeEnd({ pubkey: PK, duration: THREE_DAYS });
+    expect(fake.notifies).toHaveLength(1);
+    expect((await record())?.end_told).toBe(0);
+  });
+
   it('adds an end date to a suspended account with no record', async () => {
     const fake = setup({ suspended: new Map([[PK, null]]) });
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });
@@ -940,6 +955,30 @@ describe('unbanpubkey and a running suspension', () => {
     expect(fake.notifies).toHaveLength(0);
   });
 
+  // With lifting on, the next tick lifts a passed end and sends the restored message, so the
+  // told date is not withdrawn here.
+  it('resuming a cancelled_ban record whose told end is already past sends no message while lifting is on', async () => {
+    const fake = suspendedSetup();
+    await seedRecord('cancelled_ban', PAST_END, 1);
+    await unban('resume');
+    expect(fake.notifies).toHaveLength(0);
+    expect((await record())?.end_told).toBe(1);
+  });
+
+  // A told flag over no end means an earlier withdrawal was not accepted; the resume sends it,
+  // as an undated suspend does.
+  it('resuming a told record with no end while lifting is on sends the withdrawal and clears the flag', async () => {
+    const fake = suspendedSetup();
+    await seedRecord('cancelled_ban', null, 1);
+    const res = await unban('resume');
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENSION_CHANGED', recipientPubkey: PK, endDateWithdrawn: true });
+    expect('endsAt' in fake.notifies[0]).toBe(false);
+    expect(await record()).toMatchObject({ status: 'active', ends_at: null, end_told: 0 });
+  });
+
   it('resuming a cancelled_ban record with no end makes it active, with no message', async () => {
     const fake = suspendedSetup();
     await seedRecord('cancelled_ban', null);
@@ -960,20 +999,72 @@ describe('unbanpubkey and a running suspension', () => {
     expect(fake.notifies).toHaveLength(0);
   });
 
-  it('open_ended clears the end, suspends in Keycast, sends ACCOUNT_SUSPENDED with no endsAt, and records the decision', async () => {
+  it('unban resume marks end_told once the dated notice is accepted', async () => {
     const fake = suspendedSetup();
-    await seedRecord('cancelled_ban', FUTURE_END);
+    await seedRecord('active', FUTURE_END, 0);
+    await unban('resume');
+    expect(fake.notifies.map(n => n.action)).toEqual(['ACCOUNT_SUSPENSION_CHANGED']);
+    expect(await record()).toMatchObject({ end_told: 1, ends_at: FUTURE_END });
+  });
+
+  it('unban resume answered dm_sent false leaves end_told 0', async () => {
+    const fake = suspendedSetup({ notifyAnswer: { dm_sent: false } });
+    await seedRecord('active', FUTURE_END, 0);
+    await unban('resume');
+    expect(fake.notifies).toHaveLength(1);
+    expect((await record())?.end_told).toBe(0);
+  });
+
+  it('keep-suspended-no-end when never told sends the plain notice', async () => {
+    const fake = suspendedSetup();
+    await seedRecord('cancelled_ban', FUTURE_END, 0);
     const res = await unban('open_ended');
 
     expect(res.json.suspension).toMatchObject({ state: 'open_ended', endsAt: null });
-    expect(await record()).toMatchObject({ status: 'active', ends_at: null });
+    expect(await record()).toMatchObject({ status: 'active', ends_at: null, end_told: 0 });
     expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'suspended', actor: MOD }]);
     expect(fake.notifies).toHaveLength(1);
     expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENDED', recipientPubkey: PK });
     expect('endsAt' in fake.notifies[0]).toBe(false);
+    expect('endDateWithdrawn' in fake.notifies[0]).toBe(false);
     const rows = await decisions();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ action: 'change_suspension_end', reason: 'Unbanned; suspended with no end date' });
+  });
+
+  it('keep-suspended-no-end sends the withdrawal when told and clears the flag', async () => {
+    const fake = suspendedSetup();
+    await seedRecord('cancelled_ban', FUTURE_END, 1);
+    const res = await unban('open_ended');
+
+    expect(res.json.suspension).toMatchObject({ state: 'open_ended', endsAt: null });
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENSION_CHANGED', recipientPubkey: PK, endDateWithdrawn: true });
+    expect('endsAt' in fake.notifies[0]).toBe(false);
+    expect(await record()).toMatchObject({ status: 'active', ends_at: null, end_told: 0 });
+  });
+
+  it('keep-suspended-no-end over an age_review relay row sends the plain notice even when told', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, 'age_review']]) });
+    await seedRecord('cancelled_ban', FUTURE_END, 1);
+    await unban('open_ended');
+
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENDED' });
+    expect('endDateWithdrawn' in fake.notifies[0]).toBe(false);
+    expect((await record())?.end_told).toBe(1);
+  });
+
+  it('a late dated acknowledgement after keep-suspended-no-end marks nothing', async () => {
+    suspendedSetup();
+    // A dated notice for this end is still in flight (end_told 0) when the moderator unbans.
+    await seedRecord('active', FUTURE_END, 0);
+    const told = await record();
+    await unban('open_ended');
+    const before = await record();
+    expect(before).toMatchObject({ ends_at: null, set_at: told!.set_at });
+    expect(await markEndTold(DB, { pubkey: PK, setAt: told!.set_at, endsAt: FUTURE_END }, 1)).toBe(false);
+    expect(await record()).toEqual(before);
   });
 
   it('open_ended with no record creates an open-ended one', async () => {
@@ -1519,28 +1610,92 @@ describe('automatic lifting switched off', () => {
     expect(fake.notifies[0]).not.toHaveProperty('endsAt');
   });
 
-  it('Change end date saves and records the end, and sends no message', async () => {
+  it('Change end date when never told saves and records the end, and sends no message', async () => {
     const fake = setup({ suspended: new Map([[PK, 'policy']]) });
-    await seedRecord('active', '2030-01-01T00:00:00.000Z');
+    await seedRecord('active', '2030-01-01T00:00:00.000Z', 0);
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS }, OFF());
 
     expect(res.status).toBe(200);
     const endsAt = res.json.endsAt as string;
-    expect(await record()).toMatchObject({ status: 'active', ends_at: endsAt });
+    expect(await record()).toMatchObject({ status: 'active', ends_at: endsAt, end_told: 0 });
     expect((await decisions()).map(d => d.action)).toEqual(['change_suspension_end']);
     expect(fake.notifies).toEqual([]);
   });
 
-  it('an unban that resumes a future end sends no message', async () => {
+  // Nothing lifts while the switch is off, so a date the person was told no longer applies.
+  it('Change end date while lifting is off over a told date sends the withdrawal and clears the flag', async () => {
+    const fake = setup({ suspended: new Map([[PK, 'policy']]) });
+    await seedRecord('active', '2030-01-01T00:00:00.000Z', 1);
+    const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS }, OFF());
+
+    expect(res.status).toBe(200);
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENSION_CHANGED', recipientPubkey: PK, endDateWithdrawn: true });
+    expect('endsAt' in fake.notifies[0]).toBe(false);
+    expect(await record()).toMatchObject({ ends_at: res.json.endsAt, end_told: 0 });
+  });
+
+  it('an unban that resumes a future end when never told sends no message', async () => {
     const fake = suspendedSetup();
-    await seedRecord('active', FUTURE_END);
+    await seedRecord('active', FUTURE_END, 0);
     const res = await rpc({ method: 'unbanpubkey', params: [PK], suspensionChoice: 'resume' }, OFF());
 
     expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
-    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END });
+    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, end_told: 0 });
     expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'suspended', actor: MOD }]);
     expect(fake.notifies).toEqual([]);
     expect((await decisions()).map(d => d.action)).toEqual(['change_suspension_end']);
+  });
+
+  it('unban resume while lifting is off over a told date sends the withdrawal and clears the flag', async () => {
+    const fake = suspendedSetup();
+    await seedRecord('active', FUTURE_END, 1);
+    const res = await rpc({ method: 'unbanpubkey', params: [PK], suspensionChoice: 'resume' }, OFF());
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENSION_CHANGED', recipientPubkey: PK, endDateWithdrawn: true });
+    expect('endsAt' in fake.notifies[0]).toBe(false);
+    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, end_told: 0 });
+  });
+
+  // The told date no longer applies whatever end the record holds: a passed end is not lifted
+  // either, and a told flag over no end is a withdrawal that was not accepted earlier.
+  it.each([['a passed end', PAST_END], ['no end', null]])(
+    'unban resume of a cancelled_ban record with %s while lifting is off over a told date sends the withdrawal', async (_l, end) => {
+      const fake = suspendedSetup();
+      await seedRecord('cancelled_ban', end, 1);
+      await rpc({ method: 'unbanpubkey', params: [PK], suspensionChoice: 'resume' }, OFF());
+
+      expect(fake.notifies.map(n => [n.action, n.endDateWithdrawn])).toEqual([['ACCOUNT_SUSPENSION_CHANGED', true]]);
+      expect(await record()).toMatchObject({ status: 'active', ends_at: end, end_told: 0 });
+    });
+
+  it('unban resume while lifting is off over an age_review relay row sends nothing even when told', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, 'age_review']]) });
+    await seedRecord('active', FUTURE_END, 1);
+    await rpc({ method: 'unbanpubkey', params: [PK], suspensionChoice: 'resume' }, OFF());
+
+    expect(fake.notifies).toEqual([]);
+    expect((await record())?.end_told).toBe(1);
+  });
+
+  it('keep-suspended-no-end while lifting is off over a told date sends the withdrawal', async () => {
+    const fake = suspendedSetup();
+    await seedRecord('active', FUTURE_END, 1);
+    await rpc({ method: 'unbanpubkey', params: [PK], suspensionChoice: 'open_ended' }, OFF());
+
+    expect(fake.notifies.map(n => [n.action, n.endDateWithdrawn])).toEqual([['ACCOUNT_SUSPENSION_CHANGED', true]]);
+    expect((await record())?.end_told).toBe(0);
+  });
+
+  it('keep-suspended-no-end while lifting is off when never told sends the plain notice', async () => {
+    const fake = suspendedSetup();
+    await seedRecord('active', FUTURE_END, 0);
+    await rpc({ method: 'unbanpubkey', params: [PK], suspensionChoice: 'open_ended' }, OFF());
+
+    expect(fake.notifies.map(n => [n.action, n.endDateWithdrawn])).toEqual([['ACCOUNT_SUSPENDED', undefined]]);
+    expect((await record())?.end_told).toBe(0);
   });
 
   it('an end that has passed is not lifted: the tick alerts, and a manual Unsuspend closes the record', async () => {

@@ -77,7 +77,7 @@ import { isResolutionLabel as isResolutionLabelEvent, recordResolutionLabel } fr
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
 import {
   applyUnbanChoice,
-  autoLiftEnabled, END_WITHDRAWN, markEndTold, type NoticeEnd,
+  autoLiftEnabled, END_WITHDRAWN, markEndTold, type NoticeEnd, WITHDRAWN_REASON,
   endSuspensionRecord,
   getSuspensionRecord,
   handleChangeSuspensionEnd,
@@ -2210,7 +2210,7 @@ async function runRelayRpc(
             endsAt, () => markEndTold(db, key, 1));
         } else if (db && replaced.recorded && replaced.endToldBefore && (endsAt === null || !autoLiftEnabled(env))) {
           const key = { pubkey, setAt: replaced.setAt, endsAt };
-          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension end date withdrawn', ctx,
+          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, ctx,
             END_WITHDRAWN, () => markEndTold(db, key, 0));
         } else {
           notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', reason || 'Account suspended by moderator', ctx);

@@ -260,6 +260,8 @@ export type AccountNoticeAction =
 // as `endDateWithdrawn: true` on ACCOUNT_SUSPENSION_CHANGED). A moderation-service that predates
 // the field answers 400, which notifyModerationService logs and reports as not sent.
 export const END_WITHDRAWN = { withdrawn: true } as const;
+// The reason sent with END_WITHDRAWN, by every path that withdraws a told end date.
+export const WITHDRAWN_REASON = 'Suspension end date withdrawn';
 // Matched structurally, so any `{ withdrawn: true }` is honoured, not only this constant.
 export type NoticeEnd = string | { withdrawn: true };
 export type KeycastStatusRead = 'active' | 'suspended' | 'banned' | 'none' | 'unknown';
@@ -368,12 +370,22 @@ function keycastLeg(op: string, pubkey: string, fn: () => Promise<KeycastResult>
   }).catch(error => console.error(`[applyUnbanChoice] Keycast ${op} threw for ${pubkey}:`, error));
 }
 
+// Never rejects. `onSent` runs only once moderation-service accepted the send (notify resolved
+// true), to record what the person was told; its failure is logged, never thrown.
 function noticeLeg(
   io: SuspensionIo, pubkey: string, action: AccountNoticeAction, reason: string, end?: NoticeEnd,
+  onSent?: () => Promise<unknown>, tag = 'applyUnbanChoice',
 ): Promise<void> {
   return io.notify(pubkey, action, reason, end)
-    .then(() => undefined)
-    .catch(error => console.error(`[applyUnbanChoice] ${action} notice failed for ${pubkey}:`, error));
+    .then(async sent => {
+      if (!sent || !onSent) return;
+      try {
+        await onSent();
+      } catch (error) {
+        console.error(`[${tag}] recording the ${action} notice failed for ${pubkey}:`, error);
+      }
+    })
+    .catch(error => console.error(`[${tag}] ${action} notice failed for ${pubkey}:`, error));
 }
 
 const IN_FORCE: readonly SuspensionRecordStatus[] = ['active', 'lifting', 'keycast_pending', 'cancelled_ban'];
@@ -405,7 +417,7 @@ export async function applyUnbanChoice(
   io: SuspensionIo,
   pubkey: string,
   choice: UnbanSuspensionChoice | undefined,
-  a: { moderator?: string; now: Date; environment?: string; shownVersion?: number | null; autoLift?: boolean },
+  a: { moderator?: string; now: Date; environment?: string; shownVersion?: number | null; autoLift: boolean },
 ): Promise<UnbanChoiceResult> {
   const waitUntil: Promise<unknown>[] = [];
   const moderator = a.moderator ?? null;
@@ -557,19 +569,30 @@ export async function applyUnbanChoice(
   }
 
   if (choice === 'open_ended') {
+    // Set when the person was told an end date that this choice takes away.
+    let withdraw: (() => Promise<unknown>) | null = null;
     if (db) {
       try {
         const res = await changeSuspensionEnd(db, { pubkey, endsAt: null, moderator, ifShown: shownVersion });
         // F7: a lift in flight or a concurrent edit wins; change nothing further.
         if (res.kind === 'conflict' && shownVersion !== undefined) return changedSince(db);
         if (res.kind !== 'changed') return unknown();
+        // Gated by the told flag, not the switch: the withdrawal states no date. Never for an
+        // age_review relay row (the age-review flow owns its messages).
+        if (res.endToldBefore && entry.reason !== 'age_review') {
+          const key = { pubkey, setAt: res.setAt, endsAt: null };
+          withdraw = () => markEndTold(db, key, 0);
+        }
       } catch (error) {
         console.error(`[applyUnbanChoice] record write failed for ${pubkey}:`, error);
         return unknown();
       }
     }
     resuspend();
-    waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENDED', 'Suspension continues with no end date'));
+    // One message: the withdrawal replaces the plain notice, never both.
+    waitUntil.push(withdraw
+      ? noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, END_WITHDRAWN, withdraw)
+      : noticeLeg(io, pubkey, 'ACCOUNT_SUSPENDED', 'Suspension continues with no end date'));
     const decisionRecorded = await decide(SUSPENSION_ACTIONS.change, 'Unbanned; suspended with no end date');
     return { state: 'open_ended', endsAt: null, decisionRecorded, waitUntil };
   }
@@ -580,6 +603,8 @@ export async function applyUnbanChoice(
   // claim landing since wins (F7) rather than being overwritten with this read's end.
   let endsAt: string | null = null;
   let reactivated = false;
+  // The resumed record, for the told-end flag: set_at plus ends_at name the notice it describes.
+  let resumed: { setAt: string; endTold: boolean } | null = null;
   if (db) {
     try {
       const row = await getSuspensionRecord(db, pubkey);
@@ -588,6 +613,7 @@ export async function applyUnbanChoice(
         // A lift in flight wins (F7).
         if (row.status === 'lifting' || row.status === 'keycast_pending') return unknown();
         endsAt = row.ends_at;
+        resumed = { setAt: row.set_at, endTold: row.end_told === 1 };
         if (endsAt !== null || row.status === 'cancelled_ban') {
           // An active row changes nothing but its version: a tick that read it before this
           // unban then loses its claim and re-reads next time, after this unban's Keycast
@@ -608,10 +634,22 @@ export async function applyUnbanChoice(
   // Only a still-future end is told to the person: a past one is lifted by the next tick,
   // which sends the one "restored" notice. Never for an age_review relay row: the timer does not
   // lift those (the age-review flow does), so the end would announce a lift that never comes.
-  // Nor while automatic lifting is off (see autoLiftEnabled), for the same reason.
-  if (a.autoLift === true && endsAt !== null && new Date(endsAt).getTime() > a.now.getTime()
-    && entry.reason !== 'age_review') {
-    waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension resumed', endsAt));
+  // Nor while automatic lifting is off (see autoLiftEnabled), for the same reason. The flag is
+  // set only once moderation-service confirms the DM was sent.
+  // A person who was told an end date gets the withdrawal instead while lifting is off (nothing
+  // lifts automatically, so the told date no longer applies, whatever end the record holds), or
+  // when the record has no end (an earlier withdrawal was not accepted), as an undated suspend
+  // does. Not for an age_review relay row either.
+  const recordDb = db;
+  if (recordDb && resumed && entry.reason !== 'age_review') {
+    const key = { pubkey, setAt: resumed.setAt, endsAt };
+    if (a.autoLift && endsAt !== null && new Date(endsAt).getTime() > a.now.getTime()) {
+      waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension resumed', endsAt,
+        () => markEndTold(recordDb, key, 1)));
+    } else if (resumed.endTold && (!a.autoLift || endsAt === null)) {
+      waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, END_WITHDRAWN,
+        () => markEndTold(recordDb, key, 0)));
+    }
   }
   const reason = `Unbanned; suspension resumed ${endsAt ? `until ${formatSuspensionEnd(endsAt)}` : 'with no end date'}`;
   const decisionRecorded = await decide(SUSPENSION_ACTIONS.change, reason);
@@ -726,10 +764,20 @@ export async function handleChangeSuspensionEnd(
   });
   // Best effort, and off the response path: the end date is already saved. An older
   // moderation-service ignores the unknown action, so a failed or ignored send is harmless.
-  // None while automatic lifting is off: nothing will act on the end it would state.
-  if (autoLiftEnabled(env)) {
-    const sent = io.notify(pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension end changed', endsAt)
-      .catch(error => console.error(`[handleChangeSuspensionEnd] notice failed for ${pubkey}:`, error));
+  // The new end is stated only while automatic lifting is on: nothing else will act on it. The
+  // flag is set only once moderation-service confirms the DM was sent, keyed to this record and
+  // end. While lifting is off, a person who was told an end date gets the withdrawal instead,
+  // since nothing lifts automatically and the told date no longer applies; otherwise nothing.
+  // An age_review relay row never gets here (refused above), so it never gets the withdrawal.
+  const key = { pubkey, setAt: changed.setAt, endsAt };
+  const sent = autoLiftEnabled(env)
+    ? noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension end changed', endsAt,
+      () => markEndTold(db, key, 1), 'handleChangeSuspensionEnd')
+    : changed.endToldBefore
+      ? noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, END_WITHDRAWN,
+        () => markEndTold(db, key, 0), 'handleChangeSuspensionEnd')
+      : null;
+  if (sent) {
     if (ctx) ctx.waitUntil(sent); else await sent;
   }
   return jsonOut({ success: true, endsAt, decisionRecorded }, 200, corsHeaders);
