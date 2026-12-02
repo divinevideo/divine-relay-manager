@@ -15,6 +15,7 @@ import {
   unbanPubkey,
   suspendPubkey,
   unsuspendPubkey,
+  unsuspendPubkeyIf,
   type Nip86Env,
 } from './nip86';
 import { echoedFragments } from './test-helpers/secret-echo';
@@ -365,6 +366,15 @@ describe('convenience methods', () => {
     const body = JSON.parse(mockFetch.mock.calls[0][1].body);
     expect(body.method).toBe('unsuspendpubkey');
     expect(body.params).toEqual(['pubkey123']);
+  });
+
+  it('unsuspendPubkeyIf sends [pubkey, expected] to unsuspendpubkeyif', async () => {
+    const result = await unsuspendPubkeyIf('pubkey123', '2026-11-30T12:00:00.000Z', mockEnv);
+    expect(result.success).toBe(true);
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.method).toBe('unsuspendpubkeyif');
+    expect(body.params).toEqual(['pubkey123', '2026-11-30T12:00:00.000Z']);
   });
 });
 

@@ -219,12 +219,20 @@ export type AccountNoticeAction =
   'ACCOUNT_SUSPENDED' | 'ACCOUNT_BANNED' | 'ACCOUNT_RESTORED' | 'ACCOUNT_SUSPENSION_CHANGED';
 export type KeycastStatusRead = 'active' | 'suspended' | 'banned' | 'none' | 'unknown';
 
+export type ConditionalLift =
+  | { outcome: 'lifted' }
+  | { outcome: 'not_suspended' }
+  | { outcome: 'changed' }
+  | { outcome: 'failed'; error: string };
+
 export interface SuspensionIo {
   readBan(pubkey: string): Promise<boolean | 'unknown'>;
   readSuspension(pubkey: string): Promise<SuspensionEntry | 'unknown'>;
   readKeycastStatus(pubkey: string): Promise<KeycastStatusRead>;
   hasOpenAgeReviewCase(pubkey: string): Promise<boolean>; // throws when it cannot tell
   relayUnsuspend(pubkey: string): Promise<{ success: boolean; error?: string }>;
+  // Lifts only if the relay's current suspension is still `expectedSuspendedAt`. Never throws.
+  relayUnsuspendIf(pubkey: string, expectedSuspendedAt: string): Promise<ConditionalLift>;
   keycastActivate(pubkey: string, actor?: string): Promise<KeycastResult>;
   keycastSuspend(pubkey: string, actor?: string): Promise<KeycastResult>;
   notify(pubkey: string, action: AccountNoticeAction, reason: string, endsAt?: string): Promise<void>;

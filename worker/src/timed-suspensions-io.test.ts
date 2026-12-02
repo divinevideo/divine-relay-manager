@@ -2,6 +2,7 @@
 // ABOUTME: the Keycast status timeout, the fail-closed age-review check, and the Slack alert.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { liveSuspensionIo, KEYCAST_STATUS_TIMEOUT_MS, type SuspensionIoEnv } from './timed-suspensions-io';
+import { RELAY_NOT_SUSPENDED, RELAY_SUSPENSION_CHANGED } from './nip86';
 import { emptyManagementState, managementFake, suspension } from './test-helpers/management-fake';
 
 const TEST_NSEC = 'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5';
@@ -114,6 +115,54 @@ describe('liveSuspensionIo relay and Keycast calls', () => {
     managementFake(emptyManagementState());
     const io = liveSuspensionIo(env({ NOSTR_NSEC: undefined as never }), noNotify);
     expect((await io.relayUnsuspend(PK)).success).toBe(false);
+  });
+
+  describe('relayUnsuspendIf', () => {
+    const AT = '2026-11-30T12:00:00.000Z';
+
+    it('maps success, the exact not-suspended string and the exact changed string', async () => {
+      const fake = managementFake({ ...emptyManagementState(), suspended: new Map([[PK, suspension(null, AT)]]) });
+      const io = liveSuspensionIo(env(), noNotify);
+      expect(await io.relayUnsuspendIf(PK, '2026-11-30T13:00:00.000Z')).toEqual({ outcome: 'changed' });
+      expect(fake.state.suspended.has(PK)).toBe(true);
+      expect(await io.relayUnsuspendIf(PK, AT)).toEqual({ outcome: 'lifted' });
+      expect(fake.state.suspended.has(PK)).toBe(false);
+      expect(await io.relayUnsuspendIf(PK, AT)).toEqual({ outcome: 'not_suspended' });
+      expect(fake.rpcCalls.map(c => c.method)).toEqual(['unsuspendpubkeyif', 'unsuspendpubkeyif', 'unsuspendpubkeyif']);
+    });
+
+    it.each([
+      ['not-suspended', RELAY_NOT_SUSPENDED],
+      ['changed', RELAY_SUSPENSION_CHANGED],
+    ])('near-miss %s strings map to failed', async (_name, exact) => {
+      const io = liveSuspensionIo(env(), noNotify);
+      for (const near of [`${exact} `, exact.toUpperCase(), `Error: ${exact}`]) {
+        vi.spyOn(globalThis, 'fetch').mockImplementation((async () =>
+          new Response(JSON.stringify({ error: near }), { headers: { 'Content-Type': 'application/json' } })) as typeof fetch);
+        expect(await io.relayUnsuspendIf(PK, AT)).toEqual({ outcome: 'failed', error: near });
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('a refusal, Unknown method, or a throw maps to failed with the error kept', async () => {
+      const fake = managementFake({ ...emptyManagementState(), suspended: new Map([[PK, suspension(null, AT)]]), legacyRelay: true });
+      const io = liveSuspensionIo(env(), noNotify);
+      expect(await io.relayUnsuspendIf(PK, AT)).toEqual({ outcome: 'failed', error: 'Unknown method: unsuspendpubkeyif' });
+      fake.state.legacyRelay = false;
+      fake.state.fail = { unsuspendpubkeyif: true };
+      expect(await io.relayUnsuspendIf(PK, AT)).toEqual({ outcome: 'failed', error: 'unsuspendpubkeyif refused' });
+      const broken = liveSuspensionIo(env({ NOSTR_NSEC: undefined as never }), noNotify);
+      const thrown = await broken.relayUnsuspendIf(PK, AT);
+      expect(thrown.outcome).toBe('failed');
+      expect(thrown).toMatchObject({ error: expect.stringMatching(/\S/) });
+    });
+
+    it('a timeout maps to failed', async () => {
+      vi.spyOn(globalThis, 'fetch').mockRejectedValue(new DOMException('timed out', 'TimeoutError'));
+      const res = await liveSuspensionIo(env(), noNotify).relayUnsuspendIf(PK, AT);
+      expect(res.outcome).toBe('failed');
+      expect(res).toMatchObject({ error: expect.stringContaining('timed out') });
+    });
   });
 
   it('keycastActivate and keycastSuspend name the actor', async () => {

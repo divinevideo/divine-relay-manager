@@ -15,7 +15,7 @@
  * checks the returned event's author instead (checkBannedEventAuthor).
  */
 
-import { callNip86Rpc, getManagementUrl, type Nip86Env, type Nip86RpcResult } from './nip86';
+import { callNip86Rpc, getManagementUrl, RELAY_NOT_SUSPENDED, type Nip86Env, type Nip86RpcResult } from './nip86';
 import { SUSPENDED_READ_REFUSED } from '../../shared/suspended-read';
 import { requireVerifiedModerator } from './moderator-identity';
 import {
@@ -261,7 +261,6 @@ export type SuspendedRead<T> =
 // (the GetSuspendedEvent and ListSuspendedPubkeyEvents arms, and
 // SUSPENDED_READS_UNAVAILABLE for the REST endpoint).
 const RELAY_EVENT_NOT_SUSPENDED = 'Event author is not suspended';
-const RELAY_PUBKEY_NOT_SUSPENDED = 'Pubkey is not suspended';
 const RELAY_NOT_FOUND_PREFIX = 'Event not found';
 const RELAY_UNKNOWN_METHOD_PREFIX = 'Unknown method:';
 const RELAY_READS_UNAVAILABLE_PREFIX = 'This endpoint does not serve suspended-account reads';
@@ -275,7 +274,7 @@ const RELAY_ERROR = { ok: false, status: 502, code: SUSPENDED_CONTENT_CODE.relay
  */
 function mapRelayFailure(result: Nip86RpcResult): SuspendedRead<never> {
   const error = typeof result.error === 'string' ? result.error : '';
-  if (error === RELAY_EVENT_NOT_SUSPENDED || error === RELAY_PUBKEY_NOT_SUSPENDED) {
+  if (error === RELAY_EVENT_NOT_SUSPENDED || error === RELAY_NOT_SUSPENDED) {
     return { ok: false, status: 409, code: SUSPENDED_CONTENT_CODE.notSuspended };
   }
   if (error.startsWith(RELAY_NOT_FOUND_PREFIX)) {

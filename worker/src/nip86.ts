@@ -393,3 +393,25 @@ export async function unsuspendPubkey(
 ): Promise<Nip86RpcResult> {
   return callNip86Rpc('unsuspendpubkey', [pubkey], env);
 }
+
+// TODO(divinevideo/divine-funnelcake#1580): confirm once Platform settles the name/string
+export const UNSUSPEND_IF_METHOD = 'unsuspendpubkeyif';
+/** Relay answer when the pubkey is not on the suspended list (same string as the unconditional lift). */
+export const RELAY_NOT_SUSPENDED = 'Pubkey is not suspended';
+// TODO(divinevideo/divine-funnelcake#1580): confirm once Platform settles the name/string
+/** Relay answer when the current suspension is not the expected one. Matched byte for byte. */
+export const RELAY_SUSPENSION_CHANGED =
+  "Suspension changed: the pubkey's current suspension is not the expected one; nothing was lifted";
+
+/**
+ * Lift a suspension only if it is still the one the caller read: the relay
+ * compares `expectedSuspendedAt` (a `suspended_at` from listsuspendedpubkeys)
+ * with the current suspension. Params: [pubkey, expectedSuspendedAt].
+ */
+export async function unsuspendPubkeyIf(
+  pubkey: string,
+  expectedSuspendedAt: string,
+  env: Nip86Env
+): Promise<Nip86RpcResult> {
+  return callNip86Rpc(UNSUSPEND_IF_METHOD, [pubkey, expectedSuspendedAt], env);
+}

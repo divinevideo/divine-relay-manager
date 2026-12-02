@@ -80,6 +80,7 @@ function fakeIo(over: Partial<SuspensionIo> = {}): FakeIo {
     readKeycastStatus: async () => 'suspended',
     hasOpenAgeReviewCase: async () => false,
     relayUnsuspend: async () => ({ success: true }),
+    relayUnsuspendIf: async () => ({ outcome: 'lifted' }),
     keycastActivate: async () => ({ success: true }),
     keycastSuspend: async () => ({ success: true }),
     notify: async () => {},

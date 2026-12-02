@@ -1,6 +1,7 @@
 // ABOUTME: Test-only fake for the services an account-state change talks to: the relay's
 // ABOUTME: NIP-86 management API, Keycast's user-status route, and moderation-service notify.
 import { vi } from 'vitest';
+import { RELAY_NOT_SUSPENDED, RELAY_SUSPENSION_CHANGED } from '../nip86';
 
 export interface ManagementState {
   // Relay ban list, by pubkey exactly as sent.
@@ -19,6 +20,9 @@ export interface ManagementState {
   before?: Partial<Record<string, () => Promise<void>>>;
   // The pubkey the moderator login check (`/api/nostr`) answers with.
   moderator?: string;
+  // An older relay that does not know the conditional lift: it answers
+  // `Unknown method: unsuspendpubkeyif`.
+  legacyRelay?: boolean;
 }
 
 export interface SuspendedRow { reason: string | null; suspendedAt: string }
@@ -109,6 +113,15 @@ export function managementFake(state: ManagementState) {
           });
           return json({ result: true });
         case 'unsuspendpubkey': state.suspended.delete(pubkey); return json({ result: true });
+        case 'unsuspendpubkeyif': {
+          if (state.legacyRelay) return json({ error: 'Unknown method: unsuspendpubkeyif' });
+          const row = state.suspended.get(pubkey);
+          if (!row) return json({ error: RELAY_NOT_SUSPENDED });
+          // Raw string compare; the relay parses at ms precision. Equivalent only because Relay Manager passes back the exact listed string.
+          if (row.suspendedAt !== params[1]) return json({ error: RELAY_SUSPENSION_CHANGED });
+          state.suspended.delete(pubkey);
+          return json({ result: true });
+        }
         case 'listbannedpubkeys': return json({ result: [...state.banned].map(pk => ({ pubkey: pk })) });
         case 'listsuspendedpubkeys':
           return json({ result: [...state.suspended].map(([pk, row]) => ({
