@@ -345,6 +345,8 @@ describe('relay-rpc account-state side effects', () => {
               if (sql.includes('FROM age_review_cases') && !ageReviewCasesExists) {
                 throw new Error('no such table: age_review_cases');
               }
+              // replaceSuspensionRecord reads its RETURNING row through first(): a row means recorded.
+              if (sql.includes('INSERT INTO timed_suspensions')) return { end_told: 0, set_at: '2026-01-01T00:00:00.000Z' };
               return active;
             },
             run: async () => ({ success: true, meta: { changes: 1 } }),

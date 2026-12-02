@@ -2130,7 +2130,7 @@ async function runRelayRpc(
         let writeFailed = false;
         if (env.DB) {
           try {
-            recorded = await replaceSuspensionRecord(env.DB, { pubkey, endsAt, moderator: moderator ?? null });
+            recorded = (await replaceSuspensionRecord(env.DB, { pubkey, endsAt, moderator: moderator ?? null })).recorded;
             racedLift = !recorded;
           } catch (err) {
             writeFailed = true;

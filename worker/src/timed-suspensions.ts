@@ -52,22 +52,26 @@ export async function listInForceSuspensions(db: D1Database): Promise<Suspension
 // Whether the record is still the one the unban dialog showed ("ask again if it changed").
 // The dialog reads listInForceSuspensions, so `shown` is a listed row's version, or null when
 // it listed none for the account: null matches no row, or a row that list leaves out. Every
-// write bumps the version, so an equal version is the same row state the dialog listed.
+// write that changes the record's state bumps the version (the told-end flag writes deliberately
+// do not), so an equal version is the same record state the dialog listed.
 export function suspensionAsShown(row: SuspensionRecord | null, shown: number | null): boolean {
   if (shown === null) return row === null || !LISTED.includes(row.status);
   return row?.version === shown;
 }
 
-// A new suspension (or re-suspension) starts a clean active record. Refused (false) while a
+// A new suspension (or re-suspension) starts a clean active record. Refused ({ recorded: false }) while a
 // lift is in flight: the tick's 'lifting' claim must not be overwritten mid-relay-call, or the
 // lift would complete against a suspension the moderator just renewed (F12). One statement, so
-// the status check and the write cannot be split by a claim.
+// the status check and the write cannot be split by a claim. The upsert never writes end_told,
+// so the flag carries over from the previous period; RETURNING reads it in the same statement
+// as the replace, and no row comes back when the 'lifting' guard refused the write.
+export type ReplaceResult = { recorded: false } | { recorded: true; endToldBefore: boolean; setAt: string };
 export async function replaceSuspensionRecord(
   db: D1Database,
   a: { pubkey: string; endsAt: string | null; moderator: string | null },
-): Promise<boolean> {
+): Promise<ReplaceResult> {
   const now = new Date().toISOString();
-  const res = await db.prepare(`
+  const row = await db.prepare(`
     INSERT INTO timed_suspensions (pubkey, ends_at, status, set_by, set_at)
     VALUES (?, ?, 'active', ?, ?)
     ON CONFLICT(pubkey) DO UPDATE SET
@@ -75,8 +79,9 @@ export async function replaceSuspensionRecord(
       changed_by = NULL, changed_at = NULL, attempts = 0, last_error = NULL, last_attempt_at = NULL,
       last_alerted_at = NULL, claimed_at = NULL, version = timed_suspensions.version + 1
     WHERE timed_suspensions.status <> 'lifting'
-  `).bind(a.pubkey, a.endsAt, a.moderator, now).run();
-  return res.meta.changes > 0;
+    RETURNING end_told, set_at
+  `).bind(a.pubkey, a.endsAt, a.moderator, now).first<{ end_told: number; set_at: string }>();
+  return row ? { recorded: true, endToldBefore: row.end_told === 1, setAt: row.set_at } : { recorded: false };
 }
 
 // True when a live record was ended. Terminal rows (and absent ones) are left alone. With
@@ -104,7 +109,8 @@ export async function endSuspensionRecord(
 }
 
 export type ChangeEndResult =
-  { kind: 'changed'; previousEndsAt: string | null; created: boolean } | { kind: 'ending' } | { kind: 'conflict' };
+  { kind: 'changed'; previousEndsAt: string | null; created: boolean; endToldBefore: boolean; setAt: string }
+  | { kind: 'ending' } | { kind: 'conflict' };
 
 // Read-then-write under a version guard, so a lift or a second moderator landing in between
 // makes this write lose ('conflict') instead of silently overriding it. `ifShown` (the unban
@@ -123,40 +129,73 @@ export async function changeSuspensionEnd(
   if (row && (row.status === 'lifting' || row.status === 'keycast_pending')) return { kind: 'ending' };
 
   if (row && (row.status === 'active' || row.status === 'cancelled_ban')) {
-    const res = await db.prepare(`
+    const won = await db.prepare(`
       UPDATE timed_suspensions
       SET ends_at = ?, changed_by = ?, changed_at = ?, status = 'active', attempts = 0, last_error = NULL,
           last_attempt_at = NULL, last_alerted_at = NULL, version = version + 1
       WHERE pubkey = ? AND version = ?
-    `).bind(a.endsAt, a.moderator, now, a.pubkey, row.version).run();
-    return res.meta.changes > 0
-      ? { kind: 'changed', previousEndsAt: row.ends_at, created: false }
+      RETURNING end_told, set_at
+    `).bind(a.endsAt, a.moderator, now, a.pubkey, row.version).first<{ end_told: number; set_at: string }>();
+    return won
+      ? { kind: 'changed', previousEndsAt: row.ends_at, created: false, endToldBefore: won.end_told === 1, setAt: won.set_at }
       : { kind: 'conflict' };
   }
 
   if (row) {
     // lifted / already_lifted / cancelled_unsuspend: a new suspension period starts here.
-    const res = await db.prepare(`
+    // end_told is not reset: the person was told about the earlier period, and the flag carries over.
+    const won = await db.prepare(`
       UPDATE timed_suspensions
       SET ends_at = ?, status = 'active', set_by = ?, set_at = ?, changed_by = NULL, changed_at = NULL,
           attempts = 0, last_error = NULL, last_attempt_at = NULL, last_alerted_at = NULL, claimed_at = NULL,
           version = version + 1
       WHERE pubkey = ? AND version = ?
-    `).bind(a.endsAt, a.moderator, now, a.pubkey, row.version).run();
-    return res.meta.changes > 0 ? { kind: 'changed', previousEndsAt: null, created: true } : { kind: 'conflict' };
+      RETURNING end_told, set_at
+    `).bind(a.endsAt, a.moderator, now, a.pubkey, row.version).first<{ end_told: number; set_at: string }>();
+    return won
+      ? { kind: 'changed', previousEndsAt: null, created: true, endToldBefore: won.end_told === 1, setAt: won.set_at }
+      : { kind: 'conflict' };
   }
 
-  const res = await db.prepare(`
+  const inserted = await db.prepare(`
     INSERT INTO timed_suspensions (pubkey, ends_at, status, set_by, set_at)
     VALUES (?, ?, 'active', ?, ?)
     ON CONFLICT(pubkey) DO NOTHING
-  `).bind(a.pubkey, a.endsAt, a.moderator, now).run();
-  return res.meta.changes > 0 ? { kind: 'changed', previousEndsAt: null, created: true } : { kind: 'conflict' };
+    RETURNING end_told, set_at
+  `).bind(a.pubkey, a.endsAt, a.moderator, now).first<{ end_told: number; set_at: string }>();
+  return inserted
+    ? { kind: 'changed', previousEndsAt: null, created: true, endToldBefore: inserted.end_told === 1, setAt: inserted.set_at }
+    : { kind: 'conflict' };
 }
 
 type CasFields = Partial<Pick<SuspensionRecord,
-  'status' | 'attempts' | 'last_error' | 'last_attempt_at' | 'last_alerted_at' | 'claimed_at'>>;
-const CAS_COLUMNS = ['status', 'attempts', 'last_error', 'last_attempt_at', 'last_alerted_at', 'claimed_at'] as const;
+  'status' | 'attempts' | 'last_error' | 'last_attempt_at' | 'last_alerted_at' | 'claimed_at' | 'end_told'>>;
+const CAS_COLUMNS = [
+  'status', 'attempts', 'last_error', 'last_attempt_at', 'last_alerted_at', 'claimed_at', 'end_told',
+] as const;
+
+// Which notice the told-end flag describes: the period (`set_at`) and the end date (`ends_at`)
+// it announced. `ends_at` matters because a late acknowledgement of a dated notice, arriving
+// after the unban path set ends_at to NULL, must mark nothing. NULL is matched with IS.
+export type EndToldKey = { pubkey: string; setAt: string; endsAt: string | null };
+
+// Sets the flag on exactly the record instance the notice was sent for. Does not touch
+// `version`: the flag is bookkeeping, and bumping it would make an in-flight CAS lose for nothing.
+export async function markEndTold(db: D1Database, key: EndToldKey, told: 0 | 1): Promise<boolean> {
+  const res = await db.prepare(
+    'UPDATE timed_suspensions SET end_told = ? WHERE pubkey = ? AND set_at = ? AND ends_at IS ?',
+  ).bind(told, key.pubkey, key.setAt, key.endsAt).run();
+  return res.meta.changes > 0;
+}
+
+// Best effort: a failure here never blocks the action that called it. Never bumps `version`.
+export async function clearEndTold(db: D1Database, pubkey: string): Promise<void> {
+  try {
+    await db.prepare('UPDATE timed_suspensions SET end_told = 0 WHERE pubkey = ?').bind(pubkey).run();
+  } catch (error) {
+    console.error('[clearEndTold] Failed to clear the told-end flag:', error);
+  }
+}
 
 // Compare-and-swap on the version the caller read. False means someone else got there first.
 export async function casSuspensionRecord(

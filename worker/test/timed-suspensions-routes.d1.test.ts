@@ -594,9 +594,10 @@ describe('POST /api/suspensions/end', () => {
           return {
             bind: (...args: unknown[]) => {
               const bound = stmt.bind(...args);
-              return { run: async () => {
+              // The guarded write reads its RETURNING row through first().
+              return { first: async <T,>() => {
                 await DB.prepare('UPDATE timed_suspensions SET version = version + 1').run();
-                return bound.run();
+                return bound.first<T>();
               } };
             },
           };
@@ -915,10 +916,10 @@ describe('unbanpubkey and a running suspension', () => {
           if (bumped || !sql.includes('UPDATE timed_suspensions') || !sql.includes('AND version = ?')) return stmt;
           return {
             bind: (...args: unknown[]) => ({
-              run: async () => {
+              first: async <T,>() => {
                 bumped = true;
                 await target.prepare('UPDATE timed_suspensions SET version = version + 1 WHERE pubkey = ?').bind(PK).run();
-                return stmt.bind(...args).run();
+                return stmt.bind(...args).first<T>();
               },
             }),
           };
