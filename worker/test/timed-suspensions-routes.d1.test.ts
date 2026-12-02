@@ -808,6 +808,23 @@ describe('unbanpubkey and a running suspension', () => {
     expect(await decisions()).toHaveLength(0);
   });
 
+  it('unban of an account the relay reports not suspended closes the record and clears end_told', async () => {
+    bannedSetup();
+    await seedRecord('cancelled_ban', FUTURE_END, 1);
+    const res = await rpc({ method: 'unbanpubkey', params: [PK], suspensionChoice: 'resume', suspensionVersion: 0 });
+    expect(res.json.suspension).toMatchObject({ state: 'not_suspended' });
+    expect(await record()).toMatchObject({ status: 'already_lifted', end_told: 0 });
+  });
+
+  it('an unban whose close loses to a changed record keeps end_told', async () => {
+    bannedSetup();
+    // A lift in progress is left to the tick: the close does not apply, so the flag stays.
+    await seedRecord('lifting', FUTURE_END, 1);
+    const res = await rpc({ method: 'unbanpubkey', params: [PK], suspensionChoice: 'resume' });
+    expect(res.json.suspension).toMatchObject({ state: 'not_suspended' });
+    expect(await record()).toMatchObject({ status: 'lifting', end_told: 1 });
+  });
+
   it('an unreadable suspended list: Keycast untouched, record untouched, state unknown, and an alert', async () => {
     const fake = bannedSetup({ fail: { listsuspendedpubkeys: true } });
     await seedRecord('cancelled_ban', FUTURE_END);

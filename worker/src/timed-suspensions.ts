@@ -474,7 +474,9 @@ export async function applyUnbanChoice(
     if (db && shownVersion !== null) {
       try {
         // A lift in progress is left to the tick to finish; this branch sends no message of its own.
-        await endSuspensionRecord(db, pubkey, 'already_lifted', shownVersion);
+        // Only a close that wins ends the suspension for the person's purposes; a lift in
+        // progress or a moved record keeps the flag. No record is read here, so pubkey-keyed.
+        if (await endSuspensionRecord(db, pubkey, 'already_lifted', shownVersion)) await clearEndTold(db, pubkey);
       } catch (error) {
         console.error(`[applyUnbanChoice] closing the record failed for ${pubkey}:`, error);
       }
