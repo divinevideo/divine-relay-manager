@@ -183,12 +183,26 @@ describe('readAuthorSuspension', () => {
 describe('readSuspensionEntry', () => {
   it('carries the reason', async () => {
     answer({ result: [{ pubkey: OTHER }, { pubkey: AUTHOR, reason: 'age_review' }] });
-    expect(await readSuspensionEntry(AUTHOR, env)).toEqual({ suspended: true, reason: 'age_review' });
+    expect(await readSuspensionEntry(AUTHOR, env)).toEqual({ suspended: true, reason: 'age_review', suspendedAt: null });
     expect(sentBody()).toEqual({ method: 'listsuspendedpubkeys', params: [] });
   });
   it('reason null when the entry has none', async () => {
     answer({ result: [{ pubkey: AUTHOR }] });
-    expect(await readSuspensionEntry(AUTHOR, env)).toEqual({ suspended: true, reason: null });
+    expect(await readSuspensionEntry(AUTHOR, env)).toEqual({ suspended: true, reason: null, suspendedAt: null });
+  });
+  // Sent back byte for byte to the relay's conditional unsuspend: never parsed or reformatted.
+  it.each(['2026-11-30T12:34:56Z', '2026-11-30T12:34:56.789Z'])("keeps the relay's suspended_at string exactly as sent (%s)", async (at) => {
+    answer({ result: [{ pubkey: AUTHOR, reason: 'r', suspended_at: at }] });
+    const entry = await readSuspensionEntry(AUTHOR, env);
+    expect(entry).toEqual({ suspended: true, reason: 'r', suspendedAt: at });
+  });
+  it.each([
+    ['absent', {}],
+    ['a number', { suspended_at: 123 }],
+    ['null', { suspended_at: null }],
+  ])('suspendedAt is null when the relay sends none or a non-string (%s)', async (_n, extra) => {
+    answer({ result: [{ pubkey: AUTHOR, ...extra }] });
+    expect(await readSuspensionEntry(AUTHOR, env)).toEqual({ suspended: true, reason: null, suspendedAt: null });
   });
   it('not suspended when absent', async () => {
     answer({ result: [{ pubkey: OTHER }] });
@@ -206,7 +220,7 @@ describe('readSuspensionEntry', () => {
   });
   it('a legacy row in another case does not hide the enforcing row and its reason', async () => {
     answer({ result: [{ pubkey: AUTHOR.toUpperCase(), reason: 'legacy' }, { pubkey: AUTHOR, reason: 'age_review' }] });
-    expect(await readSuspensionEntry(AUTHOR, env)).toEqual({ suspended: true, reason: 'age_review' });
+    expect(await readSuspensionEntry(AUTHOR, env)).toEqual({ suspended: true, reason: 'age_review', suspendedAt: null });
   });
   it.each([
     ['a failed read', { error: 'boom' }],

@@ -5,8 +5,9 @@ import { vi } from 'vitest';
 export interface ManagementState {
   // Relay ban list, by pubkey exactly as sent.
   banned: Set<string>;
-  // Relay suspended list: pubkey -> reason (null when none was given).
-  suspended: Map<string, string | null>;
+  // Relay suspended list: pubkey -> reason (null when none was given) and the
+  // `suspended_at` string the relay lists for the entry.
+  suspended: Map<string, SuspendedRow>;
   // Keycast account status by pubkey. A pubkey not in the map has no Keycast
   // account (self-custody), and Keycast answers user_not_found for it.
   keycast: Map<string, string>;
@@ -18,6 +19,20 @@ export interface ManagementState {
   before?: Partial<Record<string, () => Promise<void>>>;
   // The pubkey the moderator login check (`/api/nostr`) answers with.
   moderator?: string;
+}
+
+export interface SuspendedRow { reason: string | null; suspendedAt: string }
+
+const DEFAULT_SUSPENDED_AT = '2026-11-30T12:00:00.000Z';
+
+/** A suspended-list row for a literal `suspended: new Map([[pk, suspension(...)]])`. */
+export function suspension(reason: string | null, suspendedAt: string = DEFAULT_SUSPENDED_AT): SuspendedRow {
+  return { reason, suspendedAt };
+}
+
+/** Put a pubkey on the fake relay's suspended list. */
+export function suspendIn(state: ManagementState, pubkey: string, reason: string | null, suspendedAt?: string): void {
+  state.suspended.set(pubkey, suspension(reason, suspendedAt));
 }
 
 export interface RpcCall { method: string; params: unknown[] }
@@ -88,12 +103,19 @@ export function managementFake(state: ManagementState) {
         case 'banpubkey': state.banned.add(pubkey); return json({ result: true });
         case 'unbanpubkey': state.banned.delete(pubkey); return json({ result: true });
         case 'suspendpubkey':
-          state.suspended.set(pubkey, params[1] === undefined ? null : String(params[1]));
+          state.suspended.set(pubkey, {
+            reason: params[1] === undefined ? null : String(params[1]),
+            suspendedAt: new Date().toISOString(),
+          });
           return json({ result: true });
         case 'unsuspendpubkey': state.suspended.delete(pubkey); return json({ result: true });
         case 'listbannedpubkeys': return json({ result: [...state.banned].map(pk => ({ pubkey: pk })) });
         case 'listsuspendedpubkeys':
-          return json({ result: [...state.suspended].map(([pk, reason]) => ({ pubkey: pk, ...(reason !== null && { reason }) })) });
+          return json({ result: [...state.suspended].map(([pk, row]) => ({
+            pubkey: pk,
+            ...(row.reason !== null && { reason: row.reason }),
+            suspended_at: row.suspendedAt,
+          })) });
         default: return json({ result: true });
       }
     }

@@ -174,7 +174,11 @@ export async function readAuthorSuspension(
   return found === 'unknown' ? 'unknown' : found !== null;
 }
 
-export type SuspensionEntry = { suspended: false } | { suspended: true; reason: string | null };
+// suspendedAt is the relay's `suspended_at` for the entry, copied as sent and never parsed or
+// reformatted: it is passed back byte for byte to the relay's conditional unsuspend.
+export type SuspensionEntry =
+  | { suspended: false }
+  | { suspended: true; reason: string | null; suspendedAt: string | null };
 
 /**
  * The relay's suspension entry for a pubkey, with its reason, or 'unknown'
@@ -204,8 +208,12 @@ export async function readSuspensionEntry(
   const found = findSuspendedEntry(list, pubkey, { exact: true });
   if (found === 'unknown') return 'unknown';
   if (found === null) return { suspended: false };
-  const reason = (found as { reason?: unknown }).reason;
-  return { suspended: true, reason: typeof reason === 'string' ? reason : null };
+  const { reason, suspended_at: suspendedAt } = found as { reason?: unknown; suspended_at?: unknown };
+  return {
+    suspended: true,
+    reason: typeof reason === 'string' ? reason : null,
+    suspendedAt: typeof suspendedAt === 'string' ? suspendedAt : null,
+  };
 }
 
 // funnelcake sends SuspendedPubkey objects whose `pubkey` is always a string

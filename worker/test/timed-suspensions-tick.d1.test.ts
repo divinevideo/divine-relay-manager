@@ -76,7 +76,7 @@ type FakeIo = { [K in keyof SuspensionIo]: ReturnType<typeof vi.fn> & Suspension
 function fakeIo(over: Partial<SuspensionIo> = {}): FakeIo {
   const base: SuspensionIo = {
     readBan: async () => false,
-    readSuspension: async () => ({ suspended: true, reason: 'policy' }),
+    readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: '2026-11-30T12:00:00.000Z' }),
     readKeycastStatus: async () => 'suspended',
     hasOpenAgeReviewCase: async () => false,
     relayUnsuspend: async () => ({ success: true }),
@@ -302,7 +302,7 @@ describe('holds and already-lifted', () => {
 
   it('never lifts a suspended row whose reason is age_review', async () => {
     await seed(PK);
-    const io = fakeIo({ readSuspension: async () => ({ suspended: true, reason: 'age_review' }) });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: true, reason: 'age_review', suspendedAt: '2026-11-30T12:00:00.000Z' }) });
 
     await runTimedSuspensionTick(env(), io, NOW);
 
@@ -468,7 +468,7 @@ describe('failures and retries', () => {
     const io = fakeIo({
       relayUnsuspend: async () => ({ success: false, error: 'timeout after 15000ms' }),
       readSuspension: inTurn<Awaited<ReturnType<SuspensionIo['readSuspension']>>>(
-        { suspended: true, reason: 'policy' }, { suspended: false }),
+        { suspended: true, reason: 'policy', suspendedAt: '2026-11-30T12:00:00.000Z' }, { suspended: false }),
     });
 
     const summary = await runTimedSuspensionTick(env(), io, NOW);
@@ -489,7 +489,7 @@ describe('failures and retries', () => {
     const io = fakeIo({
       relayUnsuspend: async () => ({ success: false, error: 'timeout after 15000ms' }),
       readSuspension: inTurn<Awaited<ReturnType<SuspensionIo['readSuspension']>>>(
-        { suspended: true, reason: 'policy' }, { suspended: true, reason: 'policy' }),
+        { suspended: true, reason: 'policy', suspendedAt: '2026-11-30T12:00:00.000Z' }, { suspended: true, reason: 'policy', suspendedAt: '2026-11-30T12:00:00.000Z' }),
     });
 
     await runTimedSuspensionTick(env(), io, NOW);
@@ -511,7 +511,7 @@ describe('failures and retries', () => {
     const io = fakeIo({
       relayUnsuspend: async () => ({ success: false, error: 'timeout after 15000ms' }),
       readSuspension: inTurn<Awaited<ReturnType<SuspensionIo['readSuspension']>>>(
-        { suspended: true, reason: 'policy' }, back as never, { suspended: false }),
+        { suspended: true, reason: 'policy', suspendedAt: '2026-11-30T12:00:00.000Z' }, back as never, { suspended: false }),
     });
 
     const first = await runTimedSuspensionTick(env(), io, NOW);
@@ -942,7 +942,7 @@ describe('isolation', () => {
     const io = fakeIo({
       readSuspension: async (pubkey: string) => {
         if (pubkey === PK) throw new Error('boom');
-        return { suspended: true, reason: 'policy' };
+        return { suspended: true, reason: 'policy', suspendedAt: '2026-11-30T12:00:00.000Z' };
       },
     });
 

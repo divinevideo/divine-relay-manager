@@ -2,7 +2,7 @@
 // ABOUTME: the Keycast status timeout, the fail-closed age-review check, and the Slack alert.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { liveSuspensionIo, KEYCAST_STATUS_TIMEOUT_MS, type SuspensionIoEnv } from './timed-suspensions-io';
-import { emptyManagementState, managementFake } from './test-helpers/management-fake';
+import { emptyManagementState, managementFake, suspension } from './test-helpers/management-fake';
 
 const TEST_NSEC = 'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5';
 const PK = 'a7'.repeat(32);
@@ -95,14 +95,14 @@ describe('liveSuspensionIo.hasOpenAgeReviewCase', () => {
 
 describe('liveSuspensionIo relay and Keycast calls', () => {
   it('reads the ban list and the suspended list fresh', async () => {
-    managementFake({ ...emptyManagementState(), banned: new Set([PK]), suspended: new Map([[PK, 'age_review']]) });
+    managementFake({ ...emptyManagementState(), banned: new Set([PK]), suspended: new Map([[PK, suspension('age_review', '2026-11-30T12:34:56.789Z')]]) });
     const io = liveSuspensionIo(env(), noNotify);
     expect(await io.readBan(PK)).toBe(true);
-    expect(await io.readSuspension(PK)).toEqual({ suspended: true, reason: 'age_review' });
+    expect(await io.readSuspension(PK)).toEqual({ suspended: true, reason: 'age_review', suspendedAt: '2026-11-30T12:34:56.789Z' });
   });
 
   it('relayUnsuspend unsuspends on the relay and reports failure without throwing', async () => {
-    const fake = managementFake({ ...emptyManagementState(), suspended: new Map([[PK, null]]) });
+    const fake = managementFake({ ...emptyManagementState(), suspended: new Map([[PK, suspension(null)]]) });
     const io = liveSuspensionIo(env(), noNotify);
     expect(await io.relayUnsuspend(PK)).toEqual({ success: true });
     expect(fake.state.suspended.has(PK)).toBe(false);
