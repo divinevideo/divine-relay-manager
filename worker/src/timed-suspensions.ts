@@ -17,6 +17,7 @@ export interface SuspensionRecord {
   set_by: string | null; set_at: string; changed_by: string | null; changed_at: string | null;
   version: number; attempts: number; last_error: string | null; last_attempt_at: string | null;
   last_alerted_at: string | null; claimed_at: string | null;
+  end_told: number;
 }
 
 // Automatic lifting is behind a switch, off unless the var is exactly "true". The relay and
