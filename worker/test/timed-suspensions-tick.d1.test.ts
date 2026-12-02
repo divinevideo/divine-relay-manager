@@ -668,12 +668,13 @@ describe('conditional lift (Phase 1)', () => {
   });
 
   // Both halves are needed: attempts alone can be other failures (an unreadable ban list), and a
-  // target alone survives a same-period end change that reset the attempts.
+  // target alone survives a same-period end change that reset the attempts. A target alone still
+  // alerts a person once: an earlier lift of it may have landed late, leaving Keycast suspended.
   it.each([
-    ['no earlier attempt and no target', { attempts: 0 }],
-    ['earlier failures but no target', { attempts: 2 }],
-    ['a target but no earlier attempt', { attempts: 0, lift_suspended_at: SA1 }],
-  ])('not suspended with %s still closes quietly', async (_label, s) => {
+    ['no earlier attempt and no target', { attempts: 0 }, false],
+    ['earlier failures but no target', { attempts: 2 }, false],
+    ['a target but no earlier attempt', { attempts: 0, lift_suspended_at: SA1 }, true],
+  ])('not suspended with %s closes without a restore', async (_label, s, alerts) => {
     await seed(PK, s);
     const io = fakeIo({ readSuspension: async () => ({ suspended: false }) });
 
@@ -685,6 +686,12 @@ describe('conditional lift (Phase 1)', () => {
       { action: 'cancel_suspension_timer', reason: 'Account was no longer suspended', moderator_pubkey: null },
     ]);
     expect(summary).toMatchObject({ alreadyLifted: 1, lifted: 0 });
+    if (alerts) {
+      expect(io.alert).toHaveBeenCalledTimes(1);
+      expect(io.alert.mock.calls[0][0]).toContain('the relay no longer lists the suspension the timer had tried to lift');
+    } else {
+      expect(io.alert).not.toHaveBeenCalled();
+    }
   });
 
   it('an age-review case holds a late-landed lift too: nothing is finished', async () => {
@@ -962,10 +969,10 @@ describe('repair on retry after a landed lift', () => {
     });
 
     it.each([
-      ['no earlier attempt and no target', { attempts: 0 }],
-      ['earlier failures but no target', { attempts: 2 }],
-      ['a target but no earlier attempt', { attempts: 0, lift_suspended_at: SA1 }],
-    ])('with %s, closes quietly', async (_label, s) => {
+      ['no earlier attempt and no target', { attempts: 0 }, false],
+      ['earlier failures but no target', { attempts: 2 }, false],
+      ['a target but no earlier attempt', { attempts: 0, lift_suspended_at: SA1 }, true],
+    ])('with %s, closes without a restore', async (_label, s, alerts) => {
       await seed(PK, s);
       const io = fakeIo({ readSuspension: async () => at1, relayUnsuspendIf: async () => ({ outcome: 'not_suspended' as const }) });
 
@@ -979,6 +986,12 @@ describe('repair on retry after a landed lift', () => {
         { action: 'cancel_suspension_timer', reason: 'Account was no longer suspended', moderator_pubkey: null },
       ]);
       expect(summary).toMatchObject({ alreadyLifted: 1, lifted: 0 });
+      if (alerts) {
+        expect(io.alert).toHaveBeenCalledTimes(1);
+        expect(io.alert.mock.calls[0][0]).toContain('the relay no longer lists the suspension the timer had tried to lift');
+      } else {
+        expect(io.alert).not.toHaveBeenCalled();
+      }
     });
   });
 });
@@ -1897,8 +1910,8 @@ describe('automatic lifting switched off', () => {
   });
 
   // Switched off, the timer sends no message and makes no Keycast write, so a late-landed lift
-  // closes quietly, as any account found no longer suspended does.
-  it('a late-landed lift still closes as already_lifted, with no message or Keycast', async () => {
+  // closes as any account found no longer suspended does, and a person is told once to finish it.
+  it('a late-landed lift still closes as already_lifted, with no message or Keycast, and alerts', async () => {
     await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
     const io = fakeIo({ readSuspension: async () => ({ suspended: false }) });
 
@@ -1906,6 +1919,8 @@ describe('automatic lifting switched off', () => {
 
     expectNoLift(io);
     expect((await record())!.status).toBe('already_lifted');
+    expect(io.alert).toHaveBeenCalledTimes(1);
+    expect(io.alert.mock.calls[0][0]).toContain('the relay no longer lists the suspension the timer had tried to lift');
   });
 
   it('a row not yet due is left alone', async () => {

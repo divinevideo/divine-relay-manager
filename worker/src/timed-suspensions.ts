@@ -823,6 +823,22 @@ export async function runTimedSuspensionTick(
     });
     return true;
   };
+  // closeAlreadyLifted for an account the relay no longer suspends. When the row still holds a
+  // lift target but the timer is not finishing that lift (switched off, or its attempt count was
+  // reset by an end-date change), an earlier lift of that target may have landed late: Keycast
+  // can then still read suspended and no restored message went out. Closing is still right, so
+  // nothing more is written, but a person is told once so the account does not stay half
+  // restored unnoticed.
+  const closeNotSuspended = async (cur: RowCursor, row: SuspensionRecord): Promise<boolean> => {
+    const closed = await closeAlreadyLifted(cur, NOT_SUSPENDED_REASON);
+    if (closed && row.lift_suspended_at !== null) {
+      eventLines.set(cur.pubkey,
+        `• ${cur.pubkey}: relay step, the relay no longer lists the suspension the timer had tried to lift, `
+        + 'so the timer closed without a restore; if that earlier lift landed late, check Keycast and send the '
+        + 'restored message by hand');
+    }
+    return closed;
+  };
   const closeReplaced = async (cur: RowCursor, target: string, seen?: string): Promise<boolean> => {
     console.log(`[timedSuspensionTick] ${cur.pubkey}: the relay suspension the timer targets (suspended_at ${target}) `
       + `was replaced by a newer one${seen ? ` (suspended_at ${seen})` : ''}; closing the timer and leaving the newer one`);
@@ -1200,7 +1216,7 @@ export async function runTimedSuspensionTick(
         }
         // Lifted some other way (age review cleared it, say): done, with no message and no
         // Keycast change (spec decision 12).
-        return closeAlreadyLifted(cur, NOT_SUSPENDED_REASON);
+        return closeNotSuspended(cur, row);
       }
       // An age-review suspension is the age-review flow's to lift, never the timer's.
       if (entry.reason === 'age_review') return fail(cur, 'age_review row');
@@ -1264,7 +1280,7 @@ export async function runTimedSuspensionTick(
             + 'landed before this call; finishing the lift');
           return finishLift(cur);
         }
-        return closeAlreadyLifted(cur, NOT_SUSPENDED_REASON);
+        return closeNotSuspended(cur, row);
       }
       if (outcome === 'changed') return closeReplaced(cur, target);
       if (outcome !== 'lifted') {
