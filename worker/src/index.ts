@@ -77,13 +77,14 @@ import { isResolutionLabel as isResolutionLabelEvent, recordResolutionLabel } fr
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
 import {
   applyUnbanChoice,
-  autoLiftEnabled, type NoticeEnd,
+  autoLiftEnabled, END_WITHDRAWN, markEndTold, type NoticeEnd,
   endSuspensionRecord,
   getSuspensionRecord,
   handleChangeSuspensionEnd,
   handleListSuspensions,
   recordSuspensionDecision,
   replaceSuspensionRecord,
+  type ReplaceResult,
   restoreAfterManualUnsuspend,
   runTimedSuspensionTick,
   suspensionAsShown,
@@ -2151,9 +2152,11 @@ async function runRelayRpc(
         let recorded = false;
         let racedLift = false;
         let writeFailed = false;
+        let replaced: ReplaceResult = { recorded: false };
         if (env.DB) {
           try {
-            recorded = (await replaceSuspensionRecord(env.DB, { pubkey, endsAt, moderator: moderator ?? null })).recorded;
+            replaced = await replaceSuspensionRecord(env.DB, { pubkey, endsAt, moderator: moderator ?? null });
+            recorded = replaced.recorded;
             racedLift = !recorded;
           } catch (err) {
             writeFailed = true;
@@ -2194,10 +2197,24 @@ async function runRelayRpc(
           });
         }
         enforceKeycastState('suspend', pubkey, () => suspendUser(pubkey, 'moderation', env, moderator), ctx);
-        // Only a recorded end is stated: an end nothing will act on would be untrue. So none
-        // while automatic lifting is off, though the record and decision row keep it.
-        notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', reason || 'Account suspended by moderator', ctx,
-          recorded && endsAt && autoLiftEnabled(env) ? endsAt : undefined);
+        // Which message follows what the person was last told. A recorded end is stated only
+        // while automatic lifting is on (an end nothing will act on would be untrue), and the
+        // flag is set only after moderation-service confirms the DM was sent. If the person was
+        // told an end date, that date is withdrawn when this suspend has no end, or when lifting
+        // is off (nothing lifts automatically, so the told date no longer applies); this is
+        // gated by the flag, not the switch. Otherwise today's plain notice, no flag write.
+        const db = env.DB;
+        if (db && replaced.recorded && endsAt && autoLiftEnabled(env)) {
+          const key = { pubkey, setAt: replaced.setAt, endsAt };
+          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', reason || 'Account suspended by moderator', ctx,
+            endsAt, () => markEndTold(db, key, 1));
+        } else if (db && replaced.recorded && replaced.endToldBefore && (endsAt === null || !autoLiftEnabled(env))) {
+          const key = { pubkey, setAt: replaced.setAt, endsAt };
+          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension end date withdrawn', ctx,
+            END_WITHDRAWN, () => markEndTold(db, key, 0));
+        } else {
+          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', reason || 'Account suspended by moderator', ctx);
+        }
         if (suspensionField !== undefined) {
           suspensionResponse = { endsAt: recorded ? endsAt : null, recorded, decisionRecorded };
         }

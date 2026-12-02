@@ -7,7 +7,7 @@ import { ensureSchema } from '../src/db';
 import { isHumanHandling } from '../../shared/handling';
 import { DURATION_ERROR, formatSuspensionEnd, suspensionEndsAt } from '../../shared/suspension';
 import { emptyManagementState, managementFake, type ManagementState } from '../src/test-helpers/management-fake';
-import { runTimedSuspensionTick } from '../src/timed-suspensions';
+import { markEndTold, runTimedSuspensionTick } from '../src/timed-suspensions';
 import { liveSuspensionIo } from '../src/timed-suspensions-io';
 
 const TEST_NSEC = 'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5';
@@ -86,16 +86,16 @@ async function rpc(body: Record<string, unknown>, e: unknown = env()) {
   return { status: res.status, json };
 }
 
-type Row = { status: string; ends_at: string | null; set_by: string | null; version: number };
+type Row = { status: string; ends_at: string | null; set_by: string | null; version: number; end_told: number; set_at: string };
 const record = () => DB.prepare('SELECT * FROM timed_suspensions WHERE pubkey = ?').bind(PK).first<Row>();
 const decisions = async () => (await DB.prepare(
   'SELECT action, reason, moderator_pubkey FROM moderation_decisions WHERE target_id = ? ORDER BY id',
 ).bind(PK).all<{ action: string; reason: string; moderator_pubkey: string | null }>()).results;
 
-async function seedRecord(status: string, endsAt: string | null) {
+async function seedRecord(status: string, endsAt: string | null, endTold = 0) {
   await DB.prepare(
-    `INSERT INTO timed_suspensions (pubkey, ends_at, status, set_by, set_at) VALUES (?, ?, ?, NULL, ?)`,
-  ).bind(PK, endsAt, status, new Date().toISOString()).run();
+    `INSERT INTO timed_suspensions (pubkey, ends_at, status, set_by, set_at, end_told) VALUES (?, ?, ?, NULL, ?, ?)`,
+  ).bind(PK, endsAt, status, new Date().toISOString(), endTold).run();
 }
 
 describe('suspendpubkey with an end time', () => {
@@ -291,6 +291,128 @@ describe('suspendpubkey with an end time', () => {
     expect(fake.alerts).toHaveLength(1);
     expect(fake.alerts[0]).toContain(PK);
     expect(errors.mock.calls.some(c => String(c[0]).includes('lifting') && String(c[0]).includes(PK))).toBe(true);
+  });
+});
+
+describe('the suspension message follows what the person was last told', () => {
+  const dated = { method: 'suspendpubkey', params: [PK, 'policy'], suspension: { duration: { value: 3, unit: 'days' } } };
+  const undated = { method: 'suspendpubkey', params: [PK, 'policy'], suspension: { duration: null } };
+
+  it('a dated suspend with lifting on sends the dated notice and marks end_told once accepted', async () => {
+    const fake = setup();
+    const res = await rpc(dated);
+    const endsAt = (res.json.suspension as { endsAt: string }).endsAt;
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENDED', endsAt });
+    expect(await record()).toMatchObject({ end_told: 1, ends_at: endsAt });
+  });
+
+  it('a dated notice answered dm_sent false leaves end_told 0', async () => {
+    const fake = setup({ notifyAnswer: { dm_sent: false } });
+    await rpc(dated);
+    expect(fake.notifies).toHaveLength(1);
+    expect((await record())?.end_told).toBe(0);
+  });
+
+  it('an undated re-suspend after a told date sends exactly one withdrawal and clears end_told', async () => {
+    const fake = setup();
+    await seedRecord('active', '2030-01-01T00:00:00.000Z', 1);
+    await rpc(undated);
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0].action).toBe('ACCOUNT_SUSPENSION_CHANGED');
+    expect(fake.notifies[0].endDateWithdrawn).toBe(true);
+    expect('endsAt' in fake.notifies[0]).toBe(false);
+    expect(await record()).toMatchObject({ end_told: 0, ends_at: null });
+  });
+
+  it('an undated re-suspend over an already_lifted record that was told sends the withdrawal', async () => {
+    const fake = setup();
+    await seedRecord('already_lifted', '2030-01-01T00:00:00.000Z', 1);
+    await rpc(undated);
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0].action).toBe('ACCOUNT_SUSPENSION_CHANGED');
+    expect((await record())?.end_told).toBe(0);
+  });
+
+  it('an undated re-suspend when never told sends the plain notice', async () => {
+    const fake = setup();
+    await seedRecord('active', '2030-01-01T00:00:00.000Z', 0);
+    await rpc(undated);
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0].action).toBe('ACCOUNT_SUSPENDED');
+    expect('endDateWithdrawn' in fake.notifies[0]).toBe(false);
+    expect((await record())?.end_told).toBe(0);
+  });
+
+  it('an undated suspend with no previous row sends the plain notice', async () => {
+    const fake = setup();
+    await rpc(undated);
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0].action).toBe('ACCOUNT_SUSPENDED');
+    expect('endDateWithdrawn' in fake.notifies[0]).toBe(false);
+  });
+
+  it('a withdrawal goes out while lifting is off when the flag is 1', async () => {
+    const fake = setup();
+    await seedRecord('active', '2030-01-01T00:00:00.000Z', 1);
+    await rpc(undated, envWithAutoLift('false'));
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0].action).toBe('ACCOUNT_SUSPENSION_CHANGED');
+    expect((await record())?.end_told).toBe(0);
+  });
+
+  it('a dated suspend while lifting is off sends the plain notice and leaves end_told 0', async () => {
+    const fake = setup();
+    await rpc(dated, envWithAutoLift('false'));
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0].action).toBe('ACCOUNT_SUSPENDED');
+    expect('endsAt' in fake.notifies[0]).toBe(false);
+    expect((await record())?.end_told).toBe(0);
+  });
+
+  it('a dated suspend while lifting is off over a told date sends the withdrawal and clears end_told', async () => {
+    const fake = setup();
+    await seedRecord('active', '2030-01-01T00:00:00.000Z', 1);
+    await rpc(dated, envWithAutoLift('false'));
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0].action).toBe('ACCOUNT_SUSPENSION_CHANGED');
+    expect(fake.notifies[0].endDateWithdrawn).toBe(true);
+    expect('endsAt' in fake.notifies[0]).toBe(false);
+    expect((await record())?.end_told).toBe(0);
+  });
+
+  it('a withdrawal that is not accepted leaves end_told 1', async () => {
+    const fake = setup({ fail: { notify: true } });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await seedRecord('active', '2030-01-01T00:00:00.000Z', 1);
+    await rpc(undated);
+    expect(fake.notifies).toHaveLength(1);
+    expect((await record())?.end_told).toBe(1);
+  });
+
+  it('a late dated acknowledgement for a replaced record marks nothing', async () => {
+    setup();
+    const first = await rpc(dated);
+    const firstEnds = (first.json.suspension as { endsAt: string }).endsAt;
+    const firstRow = await record();
+    await new Promise(r => setTimeout(r, 5));
+    await rpc(undated);
+    const before = await record();
+    expect(await markEndTold(DB, { pubkey: PK, setAt: firstRow!.set_at, endsAt: firstEnds }, 1)).toBe(false);
+    expect(await record()).toEqual(before);
+  });
+
+  it('a failed record write sends today\'s notice and no withdrawal', async () => {
+    const fake = setup();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await DB.prepare('DROP TABLE timed_suspensions').run();
+    try {
+      await rpc(undated);
+      expect(fake.notifies).toHaveLength(1);
+      expect(fake.notifies[0].action).toBe('ACCOUNT_SUSPENDED');
+    } finally {
+      await ensureSchema(DB);
+    }
   });
 });
 
