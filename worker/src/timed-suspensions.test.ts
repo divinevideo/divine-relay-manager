@@ -75,8 +75,8 @@ describe('restoreAfterLift', () => {
       expect(io.keycastActivate).toHaveBeenCalledWith(PK, undefined, { expectedStatus: 'suspended' });
     });
 
-    // A handled, expected outcome: the timer's caller logs it once, at log level (Matt's ruling:
-    // log only), so restoreAfterLift itself writes nothing for it.
+    // A handled, expected outcome (the change Keycast holds stands, and nobody needs to act): the
+    // timer's caller logs it once, at log level, so restoreAfterLift itself writes nothing for it.
     it('maps a Keycast status_mismatch to conflict and leaves the logging to the caller', async () => {
       const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
       const logs = vi.spyOn(console, 'log').mockImplementation(() => {});

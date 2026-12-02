@@ -8,6 +8,7 @@ import {
   callNip86Rpc,
   banPubkey,
   isTimerOnlyMethod,
+  UNSUSPEND_IF_METHOD,
   TIMER_ONLY_METHOD_REFUSED,
   type BanPubkeyResult,
   type Nip86RpcResult,
@@ -1874,7 +1875,7 @@ async function runRelayRpc(
     return jsonResponse(
       {
         success: false,
-        error: 'unsuspendpubkeyif is used only by the suspension timer; use unsuspendpubkey',
+        error: `${UNSUSPEND_IF_METHOD} is used only by the suspension timer; use unsuspendpubkey`,
         code: TIMER_ONLY_METHOD_REFUSED,
       },
       403,

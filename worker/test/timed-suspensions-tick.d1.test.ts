@@ -637,10 +637,10 @@ describe('conditional lift (Phase 1)', () => {
     expect(summary).toMatchObject({ alreadyLifted: 1, failed: 0 });
   });
 
-  // Matt's ruling: a lift reported failed whose read-back still showed the target may land
-  // later. The next tick then finds the account not suspended; with the timer's own attempt on
-  // record, that is the timer's lift, so it is finished (restored message, Keycast) rather than
-  // closed quietly with Keycast still suspended and nobody told.
+  // A lift reported failed whose read-back still showed the target may land later. The next tick
+  // then finds the account not suspended; with the timer's own attempt on record, that is the
+  // timer's lift, so it is finished (restored message, Keycast) rather than closed quietly with
+  // Keycast still suspended and nobody told.
   it('a failed lift that landed after its read-back is finished on the next tick', async () => {
     await seed(PK);
     const io = fakeIo({
@@ -814,8 +814,9 @@ describe('repair on retry after a landed lift', () => {
       expect(summary).toMatchObject({ alreadyLifted: 1, lifted: 0, failed: 0 });
     });
 
-    // Coordinator ruling (after Matt's late-lift ruling): back to active with the target kept, so
-    // the next tick's fresh read takes the late-lift path, repeats the repair and finishes.
+    // Back to active with the target kept, so the next tick's fresh read takes the late-lift path,
+    // repeats the repair and finishes: the timer finishes its own landed lift automatically, so the
+    // person is told and Keycast is restored.
     it('the repair call fails too: back to active with an attempt counted and the target kept, nothing sent; the next tick finishes', async () => {
       await seed(PK);
       const io = fakeIo({
@@ -879,8 +880,9 @@ describe('repair on retry after a landed lift', () => {
       expect(io.alert.mock.calls[0][0]).toContain(`• ${PK}: relay step, stale lift claim closed; a newer suspension`);
     });
 
-    // Coordinator ruling: back to active (target kept, claim released) rather than left lifting,
-    // so Phase 1 repeats the repair and finishes the lift with the restored message.
+    // Back to active (target kept, claim released) rather than left lifting, so Phase 1 repeats the
+    // repair and finishes the lift with the restored message, instead of a recovery that cannot
+    // send it.
     it('the repair call fails: back to active with an attempt counted and the target kept, nothing sent; the next tick finishes', async () => {
       await seed(PK, stale);
       const io = fakeIo({
@@ -942,8 +944,9 @@ describe('repair on retry after a landed lift', () => {
   });
 
   describe('Phase 1, the relay answers not suspended to the conditional call', () => {
-    // Late-lift ruling: an earlier attempt's lift landed between this tick's fresh read and its
-    // relay call. The relay already repaired in that same call, so no second call.
+    // An earlier attempt's lift landed between this tick's fresh read and its relay call: the
+    // timer's own landed lift, finished so the person is told and Keycast is restored. The relay
+    // already repaired in that same call, so no second call.
     it('with the timer\'s earlier attempt on record, finishes the lift', async () => {
       await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
       const io = fakeIo({
@@ -1385,7 +1388,7 @@ describe('re-check immediately before restoring', () => {
       expect(await decisions()).toEqual([LIFTED, SUSPENDED_AGAIN]);
     });
 
-    // Matt's ruling finishes a late-landed lift through the same path, so it gets the same check.
+    // A late-landed lift is finished through the same path, so it gets the same check.
     it('a late-landed lift is also withheld when the account is suspended again', async () => {
       await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
       const io = fakeIo({ readSuspension: inTurn<Read>({ suspended: false }, at2) });
@@ -1474,7 +1477,7 @@ describe('re-check immediately before restoring', () => {
       expect(await record()).toMatchObject({ status: 'lifted', attempts: 0, last_error: null });
       expect(await decisions()).toEqual([LIFTED]);
       expect(summary).toMatchObject({ lifted: 1, failed: 0 });
-      // Logged exactly once, at log level: a handled, expected outcome (Matt's ruling: log only).
+      // Logged exactly once, at log level: a handled, expected outcome that needs nobody to act.
       expect(loggedLines().split(`${PK}: Keycast was no longer suspended at the activate`)).toHaveLength(2);
       expect(vi.mocked(console.error).mock.calls.map(c => c.join(' ')).filter(l => l.includes('Keycast'))).toEqual([]);
 
@@ -1894,7 +1897,7 @@ describe('automatic lifting switched off', () => {
   });
 
   // Switched off, the timer sends no message and makes no Keycast write, so a late-landed lift
-  // closes as it did before the late-lift ruling.
+  // closes quietly, as any account found no longer suspended does.
   it('a late-landed lift still closes as already_lifted, with no message or Keycast', async () => {
     await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
     const io = fakeIo({ readSuspension: async () => ({ suspended: false }) });

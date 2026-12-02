@@ -282,7 +282,8 @@ export async function restoreAfterLift(
   const res = keycast.value;
   if (res.success) return 'ok';
   // Only with expectedStatus (the timer). A handled outcome, not an error: the timer logs it
-  // once, at log level, where it settles the lift (Matt's ruling: log only).
+  // once, at log level, where it settles the lift. No alert: the change Keycast already holds
+  // came from a moderator or a ban, which stands, and there is nothing for a person to do.
   if (res.conflict) return 'conflict';
   if (res.notFound) {
     // Self-custody: no Keycast account, and the relay lift is the whole restore (#269).
@@ -833,8 +834,9 @@ export async function runTimedSuspensionTick(
   // the caller closes as replaced. A failure (or a throw, or any other answer) is a failed
   // attempt and sends nothing: the row goes back to active with the target kept and any claim
   // released, so Phase 1's next fresh read finds the timer's earlier lift on record, repeats
-  // this call and finishes the lift with its restored message (coordinator ruling, following
-  // Matt's late-lift ruling). From Phase 1 that read is the next tick's. From Phase 0 the row is
+  // this call and finishes the lift with its restored message: the timer finishes its own landed
+  // lift automatically, so the person is told and Keycast is restored without a person stepping
+  // in. From Phase 1 that read is the next tick's. From Phase 0 the row is
   // already due, so Phase 1 usually retries it in the same tick, and two failures there count
   // two attempts: the usual third-attempt alert can then come a tick early.
   const repairLandedLift = async (cur: RowCursor, target: string): Promise<'continue' | 'changed' | 'failed'> => {
@@ -1169,10 +1171,11 @@ export async function runTimedSuspensionTick(
       if (entry === 'unknown') return fail(cur, 'relay suspended list unreadable');
       if (!entry.suspended) {
         // The timer's own earlier attempt (counted, with its target recorded) was reported
-        // failed, but its read-back still showed the target: that lift can land later (Matt's
-        // ruling). Finish it like any landed lift, rather than leave Keycast suspended and the
-        // person untold, after the relay's repair call. The ban and age-review checks above have
-        // already run, and clearToRestore re-checks both, so a ban or an open case still wins.
+        // failed, but its read-back still showed the target: that lift can land later, and this
+        // is it. Finish it like any landed lift, so the person is told and Keycast is restored,
+        // rather than leave Keycast suspended and the person untold. First the relay's repair
+        // call. The ban and age-review checks above have already run, and clearToRestore
+        // re-checks both, so a ban or an open case still wins.
         // No claim: the repair call is conditional on the stored target, so it cannot lift a
         // newer suspension, and finishLift's CAS compares the version read here.
         // Switched off, the timer sends no message and writes nothing: it closes as before.
@@ -1241,9 +1244,10 @@ export async function runTimedSuspensionTick(
       const outcome = lift?.outcome;
       if (outcome === 'not_suspended') {
         // The timer's own earlier attempt is on record (on the row as read before the claim):
-        // its lift landed between this tick's fresh read and this call, so it is finished like
-        // the fresh-read case above (Matt's late-lift ruling). The relay already ran its repair
-        // in this same call. autoLift is true here: the switched-off branch returned above.
+        // its lift landed between this tick's fresh read and this call. It is finished like the
+        // fresh-read case above, so the person is told and Keycast is restored. The relay already
+        // ran its repair in this same call. autoLift is true here: the switched-off branch
+        // returned above.
         if (earlierLiftOnRecord(row)) {
           console.log(`[timedSuspensionTick] ${pubkey}: an earlier lift of suspended_at ${row.lift_suspended_at} `
             + 'landed before this call; finishing the lift');
