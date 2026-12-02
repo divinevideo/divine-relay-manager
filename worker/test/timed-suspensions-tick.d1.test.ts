@@ -52,15 +52,15 @@ const envOff = (...value: [] | [string | undefined]) =>
   ({ DB, ENVIRONMENT: 'test', TIMED_SUSPENSION_AUTO_LIFT_ENABLED: value.length ? value[0] : 'false' });
 
 type Seed = Partial<Pick<SuspensionRecord,
-  'status' | 'ends_at' | 'attempts' | 'last_error' | 'last_attempt_at' | 'last_alerted_at' | 'claimed_at' | 'version'>>;
+  'status' | 'ends_at' | 'attempts' | 'last_error' | 'last_attempt_at' | 'last_alerted_at' | 'claimed_at' | 'version' | 'end_told'>>;
 async function seed(pubkey: string, s: Seed = {}) {
   await DB.prepare(`
     INSERT INTO timed_suspensions
-      (pubkey, ends_at, status, set_by, set_at, version, attempts, last_error, last_attempt_at, last_alerted_at, claimed_at)
-    VALUES (?, ?, ?, NULL, '2026-11-01T00:00:00.000Z', ?, ?, ?, ?, ?, ?)
+      (pubkey, ends_at, status, set_by, set_at, version, attempts, last_error, last_attempt_at, last_alerted_at, claimed_at, end_told)
+    VALUES (?, ?, ?, NULL, '2026-11-01T00:00:00.000Z', ?, ?, ?, ?, ?, ?, ?)
   `).bind(
     pubkey, s.ends_at === undefined ? ONE_MIN_AGO : s.ends_at, s.status ?? 'active', s.version ?? 1,
-    s.attempts ?? 0, s.last_error ?? null, s.last_attempt_at ?? null, s.last_alerted_at ?? null, s.claimed_at ?? null,
+    s.attempts ?? 0, s.last_error ?? null, s.last_attempt_at ?? null, s.last_alerted_at ?? null, s.claimed_at ?? null, s.end_told ?? 0,
   ).run();
 }
 const record = (pubkey = PK) =>
@@ -1104,5 +1104,32 @@ describe('automatic lifting switched off', () => {
 
     expectNoLift(io);
     expect((await record())!.status).toBe('active');
+  });
+});
+
+// The told-end flag follows the restore: cleared when the suspension really ends, kept on every
+// stand-down (a ban, a re-suspend) where the person may still be under the dated message.
+describe('the told-end flag on the tick\'s paths', () => {
+  it('a timed lift clears end_told with the restore', async () => {
+    await seed(PK, { end_told: 1 });
+    const io = fakeIo();
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(io.keycastActivate).toHaveBeenCalledTimes(1);
+    expect(await record()).toMatchObject({ status: 'lifted', end_told: 0 });
+  });
+
+  it('a record closed as no longer suspended clears end_told', async () => {
+    await seed(PK, { end_told: 1 });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: false }) });
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(await record()).toMatchObject({ status: 'already_lifted', end_told: 0 });
+  });
+
+  it('a lift held back by a ban at the re-check keeps end_told', async () => {
+    await seed(PK, { end_told: 1 });
+    const io = fakeIo({ readBan: inTurn<boolean | 'unknown'>(false, true) });
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(io.notify).not.toHaveBeenCalled();
+    expect(await record()).toMatchObject({ status: 'keycast_pending', end_told: 1 });
   });
 });

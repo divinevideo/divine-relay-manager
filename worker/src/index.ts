@@ -2227,7 +2227,7 @@ async function runRelayRpc(
         // send a second "restored" notice (spec decision 14).
         if (ctx) {
           ctx.waitUntil(restoreAfterManualUnsuspend(io, pubkey, {
-            reason: reason || 'Account restored by moderator', moderator, environment: env.ENVIRONMENT,
+            reason: reason || 'Account restored by moderator', moderator, environment: env.ENVIRONMENT, db: env.DB,
           }));
         } else {
           console.warn(`[handleRelayRpc] No ExecutionContext; skipping restore notice and Keycast unsuspend for ${pubkey}`);

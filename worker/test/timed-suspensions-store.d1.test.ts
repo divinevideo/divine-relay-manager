@@ -158,6 +158,16 @@ describe('end_told flag store functions', () => {
     expect(await flag()).toBe(0);
   });
 
+  it('clearEndTold with a setAt leaves a replaced record\'s flag alone', async () => {
+    await force(PK, 'active');
+    await setEndTold(PK, 1);
+    const row = (await getSuspensionRecord(DB, PK))!;
+    await clearEndTold(DB, PK, '2099-01-01T00:00:00.000Z');
+    expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(1);
+    await clearEndTold(DB, PK, row.set_at);
+    expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(0);
+  });
+
   it('clearEndTold resolves without throwing when the database throws', async () => {
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     const broken = { prepare: () => { throw new Error('D1 down'); } } as unknown as D1Database;

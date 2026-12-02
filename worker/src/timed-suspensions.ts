@@ -189,9 +189,15 @@ export async function markEndTold(db: D1Database, key: EndToldKey, told: 0 | 1):
 }
 
 // Best effort: a failure here never blocks the action that called it. Never bumps `version`.
-export async function clearEndTold(db: D1Database, pubkey: string): Promise<void> {
+// With `setAt`, only that record instance is written, so a re-suspend that replaced the record
+// since the caller read it keeps its own flag. Callers with no record read in hand omit it.
+export async function clearEndTold(db: D1Database, pubkey: string, setAt?: string): Promise<void> {
   try {
-    await db.prepare('UPDATE timed_suspensions SET end_told = 0 WHERE pubkey = ?').bind(pubkey).run();
+    if (setAt === undefined) {
+      await db.prepare('UPDATE timed_suspensions SET end_told = 0 WHERE pubkey = ?').bind(pubkey).run();
+    } else {
+      await db.prepare('UPDATE timed_suspensions SET end_told = 0 WHERE pubkey = ? AND set_at = ?').bind(pubkey, setAt).run();
+    }
   } catch (error) {
     console.error('[clearEndTold] Failed to clear the told-end flag:', error);
   }
@@ -331,7 +337,7 @@ export async function restoreAfterLift(
 export async function restoreAfterManualUnsuspend(
   io: SuspensionIo,
   pubkey: string,
-  a: { reason: string; moderator?: string; environment?: string },
+  a: { reason: string; moderator?: string; environment?: string; db?: D1Database },
 ): Promise<void> {
   let ban: boolean | 'unknown';
   try {
@@ -341,6 +347,9 @@ export async function restoreAfterManualUnsuspend(
     ban = 'unknown';
   }
   if (ban === false) {
+    // The suspension really ended: the person is no longer under a dated message. A banned or
+    // unreadable account keeps the flag, since the suspension may still stand.
+    if (a.db) await clearEndTold(a.db, pubkey);
     await restoreAfterLift(io, pubkey, { reason: a.reason, moderator: a.moderator });
     return;
   }
@@ -526,6 +535,8 @@ export async function applyUnbanChoice(
     }
     // Why the restore is withheld, when it is: the record moved, or could not be checked.
     let withheld: 'changed' | 'unchecked' | null = null;
+    // The set_at of the record read after the relay unsuspend, when one was read.
+    let endedSetAt: string | undefined;
     if (db && shownVersion === undefined) {
       try {
         await endSuspensionRecord(db, pubkey, 'cancelled_unsuspend');
@@ -540,6 +551,7 @@ export async function applyUnbanChoice(
       // the record unverified, so it fails closed the same way.
       try {
         const after = await getSuspensionRecord(db, pubkey);
+        endedSetAt = after?.set_at;
         if (!suspensionAsShown(after, shownVersion)) withheld = 'changed';
         else if (after && IN_FORCE.includes(after.status)
           && !(await endSuspensionRecord(db, pubkey, 'cancelled_unsuspend', after.version))) withheld = 'changed';
@@ -563,6 +575,8 @@ export async function applyUnbanChoice(
       }
       return unknown();
     }
+    // The suspension really ended (clearEndTold never throws).
+    if (db) await clearEndTold(db, pubkey, endedSetAt);
     waitUntil.push(restoreAfterLift(io, pubkey, { reason: 'Account restored by moderator', moderator: a.moderator }));
     const decisionRecorded = await decide(SUSPENSION_ACTIONS.unsuspend, 'Unbanned; suspension ended');
     return { state: 'ended', decisionRecorded, waitUntil };
@@ -1040,7 +1054,7 @@ export async function runTimedSuspensionTick(
       if (!entry.suspended) {
         // Lifted some other way (age review cleared it, say): done, with no message and no
         // Keycast change (spec decision 12).
-        if (await cas(cur, { status: 'already_lifted' })) {
+        if (await cas(cur, { status: 'already_lifted', end_told: 0 })) {
           summary.alreadyLifted += 1;
           await recordSuspensionDecision(db, {
             pubkey, action: SUSPENSION_ACTIONS.cancelTimer, reason: 'Account was no longer suspended',
@@ -1131,6 +1145,9 @@ export async function runTimedSuspensionTick(
       // A ban or a moderator change since the first reads: no message, no Keycast. The row
       // stays keycast_pending; Phase 2 settles a ban without a call on a later tick.
       if (!(await clearToRestore(cur, { messageWithheld: true }))) return;
+      // The restore is going out: the suspension has ended, so the told date no longer applies.
+      // Cleared with the restore, not on its acknowledgement; every stand-down above keeps it.
+      await clearEndTold(db, pubkey, row.set_at);
       // Start the restored notice and Keycast activation together.
       const leg = await restoreAfterLift(io, pubkey, { reason: TIMER_REASON });
       if (leg === 'failed') return fail(cur, 'Keycast activate failed');
