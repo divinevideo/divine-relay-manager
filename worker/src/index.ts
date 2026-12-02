@@ -156,8 +156,9 @@ interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLo
   REPORT_WATCHER?: DurableObjectNamespace;
   // Auto-hide feature flag
   AUTO_HIDE_ENABLED?: string;
-  // "true" lets the scheduler lift timed suspensions whose end has passed; anything else is
-  // off (see autoLiftEnabled in timed-suspensions.ts).
+  // "true" lets the scheduler lift timed suspensions whose end has passed, only if the relay
+  // suspension and Keycast status are still what it read; anything else is off, per environment
+  // (see autoLiftEnabled in timed-suspensions.ts).
   TIMED_SUSPENSION_AUTO_LIFT_ENABLED?: string;
   // Admin API key — required on all admin endpoints when request doesn't come through CF Access
   ADMIN_API_KEY?: string;
@@ -2139,17 +2140,21 @@ async function runRelayRpc(
         }
         const checkAccount = 'Check its relay suspension and Keycast status, and suspend again if needed.';
         if (racedLift) {
-          // The timer claimed the row during the relay call, so its lift may undo this suspend:
-          // its relay unsuspend can land after ours, and its CAS still succeeds. Its claim is left
-          // alone. The moderator gets the pre-check's refusal; the person and Keycast are told
-          // nothing, so neither is told "suspended" just before the lift says "restored"; the
-          // history records the relay suspend that did happen; and a person checks the account.
+          // The timer claimed the row during the relay call. Its relay unsuspend is conditional on
+          // the suspension it read, so it will not lift this one, and it holds back its restored
+          // message and Keycast activate if it sees the new suspension. Its claim is left alone.
+          // The moderator gets the pre-check's refusal; the person and Keycast are told nothing
+          // here; the history records the relay suspend that did happen; and a person checks the
+          // account in case the timer's writes had already gone out.
           console.error(`[handleRelayRpc] suspend of ${pubkey} raced a timed lift (record is lifting); refused with 409`);
-          await io.alert(`:warning: [${env.ENVIRONMENT ?? 'unknown'}] A suspend raced a timed lift for ${pubkey}. ${checkAccount}`);
+          await io.alert(`:warning: [${env.ENVIRONMENT ?? 'unknown'}] A suspend raced a timed lift for ${pubkey}. The timer will not lift the new suspension, `
+            + `but check the account: if Keycast is active or a restored message went out, suspend again. `
+            + `Suspending again once the lift has settled also sends the right message. Any end date given was not saved.`);
           if (env.DB) {
             await recordSuspensionDecision(env.DB, {
               pubkey, action: SUSPENSION_ACTIONS.set,
-              reason: 'Suspended by moderator while a timed lift was in progress; the lift may undo this suspension'
+              reason: 'Suspended by moderator while a timed lift was in progress. The timer will not lift the new suspension, '
+                + 'and holds back its restored message and Keycast activate if it sees it.'
                 + (endsAt ? ` (end date ${endsAt} not saved)` : ''),
               moderator: moderator ?? null, human: true,
             });

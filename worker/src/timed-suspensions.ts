@@ -20,12 +20,12 @@ export interface SuspensionRecord {
   lift_suspended_at: string | null;
 }
 
-// Automatic lifting is behind a switch, off unless the var is exactly "true". The relay and
-// Keycast writes a lift makes cannot be made conditional on the state the tick read, so a
-// moderator's action landing in that window could be undone. Until Platform supplies
-// conditional enforcement writes (or an alternative is designed and reviewed), the timer only
-// alerts when an end passes, a moderator unsuspends by hand, and the person is never told an
-// end date. A missing or unrecognised value is off: fail closed.
+// Automatic lifting is behind a switch, off unless the var is exactly "true". The lift is
+// conditional on the relay suspension and the Keycast status it read, so a ban or a newer
+// suspension landing in that window is not undone. The switch stays per environment, so each can turn
+// lifting on once it has been checked there. When off, the timer only alerts when an end
+// passes, a moderator unsuspends by hand, and the person is never told an end date. A missing
+// or unrecognised value is off: fail closed.
 export interface AutoLiftEnv { TIMED_SUSPENSION_AUTO_LIFT_ENABLED?: string }
 export function autoLiftEnabled(env: AutoLiftEnv): boolean {
   return env.TIMED_SUSPENSION_AUTO_LIFT_ENABLED === 'true';

@@ -254,8 +254,8 @@ describe('suspendpubkey with an end time', () => {
     expect(await record()).toMatchObject({ status: 'active', ends_at: null });
   });
 
-  // F12's narrow race: the timer claims the row while the relay suspend is in flight, so its
-  // lift may undo this suspend. The claim is left alone, the moderator gets the same 409 as
+  // F12's narrow race: the timer claims the row while the relay suspend is in flight. Its lift
+  // is conditional, so it will not lift this suspend. The claim is left alone, the moderator gets the same 409 as
   // the pre-check, nothing is sent to the person or Keycast, the history says what happened,
   // and the team is alerted to check the account.
   it.each([
@@ -287,9 +287,13 @@ describe('suspendpubkey with an end time', () => {
     const rows = await decisions();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ action: 'suspend_user', moderator_pubkey: MOD });
-    expect(rows[0].reason).toMatch(/^Suspended by moderator while a timed lift was in progress; the lift may undo this suspension/);
+    expect(rows[0].reason).toMatch(/^Suspended by moderator while a timed lift was in progress\. The timer will not lift the new suspension, and holds back its restored message and Keycast activate if it sees it\./);
+    expect(rows[0].reason).not.toContain('may undo');
     expect(fake.alerts).toHaveLength(1);
     expect(fake.alerts[0]).toContain(PK);
+    expect(fake.alerts[0]).toContain('Keycast is active');
+    expect(fake.alerts[0]).toContain('restored message');
+    expect(fake.alerts[0]).not.toContain('may undo');
     expect(errors.mock.calls.some(c => String(c[0]).includes('lifting') && String(c[0]).includes(PK))).toBe(true);
   });
 });
