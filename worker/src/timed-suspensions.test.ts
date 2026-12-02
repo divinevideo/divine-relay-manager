@@ -75,11 +75,15 @@ describe('restoreAfterLift', () => {
       expect(io.keycastActivate).toHaveBeenCalledWith(PK, undefined, { expectedStatus: 'suspended' });
     });
 
-    it('maps a Keycast status_mismatch to conflict and logs it', async () => {
+    // A handled, expected outcome: the timer's caller logs it once, at log level (Matt's ruling:
+    // log only), so restoreAfterLift itself writes nothing for it.
+    it('maps a Keycast status_mismatch to conflict and leaves the logging to the caller', async () => {
       const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const logs = vi.spyOn(console, 'log').mockImplementation(() => {});
       const { io } = fakeIo(async () => ({ success: false, conflict: true, error: '409: status_mismatch: active' }));
       expect(await restoreAfterLift(io, PK, { reason: 'r', expectedStatus: 'suspended' })).toBe('conflict');
-      expect(errors.mock.calls.some(c => String(c[0]).includes(PK))).toBe(true);
+      expect(errors).not.toHaveBeenCalled();
+      expect(logs).not.toHaveBeenCalled();
     });
   });
 
@@ -99,6 +103,8 @@ describe('restoreAfterLift', () => {
     await Promise.all(res.waitUntil);
     expect(unban.io.keycastActivate).toHaveBeenCalledTimes(1);
     expect(vi.mocked(unban.io.keycastActivate).mock.calls[0]).toEqual([PK, MOD]);
+    // Nothing to lift on the relay, and never the timer's conditional command.
+    expect(unban.io.relayUnsuspend).not.toHaveBeenCalled();
 
     // End now on a suspended account.
     const endNow = fakeIo(async () => ({ success: true }));
@@ -107,5 +113,13 @@ describe('restoreAfterLift', () => {
     await Promise.all(res2.waitUntil);
     expect(endNow.io.keycastActivate).toHaveBeenCalledTimes(1);
     expect(vi.mocked(endNow.io.keycastActivate).mock.calls[0]).toEqual([PK, MOD]);
+    // The moderator's relay call stays unconditional: the plain unsuspend, with the pubkey alone.
+    expect(vi.mocked(endNow.io.relayUnsuspend).mock.calls).toEqual([[PK]]);
+  });
+
+  // The fake io offers no relayUnsuspendIf, so a moderator path that reached for the timer's
+  // conditional command would throw and fail the tests above. Pinned here so that stays true.
+  it('the fake io used for the moderator paths has no conditional unsuspend', () => {
+    expect('relayUnsuspendIf' in fakeIo(async () => ({ success: true })).io).toBe(false);
   });
 });

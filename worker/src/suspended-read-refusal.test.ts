@@ -80,6 +80,53 @@ describe('/api/relay-rpc refuses suspended-account reads', () => {
   });
 });
 
+// unsuspendpubkeyif is the suspension timer's own command. Forwarded from this route it would
+// lift a suspension without the age-review guard, the Keycast sync or the timer's cancellation,
+// so no caller past the access gate may send it.
+describe('/api/relay-rpc refuses the timer-only conditional unsuspend', () => {
+  let fetchSpy: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    // A relay that would lift, so a forwarded call shows up as a 200.
+    fetchSpy = vi.fn(async () => new Response(JSON.stringify({ result: true }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchSpy);
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    'unsuspendpubkeyif',
+    'UnsuspendPubkeyIf',
+    'UNSUSPENDPUBKEYIF',
+    ' unsuspendpubkeyif ',
+    '\tunsuspendpubkeyif\n',
+  ])('refuses %j with 403 and never calls the relay', async (method) => {
+    const response = await worker.fetch(rpcRequest(method), makeEnv(), ctx);
+
+    expect(response.status).toBe(403);
+    const body = await response.json() as { success: boolean; code?: string };
+    expect(body.success).toBe(false);
+    expect(body.code).toBe('timer_only_method');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("refuses on moderation-service's MOD_RELAY_ADMIN_KEY too", async () => {
+    const response = await worker.fetch(rpcRequest('unsuspendpubkeyif', 'mod-shared-key'), makeEnv(), ctx);
+
+    expect(response.status).toBe(403);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  // The moderator's own unconditional unsuspend is not caught by this refusal (here the
+  // age-review guard, with no database in this env, answers instead).
+  it.each(['unsuspendpubkey', 'unsuspendpubkeyiff'])('does not refuse %j as timer-only', async (method) => {
+    const response = await worker.fetch(rpcRequest(method), makeEnv(), ctx);
+
+    const body = await response.json() as { code?: string };
+    expect(body.code).not.toBe('timer_only_method');
+  });
+});
+
 describe('isSuspendedReadMethod', () => {
   // The relay's RpcRequest.method is a String, so a non-string never dispatches
   // there; the check only has to answer false without throwing.

@@ -255,7 +255,8 @@ describe('suspendpubkey with an end time', () => {
   });
 
   // F12's narrow race: the timer claims the row while the relay suspend is in flight. Its lift
-  // is conditional, so it will not lift this suspend. The claim is left alone, the moderator gets the same 409 as
+  // is conditional, so it normally will not lift this suspend, but it can when its relay read
+  // came after this suspend landed, so neither text promises it. The claim is left alone, the moderator gets the same 409 as
   // the pre-check, nothing is sent to the person or Keycast, the history says what happened,
   // and the team is alerted to check the account.
   it.each([
@@ -287,10 +288,16 @@ describe('suspendpubkey with an end time', () => {
     const rows = await decisions();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ action: 'suspend_user', moderator_pubkey: MOD });
-    expect(rows[0].reason).toMatch(/^Suspended by moderator while a timed lift was in progress\. The timer will not lift the new suspension, and holds back its restored message and Keycast activate if it sees it\./);
+    expect(rows[0].reason).toMatch(new RegExp('^Suspended by moderator while a timed lift was in progress\\. '
+      + 'The timer lifts only the suspension it read, so it normally will not lift this one, unless it read the relay '
+      + 'after this suspend landed; it holds back its restored message and Keycast activate if it sees this suspension\\.'));
+    expect(rows[0].reason).not.toContain('The timer will not lift');
     expect(rows[0].reason).not.toContain('may undo');
     expect(fake.alerts).toHaveLength(1);
     expect(fake.alerts[0]).toContain(PK);
+    expect(fake.alerts[0]).toContain('normally will not lift the new one, unless it read the relay after this suspend landed');
+    expect(fake.alerts[0]).not.toContain('The timer will not lift');
+    expect(fake.alerts[0]).toContain('check the account');
     expect(fake.alerts[0]).toContain('Keycast is active');
     expect(fake.alerts[0]).toContain('restored message');
     expect(fake.alerts[0]).not.toContain('may undo');
@@ -333,7 +340,8 @@ describe('unsuspendpubkey and the timer', () => {
     const res = await rpc({ method: 'unsuspendpubkey', params: [PK] });
 
     expect(res.status).toBe(200);
-    expect(fake.relayWrites().map(c => c.method)).toEqual(['unsuspendpubkey']);
+    // The moderator's own unconditional method, forwarded as sent; never unsuspendpubkeyif.
+    expect(fake.relayWrites()).toEqual([{ method: 'unsuspendpubkey', params: [PK] }]);
     expect(await record()).toMatchObject({ status: 'cancelled_unsuspend' });
     expect(fake.notifies).toEqual([]);
     expect(fake.keycastPuts).toEqual([]);
@@ -870,7 +878,10 @@ describe('unbanpubkey and a running suspension', () => {
 
     expect(res.status).toBe(200);
     expect(res.json.suspension).toMatchObject({ state: 'ended' });
+    // The moderator's relay calls stay unconditional: the plain unsuspend with the pubkey alone,
+    // never the timer's unsuspendpubkeyif.
     expect(fake.relayWrites().map(c => c.method)).toEqual(['unbanpubkey', 'unsuspendpubkey']);
+    expect(fake.relayWrites()[1].params).toEqual([PK]);
     expect(await record()).toMatchObject({ status: 'cancelled_unsuspend' });
     expect(fake.notifies.map(n => n.action)).toEqual(['ACCOUNT_RESTORED']);
     expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', actor: MOD }]);

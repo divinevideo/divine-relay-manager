@@ -212,7 +212,8 @@ export async function readSuspensionEntry(
   return {
     suspended: true,
     reason: typeof reason === 'string' ? reason : null,
-    suspendedAt: typeof suspendedAt === 'string' ? suspendedAt : null,
+    // An empty string names no suspension, so it is no lift target: treated as none.
+    suspendedAt: typeof suspendedAt === 'string' && suspendedAt.length > 0 ? suspendedAt : null,
   };
 }
 

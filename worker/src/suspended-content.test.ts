@@ -200,7 +200,9 @@ describe('readSuspensionEntry', () => {
     ['absent', {}],
     ['a number', { suspended_at: 123 }],
     ['null', { suspended_at: null }],
-  ])('suspendedAt is null when the relay sends none or a non-string (%s)', async (_n, extra) => {
+    // Nothing to condition a lift on: an empty string must not become a lift target.
+    ['an empty string', { suspended_at: '' }],
+  ])('suspendedAt is null when the relay sends none, a non-string or an empty string (%s)', async (_n, extra) => {
     answer({ result: [{ pubkey: AUTHOR, ...extra }] });
     expect(await readSuspensionEntry(AUTHOR, env)).toEqual({ suspended: true, reason: null, suspendedAt: null });
   });

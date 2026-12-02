@@ -403,6 +403,19 @@ export const RELAY_NOT_SUSPENDED = 'Pubkey is not suspended';
 export const RELAY_SUSPENSION_CHANGED =
   "Suspension changed: the pubkey's current suspension is not the expected one; nothing was lifted";
 
+/** The code /api/relay-rpc answers with when it refuses a timer-only method. */
+export const TIMER_ONLY_METHOD_REFUSED = 'timer_only_method';
+
+/**
+ * Whether a caller-supplied method names the conditional unsuspend. It is the suspension
+ * timer's own command, so /api/relay-rpc refuses it. Matched trimmed and case-insensitive, like
+ * isSuspendedReadMethod, so a relay that ever normalises method names cannot reopen it. A
+ * non-string answers false: the relay never dispatches one.
+ */
+export function isTimerOnlyMethod(method: unknown): boolean {
+  return typeof method === 'string' && method.trim().toLowerCase() === UNSUSPEND_IF_METHOD;
+}
+
 /**
  * Lift a suspension only if it is still the one the caller read: the relay
  * compares `expectedSuspendedAt` (a `suspended_at` from listsuspendedpubkeys)
