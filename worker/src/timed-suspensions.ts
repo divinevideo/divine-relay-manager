@@ -17,6 +17,7 @@ export interface SuspensionRecord {
   set_by: string | null; set_at: string; changed_by: string | null; changed_at: string | null;
   version: number; attempts: number; last_error: string | null; last_attempt_at: string | null;
   last_alerted_at: string | null; claimed_at: string | null;
+  lift_suspended_at: string | null;
 }
 
 // Automatic lifting is behind a switch, off unless the var is exactly "true". The relay and
@@ -154,8 +155,8 @@ export async function changeSuspensionEnd(
 }
 
 type CasFields = Partial<Pick<SuspensionRecord,
-  'status' | 'attempts' | 'last_error' | 'last_attempt_at' | 'last_alerted_at' | 'claimed_at'>>;
-const CAS_COLUMNS = ['status', 'attempts', 'last_error', 'last_attempt_at', 'last_alerted_at', 'claimed_at'] as const;
+  'status' | 'attempts' | 'last_error' | 'last_attempt_at' | 'last_alerted_at' | 'claimed_at' | 'lift_suspended_at'>>;
+const CAS_COLUMNS = ['status', 'attempts', 'last_error', 'last_attempt_at', 'last_alerted_at', 'claimed_at', 'lift_suspended_at'] as const;
 
 // Compare-and-swap on the version the caller read. False means someone else got there first.
 export async function casSuspensionRecord(

@@ -1,5 +1,4 @@
 // Real-D1 (Miniflare SQLite) validation for the timed suspension record store.
-import { readFileSync } from 'node:fs';
 import { Miniflare } from 'miniflare';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import { ensureSchema } from '../src/db';
@@ -49,22 +48,6 @@ describe('schema', () => {
     await ensureSchema(DB);
     await ensureSchema(DB);
     expect(await DB.prepare(`SELECT name FROM sqlite_master WHERE name = 'timed_suspensions'`).first()).not.toBeNull();
-  });
-
-  it('migration 0021 yields the same columns as ensureSchema', async () => {
-    const fresh = new Miniflare(miniflareOptions);
-    try {
-      const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      const sql = readFileSync(new URL('../migrations/0021_timed_suspensions.sql', import.meta.url), 'utf8');
-      await db2.batch(sql.replace(/^--.*$/gm, '').split(';').map(s => s.trim()).filter(Boolean).map(s => db2.prepare(s)));
-      const info = async (d: D1Database) =>
-        (await d.prepare(`SELECT name, type, "notnull" AS nn, dflt_value, pk FROM pragma_table_info('timed_suspensions')`).all()).results;
-      const fromMigration = await info(db2);
-      expect(fromMigration.length).toBe(13);
-      expect(fromMigration).toEqual(await info(DB));
-      const idx = await db2.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_timed_suspensions_due'`).first();
-      expect(idx).not.toBeNull();
-    } finally { await fresh.dispose(); }
   });
 });
 

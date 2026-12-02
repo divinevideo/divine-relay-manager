@@ -490,6 +490,13 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   )`).run();
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_timed_suspensions_due ON timed_suspensions(status, ends_at)`).run();
 
+  // The relay suspension a lift targets, so the lift removes only that one. Keep in sync with migration 0024.
+  try {
+    await db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN lift_suspended_at TEXT`).run();
+  } catch (error) {
+    if (!String(error).includes('duplicate column name')) throw error;
+  }
+
   // Relay Manager's own copy of reports, plus resolution labels. Keep in sync with migration 0022.
   await db.prepare(`CREATE TABLE IF NOT EXISTS report_index (
     report_id TEXT PRIMARY KEY,
