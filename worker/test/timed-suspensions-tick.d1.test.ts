@@ -82,7 +82,7 @@ function fakeIo(over: Partial<SuspensionIo> = {}): FakeIo {
     relayUnsuspend: async () => ({ success: true }),
     keycastActivate: async () => ({ success: true }),
     keycastSuspend: async () => ({ success: true }),
-    notify: async () => {},
+    notify: async () => true,
     alert: async () => true,
   };
   const merged = { ...base, ...over };

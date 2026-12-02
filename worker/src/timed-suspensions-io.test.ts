@@ -28,7 +28,7 @@ function env(over: Partial<SuspensionIoEnv> = {}): SuspensionIoEnv {
   } as SuspensionIoEnv;
 }
 
-const noNotify = vi.fn(async () => {});
+const noNotify = vi.fn(async () => true);
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -128,7 +128,7 @@ describe('liveSuspensionIo relay and Keycast calls', () => {
   });
 
   it('notify is the injected notifier', async () => {
-    const notify = vi.fn(async () => {});
+    const notify = vi.fn(async () => true);
     await liveSuspensionIo(env(), notify).notify(PK, 'ACCOUNT_SUSPENDED', 'r', '2030-01-01T00:00:00.000Z');
     expect(notify).toHaveBeenCalledWith(PK, 'ACCOUNT_SUSPENDED', 'r', '2030-01-01T00:00:00.000Z');
   });

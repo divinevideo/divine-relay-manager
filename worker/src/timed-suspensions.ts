@@ -256,6 +256,12 @@ export function toSuspensionView(r: SuspensionRecord): TimedSuspensionView {
 
 export type AccountNoticeAction =
   'ACCOUNT_SUSPENDED' | 'ACCOUNT_BANNED' | 'ACCOUNT_RESTORED' | 'ACCOUNT_SUSPENSION_CHANGED';
+// Passed as a notice's end to say the suspension no longer has one (moderation-service takes it
+// as `endDateWithdrawn: true` on ACCOUNT_SUSPENSION_CHANGED). A moderation-service that predates
+// the field answers 400, which notifyModerationService logs and reports as not sent.
+export const END_WITHDRAWN = { withdrawn: true } as const;
+// Matched structurally, so any `{ withdrawn: true }` is honoured, not only this constant.
+export type NoticeEnd = string | { withdrawn: true };
 export type KeycastStatusRead = 'active' | 'suspended' | 'banned' | 'none' | 'unknown';
 
 export interface SuspensionIo {
@@ -266,7 +272,8 @@ export interface SuspensionIo {
   relayUnsuspend(pubkey: string): Promise<{ success: boolean; error?: string }>;
   keycastActivate(pubkey: string, actor?: string): Promise<KeycastResult>;
   keycastSuspend(pubkey: string, actor?: string): Promise<KeycastResult>;
-  notify(pubkey: string, action: AccountNoticeAction, reason: string, endsAt?: string): Promise<void>;
+  // Resolves true only when moderation-service accepted the send (dm_sent true).
+  notify(pubkey: string, action: AccountNoticeAction, reason: string, end?: NoticeEnd): Promise<boolean>;
   alert(text: string): Promise<boolean>;
 }
 
@@ -362,9 +369,10 @@ function keycastLeg(op: string, pubkey: string, fn: () => Promise<KeycastResult>
 }
 
 function noticeLeg(
-  io: SuspensionIo, pubkey: string, action: AccountNoticeAction, reason: string, endsAt?: string,
+  io: SuspensionIo, pubkey: string, action: AccountNoticeAction, reason: string, end?: NoticeEnd,
 ): Promise<void> {
-  return io.notify(pubkey, action, reason, endsAt)
+  return io.notify(pubkey, action, reason, end)
+    .then(() => undefined)
     .catch(error => console.error(`[applyUnbanChoice] ${action} notice failed for ${pubkey}:`, error));
 }
 

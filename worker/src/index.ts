@@ -77,7 +77,7 @@ import { isResolutionLabel as isResolutionLabelEvent, recordResolutionLabel } fr
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
 import {
   applyUnbanChoice,
-  autoLiftEnabled,
+  autoLiftEnabled, type NoticeEnd,
   endSuspensionRecord,
   getSuspensionRecord,
   handleChangeSuspensionEnd,
@@ -241,17 +241,20 @@ async function getCfAccessCredentials(env: Env): Promise<{ clientId: string; cli
  * If a dedicated DM service is extracted later (support-trust-safety#118),
  * this function is the single call site to update.
  */
-async function notifyModerationService(
+export async function notifyModerationService(
   env: Env,
   recipientPubkey: string,
   action: string,
   reason: string,
   sha256?: string,
   eventId?: string,
-  // ISO instant with Z. Only a moderation-service that knows the field states it; an
+  // Either an ISO instant with Z (sent as endsAt), or a `{ withdrawn: true }` marker such as
+  // END_WITHDRAWN. Only a moderation-service that knows the fields states them; an
   // older one ignores it and sends today's wording, so no capability check is needed.
-  endsAt?: string
-): Promise<void> {
+  // END_WITHDRAWN sends `endDateWithdrawn: true` instead, for an ACCOUNT_SUSPENSION_CHANGED that
+  // takes back a stated end. An older moderation-service answers 400 to that, logged below.
+  end?: NoticeEnd
+): Promise<boolean> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -266,7 +269,7 @@ async function notifyModerationService(
     const cfAccess = await getCfAccessCredentials(env);
     if (!cfAccess) {
       console.warn('[notifyModerationService] No auth credentials configured, skipping DM');
-      return;
+      return false;
     }
     headers['CF-Access-Client-Id'] = cfAccess.clientId;
     headers['CF-Access-Client-Secret'] = cfAccess.clientSecret;
@@ -281,7 +284,8 @@ async function notifyModerationService(
       reason,
       ...(sha256 && { sha256 }),
       ...(eventId && { eventId }),
-      ...(endsAt && { endsAt }),
+      ...(typeof end === 'string' && end && { endsAt: end }),
+      ...(typeof end === 'object' && end?.withdrawn === true && { endDateWithdrawn: true }),
     }),
   });
 
@@ -292,10 +296,18 @@ async function notifyModerationService(
   if (!response.ok) {
     const errorText = await response.text();
     console.error(`[notifyModerationService] Failed: ${response.status} - ${errorText}`);
-  } else {
-    const result = await response.json() as { dm_sent: boolean; reason?: string };
-    console.log(`[notifyModerationService] DM sent=${result.dm_sent}${result.reason ? ` (${result.reason})` : ''}`);
+    return false;
   }
+  // Only an explicit dm_sent true counts as sent; a body we cannot read is not a send.
+  let result: { dm_sent?: unknown; reason?: string };
+  try {
+    result = await response.json() as { dm_sent?: unknown; reason?: string };
+  } catch {
+    console.error('[notifyModerationService] Unreadable response body');
+    return false;
+  }
+  console.log(`[notifyModerationService] DM sent=${result.dm_sent}${result.reason ? ` (${result.reason})` : ''}`);
+  return result.dm_sent === true;
 }
 
 /**
@@ -306,19 +318,30 @@ async function notifyModerationService(
  * outlive the response, so the DM is skipped with a warning rather than
  * started and silently dropped.
  */
-function notifyAccountState(
+export function notifyAccountState(
   env: Env,
   pubkey: string,
   action: AccountNoticeAction,
   reason: string,
   ctx?: ExecutionContext,
-  endsAt?: string
+  end?: NoticeEnd,
+  // Runs inside the same waitUntil, only after the send was accepted. Its failure is logged,
+  // never thrown: it is a follow-up to a non-critical side effect.
+  onSent?: () => Promise<unknown>
 ): void {
   if (!ctx) {
     console.warn(`[notifyAccountState] No ExecutionContext; skipping ${action} DM for ${pubkey}`);
     return;
   }
-  const dmPromise = notifyModerationService(env, pubkey, action, reason, undefined, undefined, endsAt)
+  const dmPromise = notifyModerationService(env, pubkey, action, reason, undefined, undefined, end)
+    .then(async sent => {
+      if (!sent || !onSent) return;
+      try {
+        await onSent();
+      } catch (err) {
+        console.error('[notifyAccountState] onSent failed:', err);
+      }
+    })
     .catch(err => console.error('[notifyAccountState] DM notification error:', err));
   ctx.waitUntil(dmPromise);
 }
@@ -755,8 +778,8 @@ export default {
             }
           }
           if (isList) return handleListSuspensions(env, corsHeaders);
-          const io = liveSuspensionIo(env, (pk, action, text, endsAt) =>
-            notifyModerationService(env, pk, action, text, undefined, undefined, endsAt));
+          const io = liveSuspensionIo(env, (pk, action, text, end) =>
+            notifyModerationService(env, pk, action, text, undefined, undefined, end));
           return handleChangeSuspensionEnd(request, env, corsHeaders, ctx, moderator, io);
         }
       }
@@ -1167,8 +1190,8 @@ export default {
       // and restart catch-up still run if the relay, notify or Keycast calls fail.
       try {
         await ensureSchemaOnce(env.DB);
-        const io = liveSuspensionIo(env, (pk, action, text, endsAt) =>
-          notifyModerationService(env, pk, action, text, undefined, undefined, endsAt));
+        const io = liveSuspensionIo(env, (pk, action, text, end) =>
+          notifyModerationService(env, pk, action, text, undefined, undefined, end));
         const summary = await runTimedSuspensionTick({
           DB: env.DB, ENVIRONMENT: env.ENVIRONMENT, TIMED_SUSPENSION_AUTO_LIFT_ENABLED: env.TIMED_SUSPENSION_AUTO_LIFT_ENABLED,
         }, io);
@@ -2088,8 +2111,8 @@ async function runRelayRpc(
   if (body.params?.[0]) {
     const pubkey = String(body.params[0]);
     const reason = body.params[1] ? String(body.params[1]) : undefined;
-    const io = liveSuspensionIo(env, (pk, action, text, endsAt) =>
-      notifyModerationService(env, pk, action, text, undefined, undefined, endsAt));
+    const io = liveSuspensionIo(env, (pk, action, text, end) =>
+      notifyModerationService(env, pk, action, text, undefined, undefined, end));
 
     // Mirror the resulting relay state into Keycast and send any applicable notice.
     // For unban, a remaining suspension determines the Keycast state and notice.

@@ -1251,7 +1251,7 @@ describe('unbanpubkey with the timer version the dialog showed', () => {
 
     // And the timer lifts it at the new end, with the one restored message.
     const tickNotifies: string[] = [];
-    const io = liveSuspensionIo(env() as never, async (_pk, action) => { tickNotifies.push(action); });
+    const io = liveSuspensionIo(env() as never, async (_pk, action) => { tickNotifies.push(action); return true; });
     const summary = await runTimedSuspensionTick({ DB, ENVIRONMENT: 'test', TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'true' }, io,
       new Date(new Date(edit.json.endsAt as string).getTime() + 60_000));
     expect(summary.lifted).toBe(1);
