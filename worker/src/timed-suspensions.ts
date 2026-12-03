@@ -234,12 +234,13 @@ export async function clearEndTold(db: D1Database, pubkey: string, setAt: string
 // newer suspension still holds the person. Once it ends too, the flag goes here. Only ended
 // statuses are written: a re-suspend makes the record active again, so a flag set for it is never
 // wiped. Best effort, never throws, never bumps `version`.
-export async function clearEndedEndTold(db: D1Database, pubkey: string): Promise<void> {
+export async function clearEndedEndTold(db: D1Database, pubkey: string, ifVersion?: number): Promise<void> {
   try {
     await db.prepare(`
       UPDATE timed_suspensions SET end_told = 0
       WHERE pubkey = ? AND status IN ('lifted','already_lifted','cancelled_unsuspend')
-    `).bind(pubkey).run();
+        AND (? IS NULL OR version = ?)
+    `).bind(pubkey, ifVersion ?? null, ifVersion ?? null).run();
   } catch (error) {
     console.error('[clearEndedEndTold] Failed to clear the told-end flag:', error);
   }
@@ -507,6 +508,22 @@ export async function applyUnbanChoice(
     return unknown();
   };
 
+  // Snapshot an already-ended record's version before reading the relay, so the !entry.suspended
+  // branch below only clears end_told on a record that was already ended before this check, never
+  // on one a concurrent timer close (such as closeReplaced) transitioned after the relay read.
+  let endedBeforeVersion: number | null = null;
+  if (db && typeof shownVersion !== 'number') {
+    try {
+      const before = await db.prepare('SELECT status, version FROM timed_suspensions WHERE pubkey = ?')
+        .bind(pubkey).first<{ status: string; version: number }>();
+      if (before && (before.status === 'lifted' || before.status === 'already_lifted' || before.status === 'cancelled_unsuspend')) {
+        endedBeforeVersion = before.version;
+      }
+    } catch (error) {
+      console.error(`[applyUnbanChoice] pre-read of ended record failed for ${pubkey}:`, error);
+    }
+  }
+
   let entry: Awaited<ReturnType<SuspensionIo['readSuspension']>>;
   try {
     entry = await io.readSuspension(pubkey);
@@ -537,11 +554,11 @@ export async function applyUnbanChoice(
       }
     }
     // The relay no longer lists the account as suspended (one read), so its suspensions have
-    // ended. A record the timer closed as replaced kept the told end date while the newer
-    // suspension stood; that one is over too, so the date goes, whether or not the dialog showed a
-    // record (an ended one is not listed). Only ended records are written, so a live record keeps
-    // its flag (never throws).
-    if (db) await clearEndedEndTold(db, pubkey);
+    // ended. A record the timer had already closed as replaced before this check kept the told end
+    // date while the newer suspension stood; that one is over too, so the date goes on that exact
+    // version. A record that transitioned to an ended status after the pre-read (for example,
+    // closeReplaced for an intervening suspension) is left alone.
+    if (db && endedBeforeVersion !== null) await clearEndedEndTold(db, pubkey, endedBeforeVersion);
     return { state: 'not_suspended', waitUntil };
   }
 
@@ -1522,7 +1539,29 @@ export async function runTimedSuspensionTick(
         return fail(cur, `Keycast status unreadable (${String(keycast)})`);
       }
       // Nothing left to restore: already active, banned (the ban owns it), or no Keycast account.
-      if (keycast !== 'suspended') return settle();
+      // When the told-end flag is still set and no ban owns the account, check whether a newer
+      // relay suspension stands before settling, so a self-custodied or already-active account
+      // does not forget its promised end date while still suspended on the relay.
+      if (keycast !== 'suspended') {
+        if (keycast !== 'banned' && row.end_told === 1) {
+          let entry: SuspensionEntry | 'unknown' | undefined;
+          let entryWhy = '';
+          try {
+            entry = await io.readSuspension(pubkey);
+          } catch (error) {
+            entry = 'unknown';
+            entryWhy = `: ${errorText(error)}`;
+          }
+          if (typeof entry === 'object' && entry !== null && entry.suspended === true) {
+            if (await holdBackRestore(cur, { messageWithheld: false })) summary.keycastSettled += 1;
+            return;
+          }
+          if (typeof entry !== 'object' || entry === null || entry.suspended !== false) {
+            return fail(cur, `relay suspended list unreadable before settling${entryWhy}`);
+          }
+        }
+        return settle();
+      }
       // Automatic lifting off: a lift whose relay step landed before it was turned off is not
       // finished here. A failed attempt, so Phase 3 alerts a person after a few ticks; a manual
       // Unsuspend sets Keycast active and closes the record.

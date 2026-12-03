@@ -868,6 +868,29 @@ describe('unbanpubkey and a running suspension', () => {
     expect(await record()).toMatchObject({ status: 'lifting', end_told: 1 });
   });
 
+  it.each([
+    ['a pinned version', 0],
+    ['no version', undefined],
+  ])('an unban with %s whose close loses to a replacement close keeps end_told', async (_l, version) => {
+    await seedRecord('cancelled_ban', FUTURE_END, 1, '2026-11-30T12:00:00.000Z');
+    bannedSetup({
+      before: {
+        listsuspendedpubkeys: async () => {
+          // The timer closes the row as replaced (version 1, already_lifted, end_told=1) after
+          // the pre-read saw the live row and before unban writes its close.
+          await DB.prepare(`UPDATE timed_suspensions SET status = 'already_lifted', version = 1 WHERE pubkey = ?`)
+            .bind(PK).run();
+        },
+      },
+    });
+    const res = await rpc({
+      method: 'unbanpubkey', params: [PK], suspensionChoice: 'resume',
+      ...(version !== undefined && { suspensionVersion: version }),
+    });
+    expect(res.json.suspension).toMatchObject({ state: 'not_suspended' });
+    expect(await record()).toMatchObject({ status: 'already_lifted', end_told: 1, version: 1 });
+  });
+
   it('an unreadable suspended list: Keycast untouched, record untouched, state unknown, and an alert', async () => {
     const fake = bannedSetup({ fail: { listsuspendedpubkeys: true } });
     await seedRecord('cancelled_ban', FUTURE_END);

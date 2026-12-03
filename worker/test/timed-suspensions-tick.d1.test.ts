@@ -2188,6 +2188,24 @@ describe('the told-end flag on the tick\'s paths', () => {
       expect(summary).toMatchObject({ keycastSettled: 1 });
       expect(await record()).toMatchObject({ status: 'lifted', end_told: 1 });
     });
+
+    it('keeps end_told in the Keycast retry step for a self-custodied account (Keycast none)', async () => {
+      await seed(PK, { status: 'keycast_pending', attempts: 1, end_told: 1 });
+      const io = fakeIo({ readKeycastStatus: async () => 'none', readSuspension: async () => at2 });
+      const summary = await runTimedSuspensionTick(env(), io, NOW);
+      expect(io.keycastActivate).not.toHaveBeenCalled();
+      expect(summary).toMatchObject({ keycastSettled: 1 });
+      expect(await record()).toMatchObject({ status: 'lifted', end_told: 1 });
+    });
+
+    it('fails closed in the Keycast retry step when Keycast is none, end_told is set, and the relay read fails', async () => {
+      await seed(PK, { status: 'keycast_pending', attempts: 1, end_told: 1 });
+      const io = fakeIo({ readKeycastStatus: async () => 'none', readSuspension: async () => 'unknown' });
+      const summary = await runTimedSuspensionTick(env(), io, NOW);
+      expect(io.keycastActivate).not.toHaveBeenCalled();
+      expect(summary).toMatchObject({ keycastSettled: 0, failed: 1 });
+      expect(await record()).toMatchObject({ status: 'keycast_pending', end_told: 1 });
+    });
   });
 
   // Each of these reaches the 'lifted' write with the separate clear before the restore failing,
