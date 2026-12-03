@@ -5,7 +5,9 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { ensureSchema } from '../src/db';
 
 // Append each later migration that touches timed_suspensions here.
-const MIGRATIONS = ['0021_timed_suspensions.sql', '0023_timed_suspensions_end_told.sql'];
+const MIGRATIONS = [
+  '0021_timed_suspensions.sql', '0023_timed_suspensions_end_told.sql', '0024_timed_suspensions_lift_target.sql',
+];
 const PK = 'a1'.repeat(32);
 
 const miniflareOptions = {
@@ -73,6 +75,19 @@ describe('timed_suspensions schema', () => {
       expect([...fromMigration.keys()]).toEqual(
         expect.arrayContaining(['table:timed_suspensions', 'index:idx_timed_suspensions_due']));
       expect(fromEnsure).toEqual(fromMigration);
+    } finally { await fresh.dispose(); }
+  });
+
+  it('ensureSchema adds lift_suspended_at to a table created by 0021 and is idempotent', async () => {
+    const fresh = new Miniflare(miniflareOptions);
+    try {
+      const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
+      await loadMigrations(db2, [MIGRATIONS[0]]);
+      await insertRow(db2);
+      await ensureSchema(db2);
+      await ensureSchema(db2);
+      const row = await db2.prepare(`SELECT lift_suspended_at FROM timed_suspensions WHERE pubkey = ?`).bind(PK).first<{ lift_suspended_at: string | null }>();
+      expect(row!.lift_suspended_at).toBeNull();
     } finally { await fresh.dispose(); }
   });
 

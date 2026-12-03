@@ -4,9 +4,9 @@ import type { AgeReviewEnv } from './age-review';
 import { getActiveAgeReviewCase } from './age-review-lookup';
 import { errorNameOnly } from './error-name';
 import { getUserStatus, suspendUser, unsuspendUser } from './keycast-client';
-import { readPubkeyBan, unsuspendPubkey } from './nip86';
+import { RELAY_NOT_SUSPENDED, RELAY_SUSPENSION_CHANGED, readPubkeyBan, unsuspendPubkey, unsuspendPubkeyIf } from './nip86';
 import { readSuspensionEntry } from './suspended-content';
-import type { KeycastStatusRead, SuspensionIo } from './timed-suspensions';
+import type { ConditionalLift, KeycastStatusRead, SuspensionIo } from './timed-suspensions';
 
 // getUserStatus has no default timeout (see keycast-client.ts), and the scheduler reads
 // Keycast for every due row, so one hung call must not stall the whole tick. A timeout
@@ -55,7 +55,20 @@ export function liveSuspensionIo(env: SuspensionIoEnv, notify: SuspensionIo['not
       }
     },
 
-    keycastActivate: (pubkey, actor) => unsuspendUser(pubkey, env, actor),
+    async relayUnsuspendIf(pubkey, expectedSuspendedAt): Promise<ConditionalLift> {
+      try {
+        const res = await unsuspendPubkeyIf(pubkey, expectedSuspendedAt, env);
+        if (res.success) return { outcome: 'lifted' };
+        // Exact matches only: a near-miss string is an unknown refusal, not an answer.
+        if (res.error === RELAY_NOT_SUSPENDED) return { outcome: 'not_suspended' };
+        if (res.error === RELAY_SUSPENSION_CHANGED) return { outcome: 'changed' };
+        return { outcome: 'failed', error: res.error ?? 'relay refused' };
+      } catch (error) {
+        return { outcome: 'failed', error: error instanceof Error ? error.message : String(error) };
+      }
+    },
+
+    keycastActivate: (pubkey, actor, opts) => unsuspendUser(pubkey, env, actor, opts),
     keycastSuspend: (pubkey, actor) => suspendUser(pubkey, 'moderation', env, actor),
     notify,
 

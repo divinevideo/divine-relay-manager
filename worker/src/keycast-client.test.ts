@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { suspendUser, unsuspendUser, banUser, clearVerifiedMinor, setVerifiedMinor, getUserStatus, createMinorAccount, type KeycastEnv } from './keycast-client';
 
 const VALID_PUBKEY = 'a'.repeat(64);
+const ACTOR = 'b'.repeat(64);
 
 function makeEnv(overrides: Partial<KeycastEnv> = {}): KeycastEnv {
   return {
@@ -196,6 +197,45 @@ describe('keycast-client', () => {
     });
   });
 
+  describe('expected_status (conditional status write)', () => {
+    it('sends expected_status only when asked', async () => {
+      await unsuspendUser(VALID_PUBKEY, makeEnv(), undefined, { expectedStatus: 'suspended' });
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ status: 'active', expected_status: 'suspended' });
+    });
+
+    it('unsuspendUser without opts sends no expected_status', async () => {
+      await unsuspendUser(VALID_PUBKEY, makeEnv(), ACTOR);
+      const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+      expect('expected_status' in body).toBe(false);
+      await unsuspendUser(VALID_PUBKEY, makeEnv(), undefined, {});
+      expect('expected_status' in JSON.parse(fetchMock.mock.calls[1][1].body)).toBe(false);
+    });
+
+    it('a 409 status_mismatch is a conflict', async () => {
+      const text = '{"error":"status_mismatch: account status is not the expected_status"}';
+      fetchMock.mockResolvedValue({ ok: false, status: 409, text: () => Promise.resolve(text) });
+      const result = await unsuspendUser(VALID_PUBKEY, makeEnv(), undefined, { expectedStatus: 'suspended' });
+      expect(result).toEqual({ success: false, status: 409, conflict: true, error: `409: ${text}` });
+    });
+
+    it('a bare 409, or a 409 account_unclaimed, on the status write is not a conflict', async () => {
+      fetchMock.mockResolvedValue({ ok: false, status: 409, text: () => Promise.resolve('Conflict') });
+      const bare = await unsuspendUser(VALID_PUBKEY, makeEnv(), undefined, { expectedStatus: 'suspended' });
+      expect(bare.conflict).toBeUndefined();
+      expect(bare.success).toBe(false);
+      fetchMock.mockResolvedValue({ ok: false, status: 409, text: () => Promise.resolve('{"error":"account_unclaimed: no credentials"}') });
+      const unclaimed = await unsuspendUser(VALID_PUBKEY, makeEnv(), undefined, { expectedStatus: 'suspended' });
+      expect(unclaimed.conflict).toBeUndefined();
+      expect(unclaimed.success).toBe(false);
+    });
+
+    it('a status_mismatch body on a non-409 answer is not a conflict', async () => {
+      fetchMock.mockResolvedValue({ ok: false, status: 500, text: () => Promise.resolve('{"error":"status_mismatch: x"}') });
+      const result = await unsuspendUser(VALID_PUBKEY, makeEnv(), undefined, { expectedStatus: 'suspended' });
+      expect(result.conflict).toBeUndefined();
+    });
+  });
+
   describe('banUser', () => {
     it('sends PUT with status banned and reason', async () => {
       const result = await banUser(VALID_PUBKEY, 'age_review_expired', makeEnv());
@@ -210,7 +250,6 @@ describe('keycast-client', () => {
   // admin_audit_events row. Mirrors clearVerifiedMinor's actor guard, but the
   // actor rides the JSON body. Wired to the interactive age-review path by #178.
   describe('actor attribution on status changes', () => {
-    const ACTOR = 'b'.repeat(64);
 
     it('suspendUser includes a valid actor in the body', async () => {
       const result = await suspendUser(VALID_PUBKEY, 'age_review', makeEnv(), ACTOR);

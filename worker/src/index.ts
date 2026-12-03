@@ -7,6 +7,9 @@ import {
   getManagementUrl,
   callNip86Rpc,
   banPubkey,
+  isTimerOnlyMethod,
+  UNSUSPEND_IF_METHOD,
+  TIMER_ONLY_METHOD_REFUSED,
   type BanPubkeyResult,
   type Nip86RpcResult,
   type SecretStoreSecret,
@@ -158,8 +161,9 @@ interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLo
   REPORT_WATCHER?: DurableObjectNamespace;
   // Auto-hide feature flag
   AUTO_HIDE_ENABLED?: string;
-  // "true" lets the scheduler lift timed suspensions whose end has passed; anything else is
-  // off (see autoLiftEnabled in timed-suspensions.ts).
+  // "true" lets the scheduler lift timed suspensions whose end has passed, only if the relay
+  // suspension and Keycast status are still what it read; anything else is off, per environment
+  // (see autoLiftEnabled in timed-suspensions.ts).
   TIMED_SUSPENSION_AUTO_LIFT_ENABLED?: string;
   // Admin API key — required on all admin endpoints when request doesn't come through CF Access
   ADMIN_API_KEY?: string;
@@ -1895,6 +1899,21 @@ async function runRelayRpc(
     );
   }
 
+  // The conditional unsuspend is the suspension timer's own command. Sent from here it would
+  // lift a suspension past the age-review guard below, with no Keycast sync and no timer
+  // cancellation, so no caller past the access gate may send it. 403 like the refusal above.
+  if (isTimerOnlyMethod(body.method)) {
+    return jsonResponse(
+      {
+        success: false,
+        error: `${UNSUSPEND_IF_METHOD} is used only by the suspension timer; use unsuspendpubkey`,
+        code: TIMER_ONLY_METHOD_REFUSED,
+      },
+      403,
+      corsHeaders,
+    );
+  }
+
   // Age-review guard: a bare account-state change on a pubkey with an open
   // (non-terminal) age-review case must not half-enforce (Suspend orphans the
   // case) or silently lift the hold (Unsuspend skips verification). Refuse and
@@ -2039,11 +2058,14 @@ async function runRelayRpc(
     }
   }
 
-  // A re-suspend while the timer is mid-lift is refused (F12): the timer's relay unsuspend
-  // could land after this suspend and silently undo it. replaceSuspensionRecord re-checks in
-  // its own statement for a claim that lands during the relay call. A failed read lets the
-  // suspend go ahead: suspends keep working through a D1 outage, like the age-review guard's
-  // suspend direction, and the guarded write still never overwrites a claim.
+  // A re-suspend while the timer is mid-lift is refused (F12). The timer's relay unsuspend is
+  // conditional on the suspension it read, so it does not lift a suspend that lands after that
+  // read; but the record cannot be replaced while the row is lifting, so this suspend's end date
+  // would not be saved, and the moderator is asked to retry once the lift settles.
+  // replaceSuspensionRecord re-checks in its own statement for a claim that lands during the
+  // relay call (racedLift below). A failed read lets the suspend go ahead: suspends keep
+  // working through a D1 outage, like the age-review guard's suspend direction, and the
+  // guarded write still never overwrites a claim.
   let suspensionRecordUnchecked = false;
   if (body.method === 'suspendpubkey' && env.DB) {
     try {
@@ -2172,17 +2194,25 @@ async function runRelayRpc(
         }
         const checkAccount = 'Check its relay suspension and Keycast status, and suspend again if needed.';
         if (racedLift) {
-          // The timer claimed the row during the relay call, so its lift may undo this suspend:
-          // its relay unsuspend can land after ours, and its CAS still succeeds. Its claim is left
-          // alone. The moderator gets the pre-check's refusal; the person and Keycast are told
-          // nothing, so neither is told "suspended" just before the lift says "restored"; the
-          // history records the relay suspend that did happen; and a person checks the account.
+          // The timer claimed the row during the relay call. Its relay unsuspend is conditional on
+          // the suspension it read, so it normally will not lift this one, and it holds back its
+          // restored message and Keycast activate if it sees the new suspension. But if its relay
+          // read came after this suspend landed (and before this record write), the suspension it
+          // read is this one and it may lift it, so neither text below promises otherwise. Its
+          // claim is left alone. The moderator gets the pre-check's refusal; the person and
+          // Keycast are told nothing here; the history records the relay suspend that did
+          // happen; and a person checks the account in case the timer's writes went out.
           console.error(`[handleRelayRpc] suspend of ${pubkey} raced a timed lift (record is lifting); refused with 409`);
-          await io.alert(`:warning: [${env.ENVIRONMENT ?? 'unknown'}] A suspend raced a timed lift for ${pubkey}. ${checkAccount}`);
+          await io.alert(`:warning: [${env.ENVIRONMENT ?? 'unknown'}] A suspend raced a timed lift for ${pubkey}. `
+            + 'The timer lifts only the suspension it read, so it normally will not lift the new one, unless it read the relay '
+            + `after this suspend landed. So check the account: if Keycast is active or a restored message went out, suspend again. `
+            + `Suspending again once the lift has settled also sends the right message. Any end date given was not saved.`);
           if (env.DB) {
             await recordSuspensionDecision(env.DB, {
               pubkey, action: SUSPENSION_ACTIONS.set,
-              reason: 'Suspended by moderator while a timed lift was in progress; the lift may undo this suspension'
+              reason: 'Suspended by moderator while a timed lift was in progress. The timer lifts only the suspension it read, '
+                + 'so it normally will not lift this one, unless it read the relay after this suspend landed; it holds back its '
+                + 'restored message and Keycast activate if it sees this suspension.'
                 + (endsAt ? ` (end date ${endsAt} not saved)` : ''),
               moderator: moderator ?? null, human: true,
             });
@@ -2240,8 +2270,13 @@ async function runRelayRpc(
         } else {
           console.warn(`[handleRelayRpc] No ExecutionContext; skipping restore notice and Keycast unsuspend for ${pubkey}`);
         }
-        // A lost cancel is harmless: the timer later finds the account unsuspended and marks
-        // the record already_lifted, with no message and no Keycast change.
+        // A lost cancel: when the timer reaches the record it finds the account not suspended
+        // and usually closes it already_lifted, with no message and no Keycast change. If its
+        // own earlier attempt is on record (a counted failure with a target stored), it reads
+        // this as its late-landed lift and finishes it instead: a second restored message goes
+        // out, and its Keycast activate acts only on an account Keycast still reads as suspended.
+        // Either way the timer clears the told end date, unless a newer suspension stands by the
+        // time it restores: it then holds the restore back and keeps the flag.
         // The suspension really ended, banned or not: the cancel forgets a live record's told end
         // date, and clearEndedEndTold (never throws) a record that had already ended.
         if (env.DB) {

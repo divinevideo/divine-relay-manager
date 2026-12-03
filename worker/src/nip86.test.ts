@@ -15,6 +15,11 @@ import {
   unbanPubkey,
   suspendPubkey,
   unsuspendPubkey,
+  unsuspendPubkeyIf,
+  isTimerOnlyMethod,
+  UNSUSPEND_IF_METHOD,
+  RELAY_NOT_SUSPENDED,
+  RELAY_SUSPENSION_CHANGED,
   type Nip86Env,
 } from './nip86';
 import { echoedFragments } from './test-helpers/secret-echo';
@@ -366,6 +371,45 @@ describe('convenience methods', () => {
     expect(body.method).toBe('unsuspendpubkey');
     expect(body.params).toEqual(['pubkey123']);
   });
+
+  it('unsuspendPubkeyIf sends [pubkey, expected] to unsuspendpubkeyif', async () => {
+    const result = await unsuspendPubkeyIf('pubkey123', '2026-11-30T12:00:00.000Z', mockEnv);
+    expect(result.success).toBe(true);
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.method).toBe('unsuspendpubkeyif');
+    expect(body.params).toEqual(['pubkey123', '2026-11-30T12:00:00.000Z']);
+  });
+});
+
+// The relay's wire strings for the conditional unsuspend, typed out here as literals rather
+// than read from the constants, so a typo in a constant fails a test. Every other test (the fake
+// relay, the io mapping) imports the constants and so cannot catch one. Source: funnelcake's
+// RPC method name, its "not suspended" answer, and its SUSPENSION_CHANGED error.
+describe('conditional unsuspend wire strings', () => {
+  it('pins the method name', () => {
+    expect(UNSUSPEND_IF_METHOD).toBe('unsuspendpubkeyif');
+  });
+
+  it('pins the "not suspended" answer', () => {
+    expect(RELAY_NOT_SUSPENDED).toBe('Pubkey is not suspended');
+  });
+
+  it('pins the "suspension changed" answer', () => {
+    expect(RELAY_SUSPENSION_CHANGED)
+      .toBe("Suspension changed: the pubkey's current suspension is not the expected one; nothing was lifted");
+  });
+});
+
+describe('isTimerOnlyMethod', () => {
+  it.each(['unsuspendpubkeyif', ' UnsuspendPubkeyIf\t'])('answers true for %j', (method) => {
+    expect(isTimerOnlyMethod(method)).toBe(true);
+  });
+
+  it.each(['unsuspendpubkey', 'unsuspendpubkeyif2', '', undefined, null, 42, ['unsuspendpubkeyif']])(
+    'answers false for %j', (method) => {
+      expect(isTimerOnlyMethod(method)).toBe(false);
+    });
 });
 
 // The relay writes the ban before its slow snapshot and content purge, so a

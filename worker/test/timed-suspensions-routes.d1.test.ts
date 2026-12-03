@@ -6,7 +6,7 @@ import worker from '../src/index';
 import { ensureSchema } from '../src/db';
 import { isHumanHandling } from '../../shared/handling';
 import { DURATION_ERROR, formatSuspensionEnd, suspensionEndsAt } from '../../shared/suspension';
-import { emptyManagementState, managementFake, type ManagementState } from '../src/test-helpers/management-fake';
+import { emptyManagementState, managementFake, suspension, type ManagementState } from '../src/test-helpers/management-fake';
 import { markEndTold, runTimedSuspensionTick } from '../src/timed-suspensions';
 import { liveSuspensionIo } from '../src/timed-suspensions-io';
 
@@ -92,10 +92,11 @@ const decisions = async () => (await DB.prepare(
   'SELECT action, reason, moderator_pubkey FROM moderation_decisions WHERE target_id = ? ORDER BY id',
 ).bind(PK).all<{ action: string; reason: string; moderator_pubkey: string | null }>()).results;
 
-async function seedRecord(status: string, endsAt: string | null, endTold = 0) {
+async function seedRecord(status: string, endsAt: string | null, endTold = 0, liftSuspendedAt: string | null = null) {
   await DB.prepare(
-    `INSERT INTO timed_suspensions (pubkey, ends_at, status, set_by, set_at, end_told) VALUES (?, ?, ?, NULL, ?, ?)`,
-  ).bind(PK, endsAt, status, new Date().toISOString(), endTold).run();
+    `INSERT INTO timed_suspensions (pubkey, ends_at, status, set_by, set_at, end_told, lift_suspended_at)
+     VALUES (?, ?, ?, NULL, ?, ?, ?)`,
+  ).bind(PK, endsAt, status, new Date().toISOString(), endTold, liftSuspendedAt).run();
 }
 
 describe('suspendpubkey with an end time', () => {
@@ -254,8 +255,9 @@ describe('suspendpubkey with an end time', () => {
     expect(await record()).toMatchObject({ status: 'active', ends_at: null });
   });
 
-  // F12's narrow race: the timer claims the row while the relay suspend is in flight, so its
-  // lift may undo this suspend. The claim is left alone, the moderator gets the same 409 as
+  // F12's narrow race: the timer claims the row while the relay suspend is in flight. Its lift
+  // is conditional, so it normally will not lift this suspend, but it can when its relay read
+  // came after this suspend landed, so neither text promises it. The claim is left alone, the moderator gets the same 409 as
   // the pre-check, nothing is sent to the person or Keycast, the history says what happened,
   // and the team is alerted to check the account.
   it.each([
@@ -287,9 +289,19 @@ describe('suspendpubkey with an end time', () => {
     const rows = await decisions();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ action: 'suspend_user', moderator_pubkey: MOD });
-    expect(rows[0].reason).toMatch(/^Suspended by moderator while a timed lift was in progress; the lift may undo this suspension/);
+    expect(rows[0].reason).toMatch(new RegExp('^Suspended by moderator while a timed lift was in progress\\. '
+      + 'The timer lifts only the suspension it read, so it normally will not lift this one, unless it read the relay '
+      + 'after this suspend landed; it holds back its restored message and Keycast activate if it sees this suspension\\.'));
+    expect(rows[0].reason).not.toContain('The timer will not lift');
+    expect(rows[0].reason).not.toContain('may undo');
     expect(fake.alerts).toHaveLength(1);
     expect(fake.alerts[0]).toContain(PK);
+    expect(fake.alerts[0]).toContain('normally will not lift the new one, unless it read the relay after this suspend landed');
+    expect(fake.alerts[0]).not.toContain('The timer will not lift');
+    expect(fake.alerts[0]).toContain('check the account');
+    expect(fake.alerts[0]).toContain('Keycast is active');
+    expect(fake.alerts[0]).toContain('restored message');
+    expect(fake.alerts[0]).not.toContain('may undo');
     expect(errors.mock.calls.some(c => String(c[0]).includes('lifting') && String(c[0]).includes(PK))).toBe(true);
   });
 });
@@ -418,7 +430,7 @@ describe('the suspension message follows what the person was last told', () => {
 
 describe('unsuspendpubkey and the timer', () => {
   it('manual unsuspend cancels an active record and sends one ACCOUNT_RESTORED', async () => {
-    const fake = setup({ keycast: new Map([[PK, 'suspended']]), suspended: new Map([[PK, 'policy']]) });
+    const fake = setup({ keycast: new Map([[PK, 'suspended']]), suspended: new Map([[PK, suspension('policy')]]) });
     await seedRecord('active', '2030-01-01T00:00:00.000Z');
     const res = await rpc({ method: 'unsuspendpubkey', params: [PK] });
 
@@ -446,12 +458,13 @@ describe('unsuspendpubkey and the timer', () => {
   // unban uses, so restoring there would lift the Keycast ban while the relay ban stands,
   // and "restored" would be untrue.
   it('manual unsuspend of a banned account sends no ACCOUNT_RESTORED and leaves Keycast banned', async () => {
-    const fake = setup({ banned: new Set([PK]), keycast: new Map([[PK, 'banned']]), suspended: new Map([[PK, 'policy']]) });
+    const fake = setup({ banned: new Set([PK]), keycast: new Map([[PK, 'banned']]), suspended: new Map([[PK, suspension('policy')]]) });
     await seedRecord('cancelled_ban', '2030-01-01T00:00:00.000Z');
     const res = await rpc({ method: 'unsuspendpubkey', params: [PK] });
 
     expect(res.status).toBe(200);
-    expect(fake.relayWrites().map(c => c.method)).toEqual(['unsuspendpubkey']);
+    // The moderator's own unconditional method, forwarded as sent; never unsuspendpubkeyif.
+    expect(fake.relayWrites()).toEqual([{ method: 'unsuspendpubkey', params: [PK] }]);
     expect(await record()).toMatchObject({ status: 'cancelled_unsuspend' });
     expect(fake.notifies).toEqual([]);
     expect(fake.keycastPuts).toEqual([]);
@@ -461,7 +474,7 @@ describe('unsuspendpubkey and the timer', () => {
 
   it('manual unsuspend with an unreadable ban list restores nothing and alerts', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    const fake = setup({ keycast: new Map([[PK, 'suspended']]), suspended: new Map([[PK, 'policy']]),
+    const fake = setup({ keycast: new Map([[PK, 'suspended']]), suspended: new Map([[PK, suspension('policy')]]),
       fail: { listbannedpubkeys: true } });
     const res = await rpc({ method: 'unsuspendpubkey', params: [PK] });
 
@@ -519,7 +532,7 @@ async function seedAgeCase() {
 
 describe('POST /api/suspensions/end', () => {
   it('changes an active record\'s end, writes change_suspension_end, and sends ACCOUNT_SUSPENSION_CHANGED with the new end', async () => {
-    const fake = setup({ suspended: new Map([[PK, 'policy']]) });
+    const fake = setup({ suspended: new Map([[PK, suspension('policy')]]) });
     const old = '2030-01-01T00:00:00.000Z';
     await seedRecord('active', old);
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });
@@ -538,15 +551,29 @@ describe('POST /api/suspensions/end', () => {
     expect(fake.keycastPuts).toEqual([]);
   });
 
+  // A record still aimed at an older relay suspension (a failed lift's target) while the relay
+  // lists a newer one whose record write failed: the new end is for the newer one, so the old
+  // target is cleared and the timer lifts the suspension the moderator gave this end to.
+  it('binds the new end to the suspension it read on the relay, clearing an older lift target', async () => {
+    setup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord('active', '2030-01-01T00:00:00.000Z');
+    await DB.prepare('UPDATE timed_suspensions SET attempts = 1, lift_suspended_at = ? WHERE pubkey = ?')
+      .bind('2026-11-30T12:00:00.000Z', PK).run();
+    const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });
+
+    expect(res.status).toBe(200);
+    expect(await record()).toMatchObject({ status: 'active', ends_at: res.json.endsAt, lift_suspended_at: null });
+  });
+
   it('Change end date marks end_told once the notice is accepted', async () => {
-    setup({ suspended: new Map([[PK, 'policy']]) });
+    setup({ suspended: new Map([[PK, suspension('policy')]]) });
     await seedRecord('active', '2030-01-01T00:00:00.000Z', 0);
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });
     expect(await record()).toMatchObject({ end_told: 1, ends_at: res.json.endsAt });
   });
 
   it('Change end date answered dm_sent false leaves end_told 0', async () => {
-    const fake = setup({ suspended: new Map([[PK, 'policy']]), notifyAnswer: { dm_sent: false } });
+    const fake = setup({ suspended: new Map([[PK, suspension('policy')]]), notifyAnswer: { dm_sent: false } });
     await seedRecord('active', '2030-01-01T00:00:00.000Z', 0);
     await changeEnd({ pubkey: PK, duration: THREE_DAYS });
     expect(fake.notifies).toHaveLength(1);
@@ -554,7 +581,7 @@ describe('POST /api/suspensions/end', () => {
   });
 
   it('adds an end date to a suspended account with no record', async () => {
-    const fake = setup({ suspended: new Map([[PK, null]]) });
+    const fake = setup({ suspended: new Map([[PK, suspension(null)]]) });
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });
 
     expect(res.status).toBe(200);
@@ -564,7 +591,7 @@ describe('POST /api/suspensions/end', () => {
   });
 
   it('refuses a non-canonical pubkey with 400 invalid_pubkey', async () => {
-    const fake = setup({ suspended: new Map([[PK, null]]) });
+    const fake = setup({ suspended: new Map([[PK, suspension(null)]]) });
     const res = await changeEnd({ pubkey: PK.toUpperCase(), duration: THREE_DAYS });
     expect(res.status).toBe(400);
     expect(res.json.code).toBe('invalid_pubkey');
@@ -573,7 +600,7 @@ describe('POST /api/suspensions/end', () => {
 
   it.each(['not json', 'null', '[]', '"text"', '3', 'false'])(
     'refuses a non-object request body (%s) with 400 invalid_body', async (body) => {
-      const fake = setup({ suspended: new Map([[PK, null]]) });
+      const fake = setup({ suspended: new Map([[PK, suspension(null)]]) });
       const res = await worker.fetch(new Request('https://api.example/api/suspensions/end', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'k', 'X-Divine-Login-Token': 'tok', Origin: 'https://app.example' },
@@ -588,7 +615,7 @@ describe('POST /api/suspensions/end', () => {
 
   it.each([[{ value: 0, unit: 'days' }], [{ value: 1.5, unit: 'hours' }], [null], [undefined]])(
     'refuses duration %j with 400 invalid_duration', async (duration) => {
-      setup({ suspended: new Map([[PK, null]]) });
+      setup({ suspended: new Map([[PK, suspension(null)]]) });
       const res = await changeEnd({ pubkey: PK, duration });
       expect(res.status).toBe(400);
       expect(res.json.code).toBe('invalid_duration');
@@ -596,14 +623,14 @@ describe('POST /api/suspensions/end', () => {
     });
 
   it('answers 503 without a DB binding', async () => {
-    const fake = setup({ suspended: new Map([[PK, null]]) });
+    const fake = setup({ suspended: new Map([[PK, suspension(null)]]) });
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS }, { ...(env() as object), DB: undefined });
     expect(res.status).toBe(503);
     expect(fake.notifies).toEqual([]);
   });
 
   it('returns a retryable error without sending a notice when saving the end date fails', async () => {
-    const fake = setup({ suspended: new Map([[PK, null]]) });
+    const fake = setup({ suspended: new Map([[PK, suspension(null)]]) });
     await seedRecord('active', null);
     const unavailable = new Proxy(DB, {
       get(target, key) {
@@ -623,7 +650,7 @@ describe('POST /api/suspensions/end', () => {
   });
 
   it('refuses with the age-review 409 while the account has an open case', async () => {
-    const fake = setup({ suspended: new Map([[PK, null]]) });
+    const fake = setup({ suspended: new Map([[PK, suspension(null)]]) });
     await seedRecord('active', null);
     await seedAgeCase();
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });
@@ -638,7 +665,7 @@ describe('POST /api/suspensions/end', () => {
   // an end date there would tell the person "your suspension now ends on…" for a lift that never
   // comes. Reached with no open case: a denied case bans the account and leaves the row behind.
   it('refuses an age_review relay row with no open case, and sends no message', async () => {
-    const fake = setup({ suspended: new Map([[PK, 'age_review']]) });
+    const fake = setup({ suspended: new Map([[PK, suspension('age_review')]]) });
     await seedRecord('active', FUTURE_END);
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });
 
@@ -653,7 +680,7 @@ describe('POST /api/suspensions/end', () => {
   });
 
   it('refuses with 409 account_banned when the relay ban list has the account', async () => {
-    const fake = setup({ banned: new Set([PK]), suspended: new Map([[PK, null]]) });
+    const fake = setup({ banned: new Set([PK]), suspended: new Map([[PK, suspension(null)]]) });
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });
     expect(res.status).toBe(409);
     expect(res.json.code).toBe('account_banned');
@@ -663,7 +690,7 @@ describe('POST /api/suspensions/end', () => {
   });
 
   it('refuses with 409 account_banned when only Keycast has the ban (F17)', async () => {
-    const fake = setup({ suspended: new Map([[PK, null]]), keycast: new Map([[PK, 'banned']]) });
+    const fake = setup({ suspended: new Map([[PK, suspension(null)]]), keycast: new Map([[PK, 'banned']]) });
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });
     expect(res.status).toBe(409);
     expect(res.json.code).toBe('account_banned');
@@ -672,7 +699,7 @@ describe('POST /api/suspensions/end', () => {
   });
 
   it('proceeds when the Keycast status cannot be read', async () => {
-    const fake = setup({ suspended: new Map([[PK, null]]), fail: { keycast_get: true } });
+    const fake = setup({ suspended: new Map([[PK, suspension(null)]]), fail: { keycast_get: true } });
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });
     expect(res.status).toBe(200);
     expect(fake.notifies).toHaveLength(1);
@@ -698,7 +725,7 @@ describe('POST /api/suspensions/end', () => {
   });
 
   it('answers 503 status_unavailable when the ban list cannot be read', async () => {
-    const fake = setup({ suspended: new Map([[PK, null]]), fail: { listbannedpubkeys: true } });
+    const fake = setup({ suspended: new Map([[PK, suspension(null)]]), fail: { listbannedpubkeys: true } });
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });
     expect(res.status).toBe(503);
     expect(res.json.code).toBe('status_unavailable');
@@ -707,7 +734,7 @@ describe('POST /api/suspensions/end', () => {
   });
 
   it.each(['lifting', 'keycast_pending'])('refuses while the record is %s and leaves ends_at unchanged', async (status) => {
-    const fake = setup({ suspended: new Map([[PK, null]]) });
+    const fake = setup({ suspended: new Map([[PK, suspension(null)]]) });
     const old = '2030-01-01T00:00:00.000Z';
     await seedRecord(status, old);
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS });
@@ -719,7 +746,7 @@ describe('POST /api/suspensions/end', () => {
   });
 
   it('refuses with 409 conflict when the record changes under the write', async () => {
-    const fake = setup({ suspended: new Map([[PK, null]]) });
+    const fake = setup({ suspended: new Map([[PK, suspension(null)]]) });
     await seedRecord('active', null);
     // A second moderator's change lands between this request's read of the row and its guarded write.
     const racing = new Proxy(DB, {
@@ -791,7 +818,7 @@ const bannedSetup = (overrides: Partial<ManagementState> = {}) => setup({
   banned: new Set([PK]), keycast: new Map([[PK, 'banned']]), ...overrides,
 });
 const suspendedSetup = (overrides: Partial<ManagementState> = {}) => bannedSetup({
-  suspended: new Map([[PK, 'policy']]), ...overrides,
+  suspended: new Map([[PK, suspension('policy')]]), ...overrides,
 });
 
 describe('unbanpubkey and a running suspension', () => {
@@ -816,6 +843,22 @@ describe('unbanpubkey and a running suspension', () => {
     expect(await record()).toMatchObject({ status: 'already_lifted', end_told: 0 });
   });
 
+  // A record the timer closed as replaced keeps the flag while the newer suspension stands. The
+  // relay no longer suspending the account means that one has ended too, so the flag goes, even
+  // though the dialog lists no record (an ended one is not in force) and nothing is closed.
+  it.each([
+    ['a dialog that listed no record', null],
+    ['a caller that sends no version', undefined],
+  ])('unban of an account no longer suspended clears end_told left on an ended record, for %s', async (_l, version) => {
+    bannedSetup();
+    await seedRecord('already_lifted', FUTURE_END, 1, '2026-11-30T12:00:00.000Z');
+    const res = await rpc({
+      method: 'unbanpubkey', params: [PK], ...(version !== undefined && { suspensionVersion: version }),
+    });
+    expect(res.json.suspension).toMatchObject({ state: 'not_suspended' });
+    expect(await record()).toMatchObject({ status: 'already_lifted', end_told: 0, version: 0 });
+  });
+
   it('an unban whose close loses to a changed record keeps end_told', async () => {
     bannedSetup();
     // A lift in progress is left to the tick: the close does not apply, so the flag stays.
@@ -823,6 +866,29 @@ describe('unbanpubkey and a running suspension', () => {
     const res = await rpc({ method: 'unbanpubkey', params: [PK], suspensionChoice: 'resume' });
     expect(res.json.suspension).toMatchObject({ state: 'not_suspended' });
     expect(await record()).toMatchObject({ status: 'lifting', end_told: 1 });
+  });
+
+  it.each([
+    ['a pinned version', 0],
+    ['no version', undefined],
+  ])('an unban with %s whose close loses to a replacement close keeps end_told', async (_l, version) => {
+    await seedRecord('cancelled_ban', FUTURE_END, 1, '2026-11-30T12:00:00.000Z');
+    bannedSetup({
+      before: {
+        listsuspendedpubkeys: async () => {
+          // The timer closes the row as replaced (version 1, already_lifted, end_told=1) after
+          // the pre-read saw the live row and before unban writes its close.
+          await DB.prepare(`UPDATE timed_suspensions SET status = 'already_lifted', version = 1 WHERE pubkey = ?`)
+            .bind(PK).run();
+        },
+      },
+    });
+    const res = await rpc({
+      method: 'unbanpubkey', params: [PK], suspensionChoice: 'resume',
+      ...(version !== undefined && { suspensionVersion: version }),
+    });
+    expect(res.json.suspension).toMatchObject({ state: 'not_suspended' });
+    expect(await record()).toMatchObject({ status: 'already_lifted', end_told: 1, version: 1 });
   });
 
   it('an unreadable suspended list: Keycast untouched, record untouched, state unknown, and an alert', async () => {
@@ -951,7 +1017,7 @@ describe('unbanpubkey and a running suspension', () => {
   // The H3 sibling: the timer never lifts an age_review relay row, so "your suspension now ends
   // on…" would announce a lift that never comes. The resume itself still goes ahead.
   it.each([['the default', undefined], ['an explicit resume', 'resume']])('%s over an age_review relay row sends no end-date message', async (_label, choice) => {
-    const fake = suspendedSetup({ suspended: new Map([[PK, 'age_review']]) });
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('age_review')]]) });
     await seedRecord('active', FUTURE_END);
     const res = await unban(choice);
 
@@ -1024,6 +1090,161 @@ describe('unbanpubkey and a running suspension', () => {
     expect(await record()).toMatchObject({ end_told: 1, ends_at: FUTURE_END });
   });
 
+  // A record still aimed at an older relay suspension (a failed lift's target) while the relay
+  // lists a newer one whose record write failed: the end the person is told on resume is for
+  // the newer one, so the old target is cleared and the end is not later closed as replaced.
+  it.each(['active', 'cancelled_ban'])('resume of an %s record binds its end to the suspension it read on the relay, clearing an older lift target', async (status) => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord(status, FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    const res = await unban('resume');
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, lift_suspended_at: null, end_told: 1 });
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENSION_CHANGED', recipientPubkey: PK, endsAt: FUTURE_END });
+  });
+
+  it('resume keeps the lift target when the relay lists the same suspension', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T12:00:00.000Z')]]) });
+    await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    const res = await unban('resume');
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, lift_suspended_at: '2026-11-30T12:00:00.000Z' });
+    expect(fake.notifies.map(n => n.action)).toEqual(['ACCOUNT_SUSPENSION_CHANGED']);
+  });
+
+  // No suspended_at listed (an empty value reads as none) names no other suspension, so it is
+  // no reason to drop the target.
+  it('resume keeps the lift target when the relay lists no suspended_at', async () => {
+    suspendedSetup({ suspended: new Map([[PK, suspension('policy', '')]]) });
+    await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    const res = await unban('resume');
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(await record()).toMatchObject({ status: 'active', lift_suspended_at: '2026-11-30T12:00:00.000Z' });
+  });
+
+  // A choice-less unban (allow_pubkey, Coop) never chose to adopt the old end date for a newer
+  // suspension, so it keeps the older lift target for the tick to close as replaced and reports
+  // no governing end date.
+  it('a choice-less unban keeps an older lift target when the relay lists a different suspension', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    const res = await unban();
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
+    expect(await record()).toMatchObject({ status: 'active', lift_suspended_at: '2026-11-30T12:00:00.000Z' });
+    expect(fake.notifies).toHaveLength(0);
+    expect(await decisions()).toEqual([]);
+  });
+
+  // With automatic lifting off, no end date is told on resume, so keeping the older lift target
+  // lets the tick close the superseded timer as replaced instead of alerting a moderator to lift
+  // the newer suspension by hand, and the response reports no governing end date.
+  it('resume keeps an older lift target when automatic lifting is off', async () => {
+    suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    const res = await call('POST', '/api/relay-rpc', { method: 'unbanpubkey', params: [PK], suspensionChoice: 'resume' }, {
+      ...(env() as object), TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'false',
+    });
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
+    expect(await record()).toMatchObject({ status: 'active', lift_suspended_at: '2026-11-30T12:00:00.000Z' });
+  });
+
+  // The kept target means the tick closes this timer as replaced at its end, with no lift and
+  // no message, so a date the person was told will not hold: it is withdrawn now and the
+  // response reports no governing end date. Untold, the test above shows nothing goes out.
+  it('a choice-less unban that keeps an older lift target withdraws a told end date and clears end_told', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord('active', FUTURE_END, 1, '2026-11-30T12:00:00.000Z');
+    const res = await unban();
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENSION_CHANGED', recipientPubkey: PK, endDateWithdrawn: true });
+    expect('endsAt' in fake.notifies[0]).toBe(false);
+    expect(await record()).toMatchObject({ status: 'active', lift_suspended_at: '2026-11-30T12:00:00.000Z', end_told: 0 });
+  });
+
+  it('a choice-less unban that keeps an older lift target keeps end_told when the withdrawal is not accepted', async () => {
+    const fake = suspendedSetup({
+      suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]), notifyAnswer: { dm_sent: false },
+    });
+    await seedRecord('active', FUTURE_END, 1, '2026-11-30T12:00:00.000Z');
+    await unban();
+
+    expect(fake.notifies.map(n => [n.action, n.endDateWithdrawn])).toEqual([['ACCOUNT_SUSPENSION_CHANGED', true]]);
+    expect(await record()).toMatchObject({ lift_suspended_at: '2026-11-30T12:00:00.000Z', end_told: 1 });
+  });
+
+  // If a choice-less unban starts withdrawing a told date while a concurrent explicit resume
+  // clears the stale target and re-announces the same date, the late withdrawal acknowledgement
+  // must not erase end_told back to 0.
+  it('a late stale-target withdrawal acknowledgement does not clear end_told after an explicit resume adopts the date', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord('active', FUTURE_END, 1, '2026-11-30T12:00:00.000Z');
+
+    const prevFetch = globalThis.fetch;
+    let releaseFirstNotify!: () => void;
+    let heldFirst = false;
+    globalThis.fetch = (async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!heldFirst && url.includes('/api/v1/notify')) {
+        heldFirst = true;
+        await new Promise<void>(resolve => { releaseFirstNotify = resolve; });
+      }
+      return prevFetch(input, init);
+    }) as typeof globalThis.fetch;
+
+    try {
+      const firstPending: Promise<unknown>[] = [];
+      const firstCtx = { waitUntil: (p: Promise<unknown>) => { firstPending.push(p); } } as unknown as ExecutionContext;
+      const firstRes = await worker.fetch(new Request('https://api.example/api/relay-rpc', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json', 'X-Admin-Key': 'k',
+          'X-Divine-Login-Token': 'tok', Origin: 'https://app.example',
+        },
+        body: JSON.stringify({ method: 'unbanpubkey', params: [PK] }),
+      }), env(), firstCtx);
+      expect(firstRes.status).toBe(200);
+      expect(heldFirst).toBe(true);
+
+      // Explicit resume lands while the first withdrawal notice is still in flight.
+      const secondRes = await unban('resume');
+      expect(secondRes.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+      expect(await record()).toMatchObject({ status: 'active', lift_suspended_at: null, end_told: 1 });
+
+      // Now the first withdrawal acknowledgement arrives last; it must not clear end_told.
+      releaseFirstNotify();
+      await Promise.allSettled(firstPending);
+
+      expect(fake.notifies).toHaveLength(2);
+      expect(await record()).toMatchObject({ status: 'active', lift_suspended_at: null, end_told: 1 });
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  // A past end tells no date, so an explicit resume does not adopt it for the newer suspension:
+  // the target stays, the tick closes the timer as replaced, and the response reports no
+  // governing end date. Nothing is sent, told or not (lifting is on and the record has an end,
+  // so no withdrawal either).
+  it.each([0, 1])('resume with a past end keeps an older lift target and sends nothing (end_told %i)', async (endTold) => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord('active', PAST_END, endTold, '2026-11-30T12:00:00.000Z');
+    const res = await unban('resume');
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
+    expect(await record()).toMatchObject({
+      status: 'active', ends_at: PAST_END, lift_suspended_at: '2026-11-30T12:00:00.000Z', end_told: endTold,
+    });
+    expect(fake.notifies).toHaveLength(0);
+    expect((await decisions()).at(-1)?.reason).toBe('Unbanned; suspension resumed with no end date');
+  });
+
   it('unban resume answered dm_sent false leaves end_told 0', async () => {
     const fake = suspendedSetup({ notifyAnswer: { dm_sent: false } });
     await seedRecord('active', FUTURE_END, 0);
@@ -1062,7 +1283,7 @@ describe('unbanpubkey and a running suspension', () => {
   });
 
   it('keep-suspended-no-end over an age_review relay row sends the plain notice even when told', async () => {
-    const fake = suspendedSetup({ suspended: new Map([[PK, 'age_review']]) });
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('age_review')]]) });
     await seedRecord('cancelled_ban', FUTURE_END, 1);
     await unban('open_ended');
 
@@ -1097,7 +1318,10 @@ describe('unbanpubkey and a running suspension', () => {
 
     expect(res.status).toBe(200);
     expect(res.json.suspension).toMatchObject({ state: 'ended' });
+    // The moderator's relay calls stay unconditional: the plain unsuspend with the pubkey alone,
+    // never the timer's unsuspendpubkeyif.
     expect(fake.relayWrites().map(c => c.method)).toEqual(['unbanpubkey', 'unsuspendpubkey']);
+    expect(fake.relayWrites()[1].params).toEqual([PK]);
     expect(await record()).toMatchObject({ status: 'cancelled_unsuspend' });
     expect(fake.notifies.map(n => n.action)).toEqual(['ACCOUNT_RESTORED']);
     expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', actor: MOD }]);
@@ -1168,7 +1392,7 @@ describe('unbanpubkey and a running suspension', () => {
   it('a non-canonical target skips the choice (F8): only the unban runs, and the response says so', async () => {
     const UPPER = PK.toUpperCase();
     const fake = setup({
-      banned: new Set([UPPER]), suspended: new Map([[PK, 'policy']]), keycast: new Map([[UPPER, 'banned']]),
+      banned: new Set([UPPER]), suspended: new Map([[PK, suspension('policy')]]), keycast: new Map([[UPPER, 'banned']]),
     });
     const res = await rpc({ method: 'unbanpubkey', params: [UPPER], suspensionChoice: 'end_now' });
 
@@ -1606,6 +1830,36 @@ describe('unbanpubkey with the timer version the dialog showed', () => {
 });
 
 // ---------------------------------------------------------------------------
+// The timer's Keycast activate is conditional on Keycast still reading suspended, so a change
+// landing after the tick's reads is never written over (decision 2).
+// ---------------------------------------------------------------------------
+
+describe('the timer\'s conditional Keycast activate', () => {
+  it('a Keycast ban landing between the tick\'s reads and its activate answers 409, and the row settles with Keycast still banned', async () => {
+    const fake = setup({ suspended: new Map([[PK, suspension('policy')]]), keycast: new Map([[PK, 'suspended']]) });
+    expect(fake.state.legacyKeycast).toBeFalsy();
+    // After the tick read Keycast as suspended, before its activate: during the relay lift.
+    fake.state.before = { unsuspendpubkeyif: async () => { fake.state.keycast.set(PK, 'banned'); } };
+    await seedRecord('active', PAST_END);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const tickNotifies: string[] = [];
+    const io = liveSuspensionIo(env() as never, async (_pk, action) => { tickNotifies.push(action); return true; });
+
+    const summary = await runTimedSuspensionTick({ DB, ENVIRONMENT: 'test', TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'true' }, io);
+
+    expect(summary).toMatchObject({ lifted: 1, failed: 0 });
+    expect(fake.state.suspended.has(PK)).toBe(false);
+    expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', expected_status: 'suspended' }]);
+    expect(fake.state.keycast.get(PK)).toBe('banned');
+    expect(await record()).toMatchObject({ status: 'lifted' });
+    // The restored message starts alongside the activate, so it still went out (a residual the
+    // design accepts; the Keycast write no longer undoes the ban).
+    expect(tickNotifies).toEqual(['ACCOUNT_RESTORED']);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Automatic lifting switched off: everything else ships, and the person is never told an end
 // date nothing will act on. Moderator-facing ends and decision rows are unchanged.
 // ---------------------------------------------------------------------------
@@ -1637,7 +1891,7 @@ describe('automatic lifting switched off', () => {
   });
 
   it('Change end date when never told saves and records the end, and sends no message', async () => {
-    const fake = setup({ suspended: new Map([[PK, 'policy']]) });
+    const fake = setup({ suspended: new Map([[PK, suspension('policy')]]) });
     await seedRecord('active', '2030-01-01T00:00:00.000Z', 0);
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS }, OFF());
 
@@ -1650,7 +1904,7 @@ describe('automatic lifting switched off', () => {
 
   // Nothing lifts while the switch is off, so a date the person was told no longer applies.
   it('Change end date while lifting is off over a told date sends the withdrawal and clears the flag', async () => {
-    const fake = setup({ suspended: new Map([[PK, 'policy']]) });
+    const fake = setup({ suspended: new Map([[PK, suspension('policy')]]) });
     await seedRecord('active', '2030-01-01T00:00:00.000Z', 1);
     const res = await changeEnd({ pubkey: PK, duration: THREE_DAYS }, OFF());
 
@@ -1698,7 +1952,7 @@ describe('automatic lifting switched off', () => {
     });
 
   it('unban resume while lifting is off over an age_review relay row sends nothing even when told', async () => {
-    const fake = suspendedSetup({ suspended: new Map([[PK, 'age_review']]) });
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('age_review')]]) });
     await seedRecord('active', FUTURE_END, 1);
     await rpc({ method: 'unbanpubkey', params: [PK], suspensionChoice: 'resume' }, OFF());
 
@@ -1725,7 +1979,7 @@ describe('automatic lifting switched off', () => {
   });
 
   it('an end that has passed is not lifted: the tick alerts, and a manual Unsuspend closes the record', async () => {
-    const fake = setup({ suspended: new Map([[PK, 'policy']]), keycast: new Map([[PK, 'suspended']]) });
+    const fake = setup({ suspended: new Map([[PK, suspension('policy')]]), keycast: new Map([[PK, 'suspended']]) });
     await seedRecord('active', '2030-01-01T00:00:00.000Z');
     const edit = await changeEnd({ pubkey: PK, duration: { value: 1, unit: 'hours' } }, OFF());
     expect(edit.status).toBe(200);
@@ -1759,7 +2013,7 @@ describe('automatic lifting switched off', () => {
 
 describe('the told-end flag when the suspension really ends', () => {
   it('manual Unsuspend of an unbanned account clears end_told', async () => {
-    setup({ keycast: new Map([[PK, 'suspended']]), suspended: new Map([[PK, 'policy']]) });
+    setup({ keycast: new Map([[PK, 'suspended']]), suspended: new Map([[PK, suspension('policy')]]) });
     await seedRecord('active', FUTURE_END, 1);
     await rpc({ method: 'unsuspendpubkey', params: [PK] });
     expect(await record()).toMatchObject({ status: 'cancelled_unsuspend', end_told: 0 });
@@ -1768,7 +2022,7 @@ describe('the told-end flag when the suspension really ends', () => {
   // The suspension ended even though the ban stands: the ended record must not carry the told
   // date into a later undated suspend (after an unban, nothing else would ever clear it).
   it('manual Unsuspend of a banned account clears end_told too, with no restored message', async () => {
-    const fake = setup({ banned: new Set([PK]), keycast: new Map([[PK, 'banned']]), suspended: new Map([[PK, 'policy']]) });
+    const fake = setup({ banned: new Set([PK]), keycast: new Map([[PK, 'banned']]), suspended: new Map([[PK, suspension('policy')]]) });
     vi.spyOn(console, 'log').mockImplementation(() => {});
     await seedRecord('cancelled_ban', FUTURE_END, 1);
     await rpc({ method: 'unsuspendpubkey', params: [PK] });
@@ -1781,7 +2035,7 @@ describe('the told-end flag when the suspension really ends', () => {
   // suspension really ends it, so the ended record's flag is cleared too.
   it.each(['lifted', 'already_lifted', 'cancelled_unsuspend'])(
     'manual Unsuspend clears end_told left on an ended %s record', async (status) => {
-      const fake = setup({ keycast: new Map([[PK, 'suspended']]), suspended: new Map([[PK, 'policy']]) });
+      const fake = setup({ keycast: new Map([[PK, 'suspended']]), suspended: new Map([[PK, suspension('policy')]]) });
       await seedRecord(status, FUTURE_END, 1);
       const before = (await record())!;
       await rpc({ method: 'unsuspendpubkey', params: [PK] });
@@ -1831,7 +2085,7 @@ describe('the told-end flag when the suspension really ends', () => {
   });
 
   it('after a timed lift, an undated suspend sends the plain notice', async () => {
-    const fake = setup({ keycast: new Map([[PK, 'suspended']]), suspended: new Map([[PK, 'policy']]) });
+    const fake = setup({ keycast: new Map([[PK, 'suspended']]), suspended: new Map([[PK, suspension('policy')]]) });
     await seedRecord('active', PAST_END, 1);
     const io = liveSuspensionIo(env() as never, async () => true);
     const summary = await runTimedSuspensionTick({ DB, ENVIRONMENT: 'test', TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'true' }, io, new Date());

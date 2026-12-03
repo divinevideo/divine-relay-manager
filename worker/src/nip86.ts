@@ -393,3 +393,38 @@ export async function unsuspendPubkey(
 ): Promise<Nip86RpcResult> {
   return callNip86Rpc('unsuspendpubkey', [pubkey], env);
 }
+
+// TODO(divinevideo/divine-funnelcake#1580): confirm once Platform settles the name/string
+export const UNSUSPEND_IF_METHOD = 'unsuspendpubkeyif';
+/** Relay answer when the pubkey is not on the suspended list (same string as the unconditional lift). */
+export const RELAY_NOT_SUSPENDED = 'Pubkey is not suspended';
+// TODO(divinevideo/divine-funnelcake#1580): confirm once Platform settles the name/string
+/** Relay answer when the current suspension is not the expected one. Matched byte for byte. */
+export const RELAY_SUSPENSION_CHANGED =
+  "Suspension changed: the pubkey's current suspension is not the expected one; nothing was lifted";
+
+/** The code /api/relay-rpc answers with when it refuses a timer-only method. */
+export const TIMER_ONLY_METHOD_REFUSED = 'timer_only_method';
+
+/**
+ * Whether a caller-supplied method names the conditional unsuspend. It is the suspension
+ * timer's own command, so /api/relay-rpc refuses it. Matched trimmed and case-insensitive, like
+ * isSuspendedReadMethod, so a relay that ever normalises method names cannot reopen it. A
+ * non-string answers false: the relay never dispatches one.
+ */
+export function isTimerOnlyMethod(method: unknown): boolean {
+  return typeof method === 'string' && method.trim().toLowerCase() === UNSUSPEND_IF_METHOD;
+}
+
+/**
+ * Lift a suspension only if it is still the one the caller read: the relay
+ * compares `expectedSuspendedAt` (a `suspended_at` from listsuspendedpubkeys)
+ * with the current suspension. Params: [pubkey, expectedSuspendedAt].
+ */
+export async function unsuspendPubkeyIf(
+  pubkey: string,
+  expectedSuspendedAt: string,
+  env: Nip86Env
+): Promise<Nip86RpcResult> {
+  return callNip86Rpc(UNSUSPEND_IF_METHOD, [pubkey, expectedSuspendedAt], env);
+}

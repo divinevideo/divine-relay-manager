@@ -15,7 +15,7 @@
  * checks the returned event's author instead (checkBannedEventAuthor).
  */
 
-import { callNip86Rpc, getManagementUrl, type Nip86Env, type Nip86RpcResult } from './nip86';
+import { callNip86Rpc, getManagementUrl, RELAY_NOT_SUSPENDED, type Nip86Env, type Nip86RpcResult } from './nip86';
 import { SUSPENDED_READ_REFUSED } from '../../shared/suspended-read';
 import { requireVerifiedModerator } from './moderator-identity';
 import {
@@ -174,7 +174,11 @@ export async function readAuthorSuspension(
   return found === 'unknown' ? 'unknown' : found !== null;
 }
 
-export type SuspensionEntry = { suspended: false } | { suspended: true; reason: string | null };
+// suspendedAt is the relay's `suspended_at` for the entry, copied as sent and never parsed or
+// reformatted: it is passed back byte for byte to the relay's conditional unsuspend.
+export type SuspensionEntry =
+  | { suspended: false }
+  | { suspended: true; reason: string | null; suspendedAt: string | null };
 
 /**
  * The relay's suspension entry for a pubkey, with its reason, or 'unknown'
@@ -204,8 +208,13 @@ export async function readSuspensionEntry(
   const found = findSuspendedEntry(list, pubkey, { exact: true });
   if (found === 'unknown') return 'unknown';
   if (found === null) return { suspended: false };
-  const reason = (found as { reason?: unknown }).reason;
-  return { suspended: true, reason: typeof reason === 'string' ? reason : null };
+  const { reason, suspended_at: suspendedAt } = found as { reason?: unknown; suspended_at?: unknown };
+  return {
+    suspended: true,
+    reason: typeof reason === 'string' ? reason : null,
+    // An empty string names no suspension, so it is no lift target: treated as none.
+    suspendedAt: typeof suspendedAt === 'string' && suspendedAt.length > 0 ? suspendedAt : null,
+  };
 }
 
 // funnelcake sends SuspendedPubkey objects whose `pubkey` is always a string
@@ -253,7 +262,6 @@ export type SuspendedRead<T> =
 // (the GetSuspendedEvent and ListSuspendedPubkeyEvents arms, and
 // SUSPENDED_READS_UNAVAILABLE for the REST endpoint).
 const RELAY_EVENT_NOT_SUSPENDED = 'Event author is not suspended';
-const RELAY_PUBKEY_NOT_SUSPENDED = 'Pubkey is not suspended';
 const RELAY_NOT_FOUND_PREFIX = 'Event not found';
 const RELAY_UNKNOWN_METHOD_PREFIX = 'Unknown method:';
 const RELAY_READS_UNAVAILABLE_PREFIX = 'This endpoint does not serve suspended-account reads';
@@ -267,7 +275,7 @@ const RELAY_ERROR = { ok: false, status: 502, code: SUSPENDED_CONTENT_CODE.relay
  */
 function mapRelayFailure(result: Nip86RpcResult): SuspendedRead<never> {
   const error = typeof result.error === 'string' ? result.error : '';
-  if (error === RELAY_EVENT_NOT_SUSPENDED || error === RELAY_PUBKEY_NOT_SUSPENDED) {
+  if (error === RELAY_EVENT_NOT_SUSPENDED || error === RELAY_NOT_SUSPENDED) {
     return { ok: false, status: 409, code: SUSPENDED_CONTENT_CODE.notSuspended };
   }
   if (error.startsWith(RELAY_NOT_FOUND_PREFIX)) {
