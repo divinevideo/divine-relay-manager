@@ -490,6 +490,13 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   )`).run();
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_timed_suspensions_due ON timed_suspensions(status, ends_at)`).run();
 
+  // Whether the person was told an end date. Keep in sync with migration 0023.
+  try {
+    await db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN end_told INTEGER NOT NULL DEFAULT 0`).run();
+  } catch (error) {
+    if (!String(error).includes('duplicate column name')) throw error;
+  }
+
   // The relay suspension a lift targets, so the lift removes only that one. Keep in sync with migration 0024.
   try {
     await db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN lift_suspended_at TEXT`).run();

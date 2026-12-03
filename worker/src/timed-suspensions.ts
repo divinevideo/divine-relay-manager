@@ -17,6 +17,7 @@ export interface SuspensionRecord {
   set_by: string | null; set_at: string; changed_by: string | null; changed_at: string | null;
   version: number; attempts: number; last_error: string | null; last_attempt_at: string | null;
   last_alerted_at: string | null; claimed_at: string | null;
+  end_told: number;
   lift_suspended_at: string | null;
 }
 
@@ -52,23 +53,27 @@ export async function listInForceSuspensions(db: D1Database): Promise<Suspension
 // Whether the record is still the one the unban dialog showed ("ask again if it changed").
 // The dialog reads listInForceSuspensions, so `shown` is a listed row's version, or null when
 // it listed none for the account: null matches no row, or a row that list leaves out. Every
-// write bumps the version, so an equal version is the same row state the dialog listed.
+// write that changes the record's state bumps the version (the told-end flag writes deliberately
+// do not), so an equal version is the same record state the dialog listed.
 export function suspensionAsShown(row: SuspensionRecord | null, shown: number | null): boolean {
   if (shown === null) return row === null || !LISTED.includes(row.status);
   return row?.version === shown;
 }
 
 // A new suspension (or re-suspension) starts a clean active record, with no lift target: the
-// relay suspension a failed lift aimed at is not this one. Refused (false) while a
+// relay suspension a failed lift aimed at is not this one. Refused ({ recorded: false }) while a
 // lift is in flight: the tick's 'lifting' claim must not be overwritten mid-relay-call, or the
 // lift would complete against a suspension the moderator just renewed (F12). One statement, so
-// the status check and the write cannot be split by a claim.
+// the status check and the write cannot be split by a claim. The upsert never writes end_told,
+// so the flag carries over from the previous period; RETURNING reads it in the same statement
+// as the replace, and no row comes back when the 'lifting' guard refused the write.
+export type ReplaceResult = { recorded: false } | { recorded: true; endToldBefore: boolean; setAt: string };
 export async function replaceSuspensionRecord(
   db: D1Database,
   a: { pubkey: string; endsAt: string | null; moderator: string | null },
-): Promise<boolean> {
+): Promise<ReplaceResult> {
   const now = new Date().toISOString();
-  const res = await db.prepare(`
+  const row = await db.prepare(`
     INSERT INTO timed_suspensions (pubkey, ends_at, status, set_by, set_at)
     VALUES (?, ?, 'active', ?, ?)
     ON CONFLICT(pubkey) DO UPDATE SET
@@ -76,8 +81,9 @@ export async function replaceSuspensionRecord(
       changed_by = NULL, changed_at = NULL, attempts = 0, last_error = NULL, last_attempt_at = NULL,
       last_alerted_at = NULL, claimed_at = NULL, lift_suspended_at = NULL, version = timed_suspensions.version + 1
     WHERE timed_suspensions.status <> 'lifting'
-  `).bind(a.pubkey, a.endsAt, a.moderator, now).run();
-  return res.meta.changes > 0;
+    RETURNING end_told, set_at
+  `).bind(a.pubkey, a.endsAt, a.moderator, now).first<{ end_told: number; set_at: string }>();
+  return row ? { recorded: true, endToldBefore: row.end_told === 1, setAt: row.set_at } : { recorded: false };
 }
 
 // True when a live record was ended. Terminal rows (and absent ones) are left alone. With
@@ -87,6 +93,8 @@ export async function replaceSuspensionRecord(
 // ending the record would make the tick skip the restored message (and, for 'lifting', its
 // auto_unsuspend_user row). 'cancelled_unsuspend' ends it: those callers send their own
 // restored message when one is due, or alert when they cannot tell.
+// The suspension has really ended, so the told end date is forgotten in the same write
+// (end_told = 0): a close that does not apply keeps the flag, by construction.
 export async function endSuspensionRecord(
   db: D1Database,
   pubkey: string,
@@ -97,7 +105,7 @@ export async function endSuspensionRecord(
     ? `'active','cancelled_ban'`
     : `'active','lifting','keycast_pending','cancelled_ban'`;
   const res = await db.prepare(`
-    UPDATE timed_suspensions SET status = ?, changed_by = NULL, changed_at = ?, version = version + 1
+    UPDATE timed_suspensions SET status = ?, changed_by = NULL, changed_at = ?, end_told = 0, version = version + 1
     WHERE pubkey = ? AND status IN (${live})
       AND (? IS NULL OR version = ?)
   `).bind(status, new Date().toISOString(), pubkey, ifVersion ?? null, ifVersion ?? null).run();
@@ -105,7 +113,8 @@ export async function endSuspensionRecord(
 }
 
 export type ChangeEndResult =
-  { kind: 'changed'; previousEndsAt: string | null; created: boolean } | { kind: 'ending' } | { kind: 'conflict' };
+  { kind: 'changed'; previousEndsAt: string | null; created: boolean; endToldBefore: boolean; setAt: string }
+  | { kind: 'ending' } | { kind: 'conflict' };
 
 // Read-then-write under a version guard, so a lift or a second moderator landing in between
 // makes this write lose ('conflict') instead of silently overriding it. `ifShown` (the unban
@@ -136,41 +145,104 @@ export async function changeSuspensionEnd(
   if (row && (row.status === 'active' || row.status === 'cancelled_ban')) {
     const target = row.lift_suspended_at !== null && a.relaySuspendedAt
       && a.relaySuspendedAt !== row.lift_suspended_at ? null : row.lift_suspended_at;
-    const res = await db.prepare(`
+    const won = await db.prepare(`
       UPDATE timed_suspensions
       SET ends_at = ?, changed_by = ?, changed_at = ?, status = 'active', attempts = 0, last_error = NULL,
           last_attempt_at = NULL, last_alerted_at = NULL, lift_suspended_at = ?, version = version + 1
       WHERE pubkey = ? AND version = ?
-    `).bind(a.endsAt, a.moderator, now, target, a.pubkey, row.version).run();
-    return res.meta.changes > 0
-      ? { kind: 'changed', previousEndsAt: row.ends_at, created: false }
+      RETURNING end_told, set_at
+    `).bind(a.endsAt, a.moderator, now, target, a.pubkey, row.version).first<{ end_told: number; set_at: string }>();
+    return won
+      ? { kind: 'changed', previousEndsAt: row.ends_at, created: false, endToldBefore: won.end_told === 1, setAt: won.set_at }
       : { kind: 'conflict' };
   }
 
   if (row) {
     // lifted / already_lifted / cancelled_unsuspend: a new suspension period starts here, so the
-    // lift target from the old one is cleared.
-    const res = await db.prepare(`
+    // lift target from the old one is cleared. end_told is not reset: the person was told about
+    // the earlier period, and the flag carries over.
+    const won = await db.prepare(`
       UPDATE timed_suspensions
       SET ends_at = ?, status = 'active', set_by = ?, set_at = ?, changed_by = NULL, changed_at = NULL,
           attempts = 0, last_error = NULL, last_attempt_at = NULL, last_alerted_at = NULL, claimed_at = NULL,
           lift_suspended_at = NULL, version = version + 1
       WHERE pubkey = ? AND version = ?
-    `).bind(a.endsAt, a.moderator, now, a.pubkey, row.version).run();
-    return res.meta.changes > 0 ? { kind: 'changed', previousEndsAt: null, created: true } : { kind: 'conflict' };
+      RETURNING end_told, set_at
+    `).bind(a.endsAt, a.moderator, now, a.pubkey, row.version).first<{ end_told: number; set_at: string }>();
+    return won
+      ? { kind: 'changed', previousEndsAt: null, created: true, endToldBefore: won.end_told === 1, setAt: won.set_at }
+      : { kind: 'conflict' };
   }
 
-  const res = await db.prepare(`
+  const inserted = await db.prepare(`
     INSERT INTO timed_suspensions (pubkey, ends_at, status, set_by, set_at)
     VALUES (?, ?, 'active', ?, ?)
     ON CONFLICT(pubkey) DO NOTHING
-  `).bind(a.pubkey, a.endsAt, a.moderator, now).run();
-  return res.meta.changes > 0 ? { kind: 'changed', previousEndsAt: null, created: true } : { kind: 'conflict' };
+    RETURNING end_told, set_at
+  `).bind(a.pubkey, a.endsAt, a.moderator, now).first<{ end_told: number; set_at: string }>();
+  return inserted
+    ? { kind: 'changed', previousEndsAt: null, created: true, endToldBefore: inserted.end_told === 1, setAt: inserted.set_at }
+    : { kind: 'conflict' };
 }
 
 type CasFields = Partial<Pick<SuspensionRecord,
-  'status' | 'attempts' | 'last_error' | 'last_attempt_at' | 'last_alerted_at' | 'claimed_at' | 'lift_suspended_at'>>;
-const CAS_COLUMNS = ['status', 'attempts', 'last_error', 'last_attempt_at', 'last_alerted_at', 'claimed_at', 'lift_suspended_at'] as const;
+  'status' | 'attempts' | 'last_error' | 'last_attempt_at' | 'last_alerted_at' | 'claimed_at' | 'end_told'
+  | 'lift_suspended_at'>>;
+const CAS_COLUMNS = [
+  'status', 'attempts', 'last_error', 'last_attempt_at', 'last_alerted_at', 'claimed_at', 'end_told',
+  'lift_suspended_at',
+] as const;
+
+// Which notice the told-end flag describes: the period (`set_at`) and the end date (`ends_at`)
+// it announced. `ends_at` matters because a late acknowledgement of a dated notice, arriving
+// after the unban path set ends_at to NULL, must mark nothing. NULL is matched with IS.
+export type EndToldKey = { pubkey: string; setAt: string; endsAt: string | null };
+
+// Sets the flag on exactly the record instance the notice was sent for. Does not touch
+// `version`: the flag is bookkeeping, and bumping it would make an in-flight CAS lose for nothing.
+// Setting it (told = 1) also needs a live record: every write that ends a suspension leaves
+// set_at and ends_at as they were, so a dated notice acknowledged after the suspension ended
+// would otherwise mark the ended record, and a later undated suspend would withdraw a date
+// from someone already restored. 'lifting' counts as live (the lift has not landed yet);
+// 'keycast_pending' does not (the relay lift has landed). Clearing (told = 0) is always safe.
+export async function markEndTold(db: D1Database, key: EndToldKey, told: 0 | 1): Promise<boolean> {
+  const live = told === 1 ? ` AND status IN ('active','lifting','cancelled_ban')` : '';
+  const res = await db.prepare(
+    `UPDATE timed_suspensions SET end_told = ? WHERE pubkey = ? AND set_at = ? AND ends_at IS ?${live}`,
+  ).bind(told, key.pubkey, key.setAt, key.endsAt).run();
+  return res.meta.changes > 0;
+}
+
+// Best effort: a failure here never blocks the action that called it. Never bumps `version`.
+// Only the record instance `setAt` names is written, so a re-suspend that replaced the record
+// since the caller read it keeps its own flag. For the tick's restore, which goes out before
+// the record reaches 'lifted'. Every write that ends a live record clears the flag itself;
+// see clearEndedEndTold for a record that had already ended.
+export async function clearEndTold(db: D1Database, pubkey: string, setAt: string): Promise<void> {
+  try {
+    await db.prepare('UPDATE timed_suspensions SET end_told = 0 WHERE pubkey = ? AND set_at = ?').bind(pubkey, setAt).run();
+  } catch (error) {
+    console.error('[clearEndTold] Failed to clear the told-end flag:', error);
+  }
+}
+
+// After a moderator really ends a suspension (manual Unsuspend, unban End now). An ended record
+// is not touched by the ending write. Every write that ends a record clears the flag itself, so
+// today an ended record holds 0 and this is a safeguard: it matters once something closes the
+// timed record while a newer suspension stands on the relay and keeps the flag (the stand-down
+// the conditional-lift change, PR #469, adds). Lifting that newer suspension ends it, so the flag
+// goes too. Only ended statuses are written: a re-suspend makes the record active again, so a
+// flag set for it is never wiped. Best effort, never throws, never bumps `version`.
+export async function clearEndedEndTold(db: D1Database, pubkey: string): Promise<void> {
+  try {
+    await db.prepare(`
+      UPDATE timed_suspensions SET end_told = 0
+      WHERE pubkey = ? AND status IN ('lifted','already_lifted','cancelled_unsuspend')
+    `).bind(pubkey).run();
+  } catch (error) {
+    console.error('[clearEndedEndTold] Failed to clear the told-end flag:', error);
+  }
+}
 
 // Compare-and-swap on the version the caller read. False means someone else got there first.
 export async function casSuspensionRecord(
@@ -231,6 +303,14 @@ export function toSuspensionView(r: SuspensionRecord): TimedSuspensionView {
 
 export type AccountNoticeAction =
   'ACCOUNT_SUSPENDED' | 'ACCOUNT_BANNED' | 'ACCOUNT_RESTORED' | 'ACCOUNT_SUSPENSION_CHANGED';
+// Passed as a notice's end to say the suspension no longer has one (moderation-service takes it
+// as `endDateWithdrawn: true` on ACCOUNT_SUSPENSION_CHANGED). A moderation-service that predates
+// the field answers 400, which notifyModerationService logs and reports as not sent.
+export const END_WITHDRAWN = { withdrawn: true } as const;
+// The reason sent with END_WITHDRAWN, by every path that withdraws a told end date.
+export const WITHDRAWN_REASON = 'Suspension end date withdrawn';
+// Matched structurally, so any `{ withdrawn: true }` is honoured, not only this constant.
+export type NoticeEnd = string | { withdrawn: true };
 export type KeycastStatusRead = 'active' | 'suspended' | 'banned' | 'none' | 'unknown';
 
 export type ConditionalLift =
@@ -249,7 +329,8 @@ export interface SuspensionIo {
   relayUnsuspendIf(pubkey: string, expectedSuspendedAt: string): Promise<ConditionalLift>;
   keycastActivate(pubkey: string, actor?: string, opts?: { expectedStatus?: 'suspended' }): Promise<KeycastResult>;
   keycastSuspend(pubkey: string, actor?: string): Promise<KeycastResult>;
-  notify(pubkey: string, action: AccountNoticeAction, reason: string, endsAt?: string): Promise<void>;
+  // Resolves true only when moderation-service accepted the send (dm_sent true).
+  notify(pubkey: string, action: AccountNoticeAction, reason: string, end?: NoticeEnd): Promise<boolean>;
   alert(text: string): Promise<boolean>;
 }
 
@@ -352,11 +433,22 @@ function keycastLeg(op: string, pubkey: string, fn: () => Promise<KeycastResult>
   }).catch(error => console.error(`[applyUnbanChoice] Keycast ${op} threw for ${pubkey}:`, error));
 }
 
+// Never rejects. `onSent` runs only once moderation-service accepted the send (notify resolved
+// true), to record what the person was told; its failure is logged, never thrown.
 function noticeLeg(
-  io: SuspensionIo, pubkey: string, action: AccountNoticeAction, reason: string, endsAt?: string,
+  io: SuspensionIo, pubkey: string, action: AccountNoticeAction, reason: string, end?: NoticeEnd,
+  onSent?: () => Promise<unknown>, tag = 'applyUnbanChoice',
 ): Promise<void> {
-  return io.notify(pubkey, action, reason, endsAt)
-    .catch(error => console.error(`[applyUnbanChoice] ${action} notice failed for ${pubkey}:`, error));
+  return io.notify(pubkey, action, reason, end)
+    .then(async sent => {
+      if (!sent || !onSent) return;
+      try {
+        await onSent();
+      } catch (error) {
+        console.error(`[${tag}] recording the ${action} notice failed for ${pubkey}:`, error);
+      }
+    })
+    .catch(error => console.error(`[${tag}] ${action} notice failed for ${pubkey}:`, error));
 }
 
 const IN_FORCE: readonly SuspensionRecordStatus[] = ['active', 'lifting', 'keycast_pending', 'cancelled_ban'];
@@ -388,7 +480,7 @@ export async function applyUnbanChoice(
   io: SuspensionIo,
   pubkey: string,
   choice: UnbanSuspensionChoice | undefined,
-  a: { moderator?: string; now: Date; environment?: string; shownVersion?: number | null; autoLift?: boolean },
+  a: { moderator?: string; now: Date; environment?: string; shownVersion?: number | null; autoLift: boolean },
 ): Promise<UnbanChoiceResult> {
   const waitUntil: Promise<unknown>[] = [];
   const moderator = a.moderator ?? null;
@@ -436,6 +528,8 @@ export async function applyUnbanChoice(
     if (db && shownVersion !== null) {
       try {
         // A lift in progress is left to the tick to finish; this branch sends no message of its own.
+        // A close that wins forgets the told end date in the same write; a lift in progress or a
+        // moved record keeps the flag.
         await endSuspensionRecord(db, pubkey, 'already_lifted', shownVersion);
       } catch (error) {
         console.error(`[applyUnbanChoice] closing the record failed for ${pubkey}:`, error);
@@ -537,25 +631,39 @@ export async function applyUnbanChoice(
       }
       return unknown();
     }
+    // The suspension really ended. A live record's told end date was forgotten by the write that
+    // ended it; a record that had already ended may still hold it (clearEndedEndTold never throws).
+    if (db) await clearEndedEndTold(db, pubkey);
     waitUntil.push(restoreAfterLift(io, pubkey, { reason: 'Account restored by moderator', moderator: a.moderator }));
     const decisionRecorded = await decide(SUSPENSION_ACTIONS.unsuspend, 'Unbanned; suspension ended');
     return { state: 'ended', decisionRecorded, waitUntil };
   }
 
   if (choice === 'open_ended') {
+    // Set when the person was told an end date that this choice takes away.
+    let withdraw: (() => Promise<unknown>) | null = null;
     if (db) {
       try {
         const res = await changeSuspensionEnd(db, { pubkey, endsAt: null, moderator, ifShown: shownVersion });
         // F7: a lift in flight or a concurrent edit wins; change nothing further.
         if (res.kind === 'conflict' && shownVersion !== undefined) return changedSince(db);
         if (res.kind !== 'changed') return unknown();
+        // Gated by the told flag, not the switch: the withdrawal states no date. Never for an
+        // age_review relay row (the age-review flow owns its messages).
+        if (res.endToldBefore && entry.reason !== 'age_review') {
+          const key = { pubkey, setAt: res.setAt, endsAt: null };
+          withdraw = () => markEndTold(db, key, 0);
+        }
       } catch (error) {
         console.error(`[applyUnbanChoice] record write failed for ${pubkey}:`, error);
         return unknown();
       }
     }
     resuspend();
-    waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENDED', 'Suspension continues with no end date'));
+    // One message: the withdrawal replaces the plain notice, never both.
+    waitUntil.push(withdraw
+      ? noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, END_WITHDRAWN, withdraw)
+      : noticeLeg(io, pubkey, 'ACCOUNT_SUSPENDED', 'Suspension continues with no end date'));
     const decisionRecorded = await decide(SUSPENSION_ACTIONS.change, 'Unbanned; suspended with no end date');
     return { state: 'open_ended', endsAt: null, decisionRecorded, waitUntil };
   }
@@ -566,6 +674,8 @@ export async function applyUnbanChoice(
   // claim landing since wins (F7) rather than being overwritten with this read's end.
   let endsAt: string | null = null;
   let reactivated = false;
+  // The resumed record, for the told-end flag: set_at plus ends_at name the notice it describes.
+  let resumed: { setAt: string; endTold: boolean } | null = null;
   if (db) {
     try {
       const row = await getSuspensionRecord(db, pubkey);
@@ -574,6 +684,7 @@ export async function applyUnbanChoice(
         // A lift in flight wins (F7).
         if (row.status === 'lifting' || row.status === 'keycast_pending') return unknown();
         endsAt = row.ends_at;
+        resumed = { setAt: row.set_at, endTold: row.end_told === 1 };
         if (endsAt !== null || row.status === 'cancelled_ban') {
           // An active row changes nothing but its version: a tick that read it before this
           // unban then loses its claim and re-reads next time, after this unban's Keycast
@@ -594,10 +705,22 @@ export async function applyUnbanChoice(
   // Only a still-future end is told to the person: a past one is lifted by the next tick,
   // which sends the one "restored" notice. Never for an age_review relay row: the timer does not
   // lift those (the age-review flow does), so the end would announce a lift that never comes.
-  // Nor while automatic lifting is off (see autoLiftEnabled), for the same reason.
-  if (a.autoLift === true && endsAt !== null && new Date(endsAt).getTime() > a.now.getTime()
-    && entry.reason !== 'age_review') {
-    waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension resumed', endsAt));
+  // Nor while automatic lifting is off (see autoLiftEnabled), for the same reason. The flag is
+  // set only once moderation-service confirms the DM was sent.
+  // A person who was told an end date gets the withdrawal instead while lifting is off (nothing
+  // lifts automatically, so the told date no longer applies, whatever end the record holds), or
+  // when the record has no end (an earlier withdrawal was not accepted), as an undated suspend
+  // does. Not for an age_review relay row either.
+  const recordDb = db;
+  if (recordDb && resumed && entry.reason !== 'age_review') {
+    const key = { pubkey, setAt: resumed.setAt, endsAt };
+    if (a.autoLift && endsAt !== null && new Date(endsAt).getTime() > a.now.getTime()) {
+      waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension resumed', endsAt,
+        () => markEndTold(recordDb, key, 1)));
+    } else if (resumed.endTold && (!a.autoLift || endsAt === null)) {
+      waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, END_WITHDRAWN,
+        () => markEndTold(recordDb, key, 0)));
+    }
   }
   const reason = `Unbanned; suspension resumed ${endsAt ? `until ${formatSuspensionEnd(endsAt)}` : 'with no end date'}`;
   const decisionRecorded = await decide(SUSPENSION_ACTIONS.change, reason);
@@ -712,12 +835,23 @@ export async function handleChangeSuspensionEnd(
     reason: `Ends ${endsAt}; was ${changed.previousEndsAt ?? 'no end date'}`,
     moderator: moderator ?? null, human: true,
   });
-  // Best effort, and off the response path: the end date is already saved. An older
-  // moderation-service ignores the unknown action, so a failed or ignored send is harmless.
-  // None while automatic lifting is off: nothing will act on the end it would state.
-  if (autoLiftEnabled(env)) {
-    const sent = io.notify(pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension end changed', endsAt)
-      .catch(error => console.error(`[handleChangeSuspensionEnd] notice failed for ${pubkey}:`, error));
+  // Best effort, and off the response path: the end date is already saved. A send that fails or
+  // is refused (a moderation-service that predates the withdrawal answers it with a 400) leaves
+  // the told-end flag as it was. The new end is stated only while automatic lifting is on: nothing
+  // else will act on it. The flag is set only once moderation-service confirms the DM was sent,
+  // keyed to this record and end. While lifting is off, a person who was told an end date gets
+  // the withdrawal instead, since nothing lifts automatically and the told date no longer
+  // applies; otherwise nothing.
+  // An age_review relay row never gets here (refused above), so it never gets the withdrawal.
+  const key = { pubkey, setAt: changed.setAt, endsAt };
+  const sent = autoLiftEnabled(env)
+    ? noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension end changed', endsAt,
+      () => markEndTold(db, key, 1), 'handleChangeSuspensionEnd')
+    : changed.endToldBefore
+      ? noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, END_WITHDRAWN,
+        () => markEndTold(db, key, 0), 'handleChangeSuspensionEnd')
+      : null;
+  if (sent) {
     if (ctx) ctx.waitUntil(sent); else await sent;
   }
   return jsonOut({ success: true, endsAt, decisionRecorded }, 200, corsHeaders);
@@ -798,12 +932,13 @@ export async function runTimedSuspensionTick(
   };
 
   // A failed attempt: the status is left as it is, so the row is retried next tick.
-  const fail = async (cur: RowCursor, error: string): Promise<void> => {
+  // `also` is written in the same CAS, for a failure that settles another column too.
+  const fail = async (cur: RowCursor, error: string, also: CasFields = {}): Promise<void> => {
     summary.failed += 1;
     console.error(`[timedSuspensionTick] attempt failed for ${cur.pubkey}: ${error}`);
     try {
       await cas(cur, {
-        attempts: cur.attempts + 1, last_error: error.slice(0, STORED_ERROR_CHARS), last_attempt_at: nowIso,
+        ...also, attempts: cur.attempts + 1, last_error: error.slice(0, STORED_ERROR_CHARS), last_attempt_at: nowIso,
       });
     } catch (casError) {
       console.error(`[timedSuspensionTick] could not record the failed attempt for ${cur.pubkey}:`, errorText(casError));
@@ -816,8 +951,13 @@ export async function runTimedSuspensionTick(
   // suspension is gone; a newer one, if any, stays listed with no end, and Change end date can
   // start a new timer from this row. The claim is released, the lift target kept. Losing the
   // compare-and-swap means a moderator changed the record first: they win.
-  const closeAlreadyLifted = async (cur: RowCursor, reason: string): Promise<boolean> => {
-    if (!(await cas(cur, { status: 'already_lifted', claimed_at: null }))) {
+  // The told-end flag follows which close it is. An account no longer suspended has really been
+  // restored, so the told end date is forgotten in the same write ('clear'). A replaced
+  // suspension still holds the person, who keeps the date they were told ('keep').
+  const closeAlreadyLifted = async (cur: RowCursor, reason: string, endTold: 'clear' | 'keep'): Promise<boolean> => {
+    const set: CasFields = { status: 'already_lifted', claimed_at: null };
+    if (endTold === 'clear') set.end_told = 0;
+    if (!(await cas(cur, set))) {
       console.log(`[timedSuspensionTick] ${cur.pubkey} changed before the timer could close it; skipped`);
       return false;
     }
@@ -834,7 +974,7 @@ export async function runTimedSuspensionTick(
   // nothing more is written, but a person is told once so the account does not stay half
   // restored unnoticed.
   const closeNotSuspended = async (cur: RowCursor, row: SuspensionRecord): Promise<boolean> => {
-    const closed = await closeAlreadyLifted(cur, NOT_SUSPENDED_REASON);
+    const closed = await closeAlreadyLifted(cur, NOT_SUSPENDED_REASON, 'clear');
     if (closed && row.lift_suspended_at !== null) {
       eventLines.set(cur.pubkey,
         `• ${cur.pubkey}: relay step, the relay no longer lists the suspension the timer had tried to lift, `
@@ -846,7 +986,7 @@ export async function runTimedSuspensionTick(
   const closeReplaced = async (cur: RowCursor, target: string, seen?: string): Promise<boolean> => {
     console.log(`[timedSuspensionTick] ${cur.pubkey}: the relay suspension the timer targets (suspended_at ${target}) `
       + `was replaced by a newer one${seen ? ` (suspended_at ${seen})` : ''}; closing the timer and leaving the newer one`);
-    return closeAlreadyLifted(cur, REPLACED_REASON);
+    return closeAlreadyLifted(cur, REPLACED_REASON, 'keep');
   };
 
   // The timer's own earlier attempt is on record: counted, with its target stored. Both halves
@@ -1052,7 +1192,8 @@ export async function runTimedSuspensionTick(
   // recovers it after STALE_CLAIM_MINUTES and alerts), 'active' for a late-landed lift seen in
   // a fresh read (the next tick finds it again), or 'keycast_pending'
   // (Phase 2 retries Keycast). Never back to 'active' once recorded: the relay lift has landed.
-  const finishLift = async (cur: RowCursor): Promise<void> => {
+  // `setAt` is the record's set_at as read, naming the period whose told end date the restore clears.
+  const finishLift = async (cur: RowCursor, setAt: string): Promise<void> => {
     const pubkey = cur.pubkey;
     // Losing this CAS means a manual Unsuspend ended the record during the relay call and
     // sent its own restored message, so stop with none. The opposite ordering, a manual
@@ -1069,23 +1210,31 @@ export async function runTimedSuspensionTick(
     // A ban or a moderator change since the first reads: no message, no Keycast. The row
     // stays keycast_pending; Phase 2 settles a ban without a call on a later tick. Suspended
     // again: settled now, with no restore.
+    // The held-back restore keeps the told-end flag: the newer suspension still holds the person.
     const check = await clearToRestore(cur, { messageWithheld: true });
     if (check === 'suspended_again') {
       await holdBackRestore(cur, { messageWithheld: true });
       return;
     }
     if (check !== 'clear') return;
+    // The restore is going out: the suspension has ended, so the told date no longer applies.
+    // Cleared with the restore, not on its acknowledgement; every stand-down above keeps it.
+    // Cleared here, not only by the 'lifted' write below: a failed Keycast leg leaves the row
+    // keycast_pending (re-suspendable) after the restored message went out. That failure's own
+    // write clears it as well, so a failed best-effort clear here cannot leave the date set.
+    await clearEndTold(db, pubkey, setAt);
     // Start the restored notice and Keycast activation together. Keycast activates only an
     // account it still reads as suspended.
     const leg = await restoreAfterLift(io, pubkey, { reason: TIMER_REASON, expectedStatus: 'suspended' });
-    if (leg === 'failed') return fail(cur, 'Keycast activate failed');
+    if (leg === 'failed') return fail(cur, 'Keycast activate failed', { end_told: 0 });
     if (leg === 'conflict') {
       // Changed in Keycast since the tick's Keycast read (banned, say): that change stands, so
       // the lift settles with nothing retried. The restored message started alongside the activate.
       console.log(`[timedSuspensionTick] ${pubkey}: Keycast was no longer suspended at the activate; `
         + 'left as it is, and the lift settled');
     }
-    await cas(cur, { status: 'lifted' });
+    // The restored message has gone out (a Keycast conflict included), so the flag is 0 here.
+    await cas(cur, { status: 'lifted', end_told: 0 });
   };
 
   // Phase 0: release 'lifting' claims a crashed or timed-out tick left behind. A claim whose
@@ -1217,7 +1366,7 @@ export async function runTimedSuspensionTick(
           const repair = await repairLandedLift(cur, row.lift_suspended_at);
           if (repair === 'changed') return closeReplaced(cur, row.lift_suspended_at);
           if (repair === 'failed') return;
-          return finishLift(cur);
+          return finishLift(cur, row.set_at);
         }
         // Lifted some other way (age review cleared it, say): done, with no message and no
         // Keycast change (spec decision 12).
@@ -1283,7 +1432,7 @@ export async function runTimedSuspensionTick(
         if (earlierLiftOnRecord(row)) {
           console.log(`[timedSuspensionTick] ${pubkey}: an earlier lift of suspended_at ${row.lift_suspended_at} `
             + 'landed before this call; finishing the lift');
-          return finishLift(cur);
+          return finishLift(cur, row.set_at);
         }
         return closeNotSuspended(cur, row);
       }
@@ -1332,7 +1481,7 @@ export async function runTimedSuspensionTick(
           return;
         }
       }
-      return finishLift(cur);
+      return finishLift(cur, row.set_at);
     });
   } catch (error) {
     console.error('[timedSuspensionTick] due-lift phase failed:', errorText(error));
@@ -1346,8 +1495,10 @@ export async function runTimedSuspensionTick(
     `).bind(TICK_BATCH).all<SuspensionRecord>();
     await eachRow(pending.filter(row => !handledInPhase1.has(row.pubkey)), async (row, cur) => {
       const pubkey = row.pubkey;
+      // The suspension has ended (the relay lift landed): the told end date is forgotten in
+      // the same write, whatever Phase 1 managed. A ban settles here too.
       const settle = async () => {
-        if (await cas(cur, { status: 'lifted', last_error: null })) summary.keycastSettled += 1;
+        if (await cas(cur, { status: 'lifted', last_error: null, end_told: 0 })) summary.keycastSettled += 1;
       };
       const ban = await io.readBan(pubkey);
       // Unknown first: anything but a plain yes or no is unreadable.

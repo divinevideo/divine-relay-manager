@@ -25,6 +25,8 @@ export interface ManagementState {
   legacyRelay?: boolean;
   // An older Keycast that ignores `expected_status` on the status write.
   legacyKeycast?: boolean;
+  // What moderation-service answers to a notify. Defaults to a sent DM.
+  notifyAnswer?: { dm_sent: boolean };
 }
 
 export interface SuspendedRow { reason: string | null; suspendedAt: string }
@@ -69,7 +71,7 @@ export function managementFake(state: ManagementState) {
     if (url.pathname === '/api/v1/notify') {
       notifies.push(await req.json() as NotifyBody);
       if (state.fail?.notify) return new Response('notify failed', { status: 500 });
-      return json({ dm_sent: true });
+      return json({ success: true, ...(state.notifyAnswer ?? { dm_sent: true }) });
     }
 
     if (url.pathname === '/api/nostr') {

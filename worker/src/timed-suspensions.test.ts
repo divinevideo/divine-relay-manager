@@ -7,7 +7,7 @@ import type { KeycastResult } from './keycast-client';
 const PK = 'e5'.repeat(32);
 const MOD = 'f6'.repeat(32);
 
-function fakeIo(keycast: () => Promise<KeycastResult>, notify: SuspensionIo['notify'] = vi.fn(async () => {})) {
+function fakeIo(keycast: () => Promise<KeycastResult>, notify: SuspensionIo['notify'] = vi.fn(async () => true)) {
   const order: string[] = [];
   const io = {
     readBan: vi.fn(async () => false), readSuspension: vi.fn<SuspensionIo['readSuspension']>(),
@@ -53,7 +53,7 @@ describe('restoreAfterLift', () => {
   // response, so a slow moderation-service must not hold the Keycast step back.
   it('starts Keycast without waiting for the notice to finish', async () => {
     let releaseNotify!: () => void;
-    const notifyHeld = new Promise<void>(resolve => { releaseNotify = resolve; });
+    const notifyHeld = new Promise<boolean>(resolve => { releaseNotify = () => resolve(true); });
     const { io } = fakeIo(async () => ({ success: true }), () => notifyHeld);
     const done = restoreAfterLift(io, PK, { reason: 'r', moderator: MOD });
     await new Promise(resolve => setTimeout(resolve, 0));
@@ -101,7 +101,7 @@ describe('restoreAfterLift', () => {
     // Unban of an account the relay no longer lists as suspended.
     const unban = fakeIo(async () => ({ success: true }));
     vi.mocked(unban.io.readSuspension).mockResolvedValue({ suspended: false });
-    const res = await applyUnbanChoice(undefined, unban.io, PK, undefined, { moderator: MOD, now: new Date() });
+    const res = await applyUnbanChoice(undefined, unban.io, PK, undefined, { moderator: MOD, now: new Date(), autoLift: false });
     await Promise.all(res.waitUntil);
     expect(unban.io.keycastActivate).toHaveBeenCalledTimes(1);
     expect(vi.mocked(unban.io.keycastActivate).mock.calls[0]).toEqual([PK, MOD]);
@@ -112,7 +112,7 @@ describe('restoreAfterLift', () => {
     // End now on a suspended account.
     const endNow = fakeIo(async () => ({ success: true }));
     vi.mocked(endNow.io.readSuspension).mockResolvedValue({ suspended: true, reason: 'policy', suspendedAt: '2026-11-30T12:00:00.000Z' });
-    const res2 = await applyUnbanChoice(undefined, endNow.io, PK, 'end_now', { moderator: MOD, now: new Date() });
+    const res2 = await applyUnbanChoice(undefined, endNow.io, PK, 'end_now', { moderator: MOD, now: new Date(), autoLift: false });
     await Promise.all(res2.waitUntil);
     expect(endNow.io.keycastActivate).toHaveBeenCalledTimes(1);
     expect(vi.mocked(endNow.io.keycastActivate).mock.calls[0]).toEqual([PK, MOD]);

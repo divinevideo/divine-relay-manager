@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
-import worker from './index';
+import worker, { notifyAccountState, notifyModerationService } from './index';
 import { LABEL_PAGE_SIZE } from './resolution-labels';
 import { RELAY_WALK_PAGE_TIMEOUT_MS } from './relay-profile';
 import * as ageReview from './age-review';
@@ -300,6 +300,116 @@ describe('notifyModerationService null token', () => {
   });
 });
 
+describe('notifyModerationService sent report', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+  const PK = 'e5'.repeat(32);
+  const env = {
+    MODERATION_ADMIN_URL: 'https://moderation-api.divine.video',
+    SERVICE_API_TOKEN: 'test-token',
+  } as never;
+
+  function answer(res: Response) {
+    return vi.spyOn(globalThis, 'fetch').mockResolvedValue(res);
+  }
+
+  it.each([
+    ['dm_sent true', new Response(JSON.stringify({ success: true, dm_sent: true }), { status: 200 }), true],
+    ['dm_sent false', new Response(JSON.stringify({ success: true, dm_sent: false, reason: 'no relays' }), { status: 200 }), false],
+    ['dm_sent missing', new Response(JSON.stringify({ success: true }), { status: 200 }), false],
+    // A body that would read as sent, behind a failing status: only the status says no.
+    // A real Response would also fail to re-read its consumed body, hiding a missing status check.
+    ['a 400', { ok: false, status: 400, text: async () => 'bad', json: async () => ({ dm_sent: true }) } as unknown as Response, false],
+    ['non-JSON 200', new Response('<html>ok</html>', { status: 200 }), false],
+    // Valid JSON that is not an object: no dm_sent to read, so not a send (and no throw).
+    ['JSON null 200', new Response('null', { status: 200 }), false],
+  ])('resolves %s', async (_name, res, expected) => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    answer(res);
+    expect(await notifyModerationService(env, PK, 'ACCOUNT_SUSPENDED', 'r')).toBe(expected);
+  });
+
+  it('resolves false when no credentials are configured', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const fetchSpy = answer(new Response('{}', { status: 200 }));
+    expect(await notifyModerationService({ MODERATION_ADMIN_URL: 'https://m.example.test' } as never, PK, 'ACCOUNT_SUSPENDED', 'r')).toBe(false);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  async function sentBody(end: Parameters<typeof notifyModerationService>[6]) {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const fetchSpy = answer(new Response(JSON.stringify({ dm_sent: true }), { status: 200 }));
+    await notifyModerationService(env, PK, 'ACCOUNT_SUSPENSION_CHANGED', 'r', undefined, undefined, end);
+    const req = fetchSpy.mock.calls[0][0] as Request;
+    return JSON.parse(await req.text()) as Record<string, unknown>;
+  }
+
+  it('sends endDateWithdrawn true and no endsAt for END_WITHDRAWN', async () => {
+    const body = await sentBody(timedSuspensions.END_WITHDRAWN);
+    expect(body.endDateWithdrawn).toBe(true);
+    expect(body).not.toHaveProperty('endsAt');
+  });
+
+  it('honours a literal withdrawn marker, not only the END_WITHDRAWN constant', async () => {
+    const body = await sentBody({ withdrawn: true });
+    expect(body.endDateWithdrawn).toBe(true);
+    expect(body).not.toHaveProperty('endsAt');
+  });
+
+  it('sends endsAt and no endDateWithdrawn for an ISO end', async () => {
+    const body = await sentBody('2030-01-01T00:00:00.000Z');
+    expect(body.endsAt).toBe('2030-01-01T00:00:00.000Z');
+    expect(body).not.toHaveProperty('endDateWithdrawn');
+  });
+});
+
+describe('notifyAccountState onSent', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+  const PK = 'e5'.repeat(32);
+  const env = {
+    MODERATION_ADMIN_URL: 'https://moderation-api.divine.video',
+    SERVICE_API_TOKEN: 'test-token',
+  } as never;
+
+  async function run(dmSent: boolean, onSent: () => Promise<unknown>) {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ dm_sent: dmSent }), { status: 200 }));
+    const waitUntil = vi.fn();
+    notifyAccountState(env, PK, 'ACCOUNT_SUSPENDED', 'r', { waitUntil } as unknown as ExecutionContext, undefined, onSent);
+    await Promise.all(waitUntil.mock.calls.map(c => c[0]));
+  }
+
+  it('runs onSent after an accepted send', async () => {
+    const onSent = vi.fn(async () => {});
+    await run(true, onSent);
+    expect(onSent).toHaveBeenCalledTimes(1);
+  });
+
+  it('accepts a true send with no onSent, logging no error', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ dm_sent: true }), { status: 200 }));
+    const waitUntil = vi.fn();
+    notifyAccountState(env, PK, 'ACCOUNT_SUSPENDED', 'r', { waitUntil } as unknown as ExecutionContext);
+    await Promise.all(waitUntil.mock.calls.map(c => c[0]));
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not run onSent when the DM was not sent', async () => {
+    const onSent = vi.fn(async () => {});
+    await run(false, onSent);
+    expect(onSent).not.toHaveBeenCalled();
+  });
+
+  it('logs, and does not throw, when onSent fails', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onSent = vi.fn(async () => { throw new Error('d1 down'); });
+    await run(true, onSent);
+    expect(onSent).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith('[notifyAccountState] onSent failed:', expect.objectContaining({ message: 'd1 down' }));
+  });
+});
+
 describe('relay-rpc account-state side effects', () => {
   // Restore the global fetch spy even if a test throws mid-assertion, so a
   // failure can't leak its spy and cascade into later tests.
@@ -345,6 +455,8 @@ describe('relay-rpc account-state side effects', () => {
               if (sql.includes('FROM age_review_cases') && !ageReviewCasesExists) {
                 throw new Error('no such table: age_review_cases');
               }
+              // replaceSuspensionRecord reads its RETURNING row through first(): a row means recorded.
+              if (sql.includes('INSERT INTO timed_suspensions')) return { end_told: 0, set_at: '2026-01-01T00:00:00.000Z' };
               return active;
             },
             run: async () => ({ success: true, meta: { changes: 1 } }),
