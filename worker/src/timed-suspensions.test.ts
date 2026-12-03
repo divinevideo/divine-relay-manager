@@ -7,7 +7,7 @@ import type { KeycastResult } from './keycast-client';
 const PK = 'e5'.repeat(32);
 const MOD = 'f6'.repeat(32);
 
-function fakeIo(keycast: () => Promise<KeycastResult>, notify: SuspensionIo['notify'] = vi.fn(async () => {})) {
+function fakeIo(keycast: () => Promise<KeycastResult>, notify: SuspensionIo['notify'] = vi.fn(async () => true)) {
   const order: string[] = [];
   const io = {
     readBan: vi.fn(), readSuspension: vi.fn(), readKeycastStatus: vi.fn(), hasOpenAgeReviewCase: vi.fn(),
@@ -51,7 +51,7 @@ describe('restoreAfterLift', () => {
   // response, so a slow moderation-service must not hold the Keycast step back.
   it('starts Keycast without waiting for the notice to finish', async () => {
     let releaseNotify!: () => void;
-    const notifyHeld = new Promise<void>(resolve => { releaseNotify = resolve; });
+    const notifyHeld = new Promise<boolean>(resolve => { releaseNotify = () => resolve(true); });
     const { io } = fakeIo(async () => ({ success: true }), () => notifyHeld);
     const done = restoreAfterLift(io, PK, { reason: 'r', moderator: MOD });
     await new Promise(resolve => setTimeout(resolve, 0));

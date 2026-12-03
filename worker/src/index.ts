@@ -77,13 +77,15 @@ import { isResolutionLabel as isResolutionLabelEvent, recordResolutionLabel } fr
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
 import {
   applyUnbanChoice,
-  autoLiftEnabled,
+  autoLiftEnabled, END_WITHDRAWN, markEndTold, type NoticeEnd, WITHDRAWN_REASON,
   endSuspensionRecord,
+  clearEndedEndTold,
   getSuspensionRecord,
   handleChangeSuspensionEnd,
   handleListSuspensions,
   recordSuspensionDecision,
   replaceSuspensionRecord,
+  type ReplaceResult,
   restoreAfterManualUnsuspend,
   runTimedSuspensionTick,
   suspensionAsShown,
@@ -241,17 +243,20 @@ async function getCfAccessCredentials(env: Env): Promise<{ clientId: string; cli
  * If a dedicated DM service is extracted later (support-trust-safety#118),
  * this function is the single call site to update.
  */
-async function notifyModerationService(
+export async function notifyModerationService(
   env: Env,
   recipientPubkey: string,
   action: string,
   reason: string,
   sha256?: string,
   eventId?: string,
-  // ISO instant with Z. Only a moderation-service that knows the field states it; an
-  // older one ignores it and sends today's wording, so no capability check is needed.
-  endsAt?: string
-): Promise<void> {
+  // Either an ISO instant with Z (sent as endsAt), or a `{ withdrawn: true }` marker such as
+  // END_WITHDRAWN, sent as `endDateWithdrawn: true` on an ACCOUNT_SUSPENSION_CHANGED that takes
+  // back a stated end. A moderation-service that predates endsAt ignores it on ACCOUNT_SUSPENDED
+  // and sends today's wording. One that predates endDateWithdrawn answers a withdrawal with a
+  // 400 (it requires endsAt on ACCOUNT_SUSPENSION_CHANGED), logged below and returned as not sent.
+  end?: NoticeEnd
+): Promise<boolean> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -266,7 +271,7 @@ async function notifyModerationService(
     const cfAccess = await getCfAccessCredentials(env);
     if (!cfAccess) {
       console.warn('[notifyModerationService] No auth credentials configured, skipping DM');
-      return;
+      return false;
     }
     headers['CF-Access-Client-Id'] = cfAccess.clientId;
     headers['CF-Access-Client-Secret'] = cfAccess.clientSecret;
@@ -281,7 +286,8 @@ async function notifyModerationService(
       reason,
       ...(sha256 && { sha256 }),
       ...(eventId && { eventId }),
-      ...(endsAt && { endsAt }),
+      ...(typeof end === 'string' && end && { endsAt: end }),
+      ...(typeof end === 'object' && end?.withdrawn === true && { endDateWithdrawn: true }),
     }),
   });
 
@@ -292,10 +298,24 @@ async function notifyModerationService(
   if (!response.ok) {
     const errorText = await response.text();
     console.error(`[notifyModerationService] Failed: ${response.status} - ${errorText}`);
-  } else {
-    const result = await response.json() as { dm_sent: boolean; reason?: string };
-    console.log(`[notifyModerationService] DM sent=${result.dm_sent}${result.reason ? ` (${result.reason})` : ''}`);
+    return false;
   }
+  // Only an explicit dm_sent true counts as sent; a body we cannot read is not a send, and
+  // neither is valid JSON that is not an object (null, say).
+  let result: { dm_sent?: unknown; reason?: string };
+  try {
+    const body: unknown = await response.json();
+    if (body === null || typeof body !== 'object') {
+      console.error('[notifyModerationService] Response body is not an object');
+      return false;
+    }
+    result = body as { dm_sent?: unknown; reason?: string };
+  } catch {
+    console.error('[notifyModerationService] Unreadable response body');
+    return false;
+  }
+  console.log(`[notifyModerationService] DM sent=${result.dm_sent}${result.reason ? ` (${result.reason})` : ''}`);
+  return result.dm_sent === true;
 }
 
 /**
@@ -306,19 +326,30 @@ async function notifyModerationService(
  * outlive the response, so the DM is skipped with a warning rather than
  * started and silently dropped.
  */
-function notifyAccountState(
+export function notifyAccountState(
   env: Env,
   pubkey: string,
   action: AccountNoticeAction,
   reason: string,
   ctx?: ExecutionContext,
-  endsAt?: string
+  end?: NoticeEnd,
+  // Runs inside the same waitUntil, only after the send was accepted. Its failure is logged,
+  // never thrown: it is a follow-up to a non-critical side effect.
+  onSent?: () => Promise<unknown>
 ): void {
   if (!ctx) {
     console.warn(`[notifyAccountState] No ExecutionContext; skipping ${action} DM for ${pubkey}`);
     return;
   }
-  const dmPromise = notifyModerationService(env, pubkey, action, reason, undefined, undefined, endsAt)
+  const dmPromise = notifyModerationService(env, pubkey, action, reason, undefined, undefined, end)
+    .then(async sent => {
+      if (!sent || !onSent) return;
+      try {
+        await onSent();
+      } catch (err) {
+        console.error('[notifyAccountState] onSent failed:', err);
+      }
+    })
     .catch(err => console.error('[notifyAccountState] DM notification error:', err));
   ctx.waitUntil(dmPromise);
 }
@@ -755,8 +786,8 @@ export default {
             }
           }
           if (isList) return handleListSuspensions(env, corsHeaders);
-          const io = liveSuspensionIo(env, (pk, action, text, endsAt) =>
-            notifyModerationService(env, pk, action, text, undefined, undefined, endsAt));
+          const io = liveSuspensionIo(env, (pk, action, text, end) =>
+            notifyModerationService(env, pk, action, text, undefined, undefined, end));
           return handleChangeSuspensionEnd(request, env, corsHeaders, ctx, moderator, io);
         }
       }
@@ -1167,8 +1198,8 @@ export default {
       // and restart catch-up still run if the relay, notify or Keycast calls fail.
       try {
         await ensureSchemaOnce(env.DB);
-        const io = liveSuspensionIo(env, (pk, action, text, endsAt) =>
-          notifyModerationService(env, pk, action, text, undefined, undefined, endsAt));
+        const io = liveSuspensionIo(env, (pk, action, text, end) =>
+          notifyModerationService(env, pk, action, text, undefined, undefined, end));
         const summary = await runTimedSuspensionTick({
           DB: env.DB, ENVIRONMENT: env.ENVIRONMENT, TIMED_SUSPENSION_AUTO_LIFT_ENABLED: env.TIMED_SUSPENSION_AUTO_LIFT_ENABLED,
         }, io);
@@ -2088,8 +2119,8 @@ async function runRelayRpc(
   if (body.params?.[0]) {
     const pubkey = String(body.params[0]);
     const reason = body.params[1] ? String(body.params[1]) : undefined;
-    const io = liveSuspensionIo(env, (pk, action, text, endsAt) =>
-      notifyModerationService(env, pk, action, text, undefined, undefined, endsAt));
+    const io = liveSuspensionIo(env, (pk, action, text, end) =>
+      notifyModerationService(env, pk, action, text, undefined, undefined, end));
 
     // Mirror the resulting relay state into Keycast and send any applicable notice.
     // For unban, a remaining suspension determines the Keycast state and notice.
@@ -2128,9 +2159,11 @@ async function runRelayRpc(
         let recorded = false;
         let racedLift = false;
         let writeFailed = false;
+        let replaced: ReplaceResult = { recorded: false };
         if (env.DB) {
           try {
-            recorded = await replaceSuspensionRecord(env.DB, { pubkey, endsAt, moderator: moderator ?? null });
+            replaced = await replaceSuspensionRecord(env.DB, { pubkey, endsAt, moderator: moderator ?? null });
+            recorded = replaced.recorded;
             racedLift = !recorded;
           } catch (err) {
             writeFailed = true;
@@ -2171,10 +2204,25 @@ async function runRelayRpc(
           });
         }
         enforceKeycastState('suspend', pubkey, () => suspendUser(pubkey, 'moderation', env, moderator), ctx);
-        // Only a recorded end is stated: an end nothing will act on would be untrue. So none
-        // while automatic lifting is off, though the record and decision row keep it.
-        notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', reason || 'Account suspended by moderator', ctx,
-          recorded && endsAt && autoLiftEnabled(env) ? endsAt : undefined);
+        // Which message follows what the person was last told. A recorded end is stated only
+        // while automatic lifting is on (an end nothing will act on would be untrue), and the
+        // flag is set only after moderation-service confirms the DM was sent. If the person was
+        // told an end date, that date is withdrawn when this suspend has no end, or when lifting
+        // is off (nothing lifts automatically, so the told date no longer applies); this is
+        // gated by the flag, not the switch. Otherwise today's plain notice, no flag write.
+        const db = env.DB;
+        if (db && replaced.recorded && endsAt && autoLiftEnabled(env)) {
+          const key = { pubkey, setAt: replaced.setAt, endsAt };
+          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', reason || 'Account suspended by moderator', ctx,
+            endsAt, () => markEndTold(db, key, 1));
+        } else if (db && replaced.recorded && replaced.endToldBefore && (endsAt === null || !autoLiftEnabled(env))) {
+          // The last clause restates what the branch order already implies, to keep the rule readable.
+          const key = { pubkey, setAt: replaced.setAt, endsAt };
+          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, ctx,
+            END_WITHDRAWN, () => markEndTold(db, key, 0));
+        } else {
+          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', reason || 'Account suspended by moderator', ctx);
+        }
         if (suspensionField !== undefined) {
           suspensionResponse = { endsAt: recorded ? endsAt : null, recorded, decisionRecorded };
         }
@@ -2194,12 +2242,15 @@ async function runRelayRpc(
         }
         // A lost cancel is harmless: the timer later finds the account unsuspended and marks
         // the record already_lifted, with no message and no Keycast change.
+        // The suspension really ended, banned or not: the cancel forgets a live record's told end
+        // date, and clearEndedEndTold (never throws) a record that had already ended.
         if (env.DB) {
           try {
             await endSuspensionRecord(env.DB, pubkey, 'cancelled_unsuspend');
           } catch (err) {
             console.error(`[handleRelayRpc] cancelling the suspension timer failed for ${pubkey}:`, err);
           }
+          await clearEndedEndTold(env.DB, pubkey);
         }
         break;
     }

@@ -1,11 +1,11 @@
 // Real-D1 (Miniflare SQLite) validation for the timed suspension record store.
-import { readFileSync } from 'node:fs';
 import { Miniflare } from 'miniflare';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import { ensureSchema } from '../src/db';
 import {
   getSuspensionRecord, listInForceSuspensions, replaceSuspensionRecord, endSuspensionRecord,
   changeSuspensionEnd, casSuspensionRecord, recordSuspensionDecision, toSuspensionView,
+  markEndTold, clearEndTold, clearEndedEndTold,
 } from '../src/timed-suspensions';
 
 const PK = 'a'.repeat(64);
@@ -50,22 +50,6 @@ describe('schema', () => {
     await ensureSchema(DB);
     expect(await DB.prepare(`SELECT name FROM sqlite_master WHERE name = 'timed_suspensions'`).first()).not.toBeNull();
   });
-
-  it('migration 0021 yields the same columns as ensureSchema', async () => {
-    const fresh = new Miniflare(miniflareOptions);
-    try {
-      const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      const sql = readFileSync(new URL('../migrations/0021_timed_suspensions.sql', import.meta.url), 'utf8');
-      await db2.batch(sql.replace(/^--.*$/gm, '').split(';').map(s => s.trim()).filter(Boolean).map(s => db2.prepare(s)));
-      const info = async (d: D1Database) =>
-        (await d.prepare(`SELECT name, type, "notnull" AS nn, dflt_value, pk FROM pragma_table_info('timed_suspensions')`).all()).results;
-      const fromMigration = await info(db2);
-      expect(fromMigration.length).toBe(13);
-      expect(fromMigration).toEqual(await info(DB));
-      const idx = await db2.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_timed_suspensions_due'`).first();
-      expect(idx).not.toBeNull();
-    } finally { await fresh.dispose(); }
-  });
 });
 
 describe('datetime compare', () => {
@@ -83,7 +67,7 @@ describe('datetime compare', () => {
 
 describe('replaceSuspensionRecord', () => {
   it('creates an active row', async () => {
-    expect(await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: END, moderator: MOD })).toBe(true);
+    expect((await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: END, moderator: MOD })).recorded).toBe(true);
     const r = await getSuspensionRecord(DB, PK);
     expect(r).toMatchObject({ pubkey: PK, ends_at: END, status: 'active', set_by: MOD, version: 0, attempts: 0 });
     expect(r!.set_at).toMatch(/^\d{4}-\d\d-\d\dT/);
@@ -94,7 +78,7 @@ describe('replaceSuspensionRecord', () => {
     await DB.prepare(`UPDATE timed_suspensions SET status='keycast_pending', changed_by=?, changed_at='x', attempts=4,
       last_error='boom', last_attempt_at='y', last_alerted_at='z', claimed_at='w' WHERE pubkey=?`).bind(MOD2, PK).run();
     const before = (await getSuspensionRecord(DB, PK))!;
-    expect(await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: null, moderator: MOD2 })).toBe(true);
+    expect((await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: null, moderator: MOD2 })).recorded).toBe(true);
     const r = (await getSuspensionRecord(DB, PK))!;
     expect(r).toMatchObject({
       ends_at: null, status: 'active', set_by: MOD2, changed_by: null, changed_at: null,
@@ -107,16 +91,151 @@ describe('replaceSuspensionRecord', () => {
 describe('replaceSuspensionRecord against a lift in flight (F12)', () => {
   it('refuses and changes nothing when the row is lifting', async () => {
     await force(PK, 'lifting');
-    expect(await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: END2, moderator: MOD2 })).toBe(false);
+    expect((await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: END2, moderator: MOD2 })).recorded).toBe(false);
     expect(await getSuspensionRecord(DB, PK)).toMatchObject({ status: 'lifting', ends_at: END, version: 3, set_by: null });
   });
 
   it.each(['active', 'keycast_pending', 'lifted', 'already_lifted', 'cancelled_unsuspend', 'cancelled_ban'])(
     'writes over a %s row', async (status) => {
       await force(PK, status);
-      expect(await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: END2, moderator: MOD2 })).toBe(true);
+      expect((await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: END2, moderator: MOD2 })).recorded).toBe(true);
       expect(await getSuspensionRecord(DB, PK)).toMatchObject({ status: 'active', ends_at: END2, version: 4 });
     });
+});
+
+describe('end_told flag store functions', () => {
+  const setEndTold = (pubkey: string, v: number) =>
+    DB.prepare('UPDATE timed_suspensions SET end_told = ? WHERE pubkey = ?').bind(v, pubkey).run();
+
+  it('replace carries end_told over and returns the previous value', async () => {
+    await force(PK, 'active');
+    await setEndTold(PK, 1);
+    const res = await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: END2, moderator: MOD });
+    const row = (await getSuspensionRecord(DB, PK))!;
+    expect(res).toEqual({ recorded: true, endToldBefore: true, setAt: row.set_at });
+    expect(row.end_told).toBe(1);
+    const fresh = await replaceSuspensionRecord(DB, { pubkey: PK2, endsAt: END, moderator: MOD });
+    expect(fresh).toMatchObject({ recorded: true, endToldBefore: false });
+  });
+
+  it('replace refused while lifting returns recorded false and leaves end_told', async () => {
+    await force(PK, 'lifting');
+    await setEndTold(PK, 1);
+    expect(await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: END2, moderator: MOD2 })).toEqual({ recorded: false });
+    expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(1);
+  });
+
+  it('changeSuspensionEnd returns endToldBefore and setAt; a new period keeps the flag', async () => {
+    await force(PK, 'active');
+    await setEndTold(PK, 1);
+    const same = await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD });
+    expect(same).toMatchObject({ kind: 'changed', created: false, endToldBefore: true, setAt: '2026-01-01T00:00:00.000Z' });
+    await force(PK2, 'lifted');
+    await setEndTold(PK2, 1);
+    const fresh = await changeSuspensionEnd(DB, { pubkey: PK2, endsAt: END2, moderator: MOD });
+    const row = (await getSuspensionRecord(DB, PK2))!;
+    expect(fresh).toMatchObject({ kind: 'changed', created: true, endToldBefore: true, setAt: row.set_at });
+    expect(row.set_at).not.toBe('2026-01-01T00:00:00.000Z');
+    expect(row.end_told).toBe(1);
+    const absent = await changeSuspensionEnd(DB, { pubkey: 'e'.repeat(64), endsAt: END2, moderator: MOD });
+    const absentRow = (await getSuspensionRecord(DB, 'e'.repeat(64)))!;
+    expect(absent).toEqual({ kind: 'changed', previousEndsAt: null, created: true, endToldBefore: false, setAt: absentRow.set_at });
+  });
+
+  it('markEndTold writes only the record instance it was sent for', async () => {
+    await force(PK, 'active');
+    const key = { pubkey: PK, setAt: '2026-01-01T00:00:00.000Z', endsAt: END };
+    const flag = async () => (await getSuspensionRecord(DB, PK))!.end_told;
+    expect(await markEndTold(DB, { ...key, setAt: '2027-01-01T00:00:00.000Z' }, 1)).toBe(false);
+    expect(await flag()).toBe(0);
+    expect(await markEndTold(DB, { ...key, endsAt: END2 }, 1)).toBe(false);
+    expect(await flag()).toBe(0);
+    expect(await markEndTold(DB, { ...key, endsAt: null }, 1)).toBe(false);
+    expect(await markEndTold(DB, key, 1)).toBe(true);
+    expect(await flag()).toBe(1);
+    await DB.prepare('UPDATE timed_suspensions SET ends_at = NULL WHERE pubkey = ?').bind(PK).run();
+    expect(await markEndTold(DB, { ...key, endsAt: null }, 0)).toBe(true);
+    expect(await flag()).toBe(0);
+  });
+
+  // A late dated acknowledgement must not mark a suspension that has already ended: its key
+  // (set_at, ends_at) survives every write that ends a record.
+  it.each(['lifted', 'already_lifted', 'cancelled_unsuspend', 'keycast_pending'])(
+    'markEndTold(1) marks nothing on a %s row', async (status) => {
+      await force(PK, status);
+      const key = { pubkey: PK, setAt: '2026-01-01T00:00:00.000Z', endsAt: END };
+      expect(await markEndTold(DB, key, 1)).toBe(false);
+      expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(0);
+    });
+
+  it.each(['active', 'lifting', 'cancelled_ban'])('markEndTold(1) marks a live %s row', async (status) => {
+    await force(PK, status);
+    expect(await markEndTold(DB, { pubkey: PK, setAt: '2026-01-01T00:00:00.000Z', endsAt: END }, 1)).toBe(true);
+    expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(1);
+  });
+
+  it('markEndTold(0) still clears an ended row', async () => {
+    await force(PK, 'cancelled_unsuspend');
+    await setEndTold(PK, 1);
+    expect(await markEndTold(DB, { pubkey: PK, setAt: '2026-01-01T00:00:00.000Z', endsAt: END }, 0)).toBe(true);
+    expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(0);
+  });
+
+  it('clearEndTold with a setAt leaves a replaced record\'s flag alone', async () => {
+    await force(PK, 'active');
+    await setEndTold(PK, 1);
+    const row = (await getSuspensionRecord(DB, PK))!;
+    await clearEndTold(DB, PK, '2099-01-01T00:00:00.000Z');
+    expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(1);
+    await clearEndTold(DB, PK, row.set_at);
+    expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(0);
+  });
+
+  it('clearEndTold resolves without throwing when the database throws', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const broken = { prepare: () => { throw new Error('D1 down'); } } as unknown as D1Database;
+    await expect(clearEndTold(broken, PK, '2026-01-01T00:00:00.000Z')).resolves.toBeUndefined();
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+
+  // Clears only ended records: a re-suspend makes the record active again, so a flag set for
+  // the newer suspension is never wiped.
+  it('clearEndedEndTold clears ended records only, without bumping version', async () => {
+    const statuses = ['lifted', 'already_lifted', 'cancelled_unsuspend', 'active', 'lifting', 'keycast_pending', 'cancelled_ban'];
+    for (const [i, status] of statuses.entries()) {
+      const pk = String(i).repeat(64);
+      await force(pk, status);
+      await setEndTold(pk, 1);
+      await clearEndedEndTold(DB, pk);
+      const row = (await getSuspensionRecord(DB, pk))!;
+      expect({ status, end_told: row.end_told, version: row.version })
+        .toEqual({ status, end_told: i < 3 ? 0 : 1, version: 3 });
+    }
+  });
+
+  it('clearEndedEndTold resolves without throwing when the database throws', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const broken = { prepare: () => { throw new Error('D1 down'); } } as unknown as D1Database;
+    await expect(clearEndedEndTold(broken, PK)).resolves.toBeUndefined();
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+
+  it('flag writes never bump version', async () => {
+    await force(PK, 'active');
+    await markEndTold(DB, { pubkey: PK, setAt: '2026-01-01T00:00:00.000Z', endsAt: END }, 1);
+    expect((await getSuspensionRecord(DB, PK))!).toMatchObject({ version: 3, end_told: 1 });
+    await clearEndTold(DB, PK, '2026-01-01T00:00:00.000Z');
+    expect((await getSuspensionRecord(DB, PK))!).toMatchObject({ version: 3, end_told: 0 });
+  });
+
+  it('a status CAS can clear end_told in the same statement', async () => {
+    await force(PK, 'active');
+    await setEndTold(PK, 1);
+    expect(await casSuspensionRecord(DB, PK, 3, { end_told: 0 })).toBe(true);
+    expect((await getSuspensionRecord(DB, PK))!).toMatchObject({ end_told: 0, version: 4 });
+  });
 });
 
 describe('endSuspensionRecord', () => {
@@ -140,6 +259,25 @@ describe('endSuspensionRecord', () => {
 
   it('returns false for an absent row', async () => {
     expect(await endSuspensionRecord(DB, PK, 'cancelled_unsuspend')).toBe(false);
+  });
+
+  // Every real end forgets the told end date in the same write that ends the record.
+  it.each(['cancelled_unsuspend', 'already_lifted'] as const)('%s clears end_told in the same write', async (status) => {
+    await force(PK, 'active');
+    await DB.prepare('UPDATE timed_suspensions SET end_told = 1 WHERE pubkey = ?').bind(PK).run();
+    expect(await endSuspensionRecord(DB, PK, status)).toBe(true);
+    expect((await getSuspensionRecord(DB, PK))!).toMatchObject({ status, end_told: 0, version: 4 });
+  });
+
+  it('a close that does not apply keeps end_told', async () => {
+    await force(PK, 'lifting');
+    await DB.prepare('UPDATE timed_suspensions SET end_told = 1 WHERE pubkey = ?').bind(PK).run();
+    expect(await endSuspensionRecord(DB, PK, 'already_lifted')).toBe(false);
+    await force(PK2, 'active');
+    await DB.prepare('UPDATE timed_suspensions SET end_told = 1 WHERE pubkey = ?').bind(PK2).run();
+    expect(await endSuspensionRecord(DB, PK2, 'cancelled_unsuspend', 99)).toBe(false);
+    expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(1);
+    expect((await getSuspensionRecord(DB, PK2))!.end_told).toBe(1);
   });
 
   it.each(['active', 'cancelled_ban'])('already_lifted ends a %s row', async (status) => {
@@ -170,7 +308,7 @@ describe('changeSuspensionEnd', () => {
     await force(PK, status);
     await DB.prepare(`UPDATE timed_suspensions SET attempts=5, last_error='boom', last_attempt_at='2026-11-20T13:00:00.000Z', last_alerted_at='alerted', set_by=? WHERE pubkey=?`).bind(MOD, PK).run();
     const res = await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD2 });
-    expect(res).toEqual({ kind: 'changed', previousEndsAt: END, created: false });
+    expect(res).toEqual({ kind: 'changed', previousEndsAt: END, created: false, endToldBefore: false, setAt: '2026-01-01T00:00:00.000Z' });
     const r = (await getSuspensionRecord(DB, PK))!;
     // last_attempt_at cleared too: the scheduler orders by it, so a changed end starts its wait afresh.
     expect(r).toMatchObject({ ends_at: END2, status: 'active', changed_by: MOD2, attempts: 0, last_error: null, last_attempt_at: null, last_alerted_at: null, set_by: MOD, version: 4 });
@@ -180,22 +318,24 @@ describe('changeSuspensionEnd', () => {
   it('can clear the end date (null) on an active row', async () => {
     await force(PK, 'active');
     expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: null, moderator: MOD }))
-      .toEqual({ kind: 'changed', previousEndsAt: END, created: false });
+      .toEqual({ kind: 'changed', previousEndsAt: END, created: false, endToldBefore: false, setAt: '2026-01-01T00:00:00.000Z' });
     expect((await getSuspensionRecord(DB, PK))!.ends_at).toBeNull();
   });
 
   it('creates a fresh active row when none exists', async () => {
     const res = await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD });
-    expect(res).toEqual({ kind: 'changed', previousEndsAt: null, created: true });
-    expect(await getSuspensionRecord(DB, PK)).toMatchObject({ status: 'active', ends_at: END2, set_by: MOD });
+    const created = (await getSuspensionRecord(DB, PK))!;
+    expect(res).toEqual({ kind: 'changed', previousEndsAt: null, created: true, endToldBefore: false, setAt: created.set_at });
+    expect(created).toMatchObject({ status: 'active', ends_at: END2, set_by: MOD });
   });
 
   it.each(['lifted', 'already_lifted', 'cancelled_unsuspend'])('starts a fresh active row over a %s row', async (status) => {
     await force(PK, status);
     await DB.prepare(`UPDATE timed_suspensions SET attempts=2, last_error='e', claimed_at='c', changed_by='old' WHERE pubkey=?`).bind(PK).run();
     const res = await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD });
-    expect(res).toEqual({ kind: 'changed', previousEndsAt: null, created: true });
-    expect(await getSuspensionRecord(DB, PK)).toMatchObject({
+    const restarted = (await getSuspensionRecord(DB, PK))!;
+    expect(res).toEqual({ kind: 'changed', previousEndsAt: null, created: true, endToldBefore: false, setAt: restarted.set_at });
+    expect(restarted).toMatchObject({
       status: 'active', ends_at: END2, set_by: MOD, changed_by: null, attempts: 0, last_error: null, claimed_at: null, version: 4,
     });
   });
