@@ -10,11 +10,13 @@ const MOD = 'f6'.repeat(32);
 function fakeIo(keycast: () => Promise<KeycastResult>, notify: SuspensionIo['notify'] = vi.fn(async () => {})) {
   const order: string[] = [];
   const io = {
-    readBan: vi.fn(async () => false), readSuspension: vi.fn(), readKeycastStatus: vi.fn(), hasOpenAgeReviewCase: vi.fn(),
+    readBan: vi.fn(async () => false), readSuspension: vi.fn<SuspensionIo['readSuspension']>(),
+    readKeycastStatus: vi.fn(), hasOpenAgeReviewCase: vi.fn(),
     relayUnsuspend: vi.fn(async () => ({ success: true })), keycastSuspend: vi.fn(), alert: vi.fn(),
+    relayUnsuspendIf: vi.fn<SuspensionIo['relayUnsuspendIf']>(),
     notify: vi.fn(async (...args: Parameters<SuspensionIo['notify']>) => { order.push('notify'); return notify(...args); }),
-    keycastActivate: vi.fn(async () => { order.push('keycast'); return keycast(); }),
-  } as unknown as SuspensionIo;
+    keycastActivate: vi.fn<SuspensionIo['keycastActivate']>(async () => { order.push('keycast'); return keycast(); }),
+  } satisfies SuspensionIo;
   return { io, order };
 }
 
@@ -105,6 +107,7 @@ describe('restoreAfterLift', () => {
     expect(vi.mocked(unban.io.keycastActivate).mock.calls[0]).toEqual([PK, MOD]);
     // Nothing to lift on the relay, and never the timer's conditional command.
     expect(unban.io.relayUnsuspend).not.toHaveBeenCalled();
+    expect(unban.io.relayUnsuspendIf).not.toHaveBeenCalled();
 
     // End now on a suspended account.
     const endNow = fakeIo(async () => ({ success: true }));
@@ -115,11 +118,6 @@ describe('restoreAfterLift', () => {
     expect(vi.mocked(endNow.io.keycastActivate).mock.calls[0]).toEqual([PK, MOD]);
     // The moderator's relay call stays unconditional: the plain unsuspend, with the pubkey alone.
     expect(vi.mocked(endNow.io.relayUnsuspend).mock.calls).toEqual([[PK]]);
-  });
-
-  // The fake io offers no relayUnsuspendIf, so a moderator path that reached for the timer's
-  // conditional command would throw and fail the tests above. Pinned here so that stays true.
-  it('the fake io used for the moderator paths has no conditional unsuspend', () => {
-    expect('relayUnsuspendIf' in fakeIo(async () => ({ success: true })).io).toBe(false);
+    expect(endNow.io.relayUnsuspendIf).not.toHaveBeenCalled();
   });
 });

@@ -582,7 +582,10 @@ describe('conditional lift (Phase 1)', () => {
 
     await runTimedSuspensionTick(env(), io, NOW);
 
-    expectNoLift({ ...io, relayUnsuspendIf: vi.fn() } as FakeIo);
+    expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK, SA1]]);
+    expect(io.relayUnsuspend).not.toHaveBeenCalled();
+    expect(io.notify).not.toHaveBeenCalled();
+    expect(io.keycastActivate).not.toHaveBeenCalled();
     const row = (await record())!;
     expect(row).toMatchObject({ status: 'lifting', attempts: 1, claimed_at: NOW.toISOString(), lift_suspended_at: SA1 });
     expect(row.last_error).toContain('read-back unreadable');
@@ -1071,7 +1074,10 @@ describe('failures and retries', () => {
     await runTimedSuspensionTick(env(), io, NOW);
 
     expect(io.readSuspension).toHaveBeenCalledTimes(2);
-    expectNoLift({ ...io, relayUnsuspendIf: vi.fn() } as FakeIo);
+    expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK, SA1]]);
+    expect(io.relayUnsuspend).not.toHaveBeenCalled();
+    expect(io.notify).not.toHaveBeenCalled();
+    expect(io.keycastActivate).not.toHaveBeenCalled();
     expect((await record())).toMatchObject({ status: 'active', attempts: 1, claimed_at: null });
     expect(await decisions()).toEqual([]);
   });
@@ -1095,7 +1101,10 @@ describe('failures and retries', () => {
     const first = await runTimedSuspensionTick(env(), io, NOW);
 
     expect(io.readSuspension).toHaveBeenCalledTimes(2);
-    expectNoLift({ ...io, relayUnsuspendIf: vi.fn() } as FakeIo);
+    expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK, SA1]]);
+    expect(io.relayUnsuspend).not.toHaveBeenCalled();
+    expect(io.notify).not.toHaveBeenCalled();
+    expect(io.keycastActivate).not.toHaveBeenCalled();
     const row = (await record())!;
     expect(row).toMatchObject({ status: 'lifting', attempts: 1, claimed_at: NOW.toISOString() });
     expect(row.last_error).toContain('read-back unreadable');
@@ -1106,6 +1115,7 @@ describe('failures and retries', () => {
     await runTimedSuspensionTick(env(), io, at(10));
     expect((await record())!.status).toBe('lifting');
     expect(io.readSuspension).toHaveBeenCalledTimes(2);
+    expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK, SA1]]);
 
     // Once stale, Phase 0 reads the relay: the lift had landed, so Keycast is finished, the
     // decision row written, and an alert says the message may not have gone out.
