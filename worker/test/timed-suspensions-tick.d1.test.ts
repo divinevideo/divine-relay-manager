@@ -640,6 +640,23 @@ describe('conditional lift (Phase 1)', () => {
     expect(summary).toMatchObject({ alreadyLifted: 1, failed: 0 });
   });
 
+  // A stored target and a fresh read with no suspended_at: nothing says the suspension was
+  // replaced, so it is a counted failure that keeps the target, never a close as replaced.
+  it('a retry whose fresh read has no suspended_at keeps the stored target and counts a failure', async () => {
+    await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: null }) });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    expect(await record()).toMatchObject({
+      status: 'active', attempts: 2, claimed_at: null, lift_suspended_at: SA1, version: 2,
+      last_error: 'relay listed no suspended_at, so the lift cannot be conditional',
+    });
+    expect(await decisions()).toEqual([]);
+    expect(summary).toMatchObject({ failed: 1, alreadyLifted: 0 });
+  });
+
   // A lift reported failed whose read-back still showed the target may land later. The next tick
   // then finds the account not suspended; with the timer's own attempt on record, that is the
   // timer's lift, so it is finished (restored message, Keycast) rather than closed quietly with
@@ -2196,6 +2213,19 @@ describe('the told-end flag on the tick\'s paths', () => {
       expect(io.keycastActivate).not.toHaveBeenCalled();
       expect(summary).toMatchObject({ keycastSettled: 1 });
       expect(await record()).toMatchObject({ status: 'lifted', end_told: 1 });
+    });
+
+    // Banned in Keycast: the ban owns the account, so the row settles as any ban does, without
+    // the relay read, and the told end date is forgotten in that write.
+    it('settles the Keycast retry step without a relay read when Keycast is banned, clearing end_told', async () => {
+      await seed(PK, { status: 'keycast_pending', attempts: 1, end_told: 1 });
+      const io = fakeIo({ readKeycastStatus: async () => 'banned', readSuspension: async () => at2 });
+      const summary = await runTimedSuspensionTick(env(), io, NOW);
+      expect(io.readSuspension).not.toHaveBeenCalled();
+      expect(io.keycastActivate).not.toHaveBeenCalled();
+      expect(await decisions()).toEqual([]);
+      expect(summary).toMatchObject({ keycastSettled: 1 });
+      expect(await record()).toMatchObject({ status: 'lifted', last_error: null, end_told: 0 });
     });
 
     it('fails closed in the Keycast retry step when Keycast is none, end_told is set, and the relay read fails', async () => {

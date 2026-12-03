@@ -1090,6 +1090,41 @@ describe('unbanpubkey and a running suspension', () => {
     expect(await record()).toMatchObject({ end_told: 1, ends_at: FUTURE_END });
   });
 
+  // A record still aimed at an older relay suspension (a failed lift's target) while the relay
+  // lists a newer one whose record write failed: the end the person is told on resume is for
+  // the newer one, so the old target is cleared and the end is not later closed as replaced.
+  it.each(['active', 'cancelled_ban'])('resume of an %s record binds its end to the suspension it read on the relay, clearing an older lift target', async (status) => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord(status, FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    const res = await unban('resume');
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, lift_suspended_at: null, end_told: 1 });
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENSION_CHANGED', recipientPubkey: PK, endsAt: FUTURE_END });
+  });
+
+  it('resume keeps the lift target when the relay lists the same suspension', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T12:00:00.000Z')]]) });
+    await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    const res = await unban('resume');
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, lift_suspended_at: '2026-11-30T12:00:00.000Z' });
+    expect(fake.notifies.map(n => n.action)).toEqual(['ACCOUNT_SUSPENSION_CHANGED']);
+  });
+
+  // No suspended_at listed (an empty value reads as none) names no other suspension, so it is
+  // no reason to drop the target.
+  it('resume keeps the lift target when the relay lists no suspended_at', async () => {
+    suspendedSetup({ suspended: new Map([[PK, suspension('policy', '')]]) });
+    await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    const res = await unban('resume');
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(await record()).toMatchObject({ status: 'active', lift_suspended_at: '2026-11-30T12:00:00.000Z' });
+  });
+
   it('unban resume answered dm_sent false leaves end_told 0', async () => {
     const fake = suspendedSetup({ notifyAnswer: { dm_sent: false } });
     await seedRecord('active', FUTURE_END, 0);

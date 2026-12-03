@@ -710,12 +710,19 @@ export async function applyUnbanChoice(
         endsAt = row.ends_at;
         resumed = { setAt: row.set_at, endTold: row.end_told === 1 };
         if (endsAt !== null || row.status === 'cancelled_ban') {
-          // An active row changes nothing but its version: a tick that read it before this
-          // unban then loses its claim and re-reads next time, after this unban's Keycast
+          // An active row otherwise changes nothing but its version: a tick that read it before
+          // this unban then loses its claim and re-reads next time, after this unban's Keycast
           // suspend, rather than racing it.
-          const won = await casSuspensionRecord(db, pubkey, row.version, row.status === 'cancelled_ban'
-            ? { status: 'active', attempts: 0, last_error: null, last_alerted_at: null }
-            : {});
+          // As in changeSuspensionEnd: when the relay lists a different suspension from the
+          // row's lift target (a newer one whose record write failed), the old target is cleared
+          // in the same write, so the end the person is about to be told is not later closed
+          // as replaced.
+          const staleTarget = row.lift_suspended_at !== null && entry.suspendedAt !== null
+            && entry.suspendedAt !== row.lift_suspended_at;
+          const won = await casSuspensionRecord(db, pubkey, row.version, {
+            ...(row.status === 'cancelled_ban' && { status: 'active', attempts: 0, last_error: null, last_alerted_at: null }),
+            ...(staleTarget && { lift_suspended_at: null }),
+          });
           if (!won) return unknown();
           reactivated = row.status === 'cancelled_ban';
         }
