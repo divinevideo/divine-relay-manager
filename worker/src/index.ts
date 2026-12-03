@@ -251,10 +251,10 @@ export async function notifyModerationService(
   sha256?: string,
   eventId?: string,
   // Either an ISO instant with Z (sent as endsAt), or a `{ withdrawn: true }` marker such as
-  // END_WITHDRAWN. Only a moderation-service that knows the fields states them; an
-  // older one ignores it and sends today's wording, so no capability check is needed.
-  // END_WITHDRAWN sends `endDateWithdrawn: true` instead, for an ACCOUNT_SUSPENSION_CHANGED that
-  // takes back a stated end. An older moderation-service answers 400 to that, logged below.
+  // END_WITHDRAWN, sent as `endDateWithdrawn: true` on an ACCOUNT_SUSPENSION_CHANGED that takes
+  // back a stated end. A moderation-service that predates endsAt ignores it on ACCOUNT_SUSPENDED
+  // and sends today's wording. One that predates endDateWithdrawn answers a withdrawal with a
+  // 400 (it requires endsAt on ACCOUNT_SUSPENSION_CHANGED), logged below and returned as not sent.
   end?: NoticeEnd
 ): Promise<boolean> {
   const headers: Record<string, string> = {

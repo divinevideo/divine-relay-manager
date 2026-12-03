@@ -210,11 +210,12 @@ export async function clearEndTold(db: D1Database, pubkey: string, setAt: string
 }
 
 // After a moderator really ends a suspension (manual Unsuspend, unban End now). An ended record
-// is not touched by the ending write, yet can still hold 1: a stand-down may close the timed
-// record while a newer suspension stands on the relay, keeping the flag on purpose. Lifting that
-// newer suspension ends it, so the flag goes too. Only ended statuses are written: a re-suspend
-// makes the record active again, so a flag set for it is never wiped. Best effort, never throws,
-// never bumps `version`.
+// is not touched by the ending write. Every write that ends a record clears the flag itself, so
+// today an ended record holds 0 and this is a safeguard: it matters once something closes the
+// timed record while a newer suspension stands on the relay and keeps the flag (the stand-down
+// the conditional-lift change, PR #469, adds). Lifting that newer suspension ends it, so the flag
+// goes too. Only ended statuses are written: a re-suspend makes the record active again, so a
+// flag set for it is never wiped. Best effort, never throws, never bumps `version`.
 export async function clearEndedEndTold(db: D1Database, pubkey: string): Promise<void> {
   try {
     await db.prepare(`
@@ -796,12 +797,13 @@ export async function handleChangeSuspensionEnd(
     reason: `Ends ${endsAt}; was ${changed.previousEndsAt ?? 'no end date'}`,
     moderator: moderator ?? null, human: true,
   });
-  // Best effort, and off the response path: the end date is already saved. An older
-  // moderation-service ignores the unknown action, so a failed or ignored send is harmless.
-  // The new end is stated only while automatic lifting is on: nothing else will act on it. The
-  // flag is set only once moderation-service confirms the DM was sent, keyed to this record and
-  // end. While lifting is off, a person who was told an end date gets the withdrawal instead,
-  // since nothing lifts automatically and the told date no longer applies; otherwise nothing.
+  // Best effort, and off the response path: the end date is already saved. A send that fails or
+  // is refused (a moderation-service that predates the withdrawal answers it with a 400) leaves
+  // the told-end flag as it was. The new end is stated only while automatic lifting is on: nothing
+  // else will act on it. The flag is set only once moderation-service confirms the DM was sent,
+  // keyed to this record and end. While lifting is off, a person who was told an end date gets
+  // the withdrawal instead, since nothing lifts automatically and the told date no longer
+  // applies; otherwise nothing.
   // An age_review relay row never gets here (refused above), so it never gets the withdrawal.
   const key = { pubkey, setAt: changed.setAt, endsAt };
   const sent = autoLiftEnabled(env)
