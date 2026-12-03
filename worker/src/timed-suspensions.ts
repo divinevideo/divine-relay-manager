@@ -749,13 +749,17 @@ export async function applyUnbanChoice(
   // lifts automatically, so the told date no longer applies, whatever end the record holds), or
   // when the record has no end (an earlier withdrawal was not accepted), as an undated suspend
   // does. Not for an age_review relay row either.
+  // A kept older lift target (keptStaleTarget: the relay lists a newer suspension) sends no
+  // dated notice: the tick closes this timer as replaced at its end, with no lift and no
+  // message. So a future end the person was told will not hold, and it is withdrawn here too.
   const recordDb = db;
   if (recordDb && resumed && entry.reason !== 'age_review') {
     const key = { pubkey, setAt: resumed.setAt, endsAt };
     if (!keptStaleTarget && a.autoLift && endsAt !== null && new Date(endsAt).getTime() > a.now.getTime()) {
       waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension resumed', endsAt,
         () => markEndTold(recordDb, key, 1)));
-    } else if (resumed.endTold && (!a.autoLift || endsAt === null)) {
+    } else if (resumed.endTold && (!a.autoLift || endsAt === null
+      || (keptStaleTarget && new Date(endsAt).getTime() > a.now.getTime()))) {
       waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, END_WITHDRAWN,
         () => markEndTold(recordDb, key, 0)));
     }
