@@ -1546,21 +1546,32 @@ describe('re-check immediately before restoring', () => {
       expect(io.alert).not.toHaveBeenCalled();
     });
 
-    it('suspended again settles lifted without Keycast activate', async () => {
-      await seed(PK, { status: 'keycast_pending', attempts: 1, last_error: 'keycast 502' });
-      const io = fakeIo({ readSuspension: async () => at2 });
+    it('suspended again stops the Keycast retry and preserves the record of the earlier notice', async () => {
+      await seed(PK);
+      const io = fakeIo({
+        readSuspension: inTurn<Read>(at1, { suspended: false }, at2),
+        keycastActivate: async () => ({ success: false, status: 502 }),
+      });
 
-      const summary = await runTimedSuspensionTick(env(), io, NOW);
+      await runTimedSuspensionTick(env(), io, NOW);
+      expect(await record()).toMatchObject({ status: 'keycast_pending' });
+      expect(io.notify).toHaveBeenCalledExactlyOnceWith(PK, 'ACCOUNT_RESTORED', 'Timed suspension ended');
 
-      expect(io.keycastActivate).not.toHaveBeenCalled();
-      expect(io.notify).not.toHaveBeenCalled();
+      const summary = await runTimedSuspensionTick(env(), io, at(5));
+
+      expect(io.keycastActivate).toHaveBeenCalledTimes(1);
+      expect(io.notify).toHaveBeenCalledTimes(1);
       expect(await record()).toMatchObject({ status: 'lifted', last_error: null });
-      expect(await decisions()).toEqual([SUSPENDED_AGAIN]);
+      expect(await decisions()).toEqual([LIFTED, {
+        action: 'cancel_suspension_timer',
+        reason: 'Suspended again before the Keycast retry. The newer suspension still applies.',
+        moderator_pubkey: null,
+      }]);
       expect(summary).toMatchObject({ keycastSettled: 1, failed: 0 });
       expect(io.alert).not.toHaveBeenCalled();
 
-      await runTimedSuspensionTick(env(), io, at(5));
-      expect(io.readSuspension).toHaveBeenCalledTimes(1);
+      await runTimedSuspensionTick(env(), io, at(10));
+      expect(io.readSuspension).toHaveBeenCalledTimes(3);
     });
 
     it('an unreadable relay re-read: no Keycast activate, an attempt counted, no hand-send alert', async () => {

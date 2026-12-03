@@ -1028,12 +1028,16 @@ export async function runTimedSuspensionTick(
       console.log(`[timedSuspensionTick] ${cur.pubkey} changed before the timer could settle its held-back restore; skipped`);
       return false;
     }
+    // The first tick may already have sent the notice before a Keycast failure.
+    const reason = a.messageWithheld
+      ? SUSPENDED_AGAIN_REASON
+      : 'Suspended again before the Keycast retry. The newer suspension still applies.';
     await recordSuspensionDecision(db, {
-      pubkey: cur.pubkey, action: SUSPENSION_ACTIONS.cancelTimer, reason: SUSPENDED_AGAIN_REASON,
+      pubkey: cur.pubkey, action: SUSPENSION_ACTIONS.cancelTimer, reason,
       moderator: null, human: false,
     });
     console.log(`[timedSuspensionTick] ${cur.pubkey}: suspended again after the timer's relay lift; `
-      + 'restored message not sent and Keycast left as it is');
+      + reason);
     if (a.messageWithheld) {
       eventLines.set(cur.pubkey,
         `• ${cur.pubkey}: keycast step, the relay lift landed but the account was suspended again before the restore, `
