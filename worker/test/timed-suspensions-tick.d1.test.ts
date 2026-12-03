@@ -1172,25 +1172,37 @@ describe('the told-end flag on the tick\'s paths', () => {
     expect(await record()).toMatchObject({ status: 'keycast_pending', end_told: 0 });
   });
 
+  // The D1 binding with the tick's separate clear before the restore failing.
+  const failingClear = () => new Proxy(DB, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql: string) => {
+          if (/SET end_told = 0 WHERE pubkey = \? AND set_at = \?/.test(sql)) throw new Error('D1 blip');
+          return target.prepare(sql);
+        };
+      }
+      const v = Reflect.get(target, prop, target);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+
   // The clear before the restore is best effort; the 'lifted' write still forgets the date.
   it('a timed lift whose separate clear fails still ends at end_told 0', async () => {
     await seed(PK, { end_told: 1 });
-    const failingClear = new Proxy(DB, {
-      get(target, prop) {
-        if (prop === 'prepare') {
-          return (sql: string) => {
-            if (/SET end_told = 0 WHERE pubkey = \? AND set_at = \?/.test(sql)) throw new Error('D1 blip');
-            return target.prepare(sql);
-          };
-        }
-        const v = Reflect.get(target, prop, target);
-        return typeof v === 'function' ? v.bind(target) : v;
-      },
-    });
     const io = fakeIo();
-    await runTimedSuspensionTick({ ...env(), DB: failingClear }, io, NOW);
+    await runTimedSuspensionTick({ ...env(), DB: failingClear() }, io, NOW);
     expect(io.notify).toHaveBeenCalledTimes(1);
     expect(await record()).toMatchObject({ status: 'lifted', end_told: 0 });
+  });
+
+  // The restored message went out, so the write that records the Keycast failure forgets the date
+  // too: otherwise an undated re-suspend over the keycast_pending row would send only the withdrawal.
+  it('a restore whose separate clear fails and whose Keycast leg fails still ends at end_told 0', async () => {
+    await seed(PK, { end_told: 1 });
+    const io = fakeIo({ keycastActivate: async () => ({ success: false, error: 'down' }) });
+    await runTimedSuspensionTick({ ...env(), DB: failingClear() }, io, NOW);
+    expect(io.notify).toHaveBeenCalledTimes(1);
+    expect(await record()).toMatchObject({ status: 'keycast_pending', attempts: 1, end_told: 0 });
   });
 
   it('a Phase 2 retry that cannot settle keeps end_told', async () => {

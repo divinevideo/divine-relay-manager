@@ -883,12 +883,13 @@ export async function runTimedSuspensionTick(
   };
 
   // A failed attempt: the status is left as it is, so the row is retried next tick.
-  const fail = async (cur: RowCursor, error: string): Promise<void> => {
+  // `also` is written in the same CAS, for a failure that settles another column too.
+  const fail = async (cur: RowCursor, error: string, also: CasFields = {}): Promise<void> => {
     summary.failed += 1;
     console.error(`[timedSuspensionTick] attempt failed for ${cur.pubkey}: ${error}`);
     try {
       await cas(cur, {
-        attempts: cur.attempts + 1, last_error: error.slice(0, STORED_ERROR_CHARS), last_attempt_at: nowIso,
+        ...also, attempts: cur.attempts + 1, last_error: error.slice(0, STORED_ERROR_CHARS), last_attempt_at: nowIso,
       });
     } catch (casError) {
       console.error(`[timedSuspensionTick] could not record the failed attempt for ${cur.pubkey}:`, errorText(casError));
@@ -1168,11 +1169,12 @@ export async function runTimedSuspensionTick(
       // The restore is going out: the suspension has ended, so the told date no longer applies.
       // Cleared with the restore, not on its acknowledgement; every stand-down above keeps it.
       // Cleared here, not only by the 'lifted' write below: a failed Keycast leg leaves the row
-      // keycast_pending (re-suspendable) after the restored message went out.
+      // keycast_pending (re-suspendable) after the restored message went out. That failure's own
+      // write clears it as well, so a failed best-effort clear here cannot leave the date set.
       await clearEndTold(db, pubkey, row.set_at);
       // Start the restored notice and Keycast activation together.
       const leg = await restoreAfterLift(io, pubkey, { reason: TIMER_REASON });
-      if (leg === 'failed') return fail(cur, 'Keycast activate failed');
+      if (leg === 'failed') return fail(cur, 'Keycast activate failed', { end_told: 0 });
       await cas(cur, { status: 'lifted', end_told: 0 });
     });
   } catch (error) {
