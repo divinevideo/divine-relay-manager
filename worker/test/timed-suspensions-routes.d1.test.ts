@@ -1125,6 +1125,32 @@ describe('unbanpubkey and a running suspension', () => {
     expect(await record()).toMatchObject({ status: 'active', lift_suspended_at: '2026-11-30T12:00:00.000Z' });
   });
 
+  // A choice-less unban (allow_pubkey, Coop) never chose to adopt the old end date for a newer
+  // suspension, so it keeps the older lift target for the tick to close as replaced.
+  it('a choice-less unban keeps an older lift target when the relay lists a different suspension', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    const res = await unban();
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(await record()).toMatchObject({ status: 'active', lift_suspended_at: '2026-11-30T12:00:00.000Z' });
+    expect(fake.notifies).toHaveLength(0);
+  });
+
+  // With automatic lifting off, no end date is told on resume, so keeping the older lift target
+  // lets the tick close the superseded timer as replaced instead of alerting a moderator to lift
+  // the newer suspension by hand.
+  it('resume keeps an older lift target when automatic lifting is off', async () => {
+    suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    const res = await call('POST', '/api/relay-rpc', { method: 'unbanpubkey', params: [PK], suspensionChoice: 'resume' }, {
+      ...(env() as object), TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'false',
+    });
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(await record()).toMatchObject({ status: 'active', lift_suspended_at: '2026-11-30T12:00:00.000Z' });
+  });
+
   it('unban resume answered dm_sent false leaves end_told 0', async () => {
     const fake = suspendedSetup({ notifyAnswer: { dm_sent: false } });
     await seedRecord('active', FUTURE_END, 0);

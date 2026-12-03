@@ -700,6 +700,7 @@ export async function applyUnbanChoice(
   let reactivated = false;
   // The resumed record, for the told-end flag: set_at plus ends_at name the notice it describes.
   let resumed: { setAt: string; endTold: boolean } | null = null;
+  let keptStaleTarget = false;
   if (db) {
     try {
       const row = await getSuspensionRecord(db, pubkey);
@@ -713,12 +714,18 @@ export async function applyUnbanChoice(
           // An active row otherwise changes nothing but its version: a tick that read it before
           // this unban then loses its claim and re-reads next time, after this unban's Keycast
           // suspend, rather than racing it.
-          // As in changeSuspensionEnd: when the relay lists a different suspension from the
-          // row's lift target (a newer one whose record write failed), the old target is cleared
-          // in the same write, so the end the person is about to be told is not later closed
-          // as replaced.
-          const staleTarget = row.lift_suspended_at !== null && entry.suspendedAt !== null
+          // As in changeSuspensionEnd: when a moderator explicitly resumes and the person is about
+          // to be told a future end date (autoLift on, non-age-review), clear an older lift target
+          // if the relay lists a different suspension (a newer one whose record write failed), so
+          // the end the person is told is not later closed as replaced. A choice-less unban
+          // (allow_pubkey, Coop) or a resume that tells no end date (autoLift off, past end,
+          // age_review) keeps the target so the tick still closes the superseded timer as replaced.
+          const mismatchedTarget = row.lift_suspended_at !== null && entry.suspendedAt !== null
             && entry.suspendedAt !== row.lift_suspended_at;
+          const willTellEnd = choice === 'resume' && a.autoLift && endsAt !== null
+            && new Date(endsAt).getTime() > a.now.getTime() && entry.reason !== 'age_review';
+          const staleTarget = willTellEnd && mismatchedTarget;
+          keptStaleTarget = !willTellEnd && mismatchedTarget;
           const won = await casSuspensionRecord(db, pubkey, row.version, {
             ...(row.status === 'cancelled_ban' && { status: 'active', attempts: 0, last_error: null, last_alerted_at: null }),
             ...(staleTarget && { lift_suspended_at: null }),
@@ -745,7 +752,7 @@ export async function applyUnbanChoice(
   const recordDb = db;
   if (recordDb && resumed && entry.reason !== 'age_review') {
     const key = { pubkey, setAt: resumed.setAt, endsAt };
-    if (a.autoLift && endsAt !== null && new Date(endsAt).getTime() > a.now.getTime()) {
+    if (!keptStaleTarget && a.autoLift && endsAt !== null && new Date(endsAt).getTime() > a.now.getTime()) {
       waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension resumed', endsAt,
         () => markEndTold(recordDb, key, 1)));
     } else if (resumed.endTold && (!a.autoLift || endsAt === null)) {
