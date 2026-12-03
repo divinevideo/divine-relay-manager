@@ -196,7 +196,10 @@ const CAS_COLUMNS = [
 // Which notice the told-end flag describes: the period (`set_at`) and the end date (`ends_at`)
 // it announced. `ends_at` matters because a late acknowledgement of a dated notice, arriving
 // after the unban path set ends_at to NULL, must mark nothing. NULL is matched with IS.
-export type EndToldKey = { pubkey: string; setAt: string; endsAt: string | null };
+// `liftSuspendedAt`, when set, restricts clearing to while the row still holds that stale lift
+// target, so a late withdrawal acknowledgement cannot erase `end_told` after a concurrent
+// explicit resume cleared `lift_suspended_at` and re-announced the same date.
+export type EndToldKey = { pubkey: string; setAt: string; endsAt: string | null; liftSuspendedAt?: string };
 
 // Sets the flag on exactly the record instance the notice was sent for. Does not touch
 // `version`: the flag is bookkeeping, and bumping it would make an in-flight CAS lose for nothing.
@@ -204,12 +207,18 @@ export type EndToldKey = { pubkey: string; setAt: string; endsAt: string | null 
 // set_at and ends_at as they were, so a dated notice acknowledged after the suspension ended
 // would otherwise mark the ended record, and a later undated suspend would withdraw a date
 // from someone already restored. 'lifting' counts as live (the lift has not landed yet);
-// 'keycast_pending' does not (the relay lift has landed). Clearing (told = 0) is always safe.
+// 'keycast_pending' does not (the relay lift has landed). Clearing (told = 0) is always safe
+// except when a stale-target withdrawal races an explicit resume adopting the same date
+// (guarded by `liftSuspendedAt`).
 export async function markEndTold(db: D1Database, key: EndToldKey, told: 0 | 1): Promise<boolean> {
   const live = told === 1 ? ` AND status IN ('active','lifting','cancelled_ban')` : '';
+  const target = key.liftSuspendedAt !== undefined ? ' AND lift_suspended_at = ?' : '';
+  const bindings = key.liftSuspendedAt !== undefined
+    ? [told, key.pubkey, key.setAt, key.endsAt, key.liftSuspendedAt]
+    : [told, key.pubkey, key.setAt, key.endsAt];
   const res = await db.prepare(
-    `UPDATE timed_suspensions SET end_told = ? WHERE pubkey = ? AND set_at = ? AND ends_at IS ?${live}`,
-  ).bind(told, key.pubkey, key.setAt, key.endsAt).run();
+    `UPDATE timed_suspensions SET end_told = ? WHERE pubkey = ? AND set_at = ? AND ends_at IS ?${live}${target}`,
+  ).bind(...bindings).run();
   return res.meta.changes > 0;
 }
 
@@ -700,7 +709,9 @@ export async function applyUnbanChoice(
   let reactivated = false;
   // The resumed record, for the told-end flag: set_at plus ends_at name the notice it describes.
   let resumed: { setAt: string; endTold: boolean } | null = null;
-  let keptStaleTarget = false;
+  // Non-null when the relay lists a newer suspension and this unban kept the older lift target
+  // so the tick closes the superseded timer as replaced instead of lifting the newer suspension.
+  let keptStaleTarget: string | null = null;
   if (db) {
     try {
       const row = await getSuspensionRecord(db, pubkey);
@@ -725,7 +736,7 @@ export async function applyUnbanChoice(
           const willTellEnd = choice === 'resume' && a.autoLift && endsAt !== null
             && new Date(endsAt).getTime() > a.now.getTime() && entry.reason !== 'age_review';
           const staleTarget = willTellEnd && mismatchedTarget;
-          keptStaleTarget = !willTellEnd && mismatchedTarget;
+          keptStaleTarget = !willTellEnd && mismatchedTarget ? row.lift_suspended_at : null;
           const won = await casSuspensionRecord(db, pubkey, row.version, {
             ...(row.status === 'cancelled_ban' && { status: 'active', attempts: 0, last_error: null, last_alerted_at: null }),
             ...(staleTarget && { lift_suspended_at: null }),
@@ -755,16 +766,20 @@ export async function applyUnbanChoice(
   const recordDb = db;
   if (recordDb && resumed && entry.reason !== 'age_review') {
     const key = { pubkey, setAt: resumed.setAt, endsAt };
-    if (!keptStaleTarget && a.autoLift && endsAt !== null && new Date(endsAt).getTime() > a.now.getTime()) {
+    if (keptStaleTarget === null && a.autoLift && endsAt !== null && new Date(endsAt).getTime() > a.now.getTime()) {
       waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension resumed', endsAt,
         () => markEndTold(recordDb, key, 1)));
     } else if (resumed.endTold && (!a.autoLift || endsAt === null
-      || (keptStaleTarget && new Date(endsAt).getTime() > a.now.getTime()))) {
+      || (keptStaleTarget !== null && new Date(endsAt).getTime() > a.now.getTime()))) {
+      const withdrawKey = keptStaleTarget !== null ? { ...key, liftSuspendedAt: keptStaleTarget } : key;
       waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, END_WITHDRAWN,
-        () => markEndTold(recordDb, key, 0)));
+        () => markEndTold(recordDb, withdrawKey, 0)));
     }
   }
-  const reason = `Unbanned; suspension resumed ${endsAt ? `until ${formatSuspensionEnd(endsAt)}` : 'with no end date'}`;
+  // When the older lift target was kept, the obsolete timer will close as replaced rather than
+  // lifting the newer suspension, so report no end date to the caller and decision log.
+  const reportedEndsAt = keptStaleTarget !== null ? null : endsAt;
+  const reason = `Unbanned; suspension resumed ${reportedEndsAt ? `until ${formatSuspensionEnd(reportedEndsAt)}` : 'with no end date'}`;
   const decisionRecorded = await decide(SUSPENSION_ACTIONS.change, reason);
   // The default writes no row of its own, but restarting a timer the ban had paused is a
   // change to the record, so it is recorded. Attributed to whoever unbanned; not a human
@@ -775,7 +790,7 @@ export async function applyUnbanChoice(
       moderator, human: false,
     });
   }
-  return { state: 'resumed', endsAt, decisionRecorded, waitUntil };
+  return { state: 'resumed', endsAt: reportedEndsAt, decisionRecorded, waitUntil };
 }
 
 // ---------------------------------------------------------------------------

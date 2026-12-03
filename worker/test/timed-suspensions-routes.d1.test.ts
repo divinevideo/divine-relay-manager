@@ -1126,20 +1126,22 @@ describe('unbanpubkey and a running suspension', () => {
   });
 
   // A choice-less unban (allow_pubkey, Coop) never chose to adopt the old end date for a newer
-  // suspension, so it keeps the older lift target for the tick to close as replaced.
+  // suspension, so it keeps the older lift target for the tick to close as replaced and reports
+  // no governing end date.
   it('a choice-less unban keeps an older lift target when the relay lists a different suspension', async () => {
     const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
     await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
     const res = await unban();
 
-    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
     expect(await record()).toMatchObject({ status: 'active', lift_suspended_at: '2026-11-30T12:00:00.000Z' });
     expect(fake.notifies).toHaveLength(0);
+    expect(await decisions()).toEqual([]);
   });
 
   // With automatic lifting off, no end date is told on resume, so keeping the older lift target
   // lets the tick close the superseded timer as replaced instead of alerting a moderator to lift
-  // the newer suspension by hand.
+  // the newer suspension by hand, and the response reports no governing end date.
   it('resume keeps an older lift target when automatic lifting is off', async () => {
     suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
     await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
@@ -1147,19 +1149,19 @@ describe('unbanpubkey and a running suspension', () => {
       ...(env() as object), TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'false',
     });
 
-    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
     expect(await record()).toMatchObject({ status: 'active', lift_suspended_at: '2026-11-30T12:00:00.000Z' });
   });
 
   // The kept target means the tick closes this timer as replaced at its end, with no lift and
-  // no message, so a date the person was told will not hold: it is withdrawn now. Untold, the
-  // test above shows nothing goes out.
+  // no message, so a date the person was told will not hold: it is withdrawn now and the
+  // response reports no governing end date. Untold, the test above shows nothing goes out.
   it('a choice-less unban that keeps an older lift target withdraws a told end date and clears end_told', async () => {
     const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
     await seedRecord('active', FUTURE_END, 1, '2026-11-30T12:00:00.000Z');
     const res = await unban();
 
-    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
     expect(fake.notifies).toHaveLength(1);
     expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENSION_CHANGED', recipientPubkey: PK, endDateWithdrawn: true });
     expect('endsAt' in fake.notifies[0]).toBe(false);
@@ -1177,19 +1179,70 @@ describe('unbanpubkey and a running suspension', () => {
     expect(await record()).toMatchObject({ lift_suspended_at: '2026-11-30T12:00:00.000Z', end_told: 1 });
   });
 
+  // If a choice-less unban starts withdrawing a told date while a concurrent explicit resume
+  // clears the stale target and re-announces the same date, the late withdrawal acknowledgement
+  // must not erase end_told back to 0.
+  it('a late stale-target withdrawal acknowledgement does not clear end_told after an explicit resume adopts the date', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord('active', FUTURE_END, 1, '2026-11-30T12:00:00.000Z');
+
+    const prevFetch = globalThis.fetch;
+    let releaseFirstNotify!: () => void;
+    let heldFirst = false;
+    globalThis.fetch = (async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!heldFirst && url.includes('/api/v1/notify')) {
+        heldFirst = true;
+        await new Promise<void>(resolve => { releaseFirstNotify = resolve; });
+      }
+      return prevFetch(input, init);
+    }) as typeof globalThis.fetch;
+
+    try {
+      const firstPending: Promise<unknown>[] = [];
+      const firstCtx = { waitUntil: (p: Promise<unknown>) => { firstPending.push(p); } } as unknown as ExecutionContext;
+      const firstRes = await worker.fetch(new Request('https://api.example/api/relay-rpc', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json', 'X-Admin-Key': 'k',
+          'X-Divine-Login-Token': 'tok', Origin: 'https://app.example',
+        },
+        body: JSON.stringify({ method: 'unbanpubkey', params: [PK] }),
+      }), env(), firstCtx);
+      expect(firstRes.status).toBe(200);
+      expect(heldFirst).toBe(true);
+
+      // Explicit resume lands while the first withdrawal notice is still in flight.
+      const secondRes = await unban('resume');
+      expect(secondRes.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+      expect(await record()).toMatchObject({ status: 'active', lift_suspended_at: null, end_told: 1 });
+
+      // Now the first withdrawal acknowledgement arrives last; it must not clear end_told.
+      releaseFirstNotify();
+      await Promise.allSettled(firstPending);
+
+      expect(fake.notifies).toHaveLength(2);
+      expect(await record()).toMatchObject({ status: 'active', lift_suspended_at: null, end_told: 1 });
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
   // A past end tells no date, so an explicit resume does not adopt it for the newer suspension:
-  // the target stays and the tick closes the timer as replaced. Nothing is sent, told or not
-  // (lifting is on and the record has an end, so no withdrawal either).
+  // the target stays, the tick closes the timer as replaced, and the response reports no
+  // governing end date. Nothing is sent, told or not (lifting is on and the record has an end,
+  // so no withdrawal either).
   it.each([0, 1])('resume with a past end keeps an older lift target and sends nothing (end_told %i)', async (endTold) => {
     const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
     await seedRecord('active', PAST_END, endTold, '2026-11-30T12:00:00.000Z');
     const res = await unban('resume');
 
-    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: PAST_END });
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
     expect(await record()).toMatchObject({
       status: 'active', ends_at: PAST_END, lift_suspended_at: '2026-11-30T12:00:00.000Z', end_told: endTold,
     });
     expect(fake.notifies).toHaveLength(0);
+    expect((await decisions()).at(-1)?.reason).toBe('Unbanned; suspension resumed with no end date');
   });
 
   it('unban resume answered dm_sent false leaves end_told 0', async () => {
