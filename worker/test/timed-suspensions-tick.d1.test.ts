@@ -1292,7 +1292,7 @@ describe('re-check immediately before restoring', () => {
       expect(lines[0]).toBe(':rotating_light: [test] 1 timed suspension(s) not lifting');
       expect(lines[1].startsWith(`• ${PK}: `)).toBe(true);
       expect(lines[1]).toContain('restored message was not sent');
-      expect(lines[1]).toContain('send it by hand');
+      expect(lines[1]).toContain('Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
 
       // Phase 2 finishes Keycast and marks it lifted, never sending the message.
       await runTimedSuspensionTick(env(), io, at(5));
@@ -1308,7 +1308,7 @@ describe('re-check immediately before restoring', () => {
       ['a case opening', true as const, 'an age-review case opened'],
       ['a case check with no answer', undefined, 'the age-review case check failed'],
       ['a case check that throws', async () => { throw new Error('d1 down'); }, 'the age-review case check failed'],
-    ])('%s in the window, after the relay lift: no message, no Keycast activate, an alert to hand-send only once no case is open', async (_label, second, said) => {
+    ])('%s in the window, after the relay lift: no restore and an alert to verify the account before sending', async (_label, second, said) => {
       await seed(PK);
       const io = fakeIo({ hasOpenAgeReviewCase: inTurn<boolean>(false, second as never, true) });
 
@@ -1327,10 +1327,7 @@ describe('re-check immediately before restoring', () => {
       expect(lines[1].startsWith(`• ${PK}: keycast step, the relay lift landed but ${said} before the restore`)).toBe(true);
       expect(lines[1]).toContain('restored message was not sent');
       expect(lines[1]).toContain('Keycast was left as it is');
-      expect(lines[1]).toContain('send the restored message by hand only once no age-review case is open');
-      // The conditional lift cannot remove a suspension age review applied after the timer's
-      // read, so the line no longer asks for a relay check.
-      expect(lines[1]).not.toContain('relay suspension');
+      expect(lines[1]).toContain('Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
 
       // While the case stays open, Phase 2 holds: still no Keycast activate and no message.
       await runTimedSuspensionTick(env(), io, at(5));
@@ -1438,7 +1435,7 @@ describe('re-check immediately before restoring', () => {
       const lines = (io.alert.mock.calls[0][0] as string).split('\n');
       expect(lines[1].startsWith(`• ${PK}: keycast step, the relay lift landed but the suspended list could not be re-read`)).toBe(true);
       expect(lines[1]).toContain('restored message was not sent');
-      expect(lines[1]).toContain('send it by hand');
+      expect(lines[1]).toContain('Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
 
       // A readable "not suspended" next tick: Phase 2 finishes Keycast, never sending the message.
       await runTimedSuspensionTick(env(), io, at(5));

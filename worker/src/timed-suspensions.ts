@@ -751,6 +751,8 @@ const NOT_SUSPENDED_REASON = 'Account was no longer suspended';
 // says only what is certain.
 const REPLACED_REASON = 'Suspension was replaced by a newer one; the timer did not lift the newer one';
 const SUSPENDED_AGAIN_REASON = 'Suspended again before the restore; restored message not sent and Keycast left as it is';
+const MANUAL_RESTORE_NOTICE_CHECK =
+  'Confirm the account has no ban, suspension, or open age-review case before sending it by hand.';
 
 // lifted counts relay lifts that this tick completed, even if the step after them (the
 // pre-restore re-check, or Keycast) then failed; that row is also counted in failed. failed can
@@ -836,8 +838,8 @@ export async function runTimedSuspensionTick(
     if (closed && row.lift_suspended_at !== null) {
       eventLines.set(cur.pubkey,
         `• ${cur.pubkey}: relay step, the relay no longer lists the suspension the timer had tried to lift, `
-        + 'so the timer closed without a restore; if that earlier lift landed late, check Keycast and send the '
-        + 'restored message by hand');
+        + 'so the timer closed without a restore. If that earlier lift landed late, check Keycast and whether '
+        + 'a restored message already went out. ' + MANUAL_RESTORE_NOTICE_CHECK);
     }
     return closed;
   };
@@ -957,7 +959,7 @@ export async function runTimedSuspensionTick(
       if (ban !== true && a.messageWithheld) {
         eventLines.set(cur.pubkey,
           `• ${cur.pubkey}: keycast step, the relay lift landed but the ban list could not be re-read, so the `
-          + 'restored message was not sent; send it by hand once the account is confirmed not banned');
+          + 'restored message was not sent. ' + MANUAL_RESTORE_NOTICE_CHECK);
       }
       await fail(cur, ban === true
         ? 'banned before the restore'
@@ -974,15 +976,12 @@ export async function runTimedSuspensionTick(
     }
     if (caseOpen !== false) {
       if (a.messageWithheld) {
-        // Phase 2 never sends the restored message, so a person sends it by hand once the case
-        // is closed. (The conditional lift lifts only the suspension the timer read, so it has
-        // not removed a relay suspension age review applied after that read, barring one that
-        // carries the very same suspended_at, to the millisecond.)
+        // Phase 2 never sends the message. A closed case alone does not show that an account
+        // is restored: the relay can still have a newer suspension or a ban.
         const what = caseOpen === true ? 'an age-review case opened' : 'the age-review case check failed';
         eventLines.set(cur.pubkey,
           `• ${cur.pubkey}: keycast step, the relay lift landed but ${what} before the restore, so the `
-          + 'restored message was not sent and Keycast was left as it is; '
-          + 'send the restored message by hand only once no age-review case is open');
+          + 'restored message was not sent and Keycast was left as it is. ' + MANUAL_RESTORE_NOTICE_CHECK);
       }
       await fail(cur, caseOpen === true
         ? 'age-review case open before the restore'
@@ -1003,7 +1002,7 @@ export async function runTimedSuspensionTick(
       if (a.messageWithheld) {
         eventLines.set(cur.pubkey,
           `• ${cur.pubkey}: keycast step, the relay lift landed but the suspended list could not be re-read, so the `
-          + 'restored message was not sent; send it by hand once the account is confirmed not suspended again');
+          + 'restored message was not sent. ' + MANUAL_RESTORE_NOTICE_CHECK);
       }
       await fail(cur, `relay suspended list unreadable before the restore${entryWhy}`);
       return 'retry';
