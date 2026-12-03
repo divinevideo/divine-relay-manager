@@ -1226,11 +1226,16 @@ export async function runTimedSuspensionTick(
       // An age-review suspension is the age-review flow's to lift, never the timer's.
       if (entry.reason === 'age_review') return fail(cur, 'age_review row');
 
+      // A newer suspension supersedes this timer. Check even with auto-lift off so the
+      // manual alert never asks a moderator to lift a known replacement.
+      if (row.lift_suspended_at !== null && entry.suspendedAt !== null
+        && row.lift_suspended_at !== entry.suspendedAt) {
+        return closeReplaced(cur, row.lift_suspended_at, entry.suspendedAt);
+      }
+
       // Automatic lifting off: everything above said this row would be lifted now. No claim,
       // no relay or Keycast write, no message; a moderator is asked to unsuspend it by hand.
       // last_attempt_at moves either way, so an undelivered alert still yields its batch slot.
-      // The stored-target check below applies only to claims, so a row whose target was replaced
-      // without a record write (after the switch went off) is still alerted here (residual).
       if (!autoLift) {
         let sent = false;
         try {
@@ -1250,11 +1255,6 @@ export async function runTimedSuspensionTick(
       // timer's end. Without a suspended_at there is nothing to condition on: a failed attempt,
       // with no claim (the alert after LIFT_ALERT_AFTER_ATTEMPTS asks a person to look).
       if (entry.suspendedAt === null) return fail(cur, 'relay listed no suspended_at, so the lift cannot be conditional');
-      // A row with a target already (a retry after a failed attempt) lifts only that suspension.
-      // A different one now means it was replaced: close, with no claim and no lift.
-      if (row.lift_suspended_at !== null && row.lift_suspended_at !== entry.suspendedAt) {
-        return closeReplaced(cur, row.lift_suspended_at, entry.suspendedAt);
-      }
       const target = row.lift_suspended_at ?? entry.suspendedAt;
 
       // Claim, recording the target before the relay call, so a crash after it leaves the

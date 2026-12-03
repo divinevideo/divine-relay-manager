@@ -1931,6 +1931,18 @@ describe('automatic lifting switched off', () => {
     expect(io.alert.mock.calls[0][0]).toContain('the relay no longer lists the suspension the timer had tried to lift');
   });
 
+  it('closes the old timer without asking a moderator to lift a newer suspension', async () => {
+    await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: SA2 }) });
+
+    const summary = await runTimedSuspensionTick(envOff(), io, NOW);
+
+    expectNoLift(io);
+    expect(io.alert).not.toHaveBeenCalled();
+    expect(await record()).toMatchObject({ status: 'already_lifted', lift_suspended_at: SA1 });
+    expect(summary).toMatchObject({ alreadyLifted: 1, dueForManualLift: 0 });
+  });
+
   it('a row not yet due is left alone', async () => {
     await seed(PK, { ends_at: ONE_MIN_AHEAD });
     const io = fakeIo();
