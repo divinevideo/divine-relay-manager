@@ -94,6 +94,8 @@ describe('restoreAfterLift', () => {
     await restoreAfterManualUnsuspend(io, PK, { reason: 'r', moderator: MOD });
     expect(io.keycastActivate).toHaveBeenCalledTimes(1);
     expect(vi.mocked(io.keycastActivate).mock.calls[0]).toEqual([PK, MOD]);
+    // Never the timer's conditional relay command either.
+    expect(io.relayUnsuspendIf).not.toHaveBeenCalled();
   });
 
   it('unban and End now never send expectedStatus', async () => {

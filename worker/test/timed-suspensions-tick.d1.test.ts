@@ -692,9 +692,30 @@ describe('conditional lift (Phase 1)', () => {
     if (alerts) {
       expect(io.alert).toHaveBeenCalledTimes(1);
       expect(io.alert.mock.calls[0][0]).toContain('the relay no longer lists the suspension the timer had tried to lift');
+      expect(io.alert.mock.calls[0][0]).toContain(
+        'Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
     } else {
       expect(io.alert).not.toHaveBeenCalled();
     }
+  });
+
+  // A moderator's manual Unsuspend landing between the timer's read and its close: the
+  // moderator's change stands, and the timer, having closed nothing, alerts about nothing.
+  it('not suspended with a target, but a moderator ended the record first: no close and no alert', async () => {
+    await seed(PK, { lift_suspended_at: SA1 });
+    const io = fakeIo({
+      readSuspension: async () => {
+        await endSuspensionRecord(DB, PK, 'cancelled_unsuspend');
+        return { suspended: false };
+      },
+    });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expect((await record())!.status).toBe('cancelled_unsuspend');
+    expect(await decisions()).toEqual([]);
+    expect(summary).toMatchObject({ alreadyLifted: 0 });
+    expect(io.alert).not.toHaveBeenCalled();
   });
 
   it('an age-review case holds a late-landed lift too: nothing is finished', async () => {
@@ -992,6 +1013,8 @@ describe('repair on retry after a landed lift', () => {
       if (alerts) {
         expect(io.alert).toHaveBeenCalledTimes(1);
         expect(io.alert.mock.calls[0][0]).toContain('the relay no longer lists the suspension the timer had tried to lift');
+        expect(io.alert.mock.calls[0][0]).toContain(
+          'Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
       } else {
         expect(io.alert).not.toHaveBeenCalled();
       }
@@ -2110,5 +2133,104 @@ describe('the told-end flag on the tick\'s paths', () => {
     await seed(PK, { status: 'keycast_pending', end_told: 1 });
     await runTimedSuspensionTick(env(), fakeIo({ keycastActivate: async () => ({ success: false, error: 'down' }) }), NOW);
     expect(await record()).toMatchObject({ status: 'keycast_pending', end_told: 1 });
+  });
+
+  // A replaced suspension ends the timer but not the person's suspension: the newer one still
+  // holds them, so they keep the date they were told. The "not suspended" closes clear it.
+  describe('which close it is', () => {
+    type Read = Awaited<ReturnType<SuspensionIo['readSuspension']>>;
+    const at1: Read = { suspended: true, reason: 'policy', suspendedAt: SA1 };
+    const at2: Read = { suspended: true, reason: 'policy', suspendedAt: SA2 };
+
+    it('the relay\'s "changed" answer closes as replaced and keeps end_told', async () => {
+      await seed(PK, { end_told: 1 });
+      const io = fakeIo({ relayUnsuspendIf: async () => ({ outcome: 'changed' as const }) });
+      await runTimedSuspensionTick(env(), io, NOW);
+      expect(await record()).toMatchObject({ status: 'already_lifted', end_told: 1 });
+    });
+
+    it('a stale claim whose target was replaced closes and keeps end_told', async () => {
+      await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: SA1, end_told: 1 });
+      const io = fakeIo({ readSuspension: async () => at2 });
+      const summary = await runTimedSuspensionTick(env(), io, NOW);
+      expect(summary.recovered).toBe(1);
+      expect(await record()).toMatchObject({ status: 'already_lifted', end_told: 1 });
+    });
+
+    it('the relay\'s "not suspended" answer closes and clears end_told', async () => {
+      await seed(PK, { end_told: 1 });
+      const io = fakeIo({ readSuspension: async () => at1, relayUnsuspendIf: async () => ({ outcome: 'not_suspended' as const }) });
+      await runTimedSuspensionTick(env(), io, NOW);
+      expect(await record()).toMatchObject({ status: 'already_lifted', end_told: 0 });
+    });
+  });
+
+  // Suspended again after the timer's relay lift: the restore is held back, the timer's row
+  // settles, and the newer suspension still holds the person, so the flag stays.
+  describe('the held-back restore', () => {
+    type Read = Awaited<ReturnType<SuspensionIo['readSuspension']>>;
+    const at1: Read = { suspended: true, reason: 'policy', suspendedAt: SA1 };
+    const at2: Read = { suspended: true, reason: 'policy', suspendedAt: SA2 };
+
+    it('keeps end_told in the lift step', async () => {
+      await seed(PK, { end_told: 1 });
+      const io = fakeIo({ readSuspension: inTurn<Read>(at1, at2) });
+      await runTimedSuspensionTick(env(), io, NOW);
+      expect(io.notify).not.toHaveBeenCalled();
+      expect(await record()).toMatchObject({ status: 'lifted', end_told: 1 });
+    });
+
+    it('keeps end_told in the Keycast retry step', async () => {
+      await seed(PK, { status: 'keycast_pending', attempts: 1, end_told: 1 });
+      const io = fakeIo({ readSuspension: async () => at2 });
+      const summary = await runTimedSuspensionTick(env(), io, NOW);
+      expect(io.keycastActivate).not.toHaveBeenCalled();
+      expect(summary).toMatchObject({ keycastSettled: 1 });
+      expect(await record()).toMatchObject({ status: 'lifted', end_told: 1 });
+    });
+  });
+
+  // Each of these reaches the 'lifted' write with the separate clear before the restore failing,
+  // so it is that write which must forget the date.
+  describe('finishing a lift clears end_told even when the separate clear fails', () => {
+    type Read = Awaited<ReturnType<SuspensionIo['readSuspension']>>;
+    const at1: Read = { suspended: true, reason: 'policy', suspendedAt: SA1 };
+
+    it('a late-landed lift found by a fresh read', async () => {
+      await seed(PK, { attempts: 1, lift_suspended_at: SA1, end_told: 1 });
+      const io = fakeIo({
+        readSuspension: async () => ({ suspended: false }),
+        relayUnsuspendIf: async () => ({ outcome: 'not_suspended' as const }),
+      });
+      const summary = await runTimedSuspensionTick({ ...env(), DB: failingClear() }, io, NOW);
+      expect(summary).toMatchObject({ lifted: 1 });
+      expect(io.notify).toHaveBeenCalledTimes(1);
+      expect(await record()).toMatchObject({ status: 'lifted', end_told: 0 });
+    });
+
+    it('a late-landed lift the relay answers "not suspended" to', async () => {
+      await seed(PK, { attempts: 1, lift_suspended_at: SA1, end_told: 1 });
+      const io = fakeIo({
+        readSuspension: inTurn<Read>(at1, { suspended: false }),
+        relayUnsuspendIf: async () => ({ outcome: 'not_suspended' as const }),
+      });
+      const summary = await runTimedSuspensionTick({ ...env(), DB: failingClear() }, io, NOW);
+      expect(summary).toMatchObject({ lifted: 1 });
+      expect(io.notify).toHaveBeenCalledTimes(1);
+      expect(await record()).toMatchObject({ status: 'lifted', end_told: 0 });
+    });
+
+    // The restored message started alongside the activate, so the date is forgotten here too.
+    it('a Keycast conflict at the restore', async () => {
+      await seed(PK, { end_told: 1 });
+      const io = fakeIo({
+        keycastActivate: async () => ({
+          success: false, status: 409, conflict: true, error: '409: {"error":"status_mismatch: account status is not suspended"}',
+        }),
+      });
+      await runTimedSuspensionTick({ ...env(), DB: failingClear() }, io, NOW);
+      expect(io.notify).toHaveBeenCalledTimes(1);
+      expect(await record()).toMatchObject({ status: 'lifted', end_told: 0 });
+    });
   });
 });

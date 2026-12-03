@@ -2275,7 +2275,8 @@ async function runRelayRpc(
         // own earlier attempt is on record (a counted failure with a target stored), it reads
         // this as its late-landed lift and finishes it instead: a second restored message goes
         // out, and its Keycast activate acts only on an account Keycast still reads as suspended.
-        // Either way the timer clears the told end date.
+        // Either way the timer clears the told end date, unless a newer suspension stands by the
+        // time it restores: it then holds the restore back and keeps the flag.
         // The suspension really ended, banned or not: the cancel forgets a live record's told end
         // date, and clearEndedEndTold (never throws) a record that had already ended.
         if (env.DB) {

@@ -843,6 +843,22 @@ describe('unbanpubkey and a running suspension', () => {
     expect(await record()).toMatchObject({ status: 'already_lifted', end_told: 0 });
   });
 
+  // A record the timer closed as replaced keeps the flag while the newer suspension stands. The
+  // relay no longer suspending the account means that one has ended too, so the flag goes, even
+  // though the dialog lists no record (an ended one is not in force) and nothing is closed.
+  it.each([
+    ['a dialog that listed no record', null],
+    ['a caller that sends no version', undefined],
+  ])('unban of an account no longer suspended clears end_told left on an ended record, for %s', async (_l, version) => {
+    bannedSetup();
+    await seedRecord('already_lifted', FUTURE_END, 1, '2026-11-30T12:00:00.000Z');
+    const res = await rpc({
+      method: 'unbanpubkey', params: [PK], ...(version !== undefined && { suspensionVersion: version }),
+    });
+    expect(res.json.suspension).toMatchObject({ state: 'not_suspended' });
+    expect(await record()).toMatchObject({ status: 'already_lifted', end_told: 0, version: 0 });
+  });
+
   it('an unban whose close loses to a changed record keeps end_told', async () => {
     bannedSetup();
     // A lift in progress is left to the tick: the close does not apply, so the flag stays.

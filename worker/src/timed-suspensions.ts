@@ -216,8 +216,9 @@ export async function markEndTold(db: D1Database, key: EndToldKey, told: 0 | 1):
 // Best effort: a failure here never blocks the action that called it. Never bumps `version`.
 // Only the record instance `setAt` names is written, so a re-suspend that replaced the record
 // since the caller read it keeps its own flag. For the tick's restore, which goes out before
-// the record reaches 'lifted'. Every write that ends a live record clears the flag itself;
-// see clearEndedEndTold for a record that had already ended.
+// the record reaches 'lifted'. The writes that end a live record clear the flag themselves,
+// except the timer's closes that leave a newer suspension standing (a replaced suspension, a
+// held-back restore), which keep it; see clearEndedEndTold for clearing an ended record.
 export async function clearEndTold(db: D1Database, pubkey: string, setAt: string): Promise<void> {
   try {
     await db.prepare('UPDATE timed_suspensions SET end_told = 0 WHERE pubkey = ? AND set_at = ?').bind(pubkey, setAt).run();
@@ -226,13 +227,13 @@ export async function clearEndTold(db: D1Database, pubkey: string, setAt: string
   }
 }
 
-// After a moderator really ends a suspension (manual Unsuspend, unban End now). An ended record
-// is not touched by the ending write. Every write that ends a record clears the flag itself, so
-// today an ended record holds 0 and this is a safeguard: it matters once something closes the
-// timed record while a newer suspension stands on the relay and keeps the flag (the stand-down
-// the conditional-lift change, PR #469, adds). Lifting that newer suspension ends it, so the flag
-// goes too. Only ended statuses are written: a re-suspend makes the record active again, so a
-// flag set for it is never wiped. Best effort, never throws, never bumps `version`.
+// After a suspension really ends while the timed record has already ended (manual Unsuspend,
+// unban End now, an unban that finds the account no longer suspended). The ending write does not
+// touch an ended record. Most closes clear the flag themselves, but the timer's closes that leave
+// a newer suspension standing (a replaced suspension, a held-back restore) keep it, because that
+// newer suspension still holds the person. Once it ends too, the flag goes here. Only ended
+// statuses are written: a re-suspend makes the record active again, so a flag set for it is never
+// wiped. Best effort, never throws, never bumps `version`.
 export async function clearEndedEndTold(db: D1Database, pubkey: string): Promise<void> {
   try {
     await db.prepare(`
@@ -535,6 +536,12 @@ export async function applyUnbanChoice(
         console.error(`[applyUnbanChoice] closing the record failed for ${pubkey}:`, error);
       }
     }
+    // The relay no longer lists the account as suspended (one read), so its suspensions have
+    // ended. A record the timer closed as replaced kept the told end date while the newer
+    // suspension stood; that one is over too, so the date goes, whether or not the dialog showed a
+    // record (an ended one is not listed). Only ended records are written, so a live record keeps
+    // its flag (never throws).
+    if (db) await clearEndedEndTold(db, pubkey);
     return { state: 'not_suspended', waitUntil };
   }
 
