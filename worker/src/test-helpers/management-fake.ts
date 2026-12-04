@@ -2,6 +2,7 @@
 // ABOUTME: NIP-86 management API, Keycast's user-status route, and moderation-service notify.
 import { vi } from 'vitest';
 import { RELAY_NOT_SUSPENDED, RELAY_SUSPENSION_CHANGED } from '../nip86';
+import { parseRelayTime } from '../timed-suspensions';
 
 export interface ManagementState {
   // Relay ban list, by pubkey exactly as sent.
@@ -126,10 +127,30 @@ export function managementFake(state: ManagementState) {
         case 'unsuspendpubkey': state.suspended.delete(pubkey); return json({ result: true });
         case 'unsuspendpubkeyif': {
           if (state.legacyRelay) return json({ error: 'Unknown method: unsuspendpubkeyif' });
+          // The newer-only contract funnelcake PR #1662 is to bring (still in review: until it
+          // lands the real relay answers "changed" for any difference). The expected value is
+          // parsed strictly before the row is read, as the relay's parse_expected_suspended_at
+          // does (parseRelayTime: RFC 3339, real fields, nothing finer than a millisecond). Then,
+          // as times: a stored suspension newer than it is "Suspension changed", an older one a
+          // retryable error that writes nothing (a delete still replicating, or a value never
+          // suspended at), the same time lifts, and a stored value that is not a time is an
+          // error. Only the "changed" and "not suspended" texts are matched by Relay Manager; the
+          // others follow the relay's wording closely. The fake shares parseRelayTime with the code
+          // under test, so it cannot catch a regression in that parser on its own: the explicit
+          // refusal cases in timed-suspensions-io.test.ts and the parser's unit tests do.
+          const expected = parseRelayTime(String(params[1]));
+          if (expected === null) return json({ error: `invalid expected suspended_at ${JSON.stringify(params[1])}` });
           const row = state.suspended.get(pubkey);
           if (!row) return json({ error: RELAY_NOT_SUSPENDED });
-          // Raw string compare; the relay parses at ms precision. Equivalent only because Relay Manager passes back the exact listed string.
-          if (row.suspendedAt !== params[1]) return json({ error: RELAY_SUSPENSION_CHANGED });
+          const stored = parseRelayTime(row.suspendedAt);
+          if (stored === null) {
+            return json({ error: `Failed to unsuspend pubkey: stored suspended_at ${JSON.stringify(row.suspendedAt)} is not a time` });
+          }
+          if (stored > expected) return json({ error: RELAY_SUSPENSION_CHANGED });
+          if (stored < expected) {
+            return json({ error: `Failed to unsuspend pubkey: the newest stored suspension (${row.suspendedAt}) `
+              + 'is older than the expected one; nothing was written, retry' });
+          }
           state.suspended.delete(pubkey);
           return json({ result: true });
         }

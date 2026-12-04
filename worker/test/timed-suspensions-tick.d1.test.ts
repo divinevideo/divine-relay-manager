@@ -5,7 +5,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } 
 import { ensureSchema } from '../src/db';
 import { formatSuspensionEnd } from '../../shared/suspension';
 import {
-  applyUnbanChoice, endSuspensionRecord, replaceSuspensionRecord, runTimedSuspensionTick, TICK_BATCH,
+  applyUnbanChoice, changeSuspensionEnd, endSuspensionRecord, replaceSuspensionRecord, runTimedSuspensionTick, TICK_BATCH,
   type SuspensionIo, type SuspensionRecord,
 } from '../src/timed-suspensions';
 
@@ -14,6 +14,11 @@ const PK2 = 'f6'.repeat(32);
 // The relay's suspended_at for the suspension the timer lifts, and a later one that replaced it.
 const SA1 = '2026-11-30T12:00:00.000Z';
 const SA2 = '2026-11-30T13:00:00.000Z';
+// An earlier suspended_at than the target: a list read still catching up (a delete not yet on
+// every replica, or a replica without the latest suspension), never a replacement.
+const SA0 = '2026-11-30T11:00:00.000Z';
+// SA1's time in another spelling: the same suspension.
+const SA1_SPELLED = '2026-11-30T12:00:00Z';
 
 // A same-day literal: a lexical compare of ISO ends_at ('T') against datetime(now) (' ')
 // would wrongly read 13:59 as later than 14:00 on the same day (Review Focus 1).
@@ -21,6 +26,8 @@ const NOW = new Date('2026-11-20T14:00:00.000Z');
 const ONE_MIN_AGO = '2026-11-20T13:59:00.000Z';
 const ONE_MIN_AHEAD = '2026-11-20T14:01:00.000Z';
 const at = (minutesFromNow: number) => new Date(NOW.getTime() + minutesFromNow * 60_000);
+// When the timer sent an earlier conditional lift (lift_sent_at), for rows whose earlier lift is on record.
+const SENT_EARLIER = at(-30).toISOString();
 
 let mf: Miniflare;
 let DB: D1Database;
@@ -56,17 +63,17 @@ const envOff = (...value: [] | [string | undefined]) =>
 
 type Seed = Partial<Pick<SuspensionRecord,
   'status' | 'ends_at' | 'attempts' | 'last_error' | 'last_attempt_at' | 'last_alerted_at' | 'claimed_at' | 'version'
-  | 'end_told' | 'lift_suspended_at'>>;
+  | 'end_told' | 'lift_suspended_at' | 'lift_sent_at' | 'last_prompted_at'>>;
 async function seed(pubkey: string, s: Seed = {}) {
   await DB.prepare(`
     INSERT INTO timed_suspensions
       (pubkey, ends_at, status, set_by, set_at, version, attempts, last_error, last_attempt_at, last_alerted_at, claimed_at,
-       end_told, lift_suspended_at)
-    VALUES (?, ?, ?, NULL, '2026-11-01T00:00:00.000Z', ?, ?, ?, ?, ?, ?, ?, ?)
+       end_told, lift_suspended_at, lift_sent_at, last_prompted_at)
+    VALUES (?, ?, ?, NULL, '2026-11-01T00:00:00.000Z', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).bind(
     pubkey, s.ends_at === undefined ? ONE_MIN_AGO : s.ends_at, s.status ?? 'active', s.version ?? 1,
     s.attempts ?? 0, s.last_error ?? null, s.last_attempt_at ?? null, s.last_alerted_at ?? null, s.claimed_at ?? null,
-    s.end_told ?? 0, s.lift_suspended_at ?? null,
+    s.end_told ?? 0, s.lift_suspended_at ?? null, s.lift_sent_at ?? null, s.last_prompted_at ?? null,
   ).run();
 }
 const record = (pubkey = PK) =>
@@ -466,7 +473,7 @@ describe('conditional lift (Phase 1)', () => {
 
     expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK, SA1]]);
     // The target is written by the claim, before the relay call.
-    expect(claimed).toMatchObject({ status: 'lifting', lift_suspended_at: SA1 });
+    expect(claimed).toMatchObject({ status: 'lifting', lift_suspended_at: SA1, lift_sent_at: NOW.toISOString() });
     expect(await record()).toMatchObject({ status: 'lifted', lift_suspended_at: SA1 });
     expect(io.notify).toHaveBeenCalledTimes(1);
     expect(summary).toMatchObject({ lifted: 1, failed: 0 });
@@ -523,7 +530,7 @@ describe('conditional lift (Phase 1)', () => {
     expect(summary).toMatchObject({ failed: 1, alreadyLifted: 0 });
   });
 
-  it('failed with a read-back at a different suspended_at closes as changed', async () => {
+  it('failed with a read-back at a newer suspended_at closes as changed', async () => {
     await seed(PK);
     const io = fakeIo({
       relayUnsuspendIf: async () => ({ outcome: 'failed' as const, error: 'timeout after 15000ms' }),
@@ -538,6 +545,30 @@ describe('conditional lift (Phase 1)', () => {
     expect(await record()).toMatchObject({ status: 'already_lifted', claimed_at: null, attempts: 0 });
     expect(await decisions()).toEqual([REPLACED]);
     expect(summary).toMatchObject({ alreadyLifted: 1, failed: 0 });
+  });
+
+  // An earlier suspended_at, or one that is not a time, is no replacement either: handled like a
+  // read-back still at the target, a retry conditional on SA1.
+  it.each([
+    ['an earlier suspended_at', SA0, `read-back at an earlier suspended_at (${SA0})`],
+    ['a suspended_at that is not a time', 'yesterday', 'read-back suspended_at is not a valid time (yesterday)'],
+  ])('failed with a read-back that lists %s reverts to active, counts the attempt, keeps the target', async (_label, listed, why) => {
+    await seed(PK);
+    const io = fakeIo({
+      relayUnsuspendIf: async () => ({ outcome: 'failed' as const, error: 'timeout after 15000ms' }),
+      readSuspension: inTurn<Read>(at1, { suspended: true, reason: 'policy', suspendedAt: listed }),
+    });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK, SA1]]);
+    expect(io.notify).not.toHaveBeenCalled();
+    expect(io.keycastActivate).not.toHaveBeenCalled();
+    const row = (await record())!;
+    expect(row).toMatchObject({ status: 'active', attempts: 1, claimed_at: null, lift_suspended_at: SA1 });
+    expect(row.last_error).toContain(why);
+    expect(await decisions()).toEqual([]);
+    expect(summary).toMatchObject({ failed: 1, alreadyLifted: 0 });
   });
 
   // Nothing to compare, so not proof of a replacement: a retry (still conditional on SA1) and,
@@ -627,7 +658,7 @@ describe('conditional lift (Phase 1)', () => {
     expect(summary).toMatchObject({ failed: 1, lifted: 0 });
   });
 
-  it('a retry targets the stored value: a fresh read at a different suspended_at closes as changed without a lift call', async () => {
+  it('a retry targets the stored value: a fresh read at a newer suspended_at closes as changed without a lift call', async () => {
     await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
     const io = fakeIo({ readSuspension: async () => at2 });
 
@@ -639,6 +670,173 @@ describe('conditional lift (Phase 1)', () => {
     expect(await decisions()).toEqual([REPLACED]);
     expect(summary).toMatchObject({ alreadyLifted: 1, failed: 0 });
   });
+
+  // Only a later suspended_at is a replacement. An earlier one is a list read still catching up,
+  // so it is a counted failure that keeps the target, with no claim and no lift call.
+  it('a retry whose fresh read lists an earlier suspended_at counts a failure and keeps the target', async () => {
+    await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: SA0 }) });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    const row = (await record())!;
+    expect(row).toMatchObject({ status: 'active', attempts: 2, claimed_at: null, lift_suspended_at: SA1, version: 2 });
+    expect(row.last_error).toContain(`suspended_at ${SA0}, earlier than the lift target ${SA1}`);
+    expect(await decisions()).toEqual([]);
+    expect(summary).toMatchObject({ failed: 1, alreadyLifted: 0 });
+  });
+
+  it('a fresh read that keeps listing an earlier suspended_at alerts on the third attempt', async () => {
+    await seed(PK, { lift_suspended_at: SA1 });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: SA0 }) });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    await runTimedSuspensionTick(env(), io, at(5));
+    expect(io.alert).not.toHaveBeenCalled();
+    await runTimedSuspensionTick(env(), io, at(10));
+
+    expectNoLift(io);
+    expect(await record()).toMatchObject({ status: 'active', attempts: 3, lift_suspended_at: SA1 });
+    expect(await decisions()).toEqual([]);
+    expect(io.alert).toHaveBeenCalledTimes(1);
+    expect((io.alert.mock.calls[0][0] as string).split('\n')[1]).toMatch(new RegExp(`^• ${PK}: relay step, 3 attempts, `));
+  });
+
+  it('a retry whose fresh read lists a suspended_at that is not a time counts a failure and keeps the target', async () => {
+    await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: 'yesterday' }) });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    const row = (await record())!;
+    expect(row).toMatchObject({ status: 'active', attempts: 2, claimed_at: null, lift_suspended_at: SA1, version: 2 });
+    expect(row.last_error).toContain('not a valid time (yesterday)');
+    expect(await decisions()).toEqual([]);
+    expect(summary).toMatchObject({ failed: 1, alreadyLifted: 0 });
+  });
+
+  // Compared as times, so another spelling of the target's time is the same suspension. The lift
+  // still passes the stored target as it was listed.
+  it('a retry whose fresh read spells the target\'s time differently lifts the stored target', async () => {
+    await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
+    const io = fakeIo({
+      readSuspension: inTurn<Read>(
+        { suspended: true, reason: 'policy', suspendedAt: SA1_SPELLED },
+        { suspended: false },
+      ),
+    });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK, SA1]]);
+    expect(await record()).toMatchObject({ status: 'lifted', lift_suspended_at: SA1 });
+    expect(summary).toMatchObject({ lifted: 1, alreadyLifted: 0, failed: 0 });
+  });
+
+  // Only a conditional lift the timer actually sent is evidence of an earlier lift. Change end date
+  // keeps the target but forgets the sent lift; a list-only failure after it is counted but is no
+  // lift, so an account then found unsuspended (lifted some other way) closes without a repair
+  // call or a restored message, and a person is asked to check.
+  it('after Change end date, an earlier read then not suspended closes without a repair or a restored message', async () => {
+    await seed(PK, { attempts: 2, lift_suspended_at: SA1, lift_sent_at: at(-30).toISOString() });
+    expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: ONE_MIN_AGO, moderator: 'ab'.repeat(32) }))
+      .toMatchObject({ kind: 'changed', created: false });
+    expect(await record()).toMatchObject({ attempts: 0, lift_suspended_at: SA1, lift_sent_at: null });
+    const io = fakeIo({ readSuspension: inTurn<Read>({ suspended: true, reason: 'policy', suspendedAt: SA0 }, { suspended: false }) });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(await record()).toMatchObject({ status: 'active', attempts: 1, lift_suspended_at: SA1, lift_sent_at: null });
+    const second = await runTimedSuspensionTick(env(), io, at(5));
+
+    expectNoLift(io);
+    expect((await record())!.status).toBe('already_lifted');
+    expect(await decisions()).toEqual([
+      { action: 'cancel_suspension_timer', reason: 'Account was no longer suspended', moderator_pubkey: null },
+    ]);
+    expect(second).toMatchObject({ alreadyLifted: 1, lifted: 0 });
+    const alerts = io.alert.mock.calls.map(c => c[0] as string).join('\n');
+    expect(alerts).toContain('the relay no longer lists the suspension the timer had tried to lift');
+    // A valid target: the repair-skipped note belongs only to a target that is not a valid time.
+    expect(alerts).not.toContain('restore repair');
+  });
+
+  // With a lift the timer did send, an earlier read in between does not lose it: the account then
+  // found unsuspended is the timer's own late lift, finished with the repair call and the message.
+  it('a sent lift, an earlier read, then not suspended: repairs and finishes the lift', async () => {
+    await seed(PK, { attempts: 1, lift_suspended_at: SA1, lift_sent_at: at(-30).toISOString() });
+    const io = fakeIo({
+      readSuspension: inTurn<Read>({ suspended: true, reason: 'policy', suspendedAt: SA0 }, { suspended: false }),
+      relayUnsuspendIf: async () => ({ outcome: 'not_suspended' as const }),
+    });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    await runTimedSuspensionTick(env(), io, at(5));
+
+    expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK, SA1]]);
+    expect(io.notify).toHaveBeenCalledTimes(1);
+    expect(io.notify.mock.calls[0].slice(0, 2)).toEqual([PK, 'ACCOUNT_RESTORED']);
+    expect(await record()).toMatchObject({ status: 'lifted' });
+  });
+
+  // A stored target that is not a valid time can name no suspension, so no lift can be
+  // conditional on it, even when the list shows the very same text. A failed attempt that says
+  // what to do, with no claim and no lift call.
+  it.each([
+    ['a valid suspended_at', SA1],
+    ['the same invalid text', '2026-11-31T12:00:00.000Z'],
+  ])('a stored target that is not a valid time fails closed against %s', async (_label, listed) => {
+    await seed(PK, { attempts: 1, lift_suspended_at: '2026-11-31T12:00:00.000Z' });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: listed }) });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    const row = (await record())!;
+    expect(row).toMatchObject({ status: 'active', attempts: 2, claimed_at: null, lift_suspended_at: '2026-11-31T12:00:00.000Z' });
+    expect(row.last_error).toContain('stored lift target 2026-11-31T12:00:00.000Z is not a valid time');
+    expect(row.last_error).toContain('set the end date again to clear it, or unsuspend by hand');
+    expect(await decisions()).toEqual([]);
+    expect(summary).toMatchObject({ failed: 1, alreadyLifted: 0 });
+  });
+
+  it('a stored target that is not a valid time fails closed when the read lists no suspended_at', async () => {
+    await seed(PK, { attempts: 1, lift_suspended_at: 'garbage' });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: null }) });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    expect((await record())!.last_error).toContain('stored lift target garbage is not a valid time');
+  });
+
+  // A first read with a malformed suspended_at is never stored as the target, so a later valid
+  // read is lifted normally.
+  it.each([['not a time', 'garbage'], ['a day past the end of the month', '2026-11-31T12:00:00.000Z']])(
+    'a first read whose suspended_at is %s fails with no claim and stores no target; a later valid read lifts', async (_label, listed) => {
+      await seed(PK);
+      const io = fakeIo({
+        readSuspension: inTurn<Read>(
+          { suspended: true, reason: 'policy', suspendedAt: listed },
+          { suspended: true, reason: 'policy', suspendedAt: SA1 },
+          { suspended: false },
+        ),
+      });
+
+      await runTimedSuspensionTick(env(), io, NOW);
+
+      expectNoLift(io);
+      const row = (await record())!;
+      expect(row).toMatchObject({ status: 'active', attempts: 1, claimed_at: null, lift_suspended_at: null, lift_sent_at: null, version: 2 });
+      expect(row.last_error).toContain(`not a valid time (${listed})`);
+      expect(row.last_error).toContain('If this persists, check it with listsuspendedpubkeys');
+
+      const second = await runTimedSuspensionTick(env(), io, at(5));
+      expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK, SA1]]);
+      expect(await record()).toMatchObject({ status: 'lifted', lift_suspended_at: SA1 });
+      expect(second).toMatchObject({ lifted: 1 });
+    });
 
   // A stored target and a fresh read with no suspended_at: nothing says the suspension was
   // replaced, so it is a counted failure that keeps the target, never a close as replaced.
@@ -694,6 +892,8 @@ describe('conditional lift (Phase 1)', () => {
     ['no earlier attempt and no target', { attempts: 0 }, false],
     ['earlier failures but no target', { attempts: 2 }, false],
     ['a target but no earlier attempt', { attempts: 0, lift_suspended_at: SA1 }, true],
+    // Failed attempts that never sent a lift (list reads, say) are no evidence of one.
+    ['a target and earlier failures but no lift sent', { attempts: 2, lift_suspended_at: SA1 }, true],
   ])('not suspended with %s closes without a restore', async (_label, s, alerts) => {
     await seed(PK, s);
     const io = fakeIo({ readSuspension: async () => ({ suspended: false }) });
@@ -777,7 +977,7 @@ describe('repair on retry after a landed lift', () => {
   describe('Phase 1, a fresh read shows the timer\'s earlier lift landed', () => {
     it.each([['not_suspended'], ['lifted']] as const)(
       'calls unsuspendpubkeyif with the stored target first; %s finishes the lift', async (outcome) => {
-        await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
+        await seed(PK, { attempts: 1, lift_suspended_at: SA1, lift_sent_at: SENT_EARLIER });
         const io = fakeIo({ readSuspension: async () => notSuspended, relayUnsuspendIf: async () => ({ outcome }) });
 
         const summary = await runTimedSuspensionTick(env(), io, NOW);
@@ -790,7 +990,7 @@ describe('repair on retry after a landed lift', () => {
       });
 
     it('changed: closes as replaced, no message, no Keycast', async () => {
-      await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
+      await seed(PK, { attempts: 1, lift_suspended_at: SA1, lift_sent_at: SENT_EARLIER });
       const io = fakeIo({ readSuspension: async () => notSuspended, relayUnsuspendIf: async () => ({ outcome: 'changed' as const }) });
 
       const summary = await runTimedSuspensionTick(env(), io, NOW);
@@ -809,7 +1009,7 @@ describe('repair on retry after a landed lift', () => {
       // An answer outside the four outcomes is a failure, never a go-ahead, like the main lift.
       ['answers outside the four outcomes', async () => undefined],
     ])('the repair call %s: the row stays active for the next tick, nothing sent', async (_label, repair) => {
-      await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
+      await seed(PK, { attempts: 1, lift_suspended_at: SA1, lift_sent_at: SENT_EARLIER });
       const io = fakeIo({ readSuspension: async () => notSuspended, relayUnsuspendIf: repair as SuspensionIo['relayUnsuspendIf'] });
 
       const summary = await runTimedSuspensionTick(env(), io, NOW);
@@ -946,7 +1146,9 @@ describe('repair on retry after a landed lift', () => {
       expect(io.notify).not.toHaveBeenCalled();
       expect(io.keycastActivate).not.toHaveBeenCalled();
       const row = (await record())!;
-      expect(row).toMatchObject({ status: 'active', attempts: 1, claimed_at: null, lift_suspended_at: SA2 });
+      // The repair call is a conditional lift the timer sent for the stored target, so it is
+      // recorded as one even for a claim written before lift_sent_at existed.
+      expect(row).toMatchObject({ status: 'active', attempts: 1, claimed_at: null, lift_suspended_at: SA2, lift_sent_at: NOW.toISOString() });
       expect(row.last_error).toMatch(/^relay repair after a landed lift failed: /);
       expect(await decisions()).toEqual([]);
       expect(summary).toMatchObject({ recovered: 0, failed: 1 });
@@ -996,7 +1198,7 @@ describe('repair on retry after a landed lift', () => {
     // timer's own landed lift, finished so the person is told and Keycast is restored. The relay
     // already repaired in that same call, so no second call.
     it('with the timer\'s earlier attempt on record, finishes the lift', async () => {
-      await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
+      await seed(PK, { attempts: 1, lift_suspended_at: SA1, lift_sent_at: SENT_EARLIER });
       const io = fakeIo({
         readSuspension: inTurn<Read>(at1, notSuspended),
         relayUnsuspendIf: async () => ({ outcome: 'not_suspended' as const }),
@@ -1013,6 +1215,8 @@ describe('repair on retry after a landed lift', () => {
       ['no earlier attempt and no target', { attempts: 0 }, false],
       ['earlier failures but no target', { attempts: 2 }, false],
       ['a target but no earlier attempt', { attempts: 0, lift_suspended_at: SA1 }, true],
+      // Failed attempts that never sent a lift (list reads, say) are no evidence of one.
+      ['a target and earlier failures but no lift sent', { attempts: 2, lift_suspended_at: SA1 }, true],
     ])('with %s, closes without a restore', async (_label, s, alerts) => {
       await seed(PK, s);
       const io = fakeIo({ readSuspension: async () => at1, relayUnsuspendIf: async () => ({ outcome: 'not_suspended' as const }) });
@@ -1450,7 +1654,7 @@ describe('re-check immediately before restoring', () => {
 
     // A late-landed lift is finished through the same path, so it gets the same check.
     it('a late-landed lift is also withheld when the account is suspended again', async () => {
-      await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
+      await seed(PK, { attempts: 1, lift_suspended_at: SA1, lift_sent_at: SENT_EARLIER });
       const io = fakeIo({ readSuspension: inTurn<Read>({ suspended: false }, at2) });
 
       const summary = await runTimedSuspensionTick(env(), io, NOW);
@@ -1676,7 +1880,7 @@ describe('recovery and alerts', () => {
     expect(summary.alreadyLifted).toBe(0);
   });
 
-  it('a stale claim suspended at a different suspended_at closes already_lifted with an event line and no lift', async () => {
+  it('a stale claim suspended at a newer suspended_at closes already_lifted with an event line and no lift', async () => {
     await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: SA1 });
     const io = fakeIo({ readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: SA2 }) });
 
@@ -1696,6 +1900,103 @@ describe('recovery and alerts', () => {
       `• ${PK}: relay step, stale lift claim closed; the suspension it targeted was replaced by a newer one, which was left in place`);
     // The timer cannot know its own lift did not land first (F4), so the line does not say so.
     expect(io.alert.mock.calls[0][0]).not.toContain('nothing was lifted');
+  });
+
+  // An earlier suspended_at than the target (a list read still catching up), or one that is not
+  // a time, is no replacement: the claim returns to active with its target kept, as a counted
+  // failure, so repeated reads like it reach the usual alert.
+  it.each([
+    ['an earlier suspended_at', SA0, `suspended_at ${SA0}, earlier than the lift target ${SA1}`],
+    ['a suspended_at that is not a time', 'yesterday', 'not a valid time (yesterday)'],
+  ])('a stale claim whose fresh read lists %s returns to active as a counted failure, target kept', async (_label, listed, why) => {
+    await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: SA1 });
+    const io = fakeIo({ hasOpenAgeReviewCase: async () => true,
+      readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: listed }) });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    const row = (await record())!;
+    expect(row).toMatchObject({ status: 'active', claimed_at: null, attempts: 1, lift_suspended_at: SA1 });
+    expect(row.last_error).toContain(why);
+    expect(summary).toMatchObject({ failed: 1, alreadyLifted: 0, recovered: 0 });
+    expect(await decisions()).toEqual([]);
+  });
+
+  it('a stale claim whose fresh read spells the target\'s time differently returns to active, target kept', async () => {
+    await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: SA1 });
+    const io = fakeIo({ hasOpenAgeReviewCase: async () => true,
+      readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: SA1_SPELLED }) });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    expect(await record()).toMatchObject({ status: 'active', claimed_at: null, attempts: 0, lift_suspended_at: SA1 });
+    expect(summary).toMatchObject({ recovered: 1, alreadyLifted: 0, failed: 0 });
+    expect(await decisions()).toEqual([]);
+  });
+
+  it('a stale claim with no target and a malformed read returns to active with no target stored', async () => {
+    await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString() });
+    const io = fakeIo({ hasOpenAgeReviewCase: async () => true,
+      readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: '2026-11-30T24:00:00.000Z' }) });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    expect(await record()).toMatchObject({ status: 'active', claimed_at: null, lift_suspended_at: null });
+  });
+
+  it('a stale claim whose stored target is not a valid time, still suspended, is a counted failure that says what to do', async () => {
+    await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: 'garbage' });
+    const io = fakeIo({ hasOpenAgeReviewCase: async () => true,
+      readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: SA1 }) });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    const row = (await record())!;
+    expect(row).toMatchObject({ status: 'active', attempts: 1, claimed_at: null, lift_suspended_at: 'garbage' });
+    expect(row.last_error).toContain('stored lift target garbage is not a valid time');
+    expect(summary).toMatchObject({ failed: 1, recovered: 0, alreadyLifted: 0 });
+  });
+
+  // A stored target that is not a valid time, on an account no longer suspended: the repair call
+  // could only be refused, so it is not sent. Retrying could never succeed, and neither Change end
+  // date nor Unsuspend is accepted for an account the relay no longer suspends, so the timer closes
+  // as not suspended, with the alert asking a person to check Keycast and the restored message.
+  const NOT_SUSPENDED_ALERT = 'the relay no longer lists the suspension the timer had tried to lift';
+  // The relay's restore repair (restore row, CDN purge) is skipped too, and the alert says so.
+  const REPAIR_SKIPPED = 'The relay\'s restore repair (restore row and CDN purge) was skipped because the stored lift target '
+    + 'garbage is not a valid time, so the account\'s content may stay hidden for up to 48 hours.';
+  it('a stale claim whose stored target is not a valid time sends no repair call and closes with the check-by-hand alert', async () => {
+    await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: 'garbage' });
+    const io = fakeIo({ hasOpenAgeReviewCase: async () => true, readSuspension: async () => ({ suspended: false }) });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    expect(await record()).toMatchObject({ status: 'already_lifted', claimed_at: null, attempts: 0 });
+    expect(await decisions()).toEqual([
+      { action: 'cancel_suspension_timer', reason: 'Account was no longer suspended', moderator_pubkey: null },
+    ]);
+    expect(summary).toMatchObject({ failed: 0, alreadyLifted: 1 });
+    expect(io.alert).toHaveBeenCalledTimes(1);
+    expect(io.alert.mock.calls[0][0]).toContain(NOT_SUSPENDED_ALERT);
+    expect(io.alert.mock.calls[0][0]).toContain(REPAIR_SKIPPED);
+  });
+
+  it('a sent lift whose stored target is not a valid time, found not suspended, closes with the check-by-hand alert', async () => {
+    await seed(PK, { attempts: 1, lift_suspended_at: 'garbage', lift_sent_at: SENT_EARLIER });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: false }) });
+
+    const summary = await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    expect((await record())!.status).toBe('already_lifted');
+    expect(summary).toMatchObject({ failed: 0, alreadyLifted: 1 });
+    expect(io.alert.mock.calls[0][0]).toContain(NOT_SUSPENDED_ALERT);
+    expect(io.alert.mock.calls[0][0]).toContain(REPAIR_SKIPPED);
   });
 
   it('a stale claim with no target returns to active targeting the value it read', async () => {
@@ -1993,6 +2294,66 @@ describe('automatic lifting switched off', () => {
     expect(summary).toMatchObject({ alreadyLifted: 1, dueForManualLift: 0 });
   });
 
+  // An earlier suspended_at is a list read still catching up: not closed, and no moderator is
+  // asked to lift by hand on it. A counted failure, so the usual alert follows if it persists.
+  it('a fresh read at an earlier suspended_at is a counted failure, neither closed nor sent for a manual lift', async () => {
+    await seed(PK, { attempts: 1, lift_suspended_at: SA1 });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: SA0 }) });
+
+    const summary = await runTimedSuspensionTick(envOff(), io, NOW);
+
+    expectNoLift(io);
+    expect(io.alert).not.toHaveBeenCalled();
+    expect(await record()).toMatchObject({ status: 'active', attempts: 2, lift_suspended_at: SA1 });
+    expect(await decisions()).toEqual([]);
+    expect(summary).toMatchObject({ failed: 1, alreadyLifted: 0, dueForManualLift: 0 });
+  });
+
+  // The failure alert and the manual-lift prompt keep separate throttles: three earlier reads
+  // alert as failures, and the equal read on the next tick still prompts a moderator at once.
+  it('a failure alert does not delay the manual-lift prompt', async () => {
+    type Read = Awaited<ReturnType<SuspensionIo['readSuspension']>>;
+    await seed(PK, { lift_suspended_at: SA1 });
+    const earlier: Read = { suspended: true, reason: 'policy', suspendedAt: SA0 };
+    const io = fakeIo({ readSuspension: inTurn<Read>(earlier, earlier, earlier, { suspended: true, reason: 'policy', suspendedAt: SA1 }) });
+
+    await runTimedSuspensionTick(envOff(), io, NOW);
+    await runTimedSuspensionTick(envOff(), io, at(5));
+    await runTimedSuspensionTick(envOff(), io, at(10));
+    expect(io.alert).toHaveBeenCalledTimes(1);
+    expect(io.alert.mock.calls[0][0]).toContain(`• ${PK}: relay step, 3 attempts`);
+
+    const summary = await runTimedSuspensionTick(envOff(), io, at(15));
+
+    expectNoLift(io);
+    expect(io.alert).toHaveBeenCalledTimes(2);
+    expect(io.alert.mock.calls[1][0]).toBe(dueAlert(PK, ONE_MIN_AGO));
+    expect(await record()).toMatchObject({ status: 'active', last_prompted_at: at(15).toISOString() });
+    expect(summary).toMatchObject({ dueForManualLift: 1 });
+  });
+
+  // The prompt stamps the alert throttle too, so a row past the failure threshold is named once in
+  // a tick (the prompt), not again by the failure alert.
+  it('a prompted row past the failure threshold is not also named by the failure alert', async () => {
+    await seed(PK, { attempts: 3, lift_suspended_at: SA1 });
+    const io = fakeIo();
+
+    await runTimedSuspensionTick(envOff(), io, NOW);
+
+    expect(io.alert).toHaveBeenCalledTimes(1);
+    expect(io.alert).toHaveBeenCalledWith(dueAlert(PK, ONE_MIN_AGO));
+  });
+
+  it('the manual-lift prompt is throttled by its own stamp', async () => {
+    await seed(PK, { last_prompted_at: at(-60).toISOString() });
+    const io = fakeIo();
+
+    await runTimedSuspensionTick(envOff(), io, NOW);
+
+    expect(io.alert).not.toHaveBeenCalled();
+    expect(io.readSuspension).not.toHaveBeenCalled();
+  });
+
   it('a row not yet due is left alone', async () => {
     await seed(PK, { ends_at: ONE_MIN_AHEAD });
     const io = fakeIo();
@@ -2005,7 +2366,7 @@ describe('automatic lifting switched off', () => {
 
   it('reaches due rows beyond a full batch already alerted', async () => {
     const alerted = Array.from({ length: TICK_BATCH }, (_, i) => i.toString(16).padStart(64, '0'));
-    await Promise.all(alerted.map(pubkey => seed(pubkey, { ends_at: at(-2).toISOString(), last_alerted_at: at(-1).toISOString() })));
+    await Promise.all(alerted.map(pubkey => seed(pubkey, { ends_at: at(-2).toISOString(), last_alerted_at: at(-1).toISOString(), last_prompted_at: at(-1).toISOString() })));
     await seed(PK2);
     const io = fakeIo();
 
@@ -2245,7 +2606,7 @@ describe('the told-end flag on the tick\'s paths', () => {
     const at1: Read = { suspended: true, reason: 'policy', suspendedAt: SA1 };
 
     it('a late-landed lift found by a fresh read', async () => {
-      await seed(PK, { attempts: 1, lift_suspended_at: SA1, end_told: 1 });
+      await seed(PK, { attempts: 1, lift_suspended_at: SA1, lift_sent_at: SENT_EARLIER, end_told: 1 });
       const io = fakeIo({
         readSuspension: async () => ({ suspended: false }),
         relayUnsuspendIf: async () => ({ outcome: 'not_suspended' as const }),
@@ -2257,7 +2618,7 @@ describe('the told-end flag on the tick\'s paths', () => {
     });
 
     it('a late-landed lift the relay answers "not suspended" to', async () => {
-      await seed(PK, { attempts: 1, lift_suspended_at: SA1, end_told: 1 });
+      await seed(PK, { attempts: 1, lift_suspended_at: SA1, lift_sent_at: SENT_EARLIER, end_told: 1 });
       const io = fakeIo({
         readSuspension: inTurn<Read>(at1, { suspended: false }),
         relayUnsuspendIf: async () => ({ outcome: 'not_suspended' as const }),

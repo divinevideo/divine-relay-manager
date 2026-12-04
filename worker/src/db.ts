@@ -504,6 +504,28 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     if (!String(error).includes('duplicate column name')) throw error;
   }
 
+  // When the timer sent a conditional lift for the stored target, and when it last prompted a
+  // manual lift. Keep in sync with migration 0025 (same columns, same order, same copy).
+  try {
+    await db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN lift_sent_at TEXT`).run();
+  } catch (error) {
+    if (!String(error).includes('duplicate column name')) throw error;
+  }
+  let promptColumnAdded = false;
+  try {
+    await db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN last_prompted_at TEXT`).run();
+    promptColumnAdded = true;
+  } catch (error) {
+    if (!String(error).includes('duplicate column name')) throw error;
+  }
+  // Once, only in the call that added the column: the manual-lift prompt used to be throttled by
+  // last_alerted_at, so copying it over keeps a row prompted in the last 12 hours from being
+  // prompted again at deploy. last_alerted_at also holds failure alerts, which held a row out of
+  // the prompt query the same way, so the copy keeps that row's next prompt where it would have been.
+  if (promptColumnAdded) {
+    await db.prepare(`UPDATE timed_suspensions SET last_prompted_at = last_alerted_at WHERE last_alerted_at IS NOT NULL`).run();
+  }
+
   // Relay Manager's own copy of reports, plus resolution labels. Keep in sync with migration 0022.
   await db.prepare(`CREATE TABLE IF NOT EXISTS report_index (
     report_id TEXT PRIMARY KEY,

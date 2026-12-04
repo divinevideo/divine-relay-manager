@@ -1,12 +1,14 @@
 // Real-D1 (Miniflare SQLite) validation that the timed_suspensions migrations and ensureSchema agree.
 import { readFileSync } from 'node:fs';
 import { Miniflare } from 'miniflare';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { ensureSchema } from '../src/db';
+import { runTimedSuspensionTick, type SuspensionIo } from '../src/timed-suspensions';
 
 // Append each later migration that touches timed_suspensions here.
 const MIGRATIONS = [
   '0021_timed_suspensions.sql', '0023_timed_suspensions_end_told.sql', '0024_timed_suspensions_lift_target.sql',
+  '0025_timed_suspensions_lift_sent_prompted.sql',
 ];
 const PK = 'a1'.repeat(32);
 
@@ -88,6 +90,91 @@ describe('timed_suspensions schema', () => {
       await ensureSchema(db2);
       const row = await db2.prepare(`SELECT lift_suspended_at FROM timed_suspensions WHERE pubkey = ?`).bind(PK).first<{ lift_suspended_at: string | null }>();
       expect(row!.lift_suspended_at).toBeNull();
+    } finally { await fresh.dispose(); }
+  });
+
+  it('ensureSchema adds lift_sent_at and last_prompted_at to a table created by 0021 and is idempotent', async () => {
+    const fresh = new Miniflare(miniflareOptions);
+    try {
+      const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
+      await loadMigrations(db2, [MIGRATIONS[0]]);
+      await insertRow(db2);
+      await ensureSchema(db2);
+      await ensureSchema(db2);
+      const row = await db2.prepare(`SELECT lift_sent_at, last_prompted_at FROM timed_suspensions WHERE pubkey = ?`)
+        .bind(PK).first<{ lift_sent_at: string | null; last_prompted_at: string | null }>();
+      expect(row).toEqual({ lift_sent_at: null, last_prompted_at: null });
+    } finally { await fresh.dispose(); }
+  });
+
+  // Before last_prompted_at, the manual-lift prompt was throttled by last_alerted_at (shared with
+  // the failure alert, which never re-prompted either). Production schema comes from ensureSchema,
+  // so when it adds the column it copies last_alerted_at over once, and rows prompted in the last
+  // 12 hours are not prompted again at deploy. Migration 0025 does the same copy.
+  const PRE_0025 = MIGRATIONS.slice(0, 3);
+  const ALERTED = '2026-11-20T13:00:00.000Z';
+  const insertAlerted = (db: D1Database, pubkey: string, lastAlertedAt: string | null) =>
+    db.prepare(`INSERT INTO timed_suspensions (pubkey, ends_at, status, set_at, last_alerted_at)
+      VALUES (?, '2026-11-20T12:00:00.000Z', 'active', '2026-11-01T00:00:00.000Z', ?)`).bind(pubkey, lastAlertedAt).run();
+  const promptedAt = async (db: D1Database, pubkey: string) => (await db.prepare(
+    'SELECT last_prompted_at FROM timed_suspensions WHERE pubkey = ?').bind(pubkey).first<{ last_prompted_at: string | null }>())!.last_prompted_at;
+
+  it('ensureSchema copies last_alerted_at into last_prompted_at once, when it adds the column', async () => {
+    const fresh = new Miniflare(miniflareOptions);
+    try {
+      const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
+      await loadMigrations(db2, PRE_0025);
+      await insertAlerted(db2, PK, ALERTED);
+      await insertAlerted(db2, 'b2'.repeat(32), null);
+      await ensureSchema(db2);
+      expect(await promptedAt(db2, PK)).toBe(ALERTED);
+      expect(await promptedAt(db2, 'b2'.repeat(32))).toBeNull();
+
+      // Once only: a later ensureSchema (column already there) leaves the stamps alone.
+      await db2.prepare('UPDATE timed_suspensions SET last_prompted_at = NULL, last_alerted_at = ? WHERE pubkey = ?')
+        .bind('2026-11-20T13:30:00.000Z', PK).run();
+      await ensureSchema(db2);
+      expect(await promptedAt(db2, PK)).toBeNull();
+    } finally { await fresh.dispose(); }
+  });
+
+  it('migration 0025 copies last_alerted_at into last_prompted_at the same way', async () => {
+    const fresh = new Miniflare(miniflareOptions);
+    try {
+      const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
+      await loadMigrations(db2, PRE_0025);
+      await insertAlerted(db2, PK, ALERTED);
+      await insertAlerted(db2, 'b2'.repeat(32), null);
+      await loadMigrations(db2, [MIGRATIONS[3]]);
+      expect(await promptedAt(db2, PK)).toBe(ALERTED);
+      expect(await promptedAt(db2, 'b2'.repeat(32))).toBeNull();
+    } finally { await fresh.dispose(); }
+  });
+
+  it('a row prompted within 12 hours before the column existed is not prompted again on the first tick', async () => {
+    const fresh = new Miniflare(miniflareOptions);
+    try {
+      const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
+      await loadMigrations(db2, PRE_0025);
+      await insertAlerted(db2, PK, ALERTED);
+      await ensureSchema(db2);
+      const alert = vi.fn(async () => true);
+      const io: SuspensionIo = {
+        readBan: async () => false,
+        readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: '2026-11-01T00:00:00.000Z' }),
+        readKeycastStatus: async () => 'suspended',
+        hasOpenAgeReviewCase: async () => false,
+        relayUnsuspend: async () => ({ success: true }),
+        relayUnsuspendIf: async () => ({ outcome: 'lifted' }),
+        keycastActivate: async () => ({ success: true }),
+        keycastSuspend: async () => ({ success: true }),
+        notify: async () => true,
+        alert,
+      };
+      const summary = await runTimedSuspensionTick(
+        { DB: db2, ENVIRONMENT: 'test', TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'false' }, io, new Date('2026-11-20T14:00:00.000Z'));
+      expect(alert).not.toHaveBeenCalled();
+      expect(summary.dueForManualLift).toBe(0);
     } finally { await fresh.dispose(); }
   });
 

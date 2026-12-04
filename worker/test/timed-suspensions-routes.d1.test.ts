@@ -1114,6 +1114,52 @@ describe('unbanpubkey and a running suspension', () => {
     expect(fake.notifies.map(n => n.action)).toEqual(['ACCOUNT_SUSPENSION_CHANGED']);
   });
 
+  // Restarting a timer the ban had paused resets its attempts and alert stamp, so it also forgets
+  // a lift sent before the ban and the last manual-lift prompt. An active record whose older
+  // target is cleared for a newer suspension forgets the sent lift with it.
+  it.each([
+    ['cancelled_ban', '2026-11-30T12:00:00.000Z', { lift_sent_at: null, last_prompted_at: null }],
+    ['active', '2026-11-30T11:00:00.000Z', { lift_sent_at: null, last_prompted_at: '2026-11-20T00:00:00.000Z' }],
+  ])('resume of a %s record clears the stamps it no longer stands behind', async (status, target, expected) => {
+    suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T12:00:00.000Z')]]) });
+    await seedRecord(status, FUTURE_END, 0, target);
+    await DB.prepare('UPDATE timed_suspensions SET lift_sent_at = ?, last_prompted_at = ? WHERE pubkey = ?')
+      .bind('2026-11-20T00:00:00.000Z', '2026-11-20T00:00:00.000Z', PK).run();
+    await unban('resume');
+
+    expect(await DB.prepare('SELECT lift_sent_at, last_prompted_at FROM timed_suspensions WHERE pubkey = ?').bind(PK).first())
+      .toEqual(expected);
+  });
+
+  // A stored target that is not a valid time can never be lifted conditionally (the tick fails it
+  // closed), so an unban that resumes clears it, as Change end date does, with its sent lift. The
+  // end is then told and reported as for any resumed suspension.
+  it.each([['resume', 'resume'], ['a choice-less unban', undefined]])('%s clears a stored target that is not a valid time', async (_label, choice) => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T12:00:00.000Z')]]) });
+    await seedRecord('active', FUTURE_END, 0, '2026-11-31T12:00:00.000Z');
+    await DB.prepare('UPDATE timed_suspensions SET lift_sent_at = ? WHERE pubkey = ?').bind('2026-11-20T00:00:00.000Z', PK).run();
+    const res = await unban(choice);
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(await DB.prepare('SELECT lift_suspended_at, lift_sent_at FROM timed_suspensions WHERE pubkey = ?').bind(PK).first())
+      .toEqual({ lift_suspended_at: null, lift_sent_at: null });
+    expect(fake.notifies.map(n => n.action)).toEqual(['ACCOUNT_SUSPENSION_CHANGED']);
+  });
+
+  // An earlier suspended_at than the target is a list read still catching up, not a newer
+  // suspension: the tick will still lift this timer at its end, so the target is kept and the
+  // end is told and reported as for the same suspension, with or without a choice.
+  it.each([['resume', 'resume'], ['a choice-less unban', undefined]])('%s keeps the lift target and tells the end when the relay lists an earlier suspended_at', async (_label, choice) => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T11:00:00.000Z')]]) });
+    await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    const res = await unban(choice);
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, lift_suspended_at: '2026-11-30T12:00:00.000Z', end_told: 1 });
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENSION_CHANGED', recipientPubkey: PK, endsAt: FUTURE_END });
+  });
+
   // No suspended_at listed (an empty value reads as none) names no other suspension, so it is
   // no reason to drop the target.
   it('resume keeps the lift target when the relay lists no suspended_at', async () => {
@@ -1128,7 +1174,7 @@ describe('unbanpubkey and a running suspension', () => {
   // A choice-less unban (allow_pubkey, Coop) never chose to adopt the old end date for a newer
   // suspension, so it keeps the older lift target for the tick to close as replaced and reports
   // no governing end date.
-  it('a choice-less unban keeps an older lift target when the relay lists a different suspension', async () => {
+  it('a choice-less unban keeps an older lift target when the relay lists a newer suspension', async () => {
     const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
     await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
     const res = await unban();
