@@ -1865,6 +1865,17 @@ export async function getAgeReviewCases(
   return apiRequest<AgeReviewCasesResponse>(apiUrl, `/api/age-review/cases${qs ? `?${qs}` : ''}`, 'GET');
 }
 
+/** Server-side search over every age-review case by pubkey, npub or stored
+ * name (#446). Server-side because the case list is capped (#254). */
+export async function searchAgeReviewCases(
+  apiUrl: string,
+  query: string,
+): Promise<import('../../shared/age-review').AgeReviewSearchResponse> {
+  const qs = new URLSearchParams({ q: query }).toString();
+  return apiRequest<import('../../shared/age-review').AgeReviewSearchResponse>(
+    apiUrl, `/api/age-review/search?${qs}`, 'GET');
+}
+
 /** Per-state case counts for the age-review queue, server-computed over the
  * whole table so the drill-down chip counts survive the list query's LIMIT.
  * Band-scoped to match the list. */

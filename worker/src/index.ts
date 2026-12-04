@@ -37,6 +37,7 @@ import { suspendUser, unsuspendUser, banUser } from './keycast-client';
 import {
   handleGetAgeReviewCases,
   handleGetAgeReviewCaseCounts,
+  handleSearchAgeReviewCases,
   handleGetAgeReviewCase,
   handleGetActiveAgeReviewCase,
   ageReviewActiveGuard,
@@ -133,6 +134,8 @@ interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLo
   REALNESS?: Fetcher;
   // Service binding to divine-moderation-service (bypasses CF Access + no cold starts)
   MODERATION_API?: Fetcher;
+  // divine-name-server, for the age-review search's username lookup (prod only).
+  NAME_SERVER?: Fetcher;
   // Zendesk integration
   ZENDESK_SUBDOMAIN?: string | SecretStoreSecret;
   // These three are per-worker secrets (not Secrets Store). If migrated to SecretStoreSecret,
@@ -1107,6 +1110,10 @@ export default {
       if (path === '/api/age-review/counts' && request.method === 'GET') {
         if (env.DB) await ensureSchemaOnce(env.DB);
         return handleGetAgeReviewCaseCounts(request, env, corsHeaders);
+      }
+      if (path === '/api/age-review/search' && request.method === 'GET') {
+        if (env.DB) await ensureSchemaOnce(env.DB);
+        return handleSearchAgeReviewCases(request, env, corsHeaders);
       }
       if (path === '/api/age-review/active-case' && request.method === 'GET') {
         if (env.DB) await ensureSchemaOnce(env.DB);

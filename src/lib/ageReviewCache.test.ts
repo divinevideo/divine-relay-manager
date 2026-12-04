@@ -81,6 +81,12 @@ describe('reconcileCaseIntoList', () => {
     expect(next.map(c => c.id)).toEqual(['case-9']);
   });
 
+  it('keeps a newly closed case in a search list, which spans every state (#446)', () => {
+    const next = reconcileCaseIntoList({ q: 'skater' }, [makeCase(), other], makeCase({ state: 'denied_closed', version: 2 }));
+    expect(next.find(c => c.id === 'case-1')).toMatchObject({ state: 'denied_closed', version: 2 });
+    expect(next).toHaveLength(2);
+  });
+
   it('does not disturb other rows when dropping', () => {
     const next = reconcileCaseIntoList({ state: 'active' }, [other, makeCase()], makeCase({ state: 'denied_closed', version: 1 }));
     expect(next).toEqual([other]);
