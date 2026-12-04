@@ -1947,10 +1947,10 @@ describe('recovery and alerts', () => {
     expect(await record()).toMatchObject({ status: 'active', claimed_at: null, lift_suspended_at: null });
   });
 
-  it('a stale claim whose stored target is not a valid time, still suspended, is a counted failure that says what to do', async () => {
+  it.each([SA1, null])('an invalid stale claim target counts as a failure when the relay lists %s', async (listed) => {
     await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: 'garbage' });
     const io = fakeIo({ hasOpenAgeReviewCase: async () => true,
-      readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: SA1 }) });
+      readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: listed }) });
 
     const summary = await runTimedSuspensionTick(env(), io, NOW);
 
@@ -1969,11 +1969,11 @@ describe('recovery and alerts', () => {
   // The relay's restore repair (restore row, CDN purge) is skipped too, and the alert says so.
   const REPAIR_SKIPPED = 'The relay\'s restore repair (restore row and CDN purge) was skipped because the stored lift target '
     + 'garbage is not a valid time, so the account\'s content may stay hidden for up to 48 hours.';
-  it('a stale claim whose stored target is not a valid time sends no repair call and closes with the check-by-hand alert', async () => {
+  it.each([true, false])('an invalid stale claim target closes with the manual check alert (auto-lift %s)', async (autoLift) => {
     await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: 'garbage' });
     const io = fakeIo({ hasOpenAgeReviewCase: async () => true, readSuspension: async () => ({ suspended: false }) });
 
-    const summary = await runTimedSuspensionTick(env(), io, NOW);
+    const summary = await runTimedSuspensionTick(autoLift ? env() : envOff(), io, NOW);
 
     expectNoLift(io);
     expect(await record()).toMatchObject({ status: 'already_lifted', claimed_at: null, attempts: 0 });
@@ -1986,8 +1986,8 @@ describe('recovery and alerts', () => {
     expect(io.alert.mock.calls[0][0]).toContain(REPAIR_SKIPPED);
   });
 
-  it('a sent lift whose stored target is not a valid time, found not suspended, closes with the check-by-hand alert', async () => {
-    await seed(PK, { attempts: 1, lift_suspended_at: 'garbage', lift_sent_at: SENT_EARLIER });
+  it.each([SENT_EARLIER, null])('an invalid active target closes with the manual check alert (sent at %s)', async (sentAt) => {
+    await seed(PK, { attempts: 1, lift_suspended_at: 'garbage', lift_sent_at: sentAt });
     const io = fakeIo({ readSuspension: async () => ({ suspended: false }) });
 
     const summary = await runTimedSuspensionTick(env(), io, NOW);

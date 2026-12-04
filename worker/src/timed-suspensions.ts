@@ -1092,14 +1092,18 @@ export async function runTimedSuspensionTick(
   // since the last end-date change, see earlierLiftOnRecord), an earlier lift of that target may
   // have landed late: Keycast can then still read suspended and no restored message went out.
   // Closing is still right, so nothing more is written, but a person is told once so the account
-  // does not stay half restored unnoticed. `note` adds a sentence to that alert line.
-  const closeNotSuspended = async (cur: RowCursor, row: SuspensionRecord, note = ''): Promise<boolean> => {
+  // does not stay half restored unnoticed.
+  const closeNotSuspended = async (cur: RowCursor, row: SuspensionRecord): Promise<boolean> => {
     const closed = await closeAlreadyLifted(cur, NOT_SUSPENDED_REASON, 'clear');
     if (closed && row.lift_suspended_at !== null) {
+      const repairNote = parseRelayTime(row.lift_suspended_at) === null
+        ? 'The relay\'s restore repair (restore row and CDN purge) was skipped because '
+          + `the stored lift target ${row.lift_suspended_at} is not a valid time, so the account's content may stay hidden for up to 48 hours. `
+        : '';
       eventLines.set(cur.pubkey,
         `• ${cur.pubkey}: relay step, the relay no longer lists the suspension the timer had tried to lift, `
         + 'so the timer closed without a restore. If that earlier lift landed late, check Keycast and whether '
-        + 'a restored message already went out. ' + (note ? `${note} ` : '') + MANUAL_RESTORE_NOTICE_CHECK);
+        + 'a restored message already went out. ' + repairNote + MANUAL_RESTORE_NOTICE_CHECK);
     }
     return closed;
   };
@@ -1147,20 +1151,8 @@ export async function runTimedSuspensionTick(
   // in. From Phase 1 that read is the next tick's. From Phase 0 the row is
   // already due, so Phase 1 usually retries it in the same tick, and two failures there count
   // two attempts: the usual third-attempt alert can then come a tick early.
-  // A stored target that is not a valid time is not sent (the relay could only refuse it, on
-  // every retry). The account is no longer suspended on the relay, so neither Change end date nor
-  // Unsuspend is accepted for it: the timer closes as not suspended ('closed'), and that alert asks
-  // a person to check Keycast and whether a restored message went out. The relay's own repair
-  // (rewriting the restore row and scheduling the CDN purge) is skipped with the call, so the alert
-  // says that too: the relay can keep hiding the account's content for up to 48 hours.
-  const repairLandedLift = async (
-    cur: RowCursor, target: string, row: SuspensionRecord,
-  ): Promise<'continue' | 'changed' | 'failed' | 'closed'> => {
-    if (parseRelayTime(target) === null) {
-      await closeNotSuspended(cur, row, 'The relay\'s restore repair (restore row and CDN purge) was skipped because '
-        + `the stored lift target ${target} is not a valid time, so the account's content may stay hidden for up to 48 hours.`);
-      return 'closed';
-    }
+  // Callers validate the target first. The relay would refuse an invalid time on every retry.
+  const repairLandedLift = async (cur: RowCursor, target: string): Promise<'continue' | 'changed' | 'failed'> => {
     let res: ConditionalLift | undefined;
     try {
       res = await io.relayUnsuspendIf(cur.pubkey, target);
@@ -1404,6 +1396,11 @@ export async function runTimedSuspensionTick(
     await eachRow(stale, async (row, cur) => {
       const entry = await io.readSuspension(row.pubkey);
       if (entry === 'unknown') return fail(cur, 'relay suspended list unreadable (stale claim)');
+      const target = row.lift_suspended_at;
+      if (target !== null && parseRelayTime(target) === null) {
+        if (!entry.suspended) return closeNotSuspended(cur, row);
+        return fail(cur, `${invalidTargetError(target)} (stale claim)`, { status: 'active', claimed_at: null });
+      }
       if (entry.suspended) {
         // The claim targeted a relay suspension (lift_suspended_at). Read against it now:
         // a newer suspended_at means that suspension was replaced, so the timer closes
@@ -1450,11 +1447,11 @@ export async function runTimedSuspensionTick(
       // relay writes, and the manual Unsuspend a person makes repairs the relay the same way. Not
       // for an older build's claim with no target: there is nothing to condition the call on, and
       // an unconditional unsuspend could lift a newer suspension.
-      if (autoLift && row.lift_suspended_at !== null) {
-        const repair = await repairLandedLift(cur, row.lift_suspended_at, row);
-        if (repair === 'failed' || repair === 'closed') return;
+      if (autoLift && target !== null) {
+        const repair = await repairLandedLift(cur, target);
+        if (repair === 'failed') return;
         if (repair === 'changed') {
-          if (await closeReplaced(cur, row.lift_suspended_at)) {
+          if (await closeReplaced(cur, target)) {
             summary.recovered += 1;
             eventLines.set(row.pubkey,
               `• ${row.pubkey}: relay step, stale lift claim closed; a newer suspension now stands, so the timer closed without a restore`);
@@ -1522,22 +1519,23 @@ export async function runTimedSuspensionTick(
 
       const entry = await io.readSuspension(pubkey);
       if (entry === 'unknown') return fail(cur, 'relay suspended list unreadable');
+      const storedTarget = row.lift_suspended_at;
+      if (storedTarget !== null && parseRelayTime(storedTarget) === null) {
+        if (!entry.suspended) return closeNotSuspended(cur, row);
+        return fail(cur, invalidTargetError(storedTarget));
+      }
       if (!entry.suspended) {
-        // The timer's own earlier attempt (counted, with its target recorded) was reported
-        // failed, but its read-back still showed the target: that lift can land later, and this
-        // is it. Finish it like any landed lift, so the person is told and Keycast is restored,
-        // rather than leave Keycast suspended and the person untold. First the relay's repair
-        // call. The ban and age-review checks above have already run, and clearToRestore
-        // re-checks both, so a ban or an open case still wins.
+        // A lift sent by an earlier tick can land after its read-back. Repair it on the relay,
+        // then finish the restore. clearToRestore re-checks bans and age-review cases.
         // No claim: the repair call is conditional on the stored target, so it cannot lift a
         // newer suspension, and finishLift's CAS compares the version read here.
         // Switched off, the timer sends no message and writes nothing: it closes as before.
         if (autoLift && earlierLiftOnRecord(row)) {
           console.log(`[timedSuspensionTick] ${pubkey}: an earlier lift of suspended_at ${row.lift_suspended_at} `
             + 'landed after it was reported failed; repairing it on the relay, then finishing the lift');
-          const repair = await repairLandedLift(cur, row.lift_suspended_at, row);
+          const repair = await repairLandedLift(cur, row.lift_suspended_at);
           if (repair === 'changed') return closeReplaced(cur, row.lift_suspended_at);
-          if (repair === 'failed' || repair === 'closed') return;
+          if (repair === 'failed') return;
           return finishLift(cur, row.set_at);
         }
         // Lifted some other way (age review cleared it, say): done, with no message and no
@@ -1547,11 +1545,6 @@ export async function runTimedSuspensionTick(
       // An age-review suspension is the age-review flow's to lift, never the timer's.
       if (entry.reason === 'age_review') return fail(cur, 'age_review row');
 
-      // A stored target that is not a valid time can name no suspension, so nothing can be
-      // decided against it: fail closed, saying what to do, with or without auto-lift.
-      if (row.lift_suspended_at !== null && parseRelayTime(row.lift_suspended_at) === null) {
-        return fail(cur, invalidTargetError(row.lift_suspended_at));
-      }
       // A newer suspension supersedes this timer. Check even with auto-lift off so the
       // manual alert never asks a moderator to lift a known replacement. An earlier suspended_at
       // (the list still catching up, or a bad target) or one that is not a valid time is a failed
@@ -1656,9 +1649,9 @@ export async function runTimedSuspensionTick(
             + 'but the suspended list shows it landed; continuing the lift');
           // The failure may be the relay's own "retry me" (repairLandedLift). A failed repair
           // returns the row to active, so the next tick repeats it and finishes the lift.
-          const repair = await repairLandedLift(cur, target, row);
+          const repair = await repairLandedLift(cur, target);
           if (repair === 'changed') return closeReplaced(cur, target);
-          if (repair === 'failed' || repair === 'closed') return;
+          if (repair === 'failed') return;
         } else if (back === 'unknown') {
           // fail() keeps the status, so the claim and its claimed_at stand for Phase 0.
           return fail(cur, `relay unsuspend failed: ${liftError} (read-back unreadable)`);
