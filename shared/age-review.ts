@@ -85,6 +85,25 @@ export interface AgeReviewCountsResponse {
   by_state: Record<string, number>;
 }
 
+/** GET /api/age-review/search: cases across every state and band, open first.
+ *  `truncated` means more cases matched than the worker returns. `match` says
+ *  how the query was read: an exact pubkey, or the names saved on each case. */
+export interface AgeReviewSearchResponse {
+  success: boolean;
+  cases: AgeReviewCase[];
+  truncated: boolean;
+  match: 'pubkey' | 'name';
+  /** A name query is also tried as a Divine username through NIP-05.
+   *  'skipped': not a username-shaped query, a pubkey query, or no NIP05_DOMAIN.
+   *  'unavailable': the lookup failed or timed out; results are saved names only. */
+  username_lookup: 'found' | 'not_found' | 'unavailable' | 'skipped';
+  /** The username and the account that holds it NOW, which need not be the
+   *  account a case was opened about if the name changed hands. `exact` is
+   *  false when the name server may have matched a different spelling (a
+   *  dotted query), so the client does not claim that username is held. */
+  username: { name: string; pubkey: string; exact: boolean } | null;
+}
+
 export type ResponseClockState = 'running' | 'paused' | 'expired' | 'not_applicable' | 'unknown';
 
 export interface MinorReviewResponseDeadline {

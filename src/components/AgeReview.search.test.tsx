@@ -1,0 +1,403 @@
+// ABOUTME: Tests the age-review queue's search box (#446): it asks the worker
+// ABOUTME: (the loaded list is capped), shows matches from every state, and opens one.
+
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router-dom';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import type { AgeReviewCase } from '../../shared/age-review';
+import { AgeReview } from './AgeReview';
+
+const getAgeReviewCases = vi.fn();
+const getActiveAgeReviewCase = vi.fn();
+const getAgeReviewCase = vi.fn();
+const getAgeReviewCaseCounts = vi.fn();
+const searchAgeReviewCases = vi.fn();
+
+vi.mock('@/hooks/useAdminApi', () => ({
+  useApiUrl: () => 'https://api.test.divine.video',
+  useAdminApi: () => ({
+    getAgeReviewCases,
+    getActiveAgeReviewCase,
+    getAgeReviewCase,
+    getAgeReviewCaseCounts,
+    searchAgeReviewCases,
+  }),
+}));
+
+vi.mock('@/hooks/useIsMobile', () => ({ useIsMobile: () => false }));
+vi.mock('@/components/AgeReviewDetail', () => ({
+  AgeReviewDetail: ({ caseData }: { caseData: AgeReviewCase }) => <div>Detail for {caseData.id}</div>,
+}));
+vi.mock('@/components/AgeReviewFunnel', () => ({ AgeReviewFunnel: () => null }));
+vi.mock('@/components/CreateMinorAccountDialog', () => ({ CreateMinorAccountDialog: () => null }));
+vi.mock('@/components/UserIdentifier', () => ({
+  UserIdentifier: ({ pubkey }: { pubkey: string }) => <span>{pubkey.slice(0, 8)}</span>,
+}));
+
+function makeCase(overrides: Partial<AgeReviewCase>): AgeReviewCase {
+  return {
+    id: 'case-x',
+    pubkey: 'e'.repeat(64),
+    state: 'open_reported',
+    suspected_age_band: 'age_13_15',
+    deadline_at: new Date(Date.now() + 5 * 864e5).toISOString(),
+    clock_paused: 0,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+    account_name: null,
+    account_nip05: null,
+    account_vine_username: null,
+    ...overrides,
+  } as AgeReviewCase;
+}
+
+const listed = makeCase({ id: 'listed-case', pubkey: 'f'.repeat(64) });
+
+let client: QueryClient;
+function renderPage() {
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={['/age-review']}>
+        <AgeReview />
+      </MemoryRouter>
+    </QueryClientProvider>
+  );
+}
+
+beforeEach(() => {
+  window.HTMLElement.prototype.scrollIntoView = vi.fn();
+  for (const fn of [getAgeReviewCases, getActiveAgeReviewCase, getAgeReviewCase, getAgeReviewCaseCounts, searchAgeReviewCases]) {
+    fn.mockReset();
+  }
+  getAgeReviewCases.mockResolvedValue({ success: true, cases: [listed] });
+  getAgeReviewCase.mockResolvedValue({ success: true, case: null });
+  getAgeReviewCaseCounts.mockResolvedValue({ success: true, by_state: { open_reported: 1 } });
+  searchAgeReviewCases.mockResolvedValue({ success: true, cases: [], truncated: false, match: 'name' });
+});
+
+const box = () => screen.getByRole('searchbox', { name: /Search age-review cases/ });
+
+describe('AgeReview search', () => {
+  it('asks the worker with the trimmed query and lists matches from any state', async () => {
+    searchAgeReviewCases.mockResolvedValue({
+      success: true,
+      truncated: false,
+      match: 'name',
+      cases: [makeCase({ id: 'denied-case', state: 'denied_closed', account_name: 'Skater Kid', account_nip05: '_@kidskater.example.test' })],
+    });
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('ffffffff');
+
+    await user.type(box(), '  skater ');
+
+    await waitFor(() => expect(searchAgeReviewCases).toHaveBeenCalledWith('skater'));
+    // The stored identity shows on the row, so a banned account whose live
+    // profile is hidden can still be recognised. The `_@` root form shows as
+    // the bare domain, as NIP-05 clients display it.
+    expect(await screen.findByText('Skater Kid · kidskater.example.test')).toBeInTheDocument();
+    expect(screen.getByText('Denied')).toBeInTheDocument();
+    // The tab's list gives way to the results.
+    expect(screen.queryByText('ffffffff')).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('1 case matches, across every status and age');
+  });
+
+  it('shows every stored name on a result, so a vine-username match is visible too', async () => {
+    searchAgeReviewCases.mockResolvedValue({
+      success: true,
+      truncated: false,
+      match: 'name',
+      cases: [makeCase({ id: 'vine-case', account_name: 'Kid', account_nip05: 'kid@example.test', account_vine_username: 'oldvine' })],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'oldvine');
+
+    expect(await screen.findByText('Kid · kid@example.test · oldvine')).toBeInTheDocument();
+  });
+
+  it('shows a name once when two stored fields hold the same value', async () => {
+    searchAgeReviewCases.mockResolvedValue({
+      success: true,
+      truncated: false,
+      match: 'name',
+      cases: [makeCase({ id: 'dup-case', account_name: 'samename', account_vine_username: 'samename' })],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'samename');
+
+    expect(await screen.findByText('samename')).toBeInTheDocument();
+  });
+
+  it('labels the cases found through the username as its current owner\'s', async () => {
+    const owner = 'c'.repeat(64);
+    searchAgeReviewCases.mockResolvedValue({
+      success: true,
+      truncated: false,
+      match: 'name',
+      username_lookup: 'found',
+      username: { name: 'kidskater', pubkey: owner, exact: true },
+      cases: [
+        makeCase({ id: 'owned-case', pubkey: owner, account_name: 'Unrelated Name' }),
+        makeCase({ id: 'name-case', pubkey: 'f'.repeat(64), account_name: 'kidskater fan' }),
+      ],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'kidskater');
+
+    const label = await screen.findByText('Username kidskater currently belongs to this account');
+    expect(label.closest('button')).toHaveTextContent('Unrelated Name');
+    // Only the owner's rows carry it.
+    expect(screen.getAllByText(/currently belongs to this account/)).toHaveLength(1);
+  });
+
+  it('does not claim a username is held when the match may not be exact', async () => {
+    const owner = 'c'.repeat(64);
+    searchAgeReviewCases.mockResolvedValue({
+      success: true, truncated: false, match: 'name', username_lookup: 'found',
+      username: { name: 'kid.skater', pubkey: owner, exact: false },
+      cases: [makeCase({ id: 'owned-case', pubkey: owner, account_name: 'Unrelated Name' })],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'kid.skater');
+
+    expect(await screen.findByText('kid.skater resolves to this account on the name server')).toBeInTheDocument();
+    expect(screen.queryByText(/currently belongs/)).not.toBeInTheDocument();
+  });
+
+  it('says the username belongs to an account with no case, rather than that no name matched', async () => {
+    searchAgeReviewCases.mockResolvedValue({
+      success: true, truncated: false, match: 'name', username_lookup: 'found',
+      username: { name: 'kidskater', pubkey: 'c'.repeat(64), exact: true }, cases: [],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'kidskater');
+
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(
+      'Username kidskater currently belongs to an account with no age-review case, and no case has that name saved.'));
+    expect(screen.getByRole('status')).not.toHaveTextContent(/to be sure/);
+  });
+
+  it('words the no-case state without claiming ownership when the match may not be exact', async () => {
+    searchAgeReviewCases.mockResolvedValue({
+      success: true, truncated: false, match: 'name', username_lookup: 'found',
+      username: { name: 'kid.skater', pubkey: 'c'.repeat(64), exact: false }, cases: [],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'kid.skater');
+
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(
+      'kid.skater resolves to an account with no age-review case, and no case has that name saved.'));
+  });
+
+  it('says when the username check could not run, alongside the saved-name results', async () => {
+    searchAgeReviewCases.mockResolvedValue({
+      success: true,
+      truncated: false,
+      match: 'name',
+      username_lookup: 'unavailable',
+      username: null,
+      cases: [makeCase({ id: 'name-case', account_name: 'kidskater' })],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'kidskater');
+
+    expect(await screen.findByText(
+      'The username check could not run, so these are matches on saved names only. Search by npub to be sure.')).toBeInTheDocument();
+  });
+
+  it.each(['not_found', 'skipped'])('shows no username note when the check was %s', async (status) => {
+    searchAgeReviewCases.mockResolvedValue({
+      success: true, truncated: false, match: 'name', username_lookup: status, username: null,
+      cases: [makeCase({ id: `c-${status}`, account_name: 'kidskater' })],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'kidskater');
+
+    await screen.findByText('kidskater');
+    expect(screen.queryByText(/username check could not run/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/currently belongs/)).not.toBeInTheDocument();
+  });
+
+  it('hides the tab, age and status filters while searching, since search ignores them', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByRole('group', { name: /Filter by case status/ });
+
+    await user.type(box(), 'skater');
+
+    await waitFor(() => expect(screen.queryByRole('group', { name: /Filter by case status/ })).not.toBeInTheDocument());
+    expect(screen.queryByRole('tab', { name: 'Closed' })).not.toBeInTheDocument();
+  });
+
+  it('does not search on a single character', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('ffffffff');
+
+    await user.type(box(), 's');
+
+    // Past the debounce, the tab's list is still showing and nothing was asked.
+    await new Promise(resolve => setTimeout(resolve, 400));
+    expect(searchAgeReviewCases).not.toHaveBeenCalled();
+    expect(screen.getByText('ffffffff')).toBeInTheDocument();
+  });
+
+  it('opens the case a result names', async () => {
+    const hit = makeCase({ id: 'hit-case', state: 'cleared', account_name: 'Found' });
+    searchAgeReviewCases.mockResolvedValue({ success: true, truncated: false, match: 'name', cases: [hit] });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'found');
+    await user.click(await screen.findByRole('button', { name: /Found/ }));
+
+    expect(await screen.findByText('Detail for hit-case')).toBeInTheDocument();
+  });
+
+  it('says a name miss is not proof, and points to the npub', async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'nobody');
+
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(
+      'No case has that name saved. Names are the ones recorded when each case opened, so search by npub or hex pubkey to be sure.'));
+  });
+
+  it('says a pubkey miss plainly, since a pubkey search is exhaustive', async () => {
+    searchAgeReviewCases.mockResolvedValue({ success: true, cases: [], truncated: false, match: 'pubkey' });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'a'.repeat(64));
+
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('No age-review case for this account'));
+    expect(screen.getByRole('status')).not.toHaveTextContent(/to be sure/);
+  });
+
+  it('asks for a second character instead of silently showing the whole list', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('ffffffff');
+
+    await user.type(box(), 's');
+
+    expect(await screen.findByText('Type at least 2 characters, or paste an npub or hex pubkey')).toBeInTheDocument();
+  });
+
+  it('cleans and caps a saved name before showing it', async () => {
+    // Saved names are account-authored and stored verbatim up to 512 characters.
+    searchAgeReviewCases.mockResolvedValue({
+      success: true,
+      truncated: false,
+      match: 'name',
+      cases: [makeCase({ id: 'long-case', account_name: `line\none\u0007${'x'.repeat(100)}` })],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'line');
+
+    expect(await screen.findByText(`line one ${'x'.repeat(71)}…`)).toBeInTheDocument();
+  });
+
+  it('reloads the shown search when Refresh is clicked', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await user.type(box(), 'skater');
+    await waitFor(() => expect(searchAgeReviewCases).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getByRole('button', { name: 'Refresh cases' }));
+
+    await waitFor(() => expect(searchAgeReviewCases).toHaveBeenCalledTimes(2));
+  });
+
+  it('polls the shown search on the same 30 second interval as the list', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderPage();
+      await user.type(box(), 'skater');
+      await waitFor(() => expect(searchAgeReviewCases).toHaveBeenCalledTimes(1));
+
+      await vi.advanceTimersByTimeAsync(30_500);
+
+      await waitFor(() => expect(searchAgeReviewCases).toHaveBeenCalledTimes(2));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('says when the worker cut the matches short', async () => {
+    searchAgeReviewCases.mockResolvedValue({
+      success: true,
+      truncated: true,
+      match: 'name',
+      cases: Array.from({ length: 50 }, (_, i) => makeCase({ id: `m${i}`, account_name: 'common' })),
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'common');
+
+    await waitFor(() => expect(screen.getByRole('status'))
+      .toHaveTextContent('Showing the first 50 matches. Add more of the name or paste the npub to narrow it.'));
+  });
+
+  it('says when the search failed rather than showing no matches', async () => {
+    searchAgeReviewCases.mockRejectedValue(new Error('boom'));
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'skater');
+
+    expect(await screen.findByText('Search failed. Try again.')).toBeInTheDocument();
+    expect(screen.queryByText(/No case has that name/)).not.toBeInTheDocument();
+  });
+
+  it('refreshes results when a case action invalidates the case lists', async () => {
+    // AgeReviewDetail writes an updated case into, and invalidates, every query
+    // under ['age-review-cases'] after an action. Results outside that prefix
+    // would keep the pre-action row, and the detail prefers the list row.
+    const user = userEvent.setup();
+    renderPage();
+    await user.type(box(), 'skater');
+    await waitFor(() => expect(searchAgeReviewCases).toHaveBeenCalledTimes(1));
+
+    await client.invalidateQueries({ queryKey: ['age-review-cases'] });
+
+    await waitFor(() => expect(searchAgeReviewCases).toHaveBeenCalledTimes(2));
+  });
+
+  it('returns to the tab list and its filters when the box is cleared', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await user.type(box(), 'skater');
+    await waitFor(() => expect(searchAgeReviewCases).toHaveBeenCalled());
+
+    await user.clear(box());
+
+    const chips = await screen.findByRole('group', { name: /Filter by case status/ });
+    expect(within(chips).getByRole('button', { name: /^All/ })).toBeInTheDocument();
+    expect(await screen.findByText('ffffffff')).toBeInTheDocument();
+  });
+});

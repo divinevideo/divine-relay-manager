@@ -27,6 +27,8 @@ import { runBulkModeration, type BulkModerateEnv } from './bulk-moderate';
 import { deleteBulkFailure, ensureBulkNotesTable, storeBulkNotes } from './bulk-notes';
 import { getActiveAgeReviewCase } from './age-review-lookup';
 import { isLowerHex64 } from './hex';
+import { canonicalHex64 } from '../../shared/hex-id';
+import { nip19 } from 'nostr-tools';
 import { resolveZendeskCreds } from './zendesk-sync';
 import { ageReviewNotesJobId, autoDeletePendingWarning, bulkLegStoppedWarning, MAX_NOTES_PER_WRITE, notSavedWarning, type AccountBulkAction, type BulkNote } from '../../shared/bulk-moderation';
 import { suspendUser, unsuspendUser, banUser, clearVerifiedMinor, setVerifiedMinor, createMinorAccount, HEX_64, type KeycastEnv, type KeycastReason, type KeycastResult } from './keycast-client';
@@ -116,6 +118,9 @@ export interface AgeReviewEnv extends BulkModerateEnv, KeycastEnv, ConsentVideoE
   // operator-created path. Environment-specific: staging accounts do not live
   // under the production domain.
   NIP05_DOMAIN?: string;
+  // Service binding to divine-name-server, for the search's username lookup.
+  // Bound in production only (wrangler.prod.toml).
+  NAME_SERVER?: Fetcher;
 }
 
 interface ZendeskClientConfig {
@@ -192,6 +197,188 @@ export async function handleGetAgeReviewCaseCounts(
 
   const result = await env.DB.prepare(query).bind(...binds).all<{ state: string; n: number }>();
   return json({ success: true, by_state: foldByState(result.results ?? []) }, 200, corsHeaders);
+}
+
+const AGE_REVIEW_SEARCH_LIMIT = 50;
+const AGE_REVIEW_SEARCH_MIN_TEXT = 2;
+const USERNAME_LOOKUP_TIMEOUT_MS = 2000;
+// NIP-05 limits a local part to these characters.
+const NIP05_LOCAL_PART = /^[a-z0-9._-]+$/;
+
+type UsernameLookup =
+  | { status: 'found'; name: string; pubkey: string; exact: boolean }
+  | { status: 'not_found' | 'unavailable' | 'skipped' };
+
+/**
+ * Resolve a typed Divine username to the pubkey that holds it now, through the
+ * NIP-05 endpoint on NIP05_DOMAIN (the Divine name server). Only cases saved
+ * with the username in their NIP-05 or vine username are findable by name, so
+ * this covers an account whose profile never carried it or whose profile
+ * lookup failed when the case opened.
+ *
+ * It answers with the CURRENT holder: a username given up and taken by someone
+ * else points at the new account, so the client labels these results.
+ *
+ * Reached over the NAME_SERVER service binding, never a plain fetch: the name
+ * server is a Worker routed on this worker's own zone, and a Worker's fetch to
+ * its own zone goes to the zone's origin, skipping Workers routed there (and
+ * sending the moderator's query to that origin). The URL keeps the NIP-05 path
+ * and query; the binding routes it to the name server whatever the host.
+ *
+ * Runs only with BOTH the binding and NIP05_DOMAIN, which production alone has
+ * (wrangler.prod.toml; test/name-server-lookup-config.test.ts pins staging and
+ * local to neither), so those environments never call the production name
+ * server. Best-effort: a slow, failed, redirected or malformed answer is
+ * 'unavailable' and the search goes on with saved names. No caching here beyond
+ * what the endpoint's own headers give.
+ */
+async function lookupUsernamePubkey(query: string, env: AgeReviewEnv): Promise<UsernameLookup> {
+  const name = query.toLowerCase();
+  if (!env.NAME_SERVER || !env.NIP05_DOMAIN || !NIP05_LOCAL_PART.test(name)) return { status: 'skipped' };
+  try {
+    // Redirects are not followed: a 3xx fails `res.ok` below rather than
+    // sending the query, and trusting the answer from, wherever it points.
+    const res = await env.NAME_SERVER.fetch(
+      `https://${env.NIP05_DOMAIN}/.well-known/nostr.json?name=${encodeURIComponent(name)}`,
+      { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(USERNAME_LOOKUP_TIMEOUT_MS), redirect: 'manual' },
+    );
+    if (!res.ok) {
+      console.warn(`[age-review search] username lookup answered ${res.status}`);
+      return { status: 'unavailable' };
+    }
+    const body: unknown = await res.json();
+    const names = (body as { names?: unknown } | null)?.names;
+    if (typeof names !== 'object' || names === null || Array.isArray(names)) {
+      console.warn('[age-review search] username lookup returned no names object');
+      return { status: 'unavailable' };
+    }
+    // The name server keys the answer by the name as queried.
+    const pubkey = (names as Record<string, unknown>)[name];
+    if (pubkey === undefined) return { status: 'not_found' };
+    if (!isLowerHex64(pubkey)) {
+      console.warn('[age-review search] username lookup returned a malformed pubkey');
+      return { status: 'unavailable' };
+    }
+    // The answer is keyed by the name as queried, not the name matched. The
+    // name server's dotless fallback (divine-name-server src/routes/nip05.ts)
+    // would answer a dotted query with the holder of the name minus its dots,
+    // so only a dotless query is known to be that exact username. Today that
+    // server refuses dotted names (validateUsername), so this is defensive.
+    return { status: 'found', name, pubkey: pubkey as string, exact: !name.includes('.') };
+  } catch (err) {
+    console.warn('[age-review search] username lookup failed:', errorNameOnly(err));
+    return { status: 'unavailable' };
+  }
+}
+
+// The search's order, for merging the username's cases into the name matches:
+// open before closed, newest first, then id. Mirrors the SQL ORDER BY below.
+function compareSearchRows(a: AgeReviewCase, b: AgeReviewCase): number {
+  const closed = (c: AgeReviewCase) => (TERMINAL_STATES.includes(c.state) ? 1 : 0);
+  return closed(a) - closed(b)
+    || (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0)
+    || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+// The pubkey a search query names: 64-character hex in either case, an npub or
+// an nprofile, bare or as a NIP-21 `nostr:` link (what clients copy). Null for
+// anything else, which is then matched as text. Cases are stored under a
+// lowercase pubkey (#313), so the result is lowercase.
+function searchQueryPubkey(query: string): string | null {
+  const hex = canonicalHex64(query);
+  if (hex) return hex;
+  const bech32 = query.startsWith('nostr:') ? query.slice('nostr:'.length) : query;
+  if (!bech32.startsWith('npub1') && !bech32.startsWith('nprofile1')) return null;
+  try {
+    const decoded = nip19.decode(bech32);
+    if (decoded.type === 'npub') return decoded.data;
+    if (decoded.type === 'nprofile') return decoded.data.pubkey;
+  } catch {
+    // Not a valid encoding: search for it as text instead.
+  }
+  return null;
+}
+
+/**
+ * GET /api/age-review/search?q=<text>
+ *
+ * Finds cases across every state and age band, for the queue's search box
+ * (#446). It runs here rather than over the loaded list because that list is
+ * capped at 500 rows (#254).
+ *
+ * A pubkey query (hex, npub or nprofile) is an exact match on the case's
+ * pubkey. Anything else is a substring match on the identity stored on the case
+ * when it opened: the profile name, the NIP-05 (which carries a Divine username
+ * as `_@<username>.<domain>`) and the vine username. Those columns are the
+ * source because enforcement hides a banned account's profile from relay
+ * queries, so a live lookup would miss exactly the accounts moderators most
+ * need to find. Retention clears those columns on old closed cases, so those
+ * are found by pubkey only.
+ *
+ * The table holds one row per case, so the substring match is a full scan by
+ * design; a leading-wildcard LIKE cannot use an index anyway. A pubkey query
+ * uses idx_age_review_pubkey. SQLite's LIKE ignores case for ASCII letters only.
+ */
+export async function handleSearchAgeReviewCases(
+  request: Request,
+  env: AgeReviewEnv,
+  corsHeaders: Record<string, string>,
+): Promise<Response> {
+  const query = (new URL(request.url).searchParams.get('q') ?? '').trim();
+  const pubkey = searchQueryPubkey(query);
+  if (!pubkey && query.length < AGE_REVIEW_SEARCH_MIN_TEXT) {
+    return json({ success: false, error: `Search needs at least ${AGE_REVIEW_SEARCH_MIN_TEXT} characters` }, 400, corsHeaders);
+  }
+  if (!env.DB) return json({ success: false, error: 'Database not configured' }, 500, corsHeaders);
+
+  let where: string;
+  let binds: string[];
+  if (pubkey) {
+    where = 'pubkey = ?';
+    binds = [pubkey];
+  } else {
+    // Escape LIKE's wildcards so the query matches as typed.
+    const pattern = `%${query.replace(/[\\%_]/g, '\\$&')}%`;
+    where = ['account_name', 'account_nip05', 'account_vine_username']
+      .map(column => `${column} LIKE ? ESCAPE '\\'`).join(' OR ');
+    binds = [pattern, pattern, pattern];
+  }
+  // Open cases first, as the likelier reason to search; newest first within
+  // each. One row past the limit tells us the list was cut short.
+  const terminal = TERMINAL_STATES.map(() => '?').join(',');
+  const db = env.DB;
+  const select = (whereSql: string, whereBinds: string[]) => db.prepare(
+    `SELECT * FROM age_review_cases WHERE ${whereSql}
+     ORDER BY (state IN (${terminal})) ASC, created_at DESC, id ASC
+     LIMIT ${AGE_REVIEW_SEARCH_LIMIT + 1}`,
+  ).bind(...whereBinds, ...TERMINAL_STATES).all<AgeReviewCase>();
+
+  // The username lookup runs beside the name query, so a slow name server
+  // costs at most its timeout, not that plus the query.
+  const [result, username] = await Promise.all([
+    select(where, binds),
+    pubkey ? Promise.resolve<UsernameLookup>({ status: 'skipped' }) : lookupUsernamePubkey(query, env),
+  ]);
+  let rows = result.results ?? [];
+  if (username.status === 'found') {
+    // The top 51 of the union are within the top 51 of each part, so merging
+    // the two capped lists and cutting again is exact.
+    const owned = (await select('pubkey = ?', [username.pubkey])).results ?? [];
+    const seen = new Set(rows.map(r => r.id));
+    rows = [...rows, ...owned.filter(r => !seen.has(r.id))].sort(compareSearchRows);
+  }
+  return json({
+    success: true,
+    cases: rows.slice(0, AGE_REVIEW_SEARCH_LIMIT),
+    truncated: rows.length > AGE_REVIEW_SEARCH_LIMIT,
+    // A pubkey match is exhaustive; a name match is only as good as the names
+    // saved on each case, so the client can say so when nothing matches.
+    match: pubkey ? 'pubkey' : 'name',
+    username_lookup: username.status,
+    username: username.status === 'found'
+      ? { name: username.name, pubkey: username.pubkey, exact: username.exact }
+      : null,
+  }, 200, corsHeaders);
 }
 
 export async function handleGetAgeReviewCase(

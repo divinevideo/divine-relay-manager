@@ -5,6 +5,7 @@ import { useAdminApi } from "@/hooks/useAdminApi";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -15,7 +16,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Clock, RefreshCw, Filter, AlertTriangle } from "lucide-react";
+import { Clock, RefreshCw, Filter, AlertTriangle, Search } from "lucide-react";
 import { AgeReviewDetail } from "@/components/AgeReviewDetail";
 import { AgeReviewFunnel } from "@/components/AgeReviewFunnel";
 import { CreateMinorAccountDialog } from "@/components/CreateMinorAccountDialog";
@@ -30,6 +31,7 @@ import {
   listStateParam,
   type AgeReviewState,
   type AgeBand,
+  type AgeReviewCase,
 } from "../../shared/age-review";
 import { canonicalHex64 } from "../../shared/hex-id";
 
@@ -52,6 +54,45 @@ const STATE_SHORT: Record<AgeReviewState, string> = {
 };
 
 type FilterMode = 'active' | 'closed' | 'all';
+
+// Search asks the worker, so it waits for typing to pause. The worker refuses a
+// one-character name search, which would match nearly every case.
+const SEARCH_DEBOUNCE_MS = 250;
+const SEARCH_MIN_CHARS = 2;
+
+// How a resolved username relates to its account. The name server answers with
+// the CURRENT holder, who need not be the account a case opened about if the
+// name changed hands. "Currently belongs to" is claimed only for an exact
+// username match; otherwise the worker could not tell which name matched, so
+// the wording says only that the query resolves to the account.
+function usernameHolder(username: { name: string; exact: boolean }): string {
+  return username.exact ? `Username ${username.name} currently belongs to` : `${username.name} resolves to`;
+}
+
+// Saved names are account-authored and stored verbatim up to 512 characters;
+// each render path cleans and caps its own (worker/src/report-note.ts). React
+// escapes markup, so this only drops control characters and bounds the length.
+const IDENTITY_MAX_LEN = 80;
+function cleanIdentity(value: string | null): string | null {
+  if (!value) return null;
+  const cleaned = Array.from(value, (ch) => {
+    const code = ch.charCodeAt(0);
+    return code < 0x20 || code === 0x7f ? ' ' : ch;
+  }).join('').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return null;
+  return cleaned.length > IDENTITY_MAX_LEN ? `${cleaned.slice(0, IDENTITY_MAX_LEN)}…` : cleaned;
+}
+
+// The identity stored on the case when it opened, every field search matches,
+// so the reason a result matched is on screen. Enforcement hides a banned
+// account's profile from the relay, so this can be the only name left to
+// recognise it by. A `_@` NIP-05 is the domain's root identifier, which
+// clients show as the bare domain.
+function storedIdentity(c: AgeReviewCase): string {
+  const nip05 = c.account_nip05?.startsWith('_@') ? c.account_nip05.slice(2) : c.account_nip05;
+  const fields = [c.account_name, nip05, c.account_vine_username].map(cleanIdentity).filter(Boolean);
+  return [...new Set(fields)].join(' · ');
+}
 
 export function AgeReview() {
   const api = useAdminApi();
@@ -101,7 +142,55 @@ export function AgeReview() {
     refetchInterval: 30_000,
   });
 
-  const filteredCases = data?.cases ?? [];
+  // Search (#446) runs on the worker: the list above is capped at 500 rows
+  // (#254), so filtering it here would miss cases. It spans every state and
+  // band, so the tab, band and chip filters step aside while it is in use.
+  const [searchText, setSearchText] = useState('');
+  const [appliedSearch, setAppliedSearch] = useState('');
+  useEffect(() => {
+    const term = searchText.trim();
+    if (term === appliedSearch) return;
+    // Clearing the box returns to the list at once; only typing waits.
+    if (!term) { setAppliedSearch(''); return; }
+    const timer = setTimeout(() => setAppliedSearch(term), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [searchText, appliedSearch]);
+  const searching = appliedSearch.length >= SEARCH_MIN_CHARS;
+  // One character is not searched; say so rather than leave the whole list up
+  // as if everything matched.
+  const tooShort = searchText.trim().length > 0 && searchText.trim().length < SEARCH_MIN_CHARS;
+  // Keyed under 'age-review-cases' so a case action reconciles its row into the
+  // results and refetches them, as it does every list (AgeReviewDetail).
+  // Polls like the list: a case opened from the results renders their row.
+  const { data: searchData, isLoading: searchLoading, isError: searchFailed, refetch: refetchSearch } = useQuery({
+    queryKey: ['age-review-cases', { q: appliedSearch }],
+    queryFn: () => api.searchAgeReviewCases(appliedSearch),
+    enabled: searching,
+    staleTime: 30_000,
+    refetchInterval: 30_000,
+  });
+
+  const filteredCases = (searching ? searchData?.cases : data?.cases) ?? [];
+  const matched = searchData?.cases.length ?? 0;
+  const searchStatus = searchFailed
+    ? 'Search failed. Try again.'
+    : searchLoading || !searchData
+      ? 'Searching every status and age'
+      : matched === 0
+        // A pubkey search is exhaustive. A name search sees only the names saved
+        // when each case opened: a failed profile lookup, a later rename or a
+        // username that was never in the NIP-05 all leave a case unfindable by
+        // name, so an empty result must not read as "no history".
+        ? searchData.match === 'pubkey'
+          ? 'No age-review case for this account'
+          // The name server resolved the username, so the account is known and
+          // has no case: say that, not that the name went unmatched.
+          : searchData.username
+            ? `${usernameHolder(searchData.username)} an account with no age-review case, and no case has that name saved.`
+            : 'No case has that name saved. Names are the ones recorded when each case opened, so search by npub or hex pubkey to be sure.'
+        : searchData.truncated
+          ? `Showing the first ${matched} matches. Add more of the name or paste the npub to narrow it.`
+          : `${matched} ${matched === 1 ? 'case matches' : 'cases match'}, across every status and age`;
 
   const inFilteredList = filteredCases.find(c => c.id === selectedCaseId) ?? null;
 
@@ -218,8 +307,10 @@ export function AgeReview() {
               variant="ghost"
               size="sm"
               // Refresh both, or the chip counts keep their old numbers beside a
-              // freshly refetched list until the 30s interval catches up.
-              onClick={() => { refetch(); refetchCounts(); }}
+              // freshly refetched list until the 30s interval catches up. While
+              // searching, the results are what is on screen, so reload them too.
+              onClick={() => { refetch(); refetchCounts(); if (searching) refetchSearch(); }}
+              aria-label="Refresh cases"
               className="h-7"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -227,83 +318,119 @@ export function AgeReview() {
           </div>
         </div>
 
-        <div className="flex gap-2">
-          <Tabs value={filterMode} onValueChange={(v) => selectTab(v as FilterMode)} className="flex-1">
-            <TabsList className="h-7 w-full">
-              <TabsTrigger value="active" className="text-xs h-6 flex-1">Active</TabsTrigger>
-              <TabsTrigger value="closed" className="text-xs h-6 flex-1">Closed</TabsTrigger>
-              <TabsTrigger value="all" className="text-xs h-6 flex-1">All</TabsTrigger>
-            </TabsList>
-          </Tabs>
-
-          <Select value={bandFilter} onValueChange={setBandFilter}>
-            {/* w-auto (not a fixed w-24) so "All ages" shows in full instead of
-                clipping to "All…". */}
-            <SelectTrigger className="h-7 w-auto text-xs gap-1">
-              <Filter className="h-3 w-3" />
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all" className="text-xs">All ages</SelectItem>
-              {AGE_BANDS.map((band) => (
-                <SelectItem key={band} value={band} className="text-xs">
-                  {BAND_LABELS[band]}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+        <div className="relative">
+          <Search className="absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden />
+          <Input
+            type="search"
+            role="searchbox"
+            aria-label="Search age-review cases"
+            placeholder="Name, username, npub or hex pubkey"
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
+            className="h-7 pl-7 text-xs"
+          />
         </div>
 
-        {/* Drill-down chips: narrow the active view to one state. "All" clears
-            the drill-down; clicking the active chip again toggles it off. Every
-            view spans at least two states (Active 7, Closed 2, All 9), so the
-            row is unconditional. */}
-        <div className="flex flex-wrap gap-1" role="group" aria-label="Filter by case status">
-          <button
-            type="button"
-            onClick={() => setStateFilter(null)}
-            aria-pressed={stateFilter === null}
-            className={`text-[10px] h-5 px-1.5 rounded-full border transition-colors ${
-              stateFilter === null
-                ? 'bg-primary text-primary-foreground border-primary'
-                : 'border-input text-muted-foreground hover:bg-muted'
-            }`}
-          >
-            All
-          </button>
-          {chipStates.map((s) => {
-            const selected = stateFilter === s;
-            return (
+        {tooShort && !searching && (
+          <p role="status" className="text-xs text-muted-foreground">
+            Type at least 2 characters, or paste an npub or hex pubkey
+          </p>
+        )}
+        {searching ? (
+          <div role="status" className={`text-xs space-y-1 ${searchFailed ? 'text-red-600' : 'text-muted-foreground'}`}>
+            <p>{searchStatus}</p>
+            {!searchFailed && searchData?.username_lookup === 'unavailable' && (
+              // The name server did not answer, so cases findable only through
+              // the username are missing; say so rather than imply completeness.
+              <p className="text-amber-700 dark:text-amber-400">
+                The username check could not run, so these are matches on saved names only. Search by npub to be sure.
+              </p>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="flex gap-2">
+              <Tabs value={filterMode} onValueChange={(v) => selectTab(v as FilterMode)} className="flex-1">
+                <TabsList className="h-7 w-full">
+                  <TabsTrigger value="active" className="text-xs h-6 flex-1">Active</TabsTrigger>
+                  <TabsTrigger value="closed" className="text-xs h-6 flex-1">Closed</TabsTrigger>
+                  <TabsTrigger value="all" className="text-xs h-6 flex-1">All</TabsTrigger>
+                </TabsList>
+              </Tabs>
+
+              <Select value={bandFilter} onValueChange={setBandFilter}>
+                {/* w-auto (not a fixed w-24) so "All ages" shows in full instead of
+                    clipping to "All…". */}
+                <SelectTrigger className="h-7 w-auto text-xs gap-1">
+                  <Filter className="h-3 w-3" />
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all" className="text-xs">All ages</SelectItem>
+                  {AGE_BANDS.map((band) => (
+                    <SelectItem key={band} value={band} className="text-xs">
+                      {BAND_LABELS[band]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            {/* Drill-down chips: narrow the active view to one state. "All" clears
+                the drill-down; clicking the active chip again toggles it off. Every
+                view spans at least two states (Active 7, Closed 2, All 9), so the
+                row is unconditional. */}
+            <div className="flex flex-wrap gap-1" role="group" aria-label="Filter by case status">
               <button
-                key={s}
                 type="button"
-                onClick={() => setStateFilter(selected ? null : s)}
-                aria-pressed={selected}
-                className={`inline-flex items-center gap-1 text-[10px] h-5 px-1.5 rounded-full border transition-colors ${
-                  selected
+                onClick={() => setStateFilter(null)}
+                aria-pressed={stateFilter === null}
+                className={`text-[10px] h-5 px-1.5 rounded-full border transition-colors ${
+                  stateFilter === null
                     ? 'bg-primary text-primary-foreground border-primary'
                     : 'border-input text-muted-foreground hover:bg-muted'
                 }`}
               >
-                <span>{STATE_SHORT[s]}</span>
-                {stateCounts && (
-                  <span className="tabular-nums opacity-70">{stateCounts[s] ?? 0}</span>
-                )}
+                All
               </button>
-            );
-          })}
-        </div>
+              {chipStates.map((s) => {
+                const selected = stateFilter === s;
+                return (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setStateFilter(selected ? null : s)}
+                    aria-pressed={selected}
+                    className={`inline-flex items-center gap-1 text-[10px] h-5 px-1.5 rounded-full border transition-colors ${
+                      selected
+                        ? 'bg-primary text-primary-foreground border-primary'
+                        : 'border-input text-muted-foreground hover:bg-muted'
+                    }`}
+                  >
+                    <span>{STATE_SHORT[s]}</span>
+                    {stateCounts && (
+                      <span className="tabular-nums opacity-70">{stateCounts[s] ?? 0}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
       </div>
 
       {/* Case list */}
       <ScrollArea className="flex-1">
-        {isLoading ? (
+        {(searching ? searchLoading : isLoading) ? (
           <div className="p-3 space-y-2">
             {Array.from({ length: 5 }).map((_, i) => (
               <Skeleton key={i} className="h-16 w-full" />
             ))}
           </div>
-        ) : isError ? (
+        ) : searching && filteredCases.length === 0 ? (
+          // The status line above says why: no match, or the search failed.
+          null
+        ) : !searching && isError ? (
           <div className="p-3 text-sm text-red-600">Failed to load cases</div>
         ) : filteredCases.length === 0 ? (
           <div className="p-6 text-center text-sm text-muted-foreground">
@@ -331,6 +458,16 @@ export function AgeReview() {
                       <div className="flex items-center gap-1.5 mb-0.5">
                         <UserIdentifier pubkey={c.pubkey} variant="compact" showAvatar={false} linkToProfile={false} className="text-xs" />
                       </div>
+                      {searching && storedIdentity(c) && (
+                        <div className="text-[11px] text-muted-foreground truncate mb-0.5">{storedIdentity(c)}</div>
+                      )}
+                      {searching && searchData?.username && c.pubkey === searchData.username.pubkey && (
+                        // The current holder, who need not be the account the case
+                        // opened about if the username has changed hands.
+                        <div className="text-[11px] text-muted-foreground truncate mb-0.5">
+                          {usernameHolder(searchData.username)} this account{searchData.username.exact ? '' : ' on the name server'}
+                        </div>
+                      )}
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <Badge variant="outline" className="text-[10px] h-4 px-1">
                           {STATE_SHORT[c.state]}
