@@ -1112,21 +1112,18 @@ export async function runTimedSuspensionTick(
       + `was replaced by a newer one${seen ? ` (suspended_at ${seen})` : ''}; closing the timer and leaving the newer one`);
     return closeAlreadyLifted(cur, REPLACED_REASON, 'keep');
   };
-  // Stored errors, each naming what to do, under ALERT_ERROR_CHARS so Phase 3 shows them whole.
+  // Put the diagnosis and operator action first so Phase 3's shortened errors show them.
   // A stored target that is not a valid time can name no suspension, so no lift can be
   // conditional on it: Change end date clears it (changeSuspensionEnd).
   const invalidTargetError = (target: string): string => `stored lift target ${target} is not a valid time, `
     + 'so no lift can be conditional on it; set the end date again to clear it, or unsuspend by hand';
   // A listed suspended_at that is neither the target nor newer than it (compareListedSuspension):
   // not a replacement, so a failed attempt with the target kept.
-  const notTargetError = (order: 'earlier' | 'unreadable', listed: string, target: string): string => {
-    if (parseRelayTime(target) === null) return invalidTargetError(target);
-    return order === 'earlier'
-      ? `relay listed suspended_at ${listed}, earlier than the lift target ${target}; retrying. `
-        + 'If this persists, compare both with listsuspendedpubkeys'
-      : `relay listed a suspended_at that is not a valid time (${listed}); retrying. `
-        + 'If this persists, check it with listsuspendedpubkeys';
-  };
+  const notTargetError = (order: 'earlier' | 'unreadable', listed: string, target: string): string =>
+    (order === 'earlier'
+      ? `relay listed suspended_at ${listed}, earlier than the lift target ${target}`
+      : `relay listed a suspended_at that is not a valid time (${listed}); lift target ${target}`)
+    + '; retrying. If this persists, compare both with listsuspendedpubkeys';
 
   // The timer sent a conditional lift for the stored target (lift_sent_at, written by the claim
   // and by the repair call) since the last moderator write that reset it. Attempts alone are no
@@ -1407,33 +1404,30 @@ export async function runTimedSuspensionTick(
         // without lifting. No suspended_at on this read proves nothing either way, and no
         // target stored means an older build's claim: neither writes a null over a stored
         // target nor closes as replaced.
-        const order = row.lift_suspended_at !== null && entry.suspendedAt !== null
-          ? compareListedSuspension(entry.suspendedAt, row.lift_suspended_at) : 'same';
-        if (order === 'newer') {
-          if (await closeReplaced(cur, row.lift_suspended_at!, entry.suspendedAt!)) {
-            summary.recovered += 1;
-            eventLines.set(row.pubkey,
-              `• ${row.pubkey}: relay step, stale lift claim closed; the suspension it targeted was replaced by a newer one, which was left in place`);
+        const listed = entry.suspendedAt;
+        if (target !== null && listed !== null) {
+          const order = compareListedSuspension(listed, target);
+          if (order === 'newer') {
+            if (await closeReplaced(cur, target, listed)) {
+              summary.recovered += 1;
+              eventLines.set(row.pubkey,
+                `• ${row.pubkey}: relay step, stale lift claim closed; the suspension it targeted was replaced by a newer one, which was left in place`);
+            }
+            return;
           }
-          return;
-        }
-        // An earlier suspended_at (the list still catching up, or a bad target), one that is not
-        // a valid time, or a stored target that is not one: the lift may or may not have landed,
-        // and nothing shows a replacement. Back to active with the target kept, as a counted
-        // failure, so Phase 1 retries conditionally on the same target and the usual alert
-        // follows if reads like this persist. No event line: unlike a recovery, nothing was
-        // settled, and the attempt count alerts on its own.
-        if (order !== 'same') {
-          return fail(cur, `${notTargetError(order, entry.suspendedAt!, row.lift_suspended_at!)} (stale claim)`,
-            { status: 'active', claimed_at: null });
+          if (order !== 'same') {
+            // The lift may or may not have landed. Release the claim and keep the target for
+            // retry. The attempt count alerts if this persists.
+            return fail(cur, `${notTargetError(order, listed, target)} (stale claim)`, { status: 'active', claimed_at: null });
+          }
         }
         // The lift never landed: back to active, and Phase 1 retries it. The target is kept,
         // or taken from this read when the claim has none (an older build's) and the read is a
         // valid time, so the retry lifts only that suspension. A null or malformed read never
         // becomes a target.
-        const readTarget = entry.suspendedAt !== null && parseRelayTime(entry.suspendedAt) !== null ? entry.suspendedAt : null;
+        const readTarget = listed !== null && parseRelayTime(listed) !== null ? listed : null;
         if (await cas(cur, {
-          status: 'active', claimed_at: null, lift_suspended_at: row.lift_suspended_at ?? readTarget,
+          status: 'active', claimed_at: null, lift_suspended_at: target ?? readTarget,
         })) {
           summary.recovered += 1;
           eventLines.set(row.pubkey,
@@ -1651,21 +1645,19 @@ export async function runTimedSuspensionTick(
           // fail() keeps the status, so the claim and its claimed_at stand for Phase 0.
           return fail(cur, `relay unsuspend failed: ${liftError} (read-back unreadable)`);
         } else {
-          const order = back.suspendedAt === null ? null : compareListedSuspension(back.suspendedAt, target);
-          if (order === 'newer') return closeReplaced(cur, target, back.suspendedAt!);
+          const listedBack = back.suspendedAt;
+          if (listedBack !== null) {
+            const order = compareListedSuspension(listedBack, target);
+            if (order === 'newer') return closeReplaced(cur, target, listedBack);
+            if (order !== 'same') {
+              return fail(cur, `read-back: ${notTargetError(order, listedBack, target)} (relay unsuspend failed: ${liftError})`,
+                { status: 'active', claimed_at: null });
+            }
+          }
           // At the target, earlier, not a time, or with no suspended_at to compare: nothing shows
           // a replacement, and a retry is conditional on the target, so going back to active is safe.
-          summary.failed += 1;
-          const seen = order === null ? 'still suspended, no suspended_at listed'
-            : order === 'earlier' ? `at an earlier suspended_at (${back.suspendedAt})`
-              : order === 'unreadable' ? `suspended_at is not a valid time (${back.suspendedAt})` : 'still suspended';
-          const error = `relay unsuspend failed: ${liftError} (read-back ${seen})`;
-          console.error(`[timedSuspensionTick] attempt failed for ${pubkey}: ${error}`);
-          await cas(cur, {
-            status: 'active', attempts: cur.attempts + 1, last_error: error.slice(0, STORED_ERROR_CHARS),
-            last_attempt_at: nowIso, claimed_at: null,
-          });
-          return;
+          const seen = listedBack === null ? 'still suspended, no suspended_at listed' : 'still suspended';
+          return fail(cur, `relay unsuspend failed: ${liftError} (read-back ${seen})`, { status: 'active', claimed_at: null });
         }
       }
       return finishLift(cur, row.set_at);

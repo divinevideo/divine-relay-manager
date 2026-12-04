@@ -550,8 +550,8 @@ describe('conditional lift (Phase 1)', () => {
   // An earlier suspended_at, or one that is not a time, is no replacement either: handled like a
   // read-back still at the target, a retry conditional on SA1.
   it.each([
-    ['an earlier suspended_at', SA0, `read-back at an earlier suspended_at (${SA0})`],
-    ['a suspended_at that is not a time', 'yesterday', 'read-back suspended_at is not a valid time (yesterday)'],
+    ['an earlier suspended_at', SA0, `read-back: relay listed suspended_at ${SA0}, earlier than the lift target ${SA1}`],
+    ['a suspended_at that is not a time', 'yesterday', `read-back: relay listed a suspended_at that is not a valid time (yesterday); lift target ${SA1}`],
   ])('failed with a read-back that lists %s reverts to active, counts the attempt, keeps the target', async (_label, listed, why) => {
     await seed(PK);
     const io = fakeIo({
@@ -567,6 +567,7 @@ describe('conditional lift (Phase 1)', () => {
     const row = (await record())!;
     expect(row).toMatchObject({ status: 'active', attempts: 1, claimed_at: null, lift_suspended_at: SA1 });
     expect(row.last_error).toContain(why);
+    expect(row.last_error).toContain('compare both with listsuspendedpubkeys');
     expect(await decisions()).toEqual([]);
     expect(summary).toMatchObject({ failed: 1, alreadyLifted: 0 });
   });
