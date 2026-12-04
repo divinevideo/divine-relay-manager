@@ -511,12 +511,26 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   } catch (error) {
     if (!String(error).includes('duplicate column name')) throw error;
   }
-  // Check for the column without starting a write transaction on an upgraded database.
+  // Check for the column without starting a write transaction on an upgraded database, and without
+  // reading error text to decide whether it is missing: every route behind ensureSchemaOnce fails if
+  // this throws. The read below succeeds on every call once the column exists. Only when it fails
+  // is the column list consulted (PRAGMA table_info, the statement form D1 documents as supported):
+  // a missing column is added, and any other failure is raised as it was. The one error text still
+  // matched is the duplicate-column swallow for a concurrent upgrade below, and it heals itself: if
+  // that wording ever differed, only that call would throw, and the next call's read would find the
+  // column the other worker added.
+  let promptColumnMissing = false;
   try {
     await db.prepare(`SELECT last_prompted_at FROM timed_suspensions LIMIT 0`).run();
-  } catch (error) {
-    if (!String(error).includes('no such column: last_prompted_at')) throw error;
-    // Add and backfill in one transaction so a retry or concurrent caller sees both changes.
+  } catch (probeError) {
+    const { results: columns } = await db.prepare(`PRAGMA table_info(timed_suspensions)`).all<{ name: string }>();
+    if (columns.some(column => column.name === 'last_prompted_at')) throw probeError;
+    promptColumnMissing = true;
+  }
+  if (promptColumnMissing) {
+    // Add and backfill in one transaction so a retry or concurrent caller sees both changes. A
+    // concurrent caller that added the column after the check fails this batch on the duplicate
+    // ALTER; its own copy then stands, and this batch's copy rolls back with it.
     try {
       await db.batch([
         db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN last_prompted_at TEXT`),

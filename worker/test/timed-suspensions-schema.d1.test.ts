@@ -168,6 +168,72 @@ describe('timed_suspensions schema', () => {
     } finally { await fresh.dispose(); }
   });
 
+  // Two workers upgrade at once: the other one adds the column and copies its values after this
+  // one's probe found the column missing, so this one's batch fails on the duplicate ALTER. That
+  // error is swallowed, and the batch's own copy rolls back, so the other worker's values stand.
+  it('a concurrent upgrade that adds the column between the probe and the batch is swallowed', async () => {
+    const fresh = new Miniflare(miniflareOptions);
+    try {
+      const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
+      await loadMigrations(db2, PRE_0025);
+      await insertAlerted(db2, PK, ALERTED);
+      let raced = false;
+      const racing = new Proxy(db2, {
+        get(target, prop) {
+          if (prop === 'prepare') {
+            return (sql: string) => {
+              const stmt = target.prepare(sql);
+              if (!/PRAGMA table_info\(timed_suspensions\)/.test(sql)) return stmt;
+              return {
+                all: async () => {
+                  const probed = await stmt.all();
+                  if (!raced) {
+                    raced = true;
+                    await target.batch([
+                      target.prepare('ALTER TABLE timed_suspensions ADD COLUMN last_prompted_at TEXT'),
+                      target.prepare(`UPDATE timed_suspensions SET last_prompted_at = 'WINNER'`),
+                    ]);
+                  }
+                  return probed;
+                },
+              };
+            };
+          }
+          const value = Reflect.get(target, prop);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+
+      await ensureSchema(racing);
+
+      expect(raced).toBe(true);
+      expect(await promptedAt(db2, PK)).toBe('WINNER');
+    } finally { await fresh.dispose(); }
+  });
+
+  // The column check never reads an error message: a probe that fails while the column exists
+  // (any other error) is not taken for a missing column, and its error is raised as it was.
+  it('a probe failure while the column exists is raised, not taken for a missing column', async () => {
+    const fresh = new Miniflare(miniflareOptions);
+    try {
+      const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
+      await ensureSchema(db2);
+      const failingProbe = new Proxy(db2, {
+        get(target, prop) {
+          if (prop === 'prepare') {
+            return (sql: string) => (/SELECT last_prompted_at FROM timed_suspensions LIMIT 0/.test(sql)
+              ? { run: async () => { throw new Error('D1 is unavailable'); } }
+              : target.prepare(sql));
+          }
+          const value = Reflect.get(target, prop);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+
+      await expect(ensureSchema(failingProbe)).rejects.toThrow('D1 is unavailable');
+    } finally { await fresh.dispose(); }
+  });
+
   it('a row prompted within 12 hours before the column existed is not prompted again on the first tick', async () => {
     const fresh = new Miniflare(miniflareOptions);
     try {

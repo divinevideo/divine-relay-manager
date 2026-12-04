@@ -1089,17 +1089,15 @@ export async function runTimedSuspensionTick(
   // have landed late: Keycast can then still read suspended and no restored message went out.
   // Closing is still right, so nothing more is written, but a person is told once so the account
   // does not stay half restored unnoticed.
+  // A target that is not a valid time gets no restore-repair note: the relay refuses a conditional
+  // lift with it, so no lift of the timer's can have landed and there is nothing of its to repair.
   const closeNotSuspended = async (cur: RowCursor, row: SuspensionRecord): Promise<boolean> => {
     const closed = await closeAlreadyLifted(cur, NOT_SUSPENDED_REASON, 'clear');
     if (closed && row.lift_suspended_at !== null) {
-      const repairNote = parseRelayTime(row.lift_suspended_at) === null
-        ? 'The relay\'s restore repair (restore row and CDN purge) was skipped because '
-          + `the stored lift target ${row.lift_suspended_at} is not a valid time, so the account's content may stay hidden for up to 48 hours. `
-        : '';
       eventLines.set(cur.pubkey,
         `• ${cur.pubkey}: relay step, the relay no longer lists the suspension the timer had tried to lift, `
         + 'so the timer closed without a restore. If that earlier lift landed late, check Keycast and whether '
-        + 'a restored message already went out. ' + repairNote + MANUAL_RESTORE_NOTICE_CHECK);
+        + 'a restored message already went out. ' + MANUAL_RESTORE_NOTICE_CHECK);
     }
     return closed;
   };
@@ -1110,9 +1108,12 @@ export async function runTimedSuspensionTick(
   };
   // Put the diagnosis and operator action first so Phase 3's shortened errors show them.
   // A stored target that is not a valid time can name no suspension, so no lift can be
-  // conditional on it: Change end date clears it (changeSuspensionEnd).
-  const invalidTargetError = (target: string): string => `stored lift target ${target} is not a valid time, `
-    + 'so no lift can be conditional on it; set the end date again to clear it, or unsuspend by hand';
+  // conditional on it: Change end date clears it (changeSuspensionEnd). Change end date refuses an
+  // age_review suspension, which the age-review flow lifts, so that advice is left out there.
+  const invalidTargetError = (target: string, ageReview = false): string => `stored lift target ${target} is not a valid time, `
+    + (ageReview
+      ? 'so no lift can be conditional on it; this is an age-review suspension, handled from the Age Review flow, not by the timer'
+      : 'so no lift can be conditional on it; set the end date again to clear it, or unsuspend by hand');
   // A listed suspended_at that is neither the target nor newer than it (compareListedSuspension):
   // not a replacement, so a failed attempt with the target kept.
   const notTargetError = (order: 'earlier' | 'unreadable', listed: string, target: string): string =>
@@ -1392,7 +1393,8 @@ export async function runTimedSuspensionTick(
       const target = row.lift_suspended_at;
       if (target !== null && parseRelayTime(target) === null) {
         if (!entry.suspended) return closeNotSuspended(cur, row);
-        return fail(cur, `${invalidTargetError(target)} (stale claim)`, { status: 'active', claimed_at: null });
+        return fail(cur, `${invalidTargetError(target, entry.reason === 'age_review')} (stale claim)`,
+          { status: 'active', claimed_at: null });
       }
       if (entry.suspended) {
         // The claim targeted a relay suspension (lift_suspended_at). Read against it now:
@@ -1512,7 +1514,7 @@ export async function runTimedSuspensionTick(
       const storedTarget = row.lift_suspended_at;
       if (storedTarget !== null && parseRelayTime(storedTarget) === null) {
         if (!entry.suspended) return closeNotSuspended(cur, row);
-        return fail(cur, invalidTargetError(storedTarget));
+        return fail(cur, invalidTargetError(storedTarget, entry.reason === 'age_review'));
       }
       if (!entry.suspended) {
         // A lift sent by an earlier tick can land after its read-back. Repair it on the relay,
@@ -1539,13 +1541,20 @@ export async function runTimedSuspensionTick(
       // has a target, a missing timestamp also leaves the suspension's identity unconfirmed.
       const listed = entry.suspendedAt;
       if (storedTarget !== null) {
-        if (listed === null) return fail(cur, 'relay listed no suspended_at, so the lift cannot be conditional');
+        // With lifting off this read also withholds the manual prompt, so the stored error (what
+        // the failure alert shows) carries the by-hand action too.
+        if (listed === null) {
+          return fail(cur, 'relay listed no suspended_at, so the lift cannot be conditional. '
+            + 'If this persists, check it with listsuspendedpubkeys or unsuspend by hand');
+        }
         const order = compareListedSuspension(listed, storedTarget);
         if (order === 'newer') return closeReplaced(cur, storedTarget, listed);
         if (order !== 'same') return fail(cur, notTargetError(order, listed, storedTarget));
       } else if (listed !== null && parseRelayTime(listed) === null) {
-        return fail(cur, `relay listed a suspended_at that is not a valid time (${listed}), `
-          + 'so the lift cannot be conditional; retrying. If this persists, check it with listsuspendedpubkeys');
+        // The listed value goes last: it comes from the relay and has no length limit, so the
+        // action must sit before it to survive Phase 3's shortened errors.
+        return fail(cur, 'relay listed a suspended_at that is not a valid time, so the lift cannot be conditional. '
+          + `If this persists, check it with listsuspendedpubkeys or unsuspend by hand. Listed: ${listed}`);
       }
 
       // Automatic lifting off: everything above said this row would be lifted now. No claim,

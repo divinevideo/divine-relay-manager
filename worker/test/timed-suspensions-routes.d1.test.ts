@@ -1132,8 +1132,9 @@ describe('unbanpubkey and a running suspension', () => {
   });
 
   // A stored target that is not a valid time can never be lifted conditionally (the tick fails it
-  // closed), so an unban that resumes clears it, as Change end date does, with its sent lift. The
-  // end is then told and reported as for any resumed suspension.
+  // closed), so an explicit Resume clears it, as Change end date does, with its sent lift. The end
+  // is then told and reported as for any resumed suspension. A choice-less unban never chose that
+  // end, so it keeps the target (the tests below).
   it('explicit resume clears a stored target that is not a valid time', async () => {
     const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T12:00:00.000Z')]]) });
     await seedRecord('active', FUTURE_END, 0, '2026-11-31T12:00:00.000Z');
@@ -1155,6 +1156,22 @@ describe('unbanpubkey and a running suspension', () => {
     expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
     expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, lift_suspended_at: invalidTarget, end_told: 0 });
     expect(fake.notifies).toEqual([]);
+  });
+
+  // The kept invalid target means the timer will not lift at that end, so a date the person was
+  // told will not hold: it is withdrawn, as for a kept newer target, and the target stays.
+  it('a choice-less unban that keeps an invalid target withdraws a told end date and clears end_told', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T12:00:00.000Z')]]) });
+    const invalidTarget = '2026-11-31T12:00:00.000Z';
+    await seedRecord('active', FUTURE_END, 1, invalidTarget);
+    const res = await unban();
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
+    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, lift_suspended_at: invalidTarget, end_told: 0 });
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0]).toMatchObject({
+      action: 'ACCOUNT_SUSPENSION_CHANGED', recipientPubkey: PK, reason: 'Suspension end date withdrawn', endDateWithdrawn: true,
+    });
   });
 
   // An earlier suspended_at than the target is a list read still catching up, not a newer

@@ -830,8 +830,9 @@ describe('conditional lift (Phase 1)', () => {
       expectNoLift(io);
       const row = (await record())!;
       expect(row).toMatchObject({ status: 'active', attempts: 1, claimed_at: null, lift_suspended_at: null, lift_sent_at: null, version: 2 });
-      expect(row.last_error).toContain(`not a valid time (${listed})`);
-      expect(row.last_error).toContain('If this persists, check it with listsuspendedpubkeys');
+      // The action comes before the relay's value, so a long value cannot push it past the alert cut.
+      expect(row.last_error).toBe('relay listed a suspended_at that is not a valid time, so the lift cannot be conditional. '
+        + `If this persists, check it with listsuspendedpubkeys or unsuspend by hand. Listed: ${listed}`);
 
       const second = await runTimedSuspensionTick(env(), io, at(5));
       expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK, SA1]]);
@@ -850,7 +851,7 @@ describe('conditional lift (Phase 1)', () => {
     expectNoLift(io);
     expect(await record()).toMatchObject({
       status: 'active', attempts: 2, claimed_at: null, lift_suspended_at: SA1, version: 2,
-      last_error: 'relay listed no suspended_at, so the lift cannot be conditional',
+      last_error: 'relay listed no suspended_at, so the lift cannot be conditional. If this persists, check it with listsuspendedpubkeys or unsuspend by hand',
     });
     expect(await decisions()).toEqual([]);
     expect(summary).toMatchObject({ failed: 1, alreadyLifted: 0 });
@@ -1967,9 +1968,8 @@ describe('recovery and alerts', () => {
   // date nor Unsuspend is accepted for an account the relay no longer suspends, so the timer closes
   // as not suspended, with the alert asking a person to check Keycast and the restored message.
   const NOT_SUSPENDED_ALERT = 'the relay no longer lists the suspension the timer had tried to lift';
-  // The relay's restore repair (restore row, CDN purge) is skipped too, and the alert says so.
-  const REPAIR_SKIPPED = 'The relay\'s restore repair (restore row and CDN purge) was skipped because the stored lift target '
-    + 'garbage is not a valid time, so the account\'s content may stay hidden for up to 48 hours.';
+  // No restore-repair note: the relay refuses a conditional lift with a target that is not a valid
+  // time, so no lift of the timer's can have landed, and there is nothing of its to repair.
   it.each([true, false])('an invalid stale claim target closes with the manual check alert (auto-lift %s)', async (autoLift) => {
     await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: 'garbage' });
     const io = fakeIo({ hasOpenAgeReviewCase: async () => true, readSuspension: async () => ({ suspended: false }) });
@@ -1984,7 +1984,7 @@ describe('recovery and alerts', () => {
     expect(summary).toMatchObject({ failed: 0, alreadyLifted: 1 });
     expect(io.alert).toHaveBeenCalledTimes(1);
     expect(io.alert.mock.calls[0][0]).toContain(NOT_SUSPENDED_ALERT);
-    expect(io.alert.mock.calls[0][0]).toContain(REPAIR_SKIPPED);
+    expect(io.alert.mock.calls[0][0]).not.toContain('restore repair');
   });
 
   it.each([SENT_EARLIER, null])('an invalid active target closes with the manual check alert (sent at %s)', async (sentAt) => {
@@ -1997,7 +1997,28 @@ describe('recovery and alerts', () => {
     expect((await record())!.status).toBe('already_lifted');
     expect(summary).toMatchObject({ failed: 0, alreadyLifted: 1 });
     expect(io.alert.mock.calls[0][0]).toContain(NOT_SUSPENDED_ALERT);
-    expect(io.alert.mock.calls[0][0]).toContain(REPAIR_SKIPPED);
+    expect(io.alert.mock.calls[0][0]).not.toContain('restore repair');
+  });
+
+  // An age-review suspension: Change end date refuses it, so its invalid-target failure never says
+  // to set the end date again. It is handled from the Age Review flow, not by the timer.
+  // The stale claim holds Phase 1 (an open case) so the row shows only Phase 0's failure.
+  it.each([
+    ['a due row', { attempts: 1, lift_suspended_at: 'garbage' }, false],
+    ['a stale claim', { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: 'garbage' }, true],
+  ] as const)('an invalid target on an age_review suspension (%s) fails without the end-date advice', async (_label, s, hold) => {
+    await seed(PK, s);
+    const io = fakeIo({ hasOpenAgeReviewCase: async () => hold,
+      readSuspension: async () => ({ suspended: true, reason: 'age_review', suspendedAt: SA1 }) });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+
+    expectNoLift(io);
+    const row = (await record())!;
+    expect(row).toMatchObject({ status: 'active', claimed_at: null, lift_suspended_at: 'garbage' });
+    expect(row.last_error).toContain('stored lift target garbage is not a valid time');
+    expect(row.last_error).toContain('handled from the Age Review flow, not by the timer');
+    expect(row.last_error).not.toContain('set the end date again');
   });
 
   it('a stale claim with no target returns to active targeting the value it read', async () => {
@@ -2322,6 +2343,9 @@ describe('automatic lifting switched off', () => {
     expect(io.alert).not.toHaveBeenCalled();
     expect(await record()).toMatchObject({ status: 'active', attempts: 1, lift_suspended_at, last_prompted_at: null });
     expect(summary).toMatchObject({ failed: 1, alreadyLifted: 0, dueForManualLift: 0 });
+    // With lifting off the prompt is withheld, so the stored error (what the failure alert shows)
+    // carries the action that applies: unsuspend by hand.
+    expect((await record())!.last_error).toContain('If this persists, check it with listsuspendedpubkeys or unsuspend by hand');
   });
 
   // The failure alert and the manual-lift prompt keep separate throttles: three earlier reads
