@@ -504,6 +504,43 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     if (!String(error).includes('duplicate column name')) throw error;
   }
 
+  // When the timer sent a conditional lift for the stored target, and when it last prompted a
+  // manual lift. Keep in sync with migration 0025 (same columns, same order, same copy).
+  try {
+    await db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN lift_sent_at TEXT`).run();
+  } catch (error) {
+    if (!String(error).includes('duplicate column name')) throw error;
+  }
+  // Check for the column without starting a write transaction on an upgraded database, and without
+  // reading error text to decide whether it is missing: every route behind ensureSchemaOnce fails if
+  // this throws. The read below succeeds on every call once the column exists. Only when it fails
+  // is the column list consulted (PRAGMA table_info, the statement form D1 documents as supported):
+  // a missing column is added, and any other failure is raised as it was. The one error text still
+  // matched is the duplicate-column swallow for a concurrent upgrade below, and it heals itself: if
+  // that wording ever differed, only that call would throw, and the next call's read would find the
+  // column the other worker added.
+  let promptColumnMissing = false;
+  try {
+    await db.prepare(`SELECT last_prompted_at FROM timed_suspensions LIMIT 0`).run();
+  } catch (probeError) {
+    const { results: columns } = await db.prepare(`PRAGMA table_info(timed_suspensions)`).all<{ name: string }>();
+    if (columns.some(column => column.name === 'last_prompted_at')) throw probeError;
+    promptColumnMissing = true;
+  }
+  if (promptColumnMissing) {
+    // Add and backfill in one transaction so a retry or concurrent caller sees both changes. A
+    // concurrent caller that added the column after the check fails this batch on the duplicate
+    // ALTER; its own copy then stands, and this batch's copy rolls back with it.
+    try {
+      await db.batch([
+        db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN last_prompted_at TEXT`),
+        db.prepare(`UPDATE timed_suspensions SET last_prompted_at = last_alerted_at WHERE last_alerted_at IS NOT NULL`),
+      ]);
+    } catch (upgradeError) {
+      if (!String(upgradeError).includes('duplicate column name: last_prompted_at')) throw upgradeError;
+    }
+  }
+
   // Relay Manager's own copy of reports, plus resolution labels. Keep in sync with migration 0022.
   await db.prepare(`CREATE TABLE IF NOT EXISTS report_index (
     report_id TEXT PRIMARY KEY,
