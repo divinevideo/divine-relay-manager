@@ -1134,16 +1134,27 @@ describe('unbanpubkey and a running suspension', () => {
   // A stored target that is not a valid time can never be lifted conditionally (the tick fails it
   // closed), so an unban that resumes clears it, as Change end date does, with its sent lift. The
   // end is then told and reported as for any resumed suspension.
-  it.each([['resume', 'resume'], ['a choice-less unban', undefined]])('%s clears a stored target that is not a valid time', async (_label, choice) => {
+  it('explicit resume clears a stored target that is not a valid time', async () => {
     const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T12:00:00.000Z')]]) });
     await seedRecord('active', FUTURE_END, 0, '2026-11-31T12:00:00.000Z');
     await DB.prepare('UPDATE timed_suspensions SET lift_sent_at = ? WHERE pubkey = ?').bind('2026-11-20T00:00:00.000Z', PK).run();
-    const res = await unban(choice);
+    const res = await unban('resume');
 
     expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
     expect(await DB.prepare('SELECT lift_suspended_at, lift_sent_at FROM timed_suspensions WHERE pubkey = ?').bind(PK).first())
       .toEqual({ lift_suspended_at: null, lift_sent_at: null });
     expect(fake.notifies.map(n => n.action)).toEqual(['ACCOUNT_SUSPENSION_CHANGED']);
+  });
+
+  it('a choice-less unban keeps an invalid target without assigning the old end date', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T12:00:00.000Z')]]) });
+    const invalidTarget = '2026-11-31T12:00:00.000Z';
+    await seedRecord('active', FUTURE_END, 0, invalidTarget);
+    const res = await unban();
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
+    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, lift_suspended_at: invalidTarget, end_told: 0 });
+    expect(fake.notifies).toEqual([]);
   });
 
   // An earlier suspended_at than the target is a list read still catching up, not a newer

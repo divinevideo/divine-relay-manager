@@ -763,9 +763,8 @@ export async function applyUnbanChoice(
   let reactivated = false;
   // The resumed record, for the told-end flag: set_at plus ends_at name the notice it describes.
   let resumed: { setAt: string; endTold: boolean } | null = null;
-  // Non-null when the relay lists a newer suspension and this unban kept the older lift target
-  // so the tick closes the superseded timer as replaced instead of lifting the newer suspension.
-  let keptStaleTarget: string | null = null;
+  // Kept targets that no longer identify a suspension this timer can lift.
+  let keptUnusableTarget: string | null = null;
   if (db) {
     try {
       const row = await getSuspensionRecord(db, pubkey);
@@ -791,18 +790,18 @@ export async function applyUnbanChoice(
             && compareListedSuspension(entry.suspendedAt, row.lift_suspended_at) === 'newer';
           const willTellEnd = choice === 'resume' && a.autoLift && endsAt !== null
             && new Date(endsAt).getTime() > a.now.getTime() && entry.reason !== 'age_review';
-          // A stored target that is not a valid time can never be lifted conditionally (the tick
-          // fails it closed), so any unban that writes the record clears it, as Change end date does.
+          // An explicit resume can reset an invalid target, like Change end date. A choice-less
+          // unban keeps it because the old end date may belong to a different suspension.
           const invalidTarget = row.lift_suspended_at !== null && parseRelayTime(row.lift_suspended_at) === null;
-          const staleTarget = (willTellEnd && newerOnRelay) || invalidTarget;
-          keptStaleTarget = !willTellEnd && newerOnRelay ? row.lift_suspended_at : null;
+          const resetTarget = (willTellEnd && newerOnRelay) || (choice === 'resume' && invalidTarget);
+          keptUnusableTarget = !resetTarget && (newerOnRelay || invalidTarget) ? row.lift_suspended_at : null;
           const won = await casSuspensionRecord(db, pubkey, row.version, {
             // Restarting a paused timer resets its attempts and alert stamps, and so forgets a lift
             // sent before the ban (as Change end date does). A cleared target takes its sent lift with it.
             ...(row.status === 'cancelled_ban' && {
               status: 'active', attempts: 0, last_error: null, last_alerted_at: null, last_prompted_at: null, lift_sent_at: null,
             }),
-            ...(staleTarget && { lift_suspended_at: null, lift_sent_at: null }),
+            ...(resetTarget && { lift_suspended_at: null, lift_sent_at: null }),
           });
           if (!won) return unknown();
           reactivated = row.status === 'cancelled_ban';
@@ -823,25 +822,22 @@ export async function applyUnbanChoice(
   // lifts automatically, so the told date no longer applies, whatever end the record holds), or
   // when the record has no end (an earlier withdrawal was not accepted), as an undated suspend
   // does. Not for an age_review relay row either.
-  // A kept older lift target (keptStaleTarget: the relay lists a newer suspension) sends no
-  // dated notice: the tick closes this timer as replaced at its end, with no lift and no
-  // message. So a future end the person was told will not hold, and it is withdrawn here too.
+  // An unusable target leaves the timer unable to lift the current suspension. Withdraw any
+  // future end the person was told.
   const recordDb = db;
   if (recordDb && resumed && entry.reason !== 'age_review') {
     const key = { pubkey, setAt: resumed.setAt, endsAt };
-    if (keptStaleTarget === null && a.autoLift && endsAt !== null && new Date(endsAt).getTime() > a.now.getTime()) {
+    if (keptUnusableTarget === null && a.autoLift && endsAt !== null && new Date(endsAt).getTime() > a.now.getTime()) {
       waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension resumed', endsAt,
         () => markEndTold(recordDb, key, 1)));
     } else if (resumed.endTold && (!a.autoLift || endsAt === null
-      || (keptStaleTarget !== null && new Date(endsAt).getTime() > a.now.getTime()))) {
-      const withdrawKey = keptStaleTarget !== null ? { ...key, liftSuspendedAt: keptStaleTarget } : key;
+      || (keptUnusableTarget !== null && new Date(endsAt).getTime() > a.now.getTime()))) {
+      const withdrawKey = keptUnusableTarget !== null ? { ...key, liftSuspendedAt: keptUnusableTarget } : key;
       waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, END_WITHDRAWN,
         () => markEndTold(recordDb, withdrawKey, 0)));
     }
   }
-  // When the older lift target was kept, the obsolete timer will close as replaced rather than
-  // lifting the newer suspension, so report no end date to the caller and decision log.
-  const reportedEndsAt = keptStaleTarget !== null ? null : endsAt;
+  const reportedEndsAt = keptUnusableTarget !== null ? null : endsAt;
   const reason = `Unbanned; suspension resumed ${reportedEndsAt ? `until ${formatSuspensionEnd(reportedEndsAt)}` : 'with no end date'}`;
   const decisionRecorded = await decide(SUSPENSION_ACTIONS.change, reason);
   // The default writes no row of its own, but restarting a timer the ban had paused is a
