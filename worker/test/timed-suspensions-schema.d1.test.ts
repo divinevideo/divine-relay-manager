@@ -151,6 +151,23 @@ describe('timed_suspensions schema', () => {
     } finally { await fresh.dispose(); }
   });
 
+  it('retries the prompt backfill if the schema upgrade is interrupted', async () => {
+    const fresh = new Miniflare(miniflareOptions);
+    try {
+      const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
+      await loadMigrations(db2, PRE_0025);
+      await insertAlerted(db2, PK, ALERTED);
+      await db2.prepare(`CREATE TRIGGER interrupt_backfill BEFORE UPDATE ON timed_suspensions
+        BEGIN SELECT RAISE(ABORT, 'backfill interrupted'); END`).run();
+
+      await expect(ensureSchema(db2)).rejects.toThrow('backfill interrupted');
+      await db2.prepare('DROP TRIGGER interrupt_backfill').run();
+      await ensureSchema(db2);
+
+      expect(await promptedAt(db2, PK)).toBe(ALERTED);
+    } finally { await fresh.dispose(); }
+  });
+
   it('a row prompted within 12 hours before the column existed is not prompted again on the first tick', async () => {
     const fresh = new Miniflare(miniflareOptions);
     try {

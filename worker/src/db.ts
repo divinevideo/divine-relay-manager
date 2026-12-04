@@ -511,19 +511,20 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   } catch (error) {
     if (!String(error).includes('duplicate column name')) throw error;
   }
-  let promptColumnAdded = false;
+  // Check for the column without starting a write transaction on an upgraded database.
   try {
-    await db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN last_prompted_at TEXT`).run();
-    promptColumnAdded = true;
+    await db.prepare(`SELECT last_prompted_at FROM timed_suspensions LIMIT 0`).run();
   } catch (error) {
-    if (!String(error).includes('duplicate column name')) throw error;
-  }
-  // Once, only in the call that added the column: the manual-lift prompt used to be throttled by
-  // last_alerted_at, so copying it over keeps a row prompted in the last 12 hours from being
-  // prompted again at deploy. last_alerted_at also holds failure alerts, which held a row out of
-  // the prompt query the same way, so the copy keeps that row's next prompt where it would have been.
-  if (promptColumnAdded) {
-    await db.prepare(`UPDATE timed_suspensions SET last_prompted_at = last_alerted_at WHERE last_alerted_at IS NOT NULL`).run();
+    if (!String(error).includes('no such column: last_prompted_at')) throw error;
+    // Add and backfill in one transaction so a retry or concurrent caller sees both changes.
+    try {
+      await db.batch([
+        db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN last_prompted_at TEXT`),
+        db.prepare(`UPDATE timed_suspensions SET last_prompted_at = last_alerted_at WHERE last_alerted_at IS NOT NULL`),
+      ]);
+    } catch (upgradeError) {
+      if (!String(upgradeError).includes('duplicate column name: last_prompted_at')) throw upgradeError;
+    }
   }
 
   // Relay Manager's own copy of reports, plus resolution labels. Keep in sync with migration 0022.
