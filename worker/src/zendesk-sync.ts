@@ -119,6 +119,25 @@ export async function addZendeskInternalNote(
     console.warn('[addZendeskInternalNote] Missing Zendesk credentials, skipping');
     return false;
   }
+  return putZendeskTicket(creds, ticketId, note, env, solve, timeoutMs);
+}
+
+// The Zendesk PUT itself, for callers that already hold the credentials, so a
+// fan-out over many tickets reads them once rather than once per ticket.
+async function putZendeskTicket(
+  creds: ResolvedZendeskCreds,
+  ticketId: number,
+  note: string,
+  env: ZendeskSyncEnv,
+  solve: boolean,
+  timeoutMs?: number,
+): Promise<boolean> {
+  // An explicit timer, cleared once the request settles, rather than
+  // AbortSignal.timeout: the same bound, and a test clock can drive it.
+  const controller = timeoutMs ? new AbortController() : undefined;
+  const timer = controller
+    ? setTimeout(() => controller.abort(new DOMException('Zendesk request timed out', 'TimeoutError')), timeoutMs)
+    : undefined;
 
   try {
     const auth = btoa(`${creds.email}/token:${creds.apiToken}`);
@@ -156,7 +175,7 @@ export async function addZendeskInternalNote(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(payload),
-      ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
+      ...(controller ? { signal: controller.signal } : {}),
     });
 
     if (!response.ok) {
@@ -164,11 +183,50 @@ export async function addZendeskInternalNote(
       console.error(`[addZendeskInternalNote] Failed: ${response.status} - ${errorText}`);
       return false;
     }
+    // Release the connection: Workers count a connection open until its body
+    // is read or cancelled, and allow only a few at once per request.
+    try {
+      await response.body?.cancel();
+    } catch {
+      // The update already landed; a failed cancel changes nothing about it.
+    }
     return true;
   } catch (error) {
     console.error('[addZendeskInternalNote] Error:', error);
     return false;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+// Bounds on closing linked tickets after a moderation action (#257). A few
+// tickets at a time, each bounded, and no new ticket started once the budget is
+// spent, keep one sync near budget + one ticket timeout (about 20s) however many
+// tickets one target has. A ticket not started, or not confirmed by Zendesk,
+// stays open in D1, so the next action or a manual close retries it.
+const ZENDESK_SYNC_CONCURRENCY = 4;
+const ZENDESK_SYNC_DEFAULT_TICKET_TIMEOUT_MS = 5_000;
+const ZENDESK_SYNC_BUDGET_MS = 15_000;
+
+// The admin UI gives up on a request after 30s (API_TIMEOUT_MS in
+// src/lib/adminApi.ts) and tells the moderator the action "may still have
+// applied". The sync runs after the action's own work, which for a ban can
+// already be 20s, so a moderator-facing caller also passes a deadline counted
+// from when the request arrived. 25s leaves 5s for the network and the reply.
+const ZENDESK_RESPONSE_DEADLINE_MS = 25_000;
+
+export function zendeskResponseDeadline(requestReceivedAt: number): number {
+  return requestReceivedAt + ZENDESK_RESPONSE_DEADLINE_MS;
+}
+
+export interface ZendeskSyncOptions {
+  // Bounds each ticket update separately, so one slow ticket cannot use up the
+  // time of the tickets after it. Defaults to ZENDESK_SYNC_DEFAULT_TICKET_TIMEOUT_MS.
+  timeoutMs?: number;
+  // Absolute time (epoch ms) a moderator-facing caller must answer by, from
+  // zendeskResponseDeadline. No ticket starts at or after it, and none runs
+  // past it. Callers outside a moderator's request (queue consumers) omit it.
+  deadlineAt?: number;
 }
 
 export async function syncZendeskAfterAction(
@@ -177,10 +235,10 @@ export async function syncZendeskAfterAction(
   targetType: 'event' | 'pubkey' | 'media',
   targetId: string,
   moderator: string,
-  // Bounds each ticket update separately, so one slow ticket cannot use up
-  // the time of the tickets after it.
-  timeoutMs?: number
+  options: ZendeskSyncOptions = {},
 ): Promise<void> {
+  const startedAt = Date.now();
+  const { timeoutMs, deadlineAt } = options;
   console.log('[syncZendeskAfterAction] Called with:', { action, targetType, targetId, moderator });
 
   if (!env.DB) {
@@ -252,28 +310,69 @@ export async function syncZendeskAfterAction(
       `**Time:** ${timestamp}`,
     ].join('\n');
 
-    for (const { ticket_id } of linkedTickets) {
-      const posted = await addZendeskInternalNote(ticket_id, note, env, isResolution, timeoutMs);
+    // Read once, after the no-ticket return: most actions have no linked ticket
+    // and need no secrets read at all.
+    const creds = await resolveZendeskCreds(env);
+    if (!creds) {
+      console.warn('[syncZendeskAfterAction] Missing Zendesk credentials; linked tickets left open');
+      return;
+    }
+    const ticketTimeoutMs = timeoutMs ?? ZENDESK_SYNC_DEFAULT_TICKET_TIMEOUT_MS;
+    // No ticket starts after the earlier of the sync's own budget and the
+    // caller's deadline.
+    const stopStartingAt = Math.min(startedAt + ZENDESK_SYNC_BUDGET_MS, deadlineAt ?? Infinity);
+    const db = env.DB;
 
-      // Record the D1 resolution ONLY when Zendesk actually confirmed the close.
-      // The panel reads this status; marking a row resolved after a failed solve
-      // would show "Closed ✓" over a still-open ticket and hide the Close button.
-      // Leaving it 'open' keeps the row honest and lets the next action (or a manual
-      // close) retry. Still best-effort: this never throws — the moderation action
-      // itself already succeeded.
-      if (isResolution && posted) {
-        await env.DB.prepare(`
-          UPDATE zendesk_tickets
-          SET status = 'resolved',
-              resolved_at = CURRENT_TIMESTAMP,
-              resolution_action = ?,
-              resolution_moderator = ?
-          WHERE ticket_id = ?
-        `).bind(action, moderator, ticket_id).run();
-        console.log(`[syncZendeskAfterAction] Resolved ticket #${ticket_id} with action: ${action}`);
-      } else if (isResolution) {
-        console.warn(`[syncZendeskAfterAction] Zendesk solve failed for ticket #${ticket_id}; left open for retry`);
+    const closeTicket = async (ticket_id: number) => {
+      // Caught per ticket: one ticket's failure must neither stop the others nor
+      // reject the Promise.all below while other lanes are still running.
+      try {
+        // Never past the caller's deadline. Positive: a ticket only starts
+        // before stopStartingAt, which is no later than the deadline.
+        const timeout = deadlineAt === undefined
+          ? ticketTimeoutMs
+          : Math.min(ticketTimeoutMs, deadlineAt - Date.now());
+        const posted = await putZendeskTicket(creds, ticket_id, note, env, isResolution, timeout);
+
+        // Record the D1 resolution ONLY when Zendesk actually confirmed the close.
+        // The panel reads this status; marking a row resolved after a failed solve
+        // would show "Closed ✓" over a still-open ticket and hide the Close button.
+        // Leaving it 'open' keeps the row honest and lets the next action (or a manual
+        // close) retry. Still best-effort: this never throws — the moderation action
+        // itself already succeeded.
+        if (isResolution && posted) {
+          await db.prepare(`
+            UPDATE zendesk_tickets
+            SET status = 'resolved',
+                resolved_at = CURRENT_TIMESTAMP,
+                resolution_action = ?,
+                resolution_moderator = ?
+            WHERE ticket_id = ?
+          `).bind(action, moderator, ticket_id).run();
+          console.log(`[syncZendeskAfterAction] Resolved ticket #${ticket_id} with action: ${action}`);
+        } else if (isResolution) {
+          console.warn(`[syncZendeskAfterAction] Zendesk solve failed for ticket #${ticket_id}; left open for retry`);
+        }
+      } catch (error) {
+        console.error(`[syncZendeskAfterAction] Error closing ticket #${ticket_id}:`, error);
       }
+    };
+
+    // Each lane takes the next ticket until none are left or time is up.
+    let next = 0;
+    const lane = async () => {
+      while (next < linkedTickets.length && Date.now() < stopStartingAt) {
+        await closeTicket(linkedTickets[next++].ticket_id);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(ZENDESK_SYNC_CONCURRENCY, linkedTickets.length) }, lane));
+
+    const notStarted = linkedTickets.length - next;
+    if (notStarted > 0) {
+      // Only a resolution leaves something to retry: the ticket stays open, and
+      // the next action or a manual close picks it up. A skipped note is not retried.
+      console.warn(`[syncZendeskAfterAction] Time limit reached; ${notStarted} linked ticket(s) not attempted` +
+        (isResolution ? ', left open for retry' : ''));
     }
   } catch (error) {
     console.error('[syncZendeskAfterAction] Error:', error);
