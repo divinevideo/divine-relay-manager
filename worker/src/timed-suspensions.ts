@@ -1545,16 +1545,17 @@ export async function runTimedSuspensionTick(
       // An age-review suspension is the age-review flow's to lift, never the timer's.
       if (entry.reason === 'age_review') return fail(cur, 'age_review row');
 
-      // A newer suspension supersedes this timer. Check even with auto-lift off so the
-      // manual alert never asks a moderator to lift a known replacement. An earlier suspended_at
-      // (the list still catching up, or a bad target) or one that is not a valid time is a failed
-      // attempt with the target kept, never a close: a later tick retries, and the alert after
-      // LIFT_ALERT_AFTER_ATTEMPTS asks a person to look if it persists. Nor is a moderator asked
-      // to lift by hand on a read like that.
-      if (row.lift_suspended_at !== null && entry.suspendedAt !== null) {
-        const order = compareListedSuspension(entry.suspendedAt, row.lift_suspended_at);
-        if (order === 'newer') return closeReplaced(cur, row.lift_suspended_at, entry.suspendedAt);
-        if (order !== 'same') return fail(cur, notTargetError(order, entry.suspendedAt, row.lift_suspended_at));
+      // Check the listed time before prompting a moderator or claiming the lift. Once a timer
+      // has a target, a missing timestamp also leaves the suspension's identity unconfirmed.
+      const listed = entry.suspendedAt;
+      if (storedTarget !== null) {
+        if (listed === null) return fail(cur, 'relay listed no suspended_at, so the lift cannot be conditional');
+        const order = compareListedSuspension(listed, storedTarget);
+        if (order === 'newer') return closeReplaced(cur, storedTarget, listed);
+        if (order !== 'same') return fail(cur, notTargetError(order, listed, storedTarget));
+      } else if (listed !== null && parseRelayTime(listed) === null) {
+        return fail(cur, `relay listed a suspended_at that is not a valid time (${listed}), `
+          + 'so the lift cannot be conditional; retrying. If this persists, check it with listsuspendedpubkeys');
       }
 
       // Automatic lifting off: everything above said this row would be lifted now. No claim,
@@ -1582,14 +1583,8 @@ export async function runTimedSuspensionTick(
       // relay's suspended_at, so a newer suspension landing before it is never lifted at this
       // timer's end. Without a suspended_at there is nothing to condition on: a failed attempt,
       // with no claim (the alert after LIFT_ALERT_AFTER_ATTEMPTS asks a person to look).
-      if (entry.suspendedAt === null) return fail(cur, 'relay listed no suspended_at, so the lift cannot be conditional');
-      // A first read that is not a valid time is never stored as the target: a later valid read
-      // would otherwise be compared with it and fail for good.
-      if (row.lift_suspended_at === null && parseRelayTime(entry.suspendedAt) === null) {
-        return fail(cur, `relay listed a suspended_at that is not a valid time (${entry.suspendedAt}), `
-          + 'so the lift cannot be conditional; retrying. If this persists, check it with listsuspendedpubkeys');
-      }
-      const target = row.lift_suspended_at ?? entry.suspendedAt;
+      if (listed === null) return fail(cur, 'relay listed no suspended_at, so the lift cannot be conditional');
+      const target = storedTarget ?? listed;
 
       // Claim, recording the target before the relay call, so a crash after it leaves the
       // value a recovered or retried lift may aim at. Losing means a moderator changed the

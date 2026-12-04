@@ -2309,6 +2309,20 @@ describe('automatic lifting switched off', () => {
     expect(summary).toMatchObject({ failed: 1, alreadyLifted: 0, dueForManualLift: 0 });
   });
 
+  it.each([
+    { lift_suspended_at: SA1, listed: null },
+    { lift_suspended_at: null, listed: 'yesterday' },
+  ])('withholds the manual lift prompt for a missing or malformed timestamp (%j)', async ({ lift_suspended_at, listed }) => {
+    await seed(PK, { lift_suspended_at });
+    const io = fakeIo({ readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: listed }) });
+
+    const summary = await runTimedSuspensionTick(envOff(), io, NOW);
+
+    expect(io.alert).not.toHaveBeenCalled();
+    expect(await record()).toMatchObject({ status: 'active', attempts: 1, lift_suspended_at, last_prompted_at: null });
+    expect(summary).toMatchObject({ failed: 1, alreadyLifted: 0, dueForManualLift: 0 });
+  });
+
   // The failure alert and the manual-lift prompt keep separate throttles: three earlier reads
   // alert as failures, and the equal read on the next tick still prompts a moderator at once.
   it('a failure alert does not delay the manual-lift prompt', async () => {
