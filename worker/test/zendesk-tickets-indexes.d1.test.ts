@@ -5,7 +5,7 @@
 // Schema here is applied at runtime, never by `wrangler d1 migrations apply`, so
 // ensureZendeskTable is the only place that can drop them from a deployed database.
 import { Miniflare } from 'miniflare';
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import { ensureZendeskTable } from '../src/zendesk-sync';
 
 let mf: Miniflare;
@@ -58,6 +58,37 @@ describe('ensureZendeskTable indexes (real D1)', () => {
     await ensureZendeskTable(DB);
 
     expect(await ticketIndexes()).toEqual(EXPECTED);
+  });
+
+  it('logs a failed drop and carries on, so the indexes after the drops still get created', async () => {
+    await ensureZendeskTable(DB);
+    await DB.prepare(`CREATE INDEX IF NOT EXISTS idx_zendesk_event ON zendesk_tickets(event_id)`).run();
+    await DB.prepare(`DROP INDEX IF EXISTS idx_zendesk_event_lower`).run();
+    await DB.prepare(`DROP INDEX IF EXISTS idx_zendesk_pubkey_lower`).run();
+
+    // The real database, except that every DROP INDEX fails.
+    const failingDrops = {
+      prepare(sql: string) {
+        if (/^\s*DROP INDEX/.test(sql)) {
+          return { run: () => Promise.reject(new Error('D1 unavailable')) };
+        }
+        return DB.prepare(sql);
+      },
+    } as unknown as D1Database;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(ensureZendeskTable(failingDrops)).resolves.toBeUndefined();
+
+      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
+        '[ensureZendeskTable] could not drop idx_zendesk_event:',
+        '[ensureZendeskTable] could not drop idx_zendesk_pubkey:',
+        '[ensureZendeskTable] could not drop idx_zendesk_author:',
+      ]);
+      // The undropped raw index stays; everything after the drops still ran.
+      expect(await ticketIndexes()).toEqual(['idx_zendesk_event', ...EXPECTED]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('never creates the raw-column indexes on a fresh database, across repeated calls', async () => {
