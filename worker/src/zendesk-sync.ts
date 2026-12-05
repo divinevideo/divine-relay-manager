@@ -68,18 +68,28 @@ export async function ensureZendeskTable(db: D1Database): Promise<void> {
     )
   `).run();
 
-  try {
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_zendesk_event ON zendesk_tickets(event_id)`).run();
-  } catch {
-    // Index might already exist
+  // Plain indexes on the raw event_id / author_pubkey columns served no query
+  // once every linkage read moved to lower(...) (the expression indexes below)
+  // or the UNIQUE ticket_id, and each one cost a write on every ticket insert.
+  // (A close changes only status and resolution columns, so it never touched them.)
+  // Schema is applied here at runtime, not by migrations, so this is the only
+  // place that removes them from a deployed database. idx_zendesk_author is the
+  // name migrations/0001 gave the pubkey index. Once a database has run these,
+  // each one is a no-op. Keep them anyway: a rollback to the old code re-creates
+  // idx_zendesk_event and idx_zendesk_pubkey, and these remove them again once
+  // this code is back.
+  for (const name of ['idx_zendesk_event', 'idx_zendesk_pubkey', 'idx_zendesk_author']) {
+    try {
+      await db.prepare(`DROP INDEX IF EXISTS ${name}`).run();
+    } catch (err) {
+      // Leaving an unused index in place never breaks a read or a write.
+      console.warn(`[ensureZendeskTable] could not drop ${name}:`, err);
+    }
   }
 
-  try {
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_zendesk_pubkey ON zendesk_tickets(author_pubkey)`).run();
-  } catch {
-    // Index might already exist
-  }
-
+  // Create this before the lower() indexes below. The open-ticket lookups in
+  // syncZendeskAfterAction can use either; with no sqlite_stat1, SQLite rates
+  // them the same and picks the one created later, which has to be lower().
   try {
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_zendesk_status ON zendesk_tickets(status)`).run();
   } catch {
@@ -88,8 +98,8 @@ export async function ensureZendeskTable(db: D1Database): Promise<void> {
 
   // Expression indexes for the case-insensitive linkage lookups (getLinkedTickets /
   // syncZendeskAfterAction query `WHERE lower(event_id|author_pubkey) = ?`). Without
-  // these the raw-column indexes above can't serve those queries, forcing a full
-  // scan that grows with the ticket table.
+  // them, getLinkedTickets scans the whole table, and syncZendeskAfterAction reads
+  // every open ticket through idx_zendesk_status.
   try {
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_zendesk_event_lower ON zendesk_tickets(lower(event_id))`).run();
   } catch {
