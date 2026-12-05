@@ -58,7 +58,7 @@ import { handleBulkModerateEnqueue, handleBulkJobStatus, handleBulkKindCounts, p
 import { handleBulkJobNotes, handleCaseBulkNotesJob, markStillHiddenRestored } from './bulk-notes';
 import { MediaRecordMissing, readMediaRecord, STATUS_READ_TIMEOUT_MS, type BlossomBlob } from './media-server';
 import type { BulkAction, BulkJobMessage } from '../../shared/bulk-moderation';
-import { ensureZendeskTable, addZendeskInternalNote, syncZendeskAfterAction, getLinkedTickets, closeTicketById } from './zendesk-sync';
+import { ensureZendeskTable, addZendeskInternalNote, syncZendeskAfterAction, getLinkedTickets, closeTicketById, zendeskResponseDeadline } from './zendesk-sync';
 import { buildReportNote, parseKind0Profile, type ReportedProfile } from './report-note';
 import { queryRelay, withTimeout, ENRICHMENT_TIMEOUT_MS } from './relay-profile';
 import { coordinateEventVisibility, type EventVisibilityResult } from './event-visibility';
@@ -593,6 +593,9 @@ async function verifyAdminAccess(
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    // When this request arrived, for work that must answer the moderator before
+    // the admin UI gives up on it (the Zendesk sync's deadline).
+    const receivedAt = Date.now();
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -756,7 +759,7 @@ export default {
       }
 
       if (path === '/api/publish' && request.method === 'POST') {
-        return handlePublish(request, env, corsHeaders, moderator);
+        return handlePublish(request, env, corsHeaders, moderator, receivedAt);
       }
 
       if (path === '/api/admin/protected-minors/backfill' && request.method === 'POST') {
@@ -767,7 +770,7 @@ export default {
       }
 
       if (path === '/api/moderate' && request.method === 'POST') {
-        return handleModerate(request, env, corsHeaders, ctx, moderator);
+        return handleModerate(request, env, corsHeaders, ctx, moderator, receivedAt);
       }
 
       if (path === '/api/relay-rpc' && request.method === 'POST') {
@@ -1341,6 +1344,7 @@ async function handlePublish(
   env: Env,
   corsHeaders: Record<string, string>,
   moderator: string | undefined,
+  receivedAt: number,
 ): Promise<Response> {
   const body = (await request.json()) as UnsignedEvent & { moderatorPubkey?: unknown };
   // The moderator is the verified login, never a body field. A body claim is
@@ -1471,18 +1475,15 @@ async function handlePublish(
         if (resolutionVisibility?.conflict) {
           console.log('[handlePublish] Resolution refused by the quarantine case; Zendesk tickets left open');
         } else {
-          // Use waitUntil to ensure sync completes even after response is sent
-          const syncPromise = syncZendeskAfterAction(
-            env,
-            status, // 'reviewed', 'dismissed', 'no-action', 'false-positive'
-            targetType,
-            targetId,
-            getPublicKey(secretKey)
-          );
-          // Still await to catch errors, but also ensure completion via waitUntil pattern
           try {
-            await syncPromise;
-            console.log('[handlePublish] Zendesk sync completed successfully');
+            await syncZendeskAfterAction(
+              env,
+              status, // 'reviewed', 'dismissed', 'no-action', 'false-positive'
+              targetType,
+              targetId,
+              getPublicKey(secretKey),
+              { deadlineAt: zendeskResponseDeadline(receivedAt) },
+            );
           } catch (err) {
             console.error('[handlePublish] Zendesk sync error:', err);
           }
@@ -1510,6 +1511,7 @@ async function handleModerate(
   corsHeaders: Record<string, string>,
   ctx: ExecutionContext | undefined,
   moderator: string | undefined,
+  receivedAt: number,
 ): Promise<Response> {
   const body = (await request.json()) as {
     action: string;
@@ -1557,7 +1559,8 @@ async function handleModerate(
             body.action,
             'event',
             eventId,
-            getPublicKey(secretKey)
+            getPublicKey(secretKey),
+            { deadlineAt: zendeskResponseDeadline(receivedAt) },
           );
         } catch (err) {
           console.error('[handleModerate] Zendesk sync error:', err);
@@ -1651,7 +1654,8 @@ async function handleModerate(
         const reconciled = !isHide && recorded;
 
         try {
-          await syncZendeskAfterAction(env, body.action, 'event', eventId, getPublicKey(secretKey));
+          await syncZendeskAfterAction(env, body.action, 'event', eventId, getPublicKey(secretKey),
+            { deadlineAt: zendeskResponseDeadline(receivedAt) });
         } catch (err) {
           console.error('[handleModerate] Zendesk sync error:', err);
         }
@@ -1714,7 +1718,8 @@ async function handleModerate(
             );
           }
           try {
-            await syncZendeskAfterAction(env, body.action, 'pubkey', pubkey, getPublicKey(secretKey));
+            await syncZendeskAfterAction(env, body.action, 'pubkey', pubkey, getPublicKey(secretKey),
+              { deadlineAt: zendeskResponseDeadline(receivedAt) });
           } catch (err) {
             console.error('[handleModerate] Zendesk sync error:', err);
           }
@@ -1785,7 +1790,8 @@ async function handleModerate(
           await markHumanAction(env.DB, 'pubkey', markedPubkey, body.action);
         }
         try {
-          await syncZendeskAfterAction(env, body.action, 'pubkey', markedPubkey, getPublicKey(secretKey));
+          await syncZendeskAfterAction(env, body.action, 'pubkey', markedPubkey, getPublicKey(secretKey),
+            { deadlineAt: zendeskResponseDeadline(receivedAt) });
         } catch (err) {
           console.error('[handleModerate] Zendesk sync error:', err);
         }
