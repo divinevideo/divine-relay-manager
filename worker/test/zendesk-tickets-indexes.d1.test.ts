@@ -48,7 +48,7 @@ beforeEach(async () => {
 });
 
 describe('ensureZendeskTable indexes (real D1)', () => {
-  it('drops the raw-column indexes an older database carries, under both historical names', async () => {
+  it('drops the raw-column indexes an older database carries, under all three historical names', async () => {
     await ensureZendeskTable(DB);
     // What the old runtime created, plus the name migrations/0001 gave the pubkey index.
     await DB.prepare(`CREATE INDEX IF NOT EXISTS idx_zendesk_event ON zendesk_tickets(event_id)`).run();

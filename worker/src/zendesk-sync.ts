@@ -75,7 +75,9 @@ export async function ensureZendeskTable(db: D1Database): Promise<void> {
   // Schema is applied here at runtime, not by migrations, so this is the only
   // place that removes them from a deployed database. idx_zendesk_author is the
   // name migrations/0001 gave the pubkey index. Once a database has run these,
-  // each one is a no-op.
+  // each one is a no-op. Keep them anyway: a rollback to the old code re-creates
+  // idx_zendesk_event and idx_zendesk_pubkey, and these remove them again once
+  // this code is back.
   for (const name of ['idx_zendesk_event', 'idx_zendesk_pubkey', 'idx_zendesk_author']) {
     try {
       await db.prepare(`DROP INDEX IF EXISTS ${name}`).run();
