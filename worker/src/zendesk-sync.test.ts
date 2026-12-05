@@ -485,6 +485,7 @@ describe('addZendeskInternalNote solve payload', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -591,16 +592,24 @@ describe('addZendeskInternalNote solve payload', () => {
   });
 
   it('keeps timed-out quarantine ticket delivery retryable', async () => {
+    vi.useFakeTimers();
     const { db, sqlLog } = createMockDB([111]);
     vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
       init.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
     })));
-    await syncZendeskAfterAction(makeEnv({ DB: db }), 'sexual_quarantine_remove', 'event',
-      'a'.repeat(64), 'b'.repeat(64), { timeoutMs: 1 });
+    const done = vi.fn();
+    void syncZendeskAfterAction(makeEnv({ DB: db }), 'sexual_quarantine_remove', 'event',
+      'a'.repeat(64), 'b'.repeat(64), { timeoutMs: 3_000 }).then(done);
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(done).toHaveBeenCalledOnce();
     expect(sqlLog.some(entry => entry.sql.includes('UPDATE zendesk_tickets'))).toBe(false);
   });
 
   it('gives each linked ticket its own timeout', async () => {
+    vi.useFakeTimers();
     const ids = Array.from({ length: 12 }, (_, i) => 300 + i);
     const { db, sqlLog } = createMockDB(ids);
     vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => new Promise((resolve, reject) => {
@@ -609,8 +618,10 @@ describe('addZendeskInternalNote solve payload', () => {
     })));
     // Four at a time, twelve 40ms updates run in three rounds, about 120ms:
     // longer than one 100ms timeout shared between them.
-    await syncZendeskAfterAction(makeEnv({ DB: db }), 'sexual_quarantine_remove', 'event',
+    const sync = syncZendeskAfterAction(makeEnv({ DB: db }), 'sexual_quarantine_remove', 'event',
       'a'.repeat(64), 'b'.repeat(64), { timeoutMs: 100 });
+    await vi.advanceTimersByTimeAsync(120);
+    await sync;
     const updatedIds = sqlLog
       .filter(entry => entry.sql.includes('UPDATE zendesk_tickets'))
       .map(entry => entry.bindings[2] as number)
@@ -905,7 +916,8 @@ describe('syncZendeskAfterAction bounded fan-out', () => {
   // leaving them to finish (or not) after the response.
   it('keeps closing the other tickets when recording one resolution fails, and returns only after them', async () => {
     const ids = [111, 222, 333, 444, 555, 666];
-    const { db, sqlLog } = createMockDB(ids);
+    const { db } = createMockDB(ids);
+    const recordedIds: number[] = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (!String(url).endsWith('/111')) await new Promise(resolve => setTimeout(resolve, 10));
       return okResponse;
@@ -917,7 +929,14 @@ describe('syncZendeskAfterAction bounded fan-out', () => {
       const bind = stmt.bind;
       stmt.bind = vi.fn((...args: unknown[]) => {
         const bound = bind(...args);
-        if (args[args.length - 1] === 111) bound.run = vi.fn().mockRejectedValue(new Error('D1 write failed'));
+        const id = args[args.length - 1] as number;
+        const run = bound.run;
+        bound.run = vi.fn(async () => {
+          if (id === 111) throw new Error('D1 write failed');
+          await new Promise(resolve => setTimeout(resolve, 10));
+          recordedIds.push(id);
+          return run();
+        });
         return bound;
       });
       return stmt;
@@ -925,7 +944,7 @@ describe('syncZendeskAfterAction bounded fan-out', () => {
 
     await syncZendeskAfterAction(makeEnv({ DB: db }), 'ban_pubkey', 'pubkey', TARGET, ACTOR);
 
-    expect(updatedTicketIds(sqlLog)).toEqual(ids);
+    expect(recordedIds.sort((x, y) => x - y)).toEqual(ids.slice(1));
   });
 });
 
@@ -937,6 +956,44 @@ describe('moderation response with slow or failing Zendesk updates', () => {
       idFromName: () => 'singleton',
       get: () => ({ fetch: async () => Response.json({ success: true, recorded: true }) }),
     }, ...overrides });
+  }
+
+  async function advanceWithIO(totalMs: number) {
+    // Crypto and Request bodies still settle on the real event loop. Let it
+    // turn between clock steps. Worker types do not declare Node's setImmediate.
+    const { setImmediate: turn } = globalThis as unknown as { setImmediate: (cb: () => void) => void };
+    for (let elapsed = 0; elapsed < totalMs; elapsed += 100) {
+      await vi.advanceTimersByTimeAsync(100);
+      for (let i = 0; i < 5; i++) await new Promise<void>(resolve => turn(resolve));
+    }
+  }
+
+  function stubModerationFetch(slowRelay?: { method: string; delayMs: number }) {
+    const zendeskSignals: Array<AbortSignal | null | undefined> = [];
+    function wait(ms: number, signal: AbortSignal | null | undefined) {
+      return new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, ms);
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      const signal = input instanceof Request ? input.signal : init?.signal;
+      if (url.includes('.zendesk.com/')) {
+        zendeskSignals.push(signal);
+        await wait(4_000, signal);
+        return new Response('{}', { status: 200 });
+      }
+      if (slowRelay) {
+        const body = input instanceof Request ? await input.clone().text() : String(init?.body ?? '');
+        if (body.includes(`"method":"${slowRelay.method}"`)) await wait(slowRelay.delayMs, signal);
+      }
+      return Response.json({ result: true });
+    }));
+    return zendeskSignals;
   }
 
   beforeEach(() => {
@@ -977,43 +1034,10 @@ describe('moderation response with slow or failing Zendesk updates', () => {
   // from the sync instead, a fourth round would start at 26s and the answer
   // would come at 30s, when the UI has already given up.
   it('answers a slow ban by 25s from arrival, closing fewer tickets', async () => {
-    // The ban path settles some promises on real I/O (crypto, request bodies),
-    // which a fake clock cannot advance. Step the clock and let the event loop
-    // turn between steps; setImmediate stays real for that.
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
-    // Node's setImmediate; the worker's types do not declare it.
-    const { setImmediate: turn } = globalThis as unknown as { setImmediate: (cb: () => void) => void };
-    const advance = async (totalMs: number) => {
-      for (let t = 0; t < totalMs; t += 100) {
-        await vi.advanceTimersByTimeAsync(100);
-        for (let k = 0; k < 5; k++) await new Promise<void>(resolve => turn(resolve));
-      }
-    };
     const ids = Array.from({ length: 20 }, (_, i) => 800 + i);
     const { db, sqlLog } = createMockDB(ids);
-    const zendeskPuts: string[] = [];
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = input instanceof Request ? input.url : String(input);
-      const body = input instanceof Request ? await input.clone().text() : String(init?.body ?? '');
-      const signal = input instanceof Request ? input.signal : init?.signal;
-      const wait = (ms: number) => new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(resolve, ms);
-        signal?.addEventListener('abort', () => {
-          clearTimeout(timer);
-          reject(new DOMException('Aborted', 'AbortError'));
-        });
-      });
-      if (url.includes('.zendesk.com/')) {
-        zendeskPuts.push(url);
-        await wait(4_000);
-        return new Response('{}', { status: 200 });
-      }
-      if (body.includes('"method":"banpubkey"')) {
-        await wait(14_000);
-        return new Response(JSON.stringify({ result: true }), { status: 200 });
-      }
-      return new Response(JSON.stringify({ result: true }), { status: 200 });
-    }));
+    const zendeskSignals = stubModerationFetch({ method: 'banpubkey', delayMs: 14_000 });
     let respondedAt: number | undefined;
     let response: Response | undefined;
     const arrival = Date.now();
@@ -1026,11 +1050,12 @@ describe('moderation response with slow or failing Zendesk updates', () => {
       respondedAt = Date.now();
       response = r;
     });
-    await advance(40_000);
+    await advanceWithIO(40_000);
 
     expect(response?.status).toBe(200);
     expect(respondedAt! - arrival).toBeLessThanOrEqual(25_000);
-    expect(zendeskPuts).toHaveLength(12);
+    expect(zendeskSignals).toHaveLength(12);
+    expect(zendeskSignals.filter(signal => signal?.aborted)).toHaveLength(4);
     expect(sqlLog
       .filter(entry => entry.sql.includes('UPDATE zendesk_tickets'))
       .map(entry => entry.bindings[entry.bindings.length - 1] as number)
@@ -1043,13 +1068,7 @@ describe('moderation response with slow or failing Zendesk updates', () => {
   it('answers a slow resolution label by 25s from arrival', async () => {
     vi.useFakeTimers();
     const { db, sqlLog } = createMockDB();
-    vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => new Promise((resolve, reject) => {
-      const timer = setTimeout(() => resolve(new Response('{}', { status: 200 })), 4_000);
-      init?.signal?.addEventListener('abort', () => {
-        clearTimeout(timer);
-        reject(new DOMException('Aborted', 'AbortError'));
-      });
-    })));
+    const zendeskSignals = stubModerationFetch();
     let respondedAt: number | undefined;
     let response: Response | undefined;
     const arrival = Date.now();
@@ -1068,6 +1087,7 @@ describe('moderation response with slow or failing Zendesk updates', () => {
 
     expect(response?.status).toBe(200);
     expect(respondedAt! - arrival).toBeLessThanOrEqual(25_000);
+    expect(zendeskSignals.map(signal => signal?.aborted)).toEqual([true]);
     expect(sqlLog.some(entry => entry.sql.includes('UPDATE zendesk_tickets'))).toBe(false);
   });
 
@@ -1080,35 +1100,9 @@ describe('moderation response with slow or failing Zendesk updates', () => {
     { action: 'allow_event', slow: 'coordinator' },
     { action: 'allow_pubkey', slow: 'unban' },
   ] as const)('answers a slow $action by 25s from arrival', async ({ action, slow }) => {
-    // Real I/O on these paths (crypto, request bodies) needs the event loop to
-    // turn between fake-clock steps, as in the slow ban test.
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
-    const { setImmediate: turn } = globalThis as unknown as { setImmediate: (cb: () => void) => void };
-    const advance = async (totalMs: number) => {
-      for (let t = 0; t < totalMs; t += 100) {
-        await vi.advanceTimersByTimeAsync(100);
-        for (let k = 0; k < 5; k++) await new Promise<void>(resolve => turn(resolve));
-      }
-    };
     const { db, sqlLog } = createMockDB();
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = input instanceof Request ? input.url : String(input);
-      const body = input instanceof Request ? await input.clone().text() : String(init?.body ?? '');
-      const signal = input instanceof Request ? input.signal : init?.signal;
-      const wait = (ms: number) => new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(resolve, ms);
-        signal?.addEventListener('abort', () => {
-          clearTimeout(timer);
-          reject(new DOMException('Aborted', 'AbortError'));
-        });
-      });
-      if (url.includes('.zendesk.com/')) {
-        await wait(4_000);
-        return new Response('{}', { status: 200 });
-      }
-      if (slow === 'unban' && body.includes('"method":"unbanpubkey"')) await wait(22_000);
-      return new Response(JSON.stringify({ result: true }), { status: 200 });
-    }));
+    const zendeskSignals = stubModerationFetch(slow === 'unban' ? { method: 'unbanpubkey', delayMs: 22_000 } : undefined);
     const target = action === 'allow_pubkey' ? { pubkey: 'a'.repeat(64) } : { eventId: TARGET_EVENT };
     let respondedAt: number | undefined;
     let response: Response | undefined;
@@ -1128,10 +1122,11 @@ describe('moderation response with slow or failing Zendesk updates', () => {
       respondedAt = Date.now();
       response = r;
     });
-    await advance(30_000);
+    await advanceWithIO(30_000);
 
     expect(response?.status).toBe(200);
     expect(respondedAt! - arrival).toBeLessThanOrEqual(25_000);
+    expect(zendeskSignals.map(signal => signal?.aborted)).toEqual([true]);
     expect(sqlLog.some(entry => entry.sql.includes('UPDATE zendesk_tickets'))).toBe(false);
   });
 
