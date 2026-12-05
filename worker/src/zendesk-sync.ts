@@ -238,7 +238,8 @@ export async function syncZendeskAfterAction(
   options: ZendeskSyncOptions = {},
 ): Promise<void> {
   const startedAt = Date.now();
-  const { timeoutMs, deadlineAt } = options;
+  const { timeoutMs = ZENDESK_SYNC_DEFAULT_TICKET_TIMEOUT_MS, deadlineAt = Infinity } = options;
+  const stopStartingAt = Math.min(startedAt + ZENDESK_SYNC_BUDGET_MS, deadlineAt);
   console.log('[syncZendeskAfterAction] Called with:', { action, targetType, targetId, moderator });
 
   if (!env.DB) {
@@ -246,8 +247,17 @@ export async function syncZendeskAfterAction(
     return;
   }
 
+  if (startedAt >= stopStartingAt) {
+    console.warn('[syncZendeskAfterAction] Time limit reached before ticket lookup');
+    return;
+  }
+
   try {
     await ensureZendeskTable(env.DB);
+    if (Date.now() >= stopStartingAt) {
+      console.warn('[syncZendeskAfterAction] Time limit reached before ticket lookup');
+      return;
+    }
 
     // Match case-insensitively: event ids and pubkeys are stored lowercase going
     // forward, but older rows may be mixed-case, and the action-side ids arrive
@@ -271,11 +281,12 @@ export async function syncZendeskAfterAction(
 
     console.log('[syncZendeskAfterAction] Query result:', linkedTickets);
 
-    // Close EVERY open ticket linked to this target, not just the first. Multiple
-    // reports on one piece of content (or one author) produce multiple tickets;
-    // a single action resolves all of them.
     if (linkedTickets.length === 0) {
       console.log('[syncZendeskAfterAction] No linked open ticket found, skipping');
+      return;
+    }
+    if (Date.now() >= stopStartingAt) {
+      console.warn(`[syncZendeskAfterAction] Time limit reached during lookup; ${linkedTickets.length} linked ticket(s) not attempted`);
       return;
     }
 
@@ -317,21 +328,12 @@ export async function syncZendeskAfterAction(
       console.warn('[syncZendeskAfterAction] Missing Zendesk credentials; linked tickets left open');
       return;
     }
-    const ticketTimeoutMs = timeoutMs ?? ZENDESK_SYNC_DEFAULT_TICKET_TIMEOUT_MS;
-    // No ticket starts after the earlier of the sync's own budget and the
-    // caller's deadline.
-    const stopStartingAt = Math.min(startedAt + ZENDESK_SYNC_BUDGET_MS, deadlineAt ?? Infinity);
     const db = env.DB;
 
-    const closeTicket = async (ticket_id: number) => {
+    const closeTicket = async (ticket_id: number, timeout: number) => {
       // Caught per ticket: one ticket's failure must neither stop the others nor
       // reject the Promise.all below while other lanes are still running.
       try {
-        // Never past the caller's deadline. Positive: a ticket only starts
-        // before stopStartingAt, which is no later than the deadline.
-        const timeout = deadlineAt === undefined
-          ? ticketTimeoutMs
-          : Math.min(ticketTimeoutMs, deadlineAt - Date.now());
         const posted = await putZendeskTicket(creds, ticket_id, note, env, isResolution, timeout);
 
         // Record the D1 resolution ONLY when Zendesk actually confirmed the close.
@@ -361,8 +363,10 @@ export async function syncZendeskAfterAction(
     // Each lane takes the next ticket until none are left or time is up.
     let next = 0;
     const lane = async () => {
-      while (next < linkedTickets.length && Date.now() < stopStartingAt) {
-        await closeTicket(linkedTickets[next++].ticket_id);
+      while (next < linkedTickets.length) {
+        const now = Date.now();
+        if (now >= stopStartingAt) return;
+        await closeTicket(linkedTickets[next++].ticket_id, Math.min(timeoutMs, deadlineAt - now));
       }
     };
     await Promise.all(Array.from({ length: Math.min(ZENDESK_SYNC_CONCURRENCY, linkedTickets.length) }, lane));

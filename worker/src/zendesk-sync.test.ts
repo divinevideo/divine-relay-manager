@@ -786,6 +786,46 @@ describe('syncZendeskAfterAction bounded fan-out', () => {
     expect(updatedTicketIds(sqlLog)).toEqual(ids.slice(0, 16));
   });
 
+  it('skips D1 lookup when the caller deadline has already passed', async () => {
+    const { db } = createMockDB([111]);
+    const put = vi.fn().mockResolvedValue(okResponse);
+    vi.stubGlobal('fetch', put);
+
+    await syncZendeskAfterAction(makeEnv({ DB: db }), 'ban_pubkey', 'pubkey', TARGET, ACTOR,
+      { deadlineAt: Date.now() - 1 });
+
+    expect(db.prepare).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  it('skips credentials when finding linked tickets uses the remaining time', async () => {
+    vi.useFakeTimers();
+    const { db, sqlLog } = createMockDB([111]);
+    const prepare = db.prepare.getMockImplementation()!;
+    db.prepare.mockImplementation((sql: string) => {
+      const stmt = prepare(sql);
+      if (sql.includes('FROM zendesk_tickets WHERE')) {
+        stmt.bind.mockReturnValue({ all: async () => {
+          await new Promise(resolve => setTimeout(resolve, 1_000));
+          return { results: [{ ticket_id: 111 }] };
+        } });
+      }
+      return stmt;
+    });
+    const token = { get: vi.fn(async () => 'test-token') };
+    const put = vi.fn().mockResolvedValue(okResponse);
+    vi.stubGlobal('fetch', put);
+
+    const sync = syncZendeskAfterAction(makeEnv({ DB: db, ZENDESK_API_TOKEN: token }),
+      'ban_pubkey', 'pubkey', TARGET, ACTOR, { deadlineAt: Date.now() + 1_000 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await sync;
+
+    expect(token.get).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+    expect(updatedTicketIds(sqlLog)).toEqual([]);
+  });
+
   // Workers keep a connection open until its body is read or cancelled, and
   // allow few at once; four lanes over many tickets would queue on them.
   it('releases the body of a successful Zendesk response', async () => {
