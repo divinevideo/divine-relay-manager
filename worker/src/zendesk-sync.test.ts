@@ -826,8 +826,6 @@ describe('syncZendeskAfterAction bounded fan-out', () => {
     expect(updatedTicketIds(sqlLog)).toEqual([]);
   });
 
-  // Workers keep a connection open until its body is read or cancelled, and
-  // allow few at once; four lanes over many tickets would queue on them.
   it('releases the body of a successful Zendesk response', async () => {
     const { db } = createMockDB([111, 222]);
     const responses: Response[] = [];
@@ -931,7 +929,7 @@ describe('syncZendeskAfterAction bounded fan-out', () => {
   });
 });
 
-describe('a moderation response does not wait on or fail with Zendesk', () => {
+describe('moderation response with slow or failing Zendesk updates', () => {
   const TARGET_EVENT = 'ab13eb2c66bea4cd8f538798054d23a02d5dca879401be5045b8482590e2482c';
 
   function publishEnv(db: unknown, overrides: Record<string, unknown> = {}) {

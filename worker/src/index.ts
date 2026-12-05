@@ -1475,19 +1475,15 @@ async function handlePublish(
         if (resolutionVisibility?.conflict) {
           console.log('[handlePublish] Resolution refused by the quarantine case; Zendesk tickets left open');
         } else {
-          // Use waitUntil to ensure sync completes even after response is sent
-          const syncPromise = syncZendeskAfterAction(
-            env,
-            status, // 'reviewed', 'dismissed', 'no-action', 'false-positive'
-            targetType,
-            targetId,
-            getPublicKey(secretKey),
-            { deadlineAt: zendeskResponseDeadline(receivedAt) },
-          );
-          // Still await to catch errors, but also ensure completion via waitUntil pattern
           try {
-            await syncPromise;
-            console.log('[handlePublish] Zendesk sync completed successfully');
+            await syncZendeskAfterAction(
+              env,
+              status, // 'reviewed', 'dismissed', 'no-action', 'false-positive'
+              targetType,
+              targetId,
+              getPublicKey(secretKey),
+              { deadlineAt: zendeskResponseDeadline(receivedAt) },
+            );
           } catch (err) {
             console.error('[handlePublish] Zendesk sync error:', err);
           }

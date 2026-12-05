@@ -183,8 +183,7 @@ async function putZendeskTicket(
       console.error(`[addZendeskInternalNote] Failed: ${response.status} - ${errorText}`);
       return false;
     }
-    // Release the connection: Workers count a connection open until its body
-    // is read or cancelled, and allow only a few at once per request.
+    // The headers confirm the update. Discard the unused response body.
     try {
       await response.body?.cancel();
     } catch {
@@ -223,9 +222,9 @@ export interface ZendeskSyncOptions {
   // Bounds each ticket update separately, so one slow ticket cannot use up the
   // time of the tickets after it. Defaults to ZENDESK_SYNC_DEFAULT_TICKET_TIMEOUT_MS.
   timeoutMs?: number;
-  // Absolute time (epoch ms) a moderator-facing caller must answer by, from
-  // zendeskResponseDeadline. No ticket starts at or after it, and none runs
-  // past it. Callers outside a moderator's request (queue consumers) omit it.
+  // Absolute time (epoch ms) for starting and awaiting Zendesk requests.
+  // D1 and Secrets Store operations already in flight are still awaited.
+  // Callers outside a moderator's request (queue consumers) omit it.
   deadlineAt?: number;
 }
 
