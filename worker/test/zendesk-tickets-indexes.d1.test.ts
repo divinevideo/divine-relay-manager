@@ -77,4 +77,17 @@ describe('ensureZendeskTable indexes (real D1)', () => {
     expect(await queryPlan(`SELECT ticket_id, status FROM zendesk_tickets WHERE lower(author_pubkey) = ?`))
       .toMatch(/USING INDEX idx_zendesk_pubkey_lower\b/);
   });
+
+  it('serves the open-ticket lookups syncZendeskAfterAction runs from the lower() indexes, not the status index', async () => {
+    await ensureZendeskTable(DB);
+
+    // These add `status = 'open'`, so idx_zendesk_status is also a candidate. Using it
+    // would read every open ticket, so pin the lower() index for these too. With no
+    // sqlite_stat1, SQLite rates the two the same and picks the one created later, so
+    // this also fails if ensureZendeskTable creates idx_zendesk_status after lower().
+    expect(await queryPlan(`SELECT ticket_id FROM zendesk_tickets WHERE lower(event_id) = ? AND status = 'open'`))
+      .toMatch(/USING INDEX idx_zendesk_event_lower\b/);
+    expect(await queryPlan(`SELECT ticket_id FROM zendesk_tickets WHERE lower(author_pubkey) = ? AND status = 'open'`))
+      .toMatch(/USING INDEX idx_zendesk_pubkey_lower\b/);
+  });
 });

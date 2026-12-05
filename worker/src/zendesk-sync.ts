@@ -85,6 +85,9 @@ export async function ensureZendeskTable(db: D1Database): Promise<void> {
     }
   }
 
+  // Create this before the lower() indexes below. The open-ticket lookups in
+  // syncZendeskAfterAction can use either; with no sqlite_stat1, SQLite rates
+  // them the same and picks the one created later, which has to be lower().
   try {
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_zendesk_status ON zendesk_tickets(status)`).run();
   } catch {
@@ -93,7 +96,8 @@ export async function ensureZendeskTable(db: D1Database): Promise<void> {
 
   // Expression indexes for the case-insensitive linkage lookups (getLinkedTickets /
   // syncZendeskAfterAction query `WHERE lower(event_id|author_pubkey) = ?`). Without
-  // them, those queries force a full scan that grows with the ticket table.
+  // them, getLinkedTickets scans the whole table, and syncZendeskAfterAction reads
+  // every open ticket through idx_zendesk_status.
   try {
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_zendesk_event_lower ON zendesk_tickets(lower(event_id))`).run();
   } catch {
