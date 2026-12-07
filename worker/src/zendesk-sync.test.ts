@@ -485,6 +485,7 @@ describe('addZendeskInternalNote solve payload', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -591,29 +592,557 @@ describe('addZendeskInternalNote solve payload', () => {
   });
 
   it('keeps timed-out quarantine ticket delivery retryable', async () => {
+    vi.useFakeTimers();
     const { db, sqlLog } = createMockDB([111]);
     vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
       init.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
     })));
-    await syncZendeskAfterAction(makeEnv({ DB: db }), 'sexual_quarantine_remove', 'event',
-      'a'.repeat(64), 'b'.repeat(64), 1);
+    const done = vi.fn();
+    void syncZendeskAfterAction(makeEnv({ DB: db }), 'sexual_quarantine_remove', 'event',
+      'a'.repeat(64), 'b'.repeat(64), { timeoutMs: 3_000 }).then(done);
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(done).toHaveBeenCalledOnce();
     expect(sqlLog.some(entry => entry.sql.includes('UPDATE zendesk_tickets'))).toBe(false);
   });
 
   it('gives each linked ticket its own timeout', async () => {
-    const { db, sqlLog } = createMockDB([111, 222, 333]);
+    vi.useFakeTimers();
+    const ids = Array.from({ length: 12 }, (_, i) => 300 + i);
+    const { db, sqlLog } = createMockDB(ids);
     vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => new Promise((resolve, reject) => {
       init.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
       setTimeout(() => resolve({ ok: true, text: async () => '' }), 40);
     })));
-    // Three 40ms updates take longer than one 100ms budget shared between them.
-    await syncZendeskAfterAction(makeEnv({ DB: db }), 'sexual_quarantine_remove', 'event',
-      'a'.repeat(64), 'b'.repeat(64), 100);
+    // Four at a time, twelve 40ms updates run in three rounds, about 120ms:
+    // longer than one 100ms timeout shared between them.
+    const sync = syncZendeskAfterAction(makeEnv({ DB: db }), 'sexual_quarantine_remove', 'event',
+      'a'.repeat(64), 'b'.repeat(64), { timeoutMs: 100 });
+    await vi.advanceTimersByTimeAsync(120);
+    await sync;
     const updatedIds = sqlLog
       .filter(entry => entry.sql.includes('UPDATE zendesk_tickets'))
-      .map(entry => entry.bindings[2])
-      .sort();
-    expect(updatedIds).toEqual([111, 222, 333]);
+      .map(entry => entry.bindings[2] as number)
+      .sort((x, y) => x - y);
+    expect(updatedIds).toEqual(ids);
+  });
+});
+
+// The fan-out runs inside the moderation response, which the admin UI gives up
+// on after 30s. These pin the bounds (#257): 4 tickets at a time, 5s per ticket
+// unless the caller says otherwise, no new ticket started after 15s, and the
+// credentials read once per sync rather than once per ticket.
+describe('syncZendeskAfterAction bounded fan-out', () => {
+  const TARGET = 'a'.repeat(64);
+  const ACTOR = 'b'.repeat(64);
+  const okResponse = { ok: true, text: async () => '' };
+
+  const updatedTicketIds = (sqlLog: { sql: string; bindings: unknown[] }[]) => sqlLog
+    .filter(entry => entry.sql.includes('UPDATE zendesk_tickets'))
+    .map(entry => entry.bindings[entry.bindings.length - 1] as number)
+    .sort((x, y) => x - y);
+
+  // A Zendesk PUT that answers after `ms`, or rejects when its signal aborts.
+  const putAfter = (ms: number) => vi.fn((_url: string, init?: RequestInit) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(okResponse), ms);
+    init?.signal?.addEventListener('abort', () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    });
+  }));
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('has at most 4 Zendesk PUTs in flight at once', async () => {
+    const ids = Array.from({ length: 10 }, (_, i) => 100 + i);
+    const { db, sqlLog } = createMockDB(ids);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      inFlight--;
+      return okResponse;
+    }));
+
+    await syncZendeskAfterAction(makeEnv({ DB: db }), 'ban_pubkey', 'pubkey', TARGET, ACTOR);
+
+    expect(maxInFlight).toBe(4);
+    expect(updatedTicketIds(sqlLog)).toEqual(ids);
+  });
+
+  it('gives up on a ticket after 5s when the caller sets no timeout, and leaves it open', async () => {
+    vi.useFakeTimers();
+    const { db, sqlLog } = createMockDB([111]);
+    const hang = vi.fn((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+    }));
+    vi.stubGlobal('fetch', hang);
+    const done = vi.fn();
+
+    void syncZendeskAfterAction(makeEnv({ DB: db }), 'ban_pubkey', 'pubkey', TARGET, ACTOR).then(done);
+
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(hang).toHaveBeenCalledTimes(1);
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(updatedTicketIds(sqlLog)).toEqual([]);
+  });
+
+  it('clears each ticket timeout once its PUT settles', async () => {
+    vi.useFakeTimers();
+    const { db } = createMockDB([111, 222]);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(okResponse));
+
+    await syncZendeskAfterAction(makeEnv({ DB: db }), 'ban_pubkey', 'pubkey', TARGET, ACTOR);
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('starts no new PUT after 15s and leaves the tickets it never tried open', async () => {
+    vi.useFakeTimers();
+    const ids = Array.from({ length: 20 }, (_, i) => 200 + i);
+    const { db, sqlLog } = createMockDB(ids);
+    const put = putAfter(4_000);
+    vi.stubGlobal('fetch', put);
+    const done = vi.fn();
+
+    void syncZendeskAfterAction(makeEnv({ DB: db }), 'ban_pubkey', 'pubkey', TARGET, ACTOR).then(done);
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    // Four at a time, every 4s: rounds start at 0, 4, 8 and 12s; at 16s the
+    // budget is spent, so the last four tickets are never sent.
+    expect(done).toHaveBeenCalledTimes(1);
+    const sent = put.mock.calls.map(call => Number(String(call[0]).split('/').pop()));
+    expect(sent.sort((x, y) => x - y)).toEqual(ids.slice(0, 16));
+    expect(updatedTicketIds(sqlLog)).toEqual(ids.slice(0, 16));
+  });
+
+  // The 15s runs from when the sync is called, so the ticket lookup's own time
+  // counts against it. Here the lookup takes 3s: rounds start at 3, 7 and 11s,
+  // and 15s has passed by the fourth.
+  it('counts the time spent finding the tickets against the 15s budget', async () => {
+    vi.useFakeTimers();
+    const ids = Array.from({ length: 20 }, (_, i) => 400 + i);
+    const { db, sqlLog } = createMockDB(ids);
+    const prepare = db.prepare.getMockImplementation()!;
+    db.prepare.mockImplementation((sql: string) => {
+      const stmt = prepare(sql);
+      if (!sql.includes('FROM zendesk_tickets WHERE lower(author_pubkey)')) return stmt;
+      const bind = stmt.bind;
+      stmt.bind = vi.fn((...args: unknown[]) => {
+        const bound = bind(...args);
+        const all = bound.all;
+        bound.all = vi.fn(async () => {
+          await new Promise(resolve => setTimeout(resolve, 3_000));
+          return all();
+        });
+        return bound;
+      });
+      return stmt;
+    });
+    const put = putAfter(4_000);
+    vi.stubGlobal('fetch', put);
+    const done = vi.fn();
+
+    void syncZendeskAfterAction(makeEnv({ DB: db }), 'ban_pubkey', 'pubkey', TARGET, ACTOR).then(done);
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(put).toHaveBeenCalledTimes(12);
+    expect(updatedTicketIds(sqlLog)).toEqual(ids.slice(0, 12));
+  });
+
+  // A moderator-facing caller passes the time its response must be sent by.
+  // With 10s left: rounds start at 0, 4 and 8s, the third is cut off at 10s
+  // rather than running its full 4s, and nothing starts after.
+  it('starts no PUT after the caller deadline, and cuts a running one off at it', async () => {
+    vi.useFakeTimers();
+    const ids = Array.from({ length: 20 }, (_, i) => 500 + i);
+    const { db, sqlLog } = createMockDB(ids);
+    const put = putAfter(4_000);
+    vi.stubGlobal('fetch', put);
+    const done = vi.fn();
+
+    void syncZendeskAfterAction(makeEnv({ DB: db }), 'ban_pubkey', 'pubkey', TARGET, ACTOR,
+      { deadlineAt: Date.now() + 10_000 }).then(done);
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(put).toHaveBeenCalledTimes(12);
+    expect(updatedTicketIds(sqlLog)).toEqual(ids.slice(0, 8));
+  });
+
+  it('keeps the 15s budget when the caller deadline is later', async () => {
+    vi.useFakeTimers();
+    const ids = Array.from({ length: 20 }, (_, i) => 600 + i);
+    const { db, sqlLog } = createMockDB(ids);
+    const put = putAfter(4_000);
+    vi.stubGlobal('fetch', put);
+
+    void syncZendeskAfterAction(makeEnv({ DB: db }), 'ban_pubkey', 'pubkey', TARGET, ACTOR,
+      { deadlineAt: Date.now() + 40_000 });
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(put).toHaveBeenCalledTimes(16);
+    expect(updatedTicketIds(sqlLog)).toEqual(ids.slice(0, 16));
+  });
+
+  it('skips D1 lookup when the caller deadline has already passed', async () => {
+    const { db } = createMockDB([111]);
+    const put = vi.fn().mockResolvedValue(okResponse);
+    vi.stubGlobal('fetch', put);
+
+    await syncZendeskAfterAction(makeEnv({ DB: db }), 'ban_pubkey', 'pubkey', TARGET, ACTOR,
+      { deadlineAt: Date.now() - 1 });
+
+    expect(db.prepare).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  it('skips credentials when finding linked tickets uses the remaining time', async () => {
+    vi.useFakeTimers();
+    const { db, sqlLog } = createMockDB([111]);
+    const prepare = db.prepare.getMockImplementation()!;
+    db.prepare.mockImplementation((sql: string) => {
+      const stmt = prepare(sql);
+      if (sql.includes('FROM zendesk_tickets WHERE')) {
+        stmt.bind.mockReturnValue({ all: async () => {
+          await new Promise(resolve => setTimeout(resolve, 1_000));
+          return { results: [{ ticket_id: 111 }] };
+        } });
+      }
+      return stmt;
+    });
+    const token = { get: vi.fn(async () => 'test-token') };
+    const put = vi.fn().mockResolvedValue(okResponse);
+    vi.stubGlobal('fetch', put);
+
+    const sync = syncZendeskAfterAction(makeEnv({ DB: db, ZENDESK_API_TOKEN: token }),
+      'ban_pubkey', 'pubkey', TARGET, ACTOR, { deadlineAt: Date.now() + 1_000 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await sync;
+
+    expect(token.get).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+    expect(updatedTicketIds(sqlLog)).toEqual([]);
+  });
+
+  it('releases the body of a successful Zendesk response', async () => {
+    const { db } = createMockDB([111, 222]);
+    const responses: Response[] = [];
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      const r = new Response(JSON.stringify({ ticket: {} }), { status: 200 });
+      responses.push(r);
+      return r;
+    }));
+
+    await syncZendeskAfterAction(makeEnv({ DB: db }), 'ban_pubkey', 'pubkey', TARGET, ACTOR);
+
+    expect(responses).toHaveLength(2);
+    expect(responses.every(r => r.bodyUsed)).toBe(true);
+  });
+
+  // suspend_user only adds a note; nothing retries a note that was skipped.
+  it('does not promise a retry when the budget runs out on a note-only action', async () => {
+    vi.useFakeTimers();
+    const ids = Array.from({ length: 20 }, (_, i) => 700 + i);
+    const { db } = createMockDB(ids);
+    vi.stubGlobal('fetch', putAfter(4_000));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    void syncZendeskAfterAction(makeEnv({ DB: db }), 'suspend_user', 'pubkey', TARGET, ACTOR);
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    const budgetLine = warn.mock.calls.map(c => String(c[0])).find(m => m.includes('not attempted'));
+    expect(budgetLine).toBeDefined();
+    expect(budgetLine).toContain('4 linked ticket(s)');
+    expect(budgetLine).not.toContain('retry');
+  });
+
+  it('reads the Zendesk credentials once per sync, not once per ticket', async () => {
+    const { db } = createMockDB([1, 2, 3, 4, 5]);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(okResponse));
+    const subdomain = { get: vi.fn(async () => 'rabblelabs') };
+    const token = { get: vi.fn(async () => 'test-token') };
+    const email = { get: vi.fn(async () => 'test@divine.video') };
+
+    await syncZendeskAfterAction(
+      makeEnv({ DB: db, ZENDESK_SUBDOMAIN: subdomain, ZENDESK_API_TOKEN: token, ZENDESK_EMAIL: email }),
+      'ban_pubkey', 'pubkey', TARGET, ACTOR,
+    );
+
+    expect(subdomain.get).toHaveBeenCalledTimes(1);
+    expect(token.get).toHaveBeenCalledTimes(1);
+    expect(email.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads no credentials when the target has no linked ticket', async () => {
+    const { db } = createMockDB([]);
+    const token = { get: vi.fn(async () => 'test-token') };
+
+    await syncZendeskAfterAction(makeEnv({ DB: db, ZENDESK_API_TOKEN: token }), 'ban_pubkey', 'pubkey', TARGET, ACTOR);
+
+    expect(token.get).not.toHaveBeenCalled();
+  });
+
+  it('swallows a credentials read that throws, touching no ticket', async () => {
+    const { db, sqlLog } = createMockDB([111]);
+    const mockFetch = vi.fn().mockResolvedValue(okResponse);
+    vi.stubGlobal('fetch', mockFetch);
+    const token = { get: vi.fn(async () => { throw new Error('secrets store unavailable'); }) };
+
+    await expect(syncZendeskAfterAction(
+      makeEnv({ DB: db, ZENDESK_API_TOKEN: token }), 'ban_pubkey', 'pubkey', TARGET, ACTOR,
+    )).resolves.toBeUndefined();
+
+    expect(token.get).toHaveBeenCalledTimes(1);
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(updatedTicketIds(sqlLog)).toEqual([]);
+  });
+
+  // Ticket 111 is answered first and its D1 write fails while the other PUTs are
+  // still out, with more tickets than lanes. A failure that escaped its ticket
+  // would stop that lane and end the sync early, before the rest are closed,
+  // leaving them to finish (or not) after the response.
+  it('keeps closing the other tickets when recording one resolution fails, and returns only after them', async () => {
+    const ids = [111, 222, 333, 444, 555, 666];
+    const { db } = createMockDB(ids);
+    const recordedIds: number[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (!String(url).endsWith('/111')) await new Promise(resolve => setTimeout(resolve, 10));
+      return okResponse;
+    }));
+    const prepare = db.prepare.getMockImplementation()!;
+    db.prepare.mockImplementation((sql: string) => {
+      const stmt = prepare(sql);
+      if (!sql.includes('UPDATE zendesk_tickets')) return stmt;
+      const bind = stmt.bind;
+      stmt.bind = vi.fn((...args: unknown[]) => {
+        const bound = bind(...args);
+        const id = args[args.length - 1] as number;
+        const run = bound.run;
+        bound.run = vi.fn(async () => {
+          if (id === 111) throw new Error('D1 write failed');
+          await new Promise(resolve => setTimeout(resolve, 10));
+          recordedIds.push(id);
+          return run();
+        });
+        return bound;
+      });
+      return stmt;
+    });
+
+    await syncZendeskAfterAction(makeEnv({ DB: db }), 'ban_pubkey', 'pubkey', TARGET, ACTOR);
+
+    expect(recordedIds.sort((x, y) => x - y)).toEqual(ids.slice(1));
+  });
+});
+
+describe('moderation response with slow or failing Zendesk updates', () => {
+  const TARGET_EVENT = 'ab13eb2c66bea4cd8f538798054d23a02d5dca879401be5045b8482590e2482c';
+
+  function publishEnv(db: unknown, overrides: Record<string, unknown> = {}) {
+    return makeEnv({ DB: db, ADMIN_API_KEY: PUBLISH_ADMIN_KEY, REPORT_WATCHER: {
+      idFromName: () => 'singleton',
+      get: () => ({ fetch: async () => Response.json({ success: true, recorded: true }) }),
+    }, ...overrides });
+  }
+
+  async function advanceWithIO(totalMs: number) {
+    // Crypto and Request bodies still settle on the real event loop. Let it
+    // turn between clock steps. Worker types do not declare Node's setImmediate.
+    const { setImmediate: turn } = globalThis as unknown as { setImmediate: (cb: () => void) => void };
+    for (let elapsed = 0; elapsed < totalMs; elapsed += 100) {
+      await vi.advanceTimersByTimeAsync(100);
+      for (let i = 0; i < 5; i++) await new Promise<void>(resolve => turn(resolve));
+    }
+  }
+
+  function stubModerationFetch(slowRelay?: { method: string; delayMs: number }) {
+    const zendeskSignals: Array<AbortSignal | null | undefined> = [];
+    function wait(ms: number, signal: AbortSignal | null | undefined) {
+      return new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, ms);
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      const signal = input instanceof Request ? input.signal : init?.signal;
+      if (url.includes('.zendesk.com/')) {
+        zendeskSignals.push(signal);
+        await wait(4_000, signal);
+        return new Response('{}', { status: 200 });
+      }
+      if (slowRelay) {
+        const body = input instanceof Request ? await input.clone().text() : String(init?.body ?? '');
+        if (body.includes(`"method":"${slowRelay.method}"`)) await wait(slowRelay.delayMs, signal);
+      }
+      return Response.json({ result: true });
+    }));
+    return zendeskSignals;
+  }
+
+  beforeEach(() => {
+    vi.stubGlobal('WebSocket', MockWebSocket);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('answers success when Zendesk rejects the close, and leaves the ticket open', async () => {
+    const { db, sqlLog } = createMockDB();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 500, text: async () => 'down' }));
+
+    const response = await worker.fetch(makeResolutionPublishRequest(TARGET_EVENT), publishEnv(db), ctx);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ success: true });
+    expect(sqlLog.some(entry => entry.sql.includes('UPDATE zendesk_tickets'))).toBe(false);
+  });
+
+  it('answers success when the credentials read throws', async () => {
+    const { db } = createMockDB();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, text: async () => '' }));
+    const token = { get: async () => { throw new Error('secrets store unavailable'); } };
+
+    const response = await worker.fetch(makeResolutionPublishRequest(TARGET_EVENT), publishEnv(db, { ZENDESK_API_TOKEN: token }), ctx);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ success: true });
+  });
+
+  // A ban can spend most of the UI's 30s at the relay before the sync starts.
+  // The sync's limit runs from when the request arrived (25s), not from when
+  // the sync began: with a 14s ban and 4s PUTs, rounds start at 14, 18 and 22s,
+  // the third is cut off at 25s, and the moderator gets an answer then. Timed
+  // from the sync instead, a fourth round would start at 26s and the answer
+  // would come at 30s, when the UI has already given up.
+  it('answers a slow ban by 25s from arrival, closing fewer tickets', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    const ids = Array.from({ length: 20 }, (_, i) => 800 + i);
+    const { db, sqlLog } = createMockDB(ids);
+    const zendeskSignals = stubModerationFetch({ method: 'banpubkey', delayMs: 14_000 });
+    let respondedAt: number | undefined;
+    let response: Response | undefined;
+    const arrival = Date.now();
+
+    void worker.fetch(new Request('https://api-relay-prod.divine.video/api/moderate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Key': PUBLISH_ADMIN_KEY },
+      body: JSON.stringify({ action: 'ban_pubkey', pubkey: 'a'.repeat(64), reason: 'spam' }),
+    }), makeEnv({ DB: db, ADMIN_API_KEY: PUBLISH_ADMIN_KEY }), { waitUntil: vi.fn() } as unknown as ExecutionContext).then(r => {
+      respondedAt = Date.now();
+      response = r;
+    });
+    await advanceWithIO(40_000);
+
+    expect(response?.status).toBe(200);
+    expect(respondedAt! - arrival).toBeLessThanOrEqual(25_000);
+    expect(zendeskSignals).toHaveLength(12);
+    expect(zendeskSignals.filter(signal => signal?.aborted)).toHaveLength(4);
+    expect(sqlLog
+      .filter(entry => entry.sql.includes('UPDATE zendesk_tickets'))
+      .map(entry => entry.bindings[entry.bindings.length - 1] as number)
+      .sort((x, y) => x - y)).toEqual(ids.slice(0, 8));
+  });
+
+  // Same limit on the resolution-label route: the human-review record takes
+  // 22s, so the 4s Zendesk update is cut off at 25s from arrival, not left to
+  // finish at 26s.
+  it('answers a slow resolution label by 25s from arrival', async () => {
+    vi.useFakeTimers();
+    const { db, sqlLog } = createMockDB();
+    const zendeskSignals = stubModerationFetch();
+    let respondedAt: number | undefined;
+    let response: Response | undefined;
+    const arrival = Date.now();
+
+    void worker.fetch(makeResolutionPublishRequest(TARGET_EVENT), publishEnv(db, { REPORT_WATCHER: {
+      idFromName: () => 'singleton',
+      get: () => ({ fetch: async () => {
+        await new Promise(resolve => setTimeout(resolve, 22_000));
+        return Response.json({ success: true, recorded: true });
+      } }),
+    } }), ctx).then(r => {
+      respondedAt = Date.now();
+      response = r;
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(response?.status).toBe(200);
+    expect(respondedAt! - arrival).toBeLessThanOrEqual(25_000);
+    expect(zendeskSignals.map(signal => signal?.aborted)).toEqual([true]);
+    expect(sqlLog.some(entry => entry.sql.includes('UPDATE zendesk_tickets'))).toBe(false);
+  });
+
+  // The other moderator actions carry the same limit. Each one's own work (the
+  // visibility coordinator for event actions, the unban call for allow_pubkey)
+  // takes 22s, so the 4s Zendesk update is cut off at 25s from arrival.
+  it.each([
+    { action: 'delete_event', slow: 'coordinator' },
+    { action: 'hide_event', slow: 'coordinator' },
+    { action: 'allow_event', slow: 'coordinator' },
+    { action: 'allow_pubkey', slow: 'unban' },
+  ] as const)('answers a slow $action by 25s from arrival', async ({ action, slow }) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    const { db, sqlLog } = createMockDB();
+    const zendeskSignals = stubModerationFetch(slow === 'unban' ? { method: 'unbanpubkey', delayMs: 22_000 } : undefined);
+    const target = action === 'allow_pubkey' ? { pubkey: 'a'.repeat(64) } : { eventId: TARGET_EVENT };
+    let respondedAt: number | undefined;
+    let response: Response | undefined;
+    const arrival = Date.now();
+
+    void worker.fetch(new Request('https://api-relay-prod.divine.video/api/moderate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Admin-Key': PUBLISH_ADMIN_KEY },
+      body: JSON.stringify({ action, ...target }),
+    }), publishEnv(db, { REPORT_WATCHER: {
+      idFromName: () => 'singleton',
+      get: () => ({ fetch: async () => {
+        if (slow === 'coordinator') await new Promise(resolve => setTimeout(resolve, 22_000));
+        return Response.json({ success: true, recorded: true });
+      } }),
+    } }), { waitUntil: vi.fn() } as unknown as ExecutionContext).then(r => {
+      respondedAt = Date.now();
+      response = r;
+    });
+    await advanceWithIO(30_000);
+
+    expect(response?.status).toBe(200);
+    expect(respondedAt! - arrival).toBeLessThanOrEqual(25_000);
+    expect(zendeskSignals.map(signal => signal?.aborted)).toEqual([true]);
+    expect(sqlLog.some(entry => entry.sql.includes('UPDATE zendesk_tickets'))).toBe(false);
+  });
+
+  it('answers within the per-ticket timeout when Zendesk never replies', async () => {
+    vi.useFakeTimers();
+    const { db } = createMockDB();
+    vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+    })));
+    let response: Response | undefined;
+
+    void worker.fetch(makeResolutionPublishRequest(TARGET_EVENT), publishEnv(db), ctx).then(r => { response = r; });
+    await vi.advanceTimersByTimeAsync(5_100);
+
+    expect(response?.status).toBe(200);
+    expect(await response?.json()).toMatchObject({ success: true });
   });
 });
 
