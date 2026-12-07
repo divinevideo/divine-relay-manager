@@ -109,7 +109,7 @@ describe('AgeReview search', () => {
     // The stored identity shows on the row, so a banned account whose live
     // profile is hidden can still be recognised. The `_@` root form shows as
     // the bare domain, as NIP-05 clients display it.
-    expect(await screen.findByText('Skater Kid · kidskater.example.test')).toBeInTheDocument();
+    expect((await screen.findByText('Skater Kid')).parentElement).toHaveTextContent('Skater Kid · kidskater.example.test');
     expect(screen.getByText('Denied')).toBeInTheDocument();
     // The tab's list gives way to the results.
     expect(screen.queryByText('ffffffff')).not.toBeInTheDocument();
@@ -128,7 +128,31 @@ describe('AgeReview search', () => {
 
     await user.type(box(), 'oldvine');
 
-    expect(await screen.findByText('Kid · kid@example.test · oldvine')).toBeInTheDocument();
+    expect((await screen.findByText('Kid')).parentElement).toHaveTextContent('Kid · kid@example.test · oldvine');
+  });
+
+  it('isolates each saved name, so a direction override in one cannot reorder the rest', async () => {
+    // Saved names are account-written. Joined in one run of text, a
+    // right-to-left override in the name reversed the NIP-05 and vine
+    // username after it, the fields the search matched.
+    searchAgeReviewCases.mockResolvedValue({
+      success: true,
+      truncated: false,
+      match: 'name',
+      cases: [
+        makeCase({ id: 'rlo-case', account_name: 'Kid\u202E', account_nip05: 'kid@example.test', account_vine_username: 'oldvine' }),
+        // A next-line character ends every isolate, so it shows as ¶, as in ClaimedNip05.
+        makeCase({ id: 'nel-case', account_name: 'Line\u0085Two' }),
+      ],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'oldvine');
+
+    for (const field of ['Kid\u202E', 'kid@example.test', 'oldvine', 'Line¶Two']) {
+      expect((await screen.findByText(field)).tagName).toBe('BDI');
+    }
   });
 
   it('shows a name once when two stored fields hold the same value', async () => {

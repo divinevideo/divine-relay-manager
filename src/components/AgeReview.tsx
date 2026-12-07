@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useCallback } from "react";
+import { Fragment, useState, useMemo, useEffect, useCallback } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAdminApi } from "@/hooks/useAdminApi";
@@ -34,6 +34,7 @@ import {
   type AgeReviewCase,
 } from "../../shared/age-review";
 import { canonicalHex64 } from "../../shared/hex-id";
+import { displaySafe } from "@/lib/bidi";
 
 const BAND_LABELS: Record<AgeBand, string> = {
   under_13: "Under 13",
@@ -91,11 +92,28 @@ function cleanIdentity(value: string | null): string | null {
 // so the reason a result matched is on screen. Enforcement hides a banned
 // account's profile from the relay, so this can be the only name left to
 // recognise it by. A `_@` NIP-05 is the domain's root identifier, which
-// clients show as the bare domain.
-function storedIdentity(c: AgeReviewCase): string {
+// clients show as the bare domain. Each field is shown in its own isolate
+// (StoredIdentity below).
+function storedIdentity(c: AgeReviewCase): string[] {
   const nip05 = c.account_nip05?.startsWith('_@') ? c.account_nip05.slice(2) : c.account_nip05;
-  const fields = [c.account_name, nip05, c.account_vine_username].map(cleanIdentity).filter(Boolean);
-  return [...new Set(fields)].join(' · ');
+  const fields = [c.account_name, nip05, c.account_vine_username].map(cleanIdentity);
+  return [...new Set(fields.filter((f): f is string => f !== null))];
+}
+
+// The fields are account-written and may carry direction controls, so each
+// gets its own <bdi>, as ClaimedNip05 does: one field cannot reorder the
+// others, including the one the search matched.
+function StoredIdentity({ fields }: { fields: string[] }) {
+  return (
+    <div className="text-[11px] text-muted-foreground truncate mb-0.5">
+      {fields.map((field, i) => (
+        <Fragment key={field}>
+          {i > 0 && ' · '}
+          <bdi>{displaySafe(field)}</bdi>
+        </Fragment>
+      ))}
+    </div>
+  );
 }
 
 export function AgeReview() {
@@ -489,9 +507,7 @@ export function AgeReview() {
                       <div className="flex items-center gap-1.5 mb-0.5">
                         <UserIdentifier pubkey={c.pubkey} variant="compact" showAvatar={false} linkToProfile={false} className="text-xs" />
                       </div>
-                      {searching && storedIdentity(c) && (
-                        <div className="text-[11px] text-muted-foreground truncate mb-0.5">{storedIdentity(c)}</div>
-                      )}
+                      {searching && storedIdentity(c).length > 0 && <StoredIdentity fields={storedIdentity(c)} />}
                       {searching && searchData?.username && c.pubkey === searchData.username.pubkey && (
                         // The current holder, who need not be the account the case
                         // opened about if the username has changed hands.
