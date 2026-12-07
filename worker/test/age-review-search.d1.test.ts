@@ -329,6 +329,17 @@ describe('handleSearchAgeReviewCases: username lookup', () => {
     expect(fetchFn.mock.calls[0][0]).toBe(`https://${DOMAIN}/.well-known/nostr.json?name=kid.skater_1`);
   });
 
+  it('looks up an internationalized username even without a matching saved name', async () => {
+    const owned = await insertCase({ pubkey: PK_C, name: 'Unrelated Name', state: 'denied_closed' });
+    const fetchFn = stubFetch(() => nostrJson({ names: { 'café': PK_C } }));
+
+    const { body } = await lookup('Café');
+
+    expect(fetchFn.mock.calls[0][0]).toBe(`https://${DOMAIN}/.well-known/nostr.json?name=caf%C3%A9`);
+    expect(ids(body)).toEqual([owned]);
+    expect(body.username).toEqual({ name: 'café', pubkey: PK_C, exact: true });
+  });
+
   it('reports a miss and keeps the saved-name results', async () => {
     const id = await insertCase({ name: 'kidskater' });
     stubFetch(() => nostrJson({ names: {} }));

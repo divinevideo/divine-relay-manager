@@ -205,6 +205,19 @@ const USERNAME_LOOKUP_TIMEOUT_MS = 2000;
 // NIP-05 limits a local part to these characters.
 const NIP05_LOCAL_PART = /^[a-z0-9._-]+$/;
 
+function isUsernameCandidate(name: string): boolean {
+  if (name.length > 63) return false;
+  if (NIP05_LOCAL_PART.test(name)) return true;
+  // The Divine name server also accepts internationalized DNS labels.
+  // Encode the input as host data and check that IDNA produces one label.
+  try {
+    const { hostname } = new URL(`https://${encodeURIComponent(name)}.invalid`);
+    return /^[a-z0-9-]{1,63}\.invalid$/.test(hostname);
+  } catch {
+    return false;
+  }
+}
+
 type UsernameLookup =
   | { status: 'found'; name: string; pubkey: string; exact: boolean }
   | { status: 'not_found' | 'unavailable' | 'skipped' };
@@ -234,7 +247,7 @@ type UsernameLookup =
  */
 async function lookupUsernamePubkey(query: string, env: AgeReviewEnv): Promise<UsernameLookup> {
   const name = query.toLowerCase();
-  if (!env.NAME_SERVER || !env.NIP05_DOMAIN || !NIP05_LOCAL_PART.test(name)) return { status: 'skipped' };
+  if (!env.NAME_SERVER || !env.NIP05_DOMAIN || !isUsernameCandidate(name)) return { status: 'skipped' };
   try {
     // Redirects are not followed: a 3xx fails `res.ok` below rather than
     // sending the query, and trusting the answer from, wherever it points.
