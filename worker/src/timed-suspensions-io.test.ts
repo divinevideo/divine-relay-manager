@@ -120,15 +120,67 @@ describe('liveSuspensionIo relay and Keycast calls', () => {
   describe('relayUnsuspendIf', () => {
     const AT = '2026-11-30T12:00:00.000Z';
 
+    // The fake models the contract funnelcake PR #1662 is to bring (still in review): "Suspension
+    // changed" only when the stored suspension is newer than the expected one.
     it('maps success, the exact not-suspended string and the exact changed string', async () => {
       const fake = managementFake({ ...emptyManagementState(), suspended: new Map([[PK, suspension(null, AT)]]) });
       const io = liveSuspensionIo(env(), noNotify);
-      expect(await io.relayUnsuspendIf(PK, '2026-11-30T13:00:00.000Z')).toEqual({ outcome: 'changed' });
+      expect(await io.relayUnsuspendIf(PK, '2026-11-30T11:00:00.000Z')).toEqual({ outcome: 'changed' });
       expect(fake.state.suspended.has(PK)).toBe(true);
       expect(await io.relayUnsuspendIf(PK, AT)).toEqual({ outcome: 'lifted' });
       expect(fake.state.suspended.has(PK)).toBe(false);
       expect(await io.relayUnsuspendIf(PK, AT)).toEqual({ outcome: 'not_suspended' });
       expect(fake.rpcCalls.map(c => c.method)).toEqual(['unsuspendpubkeyif', 'unsuspendpubkeyif', 'unsuspendpubkeyif']);
+    });
+
+    // A stored suspension older than the expected one is a delete still replicating (or a value
+    // never suspended at): under that contract a retryable error, never "changed", and nothing lifted.
+    it('a stored suspension older than the expected one is a failure, not changed, and lifts nothing', async () => {
+      const fake = managementFake({ ...emptyManagementState(), suspended: new Map([[PK, suspension(null, AT)]]) });
+      const io = liveSuspensionIo(env(), noNotify);
+      const res = await io.relayUnsuspendIf(PK, '2026-11-30T13:00:00.000Z');
+      expect(res).toEqual({ outcome: 'failed', error: expect.stringContaining('is older than the expected one') });
+      expect(fake.state.suspended.has(PK)).toBe(true);
+    });
+
+    // The relay parses the expected value as a time, so another spelling of the stored time lifts.
+    it('the stored time in another spelling lifts', async () => {
+      const fake = managementFake({ ...emptyManagementState(), suspended: new Map([[PK, suspension(null, AT)]]) });
+      const io = liveSuspensionIo(env(), noNotify);
+      expect(await io.relayUnsuspendIf(PK, '2026-11-30T12:00:00Z')).toEqual({ outcome: 'lifted' });
+      expect(fake.state.suspended.has(PK)).toBe(false);
+    });
+
+    // The relay parses the expected value strictly (RFC 3339, at most millisecond precision)
+    // before it reads the row, so a bad value is refused whether or not the pubkey is suspended.
+    // (Its parse is on PR #1662's pushed head: parse_expected_suspended_at.)
+    it.each([
+      ['not a time', 'yesterday'],
+      ['a date with no time', '2026-11-30'],
+      ['finer than a millisecond', '2026-11-30T12:00:00.0001Z'],
+      ['a day past the end of the month', '2026-11-31T12:00:00.000Z'],
+    ])('an expected value that is %s is refused and lifts nothing', async (_label, expected) => {
+      const fake = managementFake({ ...emptyManagementState(), suspended: new Map([[PK, suspension(null, AT)]]) });
+      const io = liveSuspensionIo(env(), noNotify);
+      const res = await io.relayUnsuspendIf(PK, expected);
+      expect(res).toEqual({ outcome: 'failed', error: expect.stringContaining('invalid expected suspended_at') });
+      expect(fake.state.suspended.has(PK)).toBe(true);
+    });
+
+    it('an invalid expected value is refused even when the pubkey is not suspended', async () => {
+      managementFake(emptyManagementState());
+      const io = liveSuspensionIo(env(), noNotify);
+      expect(await io.relayUnsuspendIf(PK, 'yesterday'))
+        .toEqual({ outcome: 'failed', error: expect.stringContaining('invalid expected suspended_at') });
+    });
+
+    // A stored value that is not a time can be compared with nothing, so nothing is lifted.
+    it('a stored suspended_at that is not a time is a failure and lifts nothing', async () => {
+      const fake = managementFake({ ...emptyManagementState(), suspended: new Map([[PK, suspension(null, 'garbage')]]) });
+      const io = liveSuspensionIo(env(), noNotify);
+      const res = await io.relayUnsuspendIf(PK, AT);
+      expect(res).toEqual({ outcome: 'failed', error: expect.stringContaining('stored suspended_at "garbage" is not a time') });
+      expect(fake.state.suspended.has(PK)).toBe(true);
     });
 
     it.each([

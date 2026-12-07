@@ -174,8 +174,9 @@ export async function readAuthorSuspension(
   return found === 'unknown' ? 'unknown' : found !== null;
 }
 
-// suspendedAt is the relay's `suspended_at` for the entry, copied as sent and never parsed or
-// reformatted: it is passed back byte for byte to the relay's conditional unsuspend.
+// suspendedAt is the relay's `suspended_at` for the entry, copied as sent and never reformatted:
+// it is passed back byte for byte to the relay's conditional unsuspend. The timer parses it
+// to validate and compare timestamps before sending it.
 export type SuspensionEntry =
   | { suspended: false }
   | { suspended: true; reason: string | null; suspendedAt: string | null };
