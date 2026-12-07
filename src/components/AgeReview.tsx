@@ -237,6 +237,13 @@ export function AgeReview() {
             ? `Showing the first ${matched} cases for this account.`
             : `Showing the first ${matched} matches. Add more of the name or paste the npub to narrow it.`
           : `${matched} ${matched === 1 ? 'case matches' : 'cases match'}, across every status and age`;
+  // The username resolved but no match is its holder's. The worker puts the
+  // holder's cases under the cap first, so the holder has none: say so, or a
+  // match on another saved name could pass for the username's account. (With
+  // no matches at all, the status above already says it.)
+  const holderWithoutCase = !searchFailed && matched > 0 && searchData?.username
+    && !searchData.cases.some(c => c.pubkey === searchData.username?.pubkey)
+    ? searchData.username : null;
 
   const inFilteredList = filteredCases.find(c => c.id === selectedCaseId) ?? null;
   // Keep the per-case entry the pane falls back to (below) in step with the
@@ -406,6 +413,7 @@ export function AgeReview() {
         {searching ? (
           <div role="status" className={`text-xs space-y-1 ${searchFailed ? 'text-red-600' : 'text-muted-foreground'}`}>
             <p>{searchStatus}</p>
+            {holderWithoutCase && <p>{usernameHolder(holderWithoutCase)} an account with no age-review case.</p>}
             {!searchFailed && searchData?.username_lookup === 'unavailable' && (
               // The name server did not answer, so cases findable only through
               // the username are missing; say so rather than imply completeness.

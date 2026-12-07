@@ -293,6 +293,8 @@ describe('AgeReview search', () => {
     expect(label.closest('button')).toHaveTextContent('Unrelated Name');
     // Only the owner's rows carry it.
     expect(screen.getAllByText(/currently belongs to this account/)).toHaveLength(1);
+    // The holder has a case on screen, so the status does not say it has none.
+    expect(screen.queryByText(/an account with no age-review case/)).not.toBeInTheDocument();
   });
 
   it('does not claim a username is held when the match may not be exact', async () => {
@@ -324,6 +326,27 @@ describe('AgeReview search', () => {
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(
       'Username kidskater currently belongs to an account with no age-review case, and no case has that name saved.'));
     expect(screen.getByRole('status')).not.toHaveTextContent(/to be sure/);
+    // Said once: the line shown beside other matches stays out of the empty state.
+    expect(within(screen.getByRole('status')).getAllByText(/an account with no age-review case/)).toHaveLength(1);
+  });
+
+  it('says the username belongs to an account with no case when other saved names match', async () => {
+    // Only the empty state named the username's holder, so another account's
+    // case could pass for it: searching "sam" listed a "Samantha" case under
+    // "1 case matches" and said nothing about who holds "sam".
+    searchAgeReviewCases.mockResolvedValue({
+      success: true, truncated: false, match: 'name', username_lookup: 'found',
+      username: { name: 'sam', pubkey: 'c'.repeat(64), exact: true },
+      cases: [makeCase({ id: 'samantha-case', pubkey: 'f'.repeat(64), account_name: 'Samantha' })],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'sam');
+
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('1 case matches, across every status and age'));
+    expect(within(screen.getByRole('status'))
+      .getByText('Username sam currently belongs to an account with no age-review case.')).toBeInTheDocument();
   });
 
   it('words the no-case state without claiming ownership when the match may not be exact', async () => {
