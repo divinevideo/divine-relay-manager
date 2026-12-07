@@ -112,6 +112,11 @@ describe('handleSearchAgeReviewCases: by pubkey', () => {
     expect(ids((await search(nip19.npubEncode(PK_B))).body)).toEqual([id]);
   });
 
+  it('decodes an uppercase npub link', async () => {
+    const id = await insertCase({ pubkey: PK_B });
+    expect(ids((await search(`NOSTR:${nip19.npubEncode(PK_B).toUpperCase()}`)).body)).toEqual([id]);
+  });
+
   it('decodes an nprofile', async () => {
     const id = await insertCase({ pubkey: PK_C });
     await insertCase({ pubkey: PK_A });
@@ -134,6 +139,16 @@ describe('handleSearchAgeReviewCases: by pubkey', () => {
     // a pubkey query is an exact lookup.
     await insertCase({ pubkey: PK_B, name: `copy of ${PK_A}` });
     expect(ids((await search(PK_A)).body)).toEqual([]);
+  });
+
+  it('treats a checksummed npub with a short payload as text', async () => {
+    const shortNpub = nip19.npubEncode('ab');
+    const id = await insertCase({ name: shortNpub });
+
+    const { body } = await search(shortNpub);
+
+    expect(body.match).toBe('name');
+    expect(ids(body)).toEqual([id]);
   });
 
   it('treats a malformed npub as text, not an error', async () => {

@@ -300,11 +300,11 @@ function compareSearchRows(a: AgeReviewCase, b: AgeReviewCase): number {
 function searchQueryPubkey(query: string): string | null {
   const hex = canonicalHex64(query);
   if (hex) return hex;
-  const bech32 = query.startsWith('nostr:') ? query.slice('nostr:'.length) : query;
-  if (!bech32.startsWith('npub1') && !bech32.startsWith('nprofile1')) return null;
+  const bech32 = query.replace(/^nostr:/i, '');
+  if (!/^(?:npub|nprofile)1/i.test(bech32)) return null;
   try {
     const decoded = nip19.decode(bech32);
-    if (decoded.type === 'npub') return decoded.data;
+    if (decoded.type === 'npub') return canonicalHex64(decoded.data);
     if (decoded.type === 'nprofile') return decoded.data.pubkey;
   } catch {
     // Not a valid encoding: search for it as text instead.
