@@ -441,6 +441,27 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     WHERE unbound_at IS NULL AND subject_id IN (
       SELECT subject_id FROM protected_minor_subjects WHERE classification_state = 'cleared')`).run();
 
+  // Keep clearance evidence with each case, on that case's existing retention
+  // schedule, so deleting registry history cannot revive an old exclusion.
+  try {
+    await db.prepare(`ALTER TABLE age_review_cases ADD COLUMN discovery_clearance_recorded INTEGER NOT NULL DEFAULT 0 CHECK (discovery_clearance_recorded IN (0, 1))`).run();
+  } catch (error) {
+    if (!String(error).includes('duplicate column name')) throw error;
+  }
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_protected_minor_pubkey_history
+    ON protected_minor_account_bindings(pubkey)`).run();
+  // Idempotent repair for retained clearances; a newer active lifecycle or a
+  // later approval must never inherit an older clearance marker.
+  await db.prepare(`UPDATE age_review_cases SET discovery_clearance_recorded = 1
+    WHERE discovery_clearance_recorded = 0 AND state = 'cleared'
+      AND EXISTS (SELECT 1 FROM protected_minor_account_bindings b
+        JOIN protected_minor_subjects s ON s.subject_id = b.subject_id
+        WHERE b.pubkey = age_review_cases.pubkey AND s.classification_state = 'cleared'
+          AND julianday(s.cleared_at) >= julianday(age_review_cases.updated_at))
+      AND NOT EXISTS (SELECT 1 FROM protected_minor_account_bindings b
+        JOIN protected_minor_subjects s ON s.subject_id = b.subject_id
+        WHERE b.pubkey = age_review_cases.pubkey AND s.classification_state = 'active')`).run();
+
   await db.prepare(`CREATE TABLE IF NOT EXISTS protected_minor_provisioning_tombstones (
     provisioning_operation_id TEXT PRIMARY KEY,
     kind TEXT NOT NULL CHECK (kind IN ('onboarding', 'replacement')),
