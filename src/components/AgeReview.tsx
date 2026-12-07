@@ -102,10 +102,11 @@ function storedIdentity(c: AgeReviewCase): string[] {
 
 // The fields are account-written and may carry direction controls, so each
 // gets its own <bdi>, as ClaimedNip05 does: one field cannot reorder the
-// others, including the one the search matched.
+// others, including the one the search matched. The line wraps rather than
+// truncating, so a long name cannot push the others out of sight.
 function StoredIdentity({ fields }: { fields: string[] }) {
   return (
-    <div className="text-[11px] text-muted-foreground truncate mb-0.5">
+    <div className="text-[11px] text-muted-foreground break-words mb-0.5">
       {fields.map((field, i) => (
         <Fragment key={field}>
           {i > 0 && ' · '}
@@ -468,8 +469,11 @@ export function AgeReview() {
         )}
       </div>
 
-      {/* Case list */}
-      <ScrollArea className="flex-1">
+      {/* Case list. Radix wraps the viewport's content in a display:table div,
+          which is never narrower than its widest row, so one wide row (a long
+          saved name on a search result, or a full npub) pushed every row's
+          dates off the card. Block it, as Reports does. */}
+      <ScrollArea className="flex-1 [&>[data-radix-scroll-area-viewport]>div]:!block">
         {(searching ? searchLoading : isLoading) ? (
           <div className="p-3 space-y-2">
             {Array.from({ length: 5 }).map((_, i) => (
@@ -505,13 +509,16 @@ export function AgeReview() {
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 mb-0.5">
-                        <UserIdentifier pubkey={c.pubkey} variant="compact" showAvatar={false} linkToProfile={false} className="text-xs" />
+                        {/* min-w-0, so a full npub (no profile, or one hidden by
+                            enforcement) truncates instead of running over the dates. */}
+                        <UserIdentifier pubkey={c.pubkey} variant="compact" showAvatar={false} linkToProfile={false} className="text-xs min-w-0" />
                       </div>
                       {searching && storedIdentity(c).length > 0 && <StoredIdentity fields={storedIdentity(c)} />}
                       {searching && searchData?.username && c.pubkey === searchData.username.pubkey && (
                         // The current holder, who need not be the account the case
-                        // opened about if the username has changed hands.
-                        <div className="text-[11px] text-muted-foreground truncate mb-0.5">
+                        // opened about if the username has changed hands. It wraps
+                        // like the line above, so the qualifier is never cut off.
+                        <div className="text-[11px] text-muted-foreground break-words mb-0.5">
                           {usernameHolder(searchData.username)} this account{searchData.username.exact ? '' : ' on the name server'}
                         </div>
                       )}

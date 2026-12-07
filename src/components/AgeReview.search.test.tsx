@@ -42,7 +42,7 @@ vi.mock('@/components/AgeReviewDetail', () => ({
 vi.mock('@/components/AgeReviewFunnel', () => ({ AgeReviewFunnel: () => null }));
 vi.mock('@/components/CreateMinorAccountDialog', () => ({ CreateMinorAccountDialog: () => null }));
 vi.mock('@/components/UserIdentifier', () => ({
-  UserIdentifier: ({ pubkey }: { pubkey: string }) => <span>{pubkey.slice(0, 8)}</span>,
+  UserIdentifier: ({ pubkey, className }: { pubkey: string; className?: string }) => <span className={className}>{pubkey.slice(0, 8)}</span>,
 }));
 
 function makeCase(overrides: Partial<AgeReviewCase>): AgeReviewCase {
@@ -153,6 +153,66 @@ describe('AgeReview search', () => {
     for (const field of ['Kid\u202E', 'kid@example.test', 'oldvine', 'Line¶Two']) {
       expect((await screen.findByText(field)).tagName).toBe('BDI');
     }
+  });
+
+  it('wraps the saved fields rather than truncating them, so a long name cannot hide the rest', async () => {
+    // One truncated run of text put a long name first, so the NIP-05 or vine
+    // username the search matched was cut off. jsdom has no layout; this pins
+    // the wrapping line.
+    const longName = 'n'.repeat(70);
+    searchAgeReviewCases.mockResolvedValue({
+      success: true,
+      truncated: false,
+      match: 'name',
+      cases: [makeCase({ id: 'long-name-case', account_name: longName, account_vine_username: 'oldvine' })],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'oldvine');
+
+    const line = (await screen.findByText(longName)).parentElement;
+    expect(line).toHaveClass('break-words');
+    expect(line).not.toHaveClass('truncate');
+    expect(line).toHaveTextContent(`${longName} · oldvine`);
+  });
+
+  it('wraps the username label too, so its qualifier is not cut off', async () => {
+    // With rows held to the card's width, a truncated label lost its end:
+    // "kid.skater resolves to this account on the name se…".
+    const owner = 'c'.repeat(64);
+    searchAgeReviewCases.mockResolvedValue({
+      success: true, truncated: false, match: 'name', username_lookup: 'found',
+      username: { name: 'kid.skater', pubkey: owner, exact: false },
+      cases: [makeCase({ id: 'owned-case', pubkey: owner, account_name: 'Unrelated Name' })],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'kid.skater');
+
+    const label = await screen.findByText('kid.skater resolves to this account on the name server');
+    expect(label).toHaveClass('break-words');
+    expect(label).not.toHaveClass('truncate');
+  });
+
+  it("blocks the case list's table wrapper, so one wide row cannot widen every row", async () => {
+    // Radix wraps the list in a display:table div as wide as its widest row,
+    // so one long saved name or full npub pushed every row's dates off the
+    // card. jsdom has no layout; this pins the override Reports uses.
+    const user = userEvent.setup();
+    renderPage();
+    await user.type(box(), 'skater');
+    const viewports = document.querySelectorAll('[data-radix-scroll-area-viewport]');
+    expect(viewports).toHaveLength(1);
+    expect(viewports[0].parentElement).toHaveClass('[&>[data-radix-scroll-area-viewport]>div]:!block');
+  });
+
+  it("lets a row's identifier shrink, so a full npub truncates instead of running over the dates", async () => {
+    // Held to the card's width, the identifier's own truncate works only if
+    // it can shrink below its content. jsdom has no layout.
+    renderPage();
+    expect(await screen.findByText('ffffffff')).toHaveClass('min-w-0');
   });
 
   it('shows a name once when two stored fields hold the same value', async () => {
