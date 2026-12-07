@@ -83,6 +83,17 @@ describe('people discovery exclusions', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it('excludes a key whose approval commits while a late clear unflags Keycast', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      await createSubjectWithBinding(DB, crypto.randomUUID(), keys[0]);
+      return Response.json({ pubkey: keys[0], status: 'active', verified_minor: false });
+    }));
+    const response = await call([keys[0]]);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ excluded_pubkeys: [keys[0]] });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps an actual clearance effective after registry retention disposal', async () => {
     const caseId = crypto.randomUUID();
     await DB.prepare("INSERT INTO age_review_cases (id,pubkey,state,suspected_age_band,clear_resolution,updated_at) VALUES (?,?,'cleared','age_13_15','approved_minor',datetime('now','-90 days'))").bind(caseId, keys[0]).run();
