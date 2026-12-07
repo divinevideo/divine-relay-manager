@@ -181,7 +181,7 @@ export function AgeReview() {
     : searchLoading || !searchData
       ? 'Searching every status and age'
       : matched === 0
-        // A pubkey search is exhaustive. A name search sees only the names saved
+        // An exact pubkey miss is definitive. A saved-name search sees names saved
         // when each case opened: a failed profile lookup, a later rename or a
         // username that was never in the NIP-05 all leave a case unfindable by
         // name, so an empty result must not read as "no history".
@@ -193,7 +193,9 @@ export function AgeReview() {
             ? `${usernameHolder(searchData.username)} an account with no age-review case, and no case has that name saved.`
             : 'No case has that name saved. Names are the ones recorded when each case opened, so search by npub or hex pubkey to be sure.'
         : searchData.truncated
-          ? `Showing the first ${matched} matches. Add more of the name or paste the npub to narrow it.`
+          ? searchData.match === 'pubkey'
+            ? `Showing the first ${matched} cases for this account.`
+            : `Showing the first ${matched} matches. Add more of the name or paste the npub to narrow it.`
           : `${matched} ${matched === 1 ? 'case matches' : 'cases match'}, across every status and age`;
 
   const inFilteredList = filteredCases.find(c => c.id === selectedCaseId) ?? null;

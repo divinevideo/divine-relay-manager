@@ -379,6 +379,22 @@ describe('AgeReview search', () => {
       .toHaveTextContent('Showing the first 50 matches. Add more of the name or paste the npub to narrow it.'));
   });
 
+  it('describes a capped pubkey search without suggesting a narrower identifier', async () => {
+    searchAgeReviewCases.mockResolvedValue({
+      success: true,
+      truncated: true,
+      match: 'pubkey',
+      cases: Array.from({ length: 50 }, (_, i) => makeCase({ id: `m${i}` })),
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(box());
+    await user.paste('a'.repeat(64));
+
+    expect(await screen.findByText('Showing the first 50 cases for this account.')).toBeInTheDocument();
+  });
+
   it('says when the search failed rather than showing no matches', async () => {
     searchAgeReviewCases.mockRejectedValue(new Error('boom'));
     const user = userEvent.setup();

@@ -386,8 +386,8 @@ export async function handleSearchAgeReviewCases(
     success: true,
     cases: rows.slice(0, AGE_REVIEW_SEARCH_LIMIT),
     truncated: rows.length > AGE_REVIEW_SEARCH_LIMIT,
-    // A pubkey match is exhaustive; a name match is only as good as the names
-    // saved on each case, so the client can say so when nothing matches.
+    // An empty pubkey result is definitive. A name miss can still leave
+    // cases that are only findable by pubkey.
     match: pubkey ? 'pubkey' : 'name',
     username_lookup: username.status,
     username: username.status === 'found'
