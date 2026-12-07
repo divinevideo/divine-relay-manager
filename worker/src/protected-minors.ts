@@ -5,6 +5,7 @@ import { createMinorAccount, type KeycastEnv } from './keycast-client';
 import { classifyClearReason } from '../../shared/retention';
 import { digestProvisioningFingerprint, findProvisioningTombstone, resolveTombstoneKey } from './retention';
 import { secretsMatch } from './secret-compare';
+import { discoveryExclusions, InvalidDiscoveryKeys } from './people-discovery-exclusions';
 
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const PUBKEY_RE = /^[0-9a-f]{64}$/;
@@ -80,6 +81,9 @@ export function approvalRegistryStatements(
   const noActiveBinding = `NOT EXISTS (SELECT 1 FROM protected_minor_account_bindings
     WHERE pubkey = ?3 AND unbound_at IS NULL)`;
   return [
+    db.prepare(`UPDATE age_review_cases SET discovery_clearance_recorded = 0
+      WHERE id = ? AND version = ? AND clear_resolution = 'approved_minor'`)
+      .bind(input.caseId, input.landedVersion),
     db.prepare(`INSERT INTO protected_minor_subjects (subject_id, source_case_id, classification_state, classified_at)
       SELECT ?5, ?1, 'active', ?4 WHERE ${landed} AND ${noActiveBinding}`)
       .bind(input.caseId, input.landedVersion, input.pubkey, input.now, subjectId),
@@ -160,6 +164,11 @@ export async function clearSubject(
           AND NOT EXISTS (SELECT 1 FROM age_review_cases d
             WHERE d.id = ? AND ${newerApprovalThan('protected_minor_subjects.subject_id', 'd')})`)
         .bind(now, clearedBy ?? null, reason, reasonClass, subject.subject_id, denialCaseId ?? null),
+      db.prepare(`UPDATE age_review_cases SET discovery_clearance_recorded = 1
+        WHERE state = 'cleared' AND pubkey IN (
+          SELECT pubkey FROM protected_minor_account_bindings WHERE subject_id = ?)
+          AND ${clearedHere}`)
+        .bind(subject.subject_id, subject.subject_id, now),
       db.prepare(`UPDATE protected_minor_account_bindings
         SET unbound_at = COALESCE(unbound_at, ?) WHERE subject_id = ? AND unbound_at IS NULL AND ${clearedHere}`)
         .bind(now, subject.subject_id, subject.subject_id, now),
@@ -480,6 +489,12 @@ export async function backfillProtectedMinorSubjects(db: D1Database): Promise<{ 
         db.prepare(`INSERT INTO protected_minor_account_bindings
           (id, subject_id, pubkey, bound_at, unbound_at) VALUES (?, ?, ?, ?, ?)`)
           .bind(bindingId, subjectId, row.pubkey, row.created_at, ending.updated_at),
+        db.prepare(`UPDATE age_review_cases SET discovery_clearance_recorded = 1
+          WHERE pubkey = ? AND state = 'cleared' AND julianday(updated_at) <= julianday(?)
+            AND NOT EXISTS (SELECT 1 FROM protected_minor_account_bindings b
+              JOIN protected_minor_subjects s ON s.subject_id = b.subject_id
+              WHERE b.pubkey = age_review_cases.pubkey AND s.classification_state = 'active')`)
+          .bind(row.pubkey, ending.updated_at),
       ]);
     } else {
       await db.batch([
@@ -657,6 +672,15 @@ export async function handleProtectedMinorServiceRoute(
   let body: Record<string, unknown>;
   try { body = await request.json(); } catch { return json({ error: 'invalid_request' }, 400, corsHeaders); }
   try {
+    if (path === '/api/internal/protected-minors/discovery-exclusions' && request.method === 'POST') {
+      try {
+        return json(await discoveryExclusions(body.pubkeys, { ...env, DB: env.DB }), 200, corsHeaders);
+      } catch (error) {
+        return error instanceof InvalidDiscoveryKeys
+          ? json({ error: 'invalid_request' }, 400, corsHeaders)
+          : json({ error: 'service_unavailable' }, 503, corsHeaders);
+      }
+    }
     if (path === '/api/internal/protected-minors/resolve' && request.method === 'POST') {
       if (typeof body.pubkey !== 'string' || !PUBKEY_RE.test(body.pubkey)) return json({ error: 'invalid_request' }, 400, corsHeaders);
       const resolved = await resolveByPubkey(env.DB, body.pubkey);

@@ -299,7 +299,7 @@ export interface UserStatusResult {
 export async function getUserStatus(
   pubkey: string,
   env: KeycastEnv,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; requireMinorClassification?: boolean; signal?: AbortSignal } = {},
 ): Promise<UserStatusResult> {
   if (!env.KEYCAST_URL || !env.KEYCAST_SERVICE_TOKEN) {
     return { success: false, error: 'not configured' };
@@ -312,9 +312,14 @@ export async function getUserStatus(
     return { success: false, error: 'not configured' };
   }
   try {
+    options.signal?.throwIfAborted();
+    const signal = options.timeoutMs !== undefined
+      ? AbortSignal.timeout(options.timeoutMs)
+      : options.signal;
     const res = await fetch(`${env.KEYCAST_URL}/api/admin/users/${pubkey}/status`, {
       headers: { 'Authorization': `Bearer ${token}` },
-      ...(options.timeoutMs !== undefined ? { signal: AbortSignal.timeout(options.timeoutMs) } : {}),
+      ...(signal ? { signal: options.signal && signal !== options.signal
+        ? AbortSignal.any([signal, options.signal]) : signal } : {}),
     });
     if (!res.ok) {
       const text = await res.text();
@@ -332,6 +337,10 @@ export async function getUserStatus(
       return { success: false, error: `${res.status}: ${text}` };
     }
     const data = await res.json() as Record<string, unknown>;
+    if (options.requireMinorClassification &&
+      (data.pubkey !== pubkey || typeof data.verified_minor !== 'boolean')) {
+      return { success: false, error: 'invalid classification response' };
+    }
     return {
       success: true,
       pubkey: typeof data.pubkey === 'string' ? data.pubkey : undefined,
