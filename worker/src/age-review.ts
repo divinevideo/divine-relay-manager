@@ -329,8 +329,8 @@ function searchQueryPubkey(query: string): string | null {
  * are found by pubkey only.
  *
  * The table holds one row per case, so the substring match is a full scan by
- * design; a leading-wildcard LIKE cannot use an index anyway. A pubkey query
- * uses idx_age_review_pubkey. SQLite's LIKE ignores case for ASCII letters only.
+ * design; a substring match cannot use an index anyway. A pubkey query
+ * uses idx_age_review_pubkey. SQLite's lower() folds case for ASCII letters only.
  */
 export async function handleSearchAgeReviewCases(
   request: Request,
@@ -352,11 +352,11 @@ export async function handleSearchAgeReviewCases(
     where = 'pubkey = ?';
     binds = [pubkey];
   } else {
-    // Escape LIKE's wildcards so the query matches as typed.
-    const pattern = `%${query.replace(/[\\%_]/g, '\\$&')}%`;
+    // instr, not LIKE: D1 caps a LIKE pattern at 50 bytes, which a mistyped
+    // npub exceeds. It also matches % and _ as typed.
     where = ['account_name', 'account_nip05', 'account_vine_username']
-      .map(column => `${column} LIKE ? ESCAPE '\\'`).join(' OR ');
-    binds = [pattern, pattern, pattern];
+      .map(column => `instr(lower(${column}), lower(?)) > 0`).join(' OR ');
+    binds = [query, query, query];
   }
   // Open cases first, as the likelier reason to search; newest first within
   // each. One row past the limit tells us the list was cut short.

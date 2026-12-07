@@ -1,7 +1,7 @@
 // Real-D1 (Miniflare SQLite) validation for the age-review case search behind
 // the queue's search box (#446). It runs on the server because the case list
 // is capped (#254), so a filter over the loaded page would miss cases. The
-// LIKE matching, its escaping and the case-insensitivity are SQLite behaviour,
+// substring matching and its case-insensitivity are SQLite behaviour,
 // which a mock database would not exercise.
 import { Miniflare } from 'miniflare';
 import { nip19 } from 'nostr-tools';
@@ -160,6 +160,21 @@ describe('handleSearchAgeReviewCases: by pubkey', () => {
 });
 
 describe('handleSearchAgeReviewCases: by stored identity', () => {
+  // D1 refuses a LIKE pattern over 50 bytes, but only once it compares one with
+  // a saved value, so these need a case that has a saved name.
+  it.each([
+    ['a mistyped full-length npub', `${nip19.npubEncode(PK_B).slice(0, -1)}!`],
+    ['a 63-character hex pubkey', 'a'.repeat(63)],
+    ['a long run of characters LIKE treats as wildcards', '_'.repeat(30)],
+    ['long non-Latin text', '\u6f22'.repeat(17)],
+  ])('searches names for %s instead of failing', async (_label, query) => {
+    await insertCase({ name: 'Someone else' });
+    const id = await insertCase({ name: `before ${query} after` });
+    const { status, body } = await search(query);
+    expect(status).toBe(200);
+    expect(ids(body)).toEqual([id]);
+  });
+
   it('matches the stored account name, ignoring case', async () => {
     const id = await insertCase({ name: 'Skater Kid' });
     await insertCase({ name: 'someone else' });
