@@ -19,15 +19,37 @@ export interface WalkOptions {
   pageSize: number;
   maxPages: number;
   pageTimeoutMs: number;
-  // Test seam. The default asks the relay and throws on an unconfirmed read.
-  fetchPage?: (filter: Record<string, unknown>) => Promise<unknown[]>;
+  // Caps the event text one page holds (queryRelay's byteBudget). A page that
+  // reaches it is cut short: the walk keeps what arrived, newest first, and
+  // reads on from its oldest second. Unset, a page holds whatever the relay
+  // sends.
+  pageByteBudget?: number;
+  // Test seam. The default asks the relay and throws on an unconfirmed read,
+  // except one cut short by pageByteBudget, which it returns as a CutShortPage.
+  fetchPage?: (filter: Record<string, unknown>) => Promise<unknown[] | CutShortPage>;
+}
+
+/**
+ * A page the relay was still sending when the read reached its byte budget.
+ * NIP-01 asks relays to send newer events first, and funnelcake does, so
+ * `events` is the newest part of the page and nothing that was not kept is
+ * newer than `cutAt`, the created_at of the first event that did not fit.
+ * This, unlike a whole page, depends on the order, so the walk fails a
+ * cut-short page whose rows are not newest first.
+ */
+export interface CutShortPage {
+  events: unknown[];
+  byteBudgetReached: true;
+  cutAt?: number;
 }
 
 /**
  * Why a walk stopped truncated. Only `page_cap` can be resumed from its
  * cursor; the others mean the cursor cannot move below the second it ended on.
+ * `byte_budget`: the events in that one second are more than one page's byte
+ * budget holds.
  */
-export type WalkStopReason = 'page_cap' | 'saturated_second' | 'evidenced_cap' | 'no_cursor';
+export type WalkStopReason = 'page_cap' | 'saturated_second' | 'evidenced_cap' | 'no_cursor' | 'byte_budget';
 
 export interface WalkResult {
   complete: boolean;
@@ -41,12 +63,31 @@ export interface WalkResult {
 // Never retries: the relay keeps running an abandoned query for up to 30s, so a
 // retry piles load onto the very relay that was too slow. A failed page fails the
 // walk (#186) rather than shortening it.
-function defaultFetchPage(relayUrl: string, pageTimeoutMs: number) {
-  return async (filter: Record<string, unknown>): Promise<unknown[]> => {
-    const result = await queryRelay(filter, relayUrl, { timeoutMs: pageTimeoutMs });
+// A read cut short by the byte budget is not a failure: it is the newest part
+// of the page, and the walk reads on from it (see CutShortPage).
+function defaultFetchPage(relayUrl: string, pageTimeoutMs: number, pageByteBudget: number | undefined) {
+  return async (filter: Record<string, unknown>): Promise<unknown[] | CutShortPage> => {
+    const result = await queryRelay(filter, relayUrl, pageByteBudget === undefined
+      ? { timeoutMs: pageTimeoutMs }
+      : { timeoutMs: pageTimeoutMs, byteBudget: pageByteBudget });
+    if (result.byteBudgetReached) {
+      return { events: result.events || [], byteBudgetReached: true, ...(result.cutAt !== undefined ? { cutAt: result.cutAt } : {}) };
+    }
     if (!result.success) throw new Error(result.error || 'Relay query failed');
     return result.events || [];
   };
+}
+
+/** Throws unless a cut-short page's timestamps never rise, through to where it was cut. */
+function assertNewestFirst(batch: readonly unknown[], cutAt: number | undefined): void {
+  let previous = Infinity;
+  for (const row of batch) {
+    const createdAt = row && typeof row === 'object' ? (row as { created_at?: unknown }).created_at : undefined;
+    if (typeof createdAt !== 'number') continue;
+    if (createdAt > previous) throw new Error('Relay sent a cut-short page that is not newest first');
+    previous = createdAt;
+  }
+  if (cutAt !== undefined && cutAt > previous) throw new Error('Relay sent a cut-short page that is not newest first');
 }
 
 function isCandidate(value: unknown, kind: number): value is NostrEvent {
@@ -79,7 +120,7 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
   opts: WalkOptions,
   onPage: (events: T[], nextUntil: number) => Promise<void>,
 ): Promise<WalkResult> {
-  const fetchPage = opts.fetchPage ?? defaultFetchPage(opts.relayUrl, opts.pageTimeoutMs);
+  const fetchPage = opts.fetchPage ?? defaultFetchPage(opts.relayUrl, opts.pageTimeoutMs, opts.pageByteBudget);
   // Ids of events that verified. A rejected copy is remembered separately (by its
   // whole content) so a tampered copy neither counts as new on every page nor
   // shadows a genuine copy of the same id arriving later.
@@ -98,8 +139,13 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
     if (opts.since !== undefined) filter.since = opts.since;
     if (until !== undefined) filter.until = until;
 
-    const batch = await fetchPage(filter);
+    const page = await fetchPage(filter);
     pages += 1;
+    const cutShort = !Array.isArray(page) && page.byteBudgetReached === true;
+    const batch = Array.isArray(page) ? page : page.events;
+    // Where a cut-short page was cut, when the relay's dropped event said.
+    const cutAt = !Array.isArray(page) && typeof page.cutAt === 'number' ? page.cutAt : undefined;
+    if (cutShort) assertNewestFirst(batch, cutAt);
 
     const fresh: T[] = [];
     let newIds = 0;
@@ -138,6 +184,21 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
     if (prevShort && olderThanPrev) evidencedCap = Math.max(evidencedCap, prevShort.length);
 
     if (newIds === 0) {
+      // A cut-short page with nothing new holds only rows of the cursor second
+      // already seen (every row is at or before `until`, every seen row at or
+      // after it). Never the end. Cut on an older second, it has read the
+      // cursor second whole, so the walk reads on from the cut (`until` drops,
+      // so this cannot loop). Cut inside the cursor second, or with no cut
+      // point, that second holds more than one page's budget and reading it
+      // again returns the same rows: stop.
+      if (cutShort) {
+        if (cutAt !== undefined && until !== undefined && cutAt < until) {
+          prevShort = null;
+          until = cutAt;
+          continue;
+        }
+        return { complete: false, truncated: true, pages, rejected, stopReason: 'byte_budget' };
+      }
       const lies = batch.length > 0 && until !== undefined && batch.every((e) => (e as { created_at?: unknown } | null)?.created_at === until);
       if (lies && evidencedCap > 0 && batch.length >= evidencedCap) {
         return { complete: false, truncated: true, pages, rejected, stopReason: 'evidenced_cap' };
@@ -148,7 +209,12 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
     // No usable cursor: cannot continue without risking a loop or a gap.
     if (oldest === Infinity) return { complete: false, truncated: true, pages, rejected, stopReason: 'no_cursor' };
 
-    await onPage(fresh, oldest);
+    // After a cut-short page, everything newer than where it was cut is in
+    // it, so the walk reads on from that second; a second it kept whole is
+    // not read again.
+    // assertNewestFirst has already checked cutAt <= every kept row.
+    const nextUntil = cutShort && cutAt !== undefined ? cutAt : oldest;
+    await onPage(fresh, nextUntil);
 
     // A full page entirely inside one second: rows beyond the page share that
     // second and the cursor cannot reach them. Judged over every row in the
@@ -159,9 +225,18 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
     if (batch.length >= opts.pageSize && batchOldest === batchNewest) {
       return { complete: false, truncated: true, pages, rejected, stopReason: 'saturated_second' };
     }
+    // The same for a page cut short by the byte budget inside one second:
+    // the rest of that second did not fit, and the next page would start with
+    // what this one already holds. Unless it was cut on an older second, in
+    // which case this one was read whole.
+    if (cutShort && batchOldest === batchNewest && (cutAt === undefined || cutAt >= batchOldest)) {
+      return { complete: false, truncated: true, pages, rejected, stopReason: 'byte_budget' };
+    }
 
-    prevShort = batch.length < opts.pageSize ? { length: batch.length, oldest } : null;
-    until = oldest;
+    // A cut-short page is short because of the budget, not the relay, so it is
+    // no evidence the relay caps `limit`.
+    prevShort = batch.length < opts.pageSize && !cutShort ? { length: batch.length, oldest } : null;
+    until = nextUntil;
   }
   return { complete: false, truncated: true, pages, rejected, stopReason: 'page_cap' };
 }

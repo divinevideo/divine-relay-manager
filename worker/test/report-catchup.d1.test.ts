@@ -12,6 +12,7 @@ import {
   CATCHUP_MAX_PENDING_WINDOWS,
   CATCHUP_MIN_ATTEMPT_INTERVAL_MS,
   CATCHUP_OVERLAP_SECONDS,
+  CATCHUP_PAGE_BYTE_BUDGET,
   CATCHUP_RELAY_CLOCK_ALLOWANCE_SECONDS,
   CATCHUP_SUCCESS_INTERVAL_MS,
   addPendingWindow,
@@ -25,6 +26,7 @@ import { metaStatement, type SignedReport } from '../src/report-index';
 import { partialEnv } from '../src/test-helpers/partial-env';
 import { createQuarantineIO } from '../src/sexual-quarantine-io';
 import { sendReportIndexAlert } from '../src/report-index-alerts';
+import * as relayProfile from '../src/relay-profile';
 
 vi.mock('../src/relay-profile', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/relay-profile')>(),
@@ -874,6 +876,65 @@ describe('catch-up when the listener connects', () => {
     expect(String(alerts()[0][0])).toContain(String(first));
     expect(String(alerts()[0][0])).toContain(String(second));
     expect(webhookPosts).toHaveLength(1);
+  }, 90_000);
+
+  // funnelcake's default content limit is 100 KB, so a report close to it
+  // stands in for a maximum-size one. A page of 500 such reports would hold
+  // about 50 MB of text before parsing; the byte budget cuts it far sooner.
+  const bulky = (target: string, createdAt: number) =>
+    finalizeEvent({ kind: 1984, created_at: createdAt, content: 'x'.repeat(100_000), tags: [['e', target], ['report', 'spam']] }, reporterKey);
+
+  it('reads a window of maximum-size reports in pages held under the byte budget, and handles every one', async () => {
+    const base = nowSec() - 2000;
+    const window: CatchUpWindow = { since: base - 1000, until: base };
+    // One report a second: no second holds more than the budget.
+    const reports = Array.from({ length: 100 }, (_, i) => bulky(hex(0x40000 + i), base - 900 + i));
+    const olderTarget = hex(0xf7);
+    relay.corpus = [...reports, minorsReport(olderTarget, base - 950)];
+    const kept: number[] = [];
+    const realQuery = relayProfile.queryRelay;
+    vi.spyOn(relayProfile, 'queryRelay').mockImplementation(async (...args) => {
+      const result = await realQuery(...args);
+      kept.push(JSON.stringify(result.events ?? []).length);
+      return result;
+    });
+
+    const w = await newWatcher();
+    w.data.set('report-catchup-windows', [window]);
+    await w.post('/start');
+    await settle(w.pending);
+
+    expect(Math.max(...kept)).toBeLessThanOrEqual(CATCHUP_PAGE_BYTE_BUDGET);
+    // The first page was cut short; the walk read on from it.
+    expect(relay.queries.length).toBeGreaterThanOrEqual(3);
+    expect((await DB.prepare('SELECT COUNT(*) AS n FROM report_index').first<{ n: number }>())?.n).toBe(101);
+    expect(bansFor(olderTarget)).toHaveLength(1);
+    expect(w.data.get('report-catchup-windows')).toEqual([]);
+  }, 90_000);
+
+  it('steps past a second whose reports are more than one page budget holds, with an alert that says so', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const alerts = () => errors.mock.calls.filter(call => String(call[0]).startsWith('[ALERT] [report-index]'));
+    const base = nowSec() - 2000;
+    const window: CatchUpWindow = { since: base - 1000, until: base };
+    const second = base - 500;
+    const flood = Array.from({ length: 100 }, (_, i) => bulky(hex(0x50000 + i), second));
+    const olderTarget = hex(0xf8);
+    relay.corpus = [...flood, minorsReport(olderTarget, base - 600)];
+
+    const w = await newWatcher({ SLACK_WEBHOOK_URL: WEBHOOK_URL });
+    w.data.set('report-catchup-windows', [window]);
+    await w.post('/start');
+    await settle(w.pending);
+
+    expect(bansFor(olderTarget)).toHaveLength(1);
+    expect(w.data.get('report-catchup-windows')).toEqual([]);
+    expect(alerts()).toHaveLength(1);
+    expect(String(alerts()[0][0])).toContain(String(second));
+    expect(String(alerts()[0][0])).toContain('more than one page');
+    // Nothing retries what was skipped, so the alert sends a person to the queue.
+    expect(String(alerts()[0][0])).toContain('nothing will retry them');
+    expect(String(alerts()[0][0])).toContain('check the queue');
   }, 90_000);
 
   it('a stop halts a running pass at the next page boundary without stranding claimed ids', async () => {

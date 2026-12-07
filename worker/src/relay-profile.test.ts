@@ -360,6 +360,64 @@ describe('queryRelay partial reads and late frames', () => {
   });
 });
 
+// A caller that buffers a whole page (the restart catch-up walk) can cap what
+// one read holds. The cap ends the read early, so it is never a confirmed
+// (EOSE) read: the caller decides what a partial page means.
+describe('queryRelay byte budget', () => {
+  const EVENT_B = { id: 'b'.repeat(64), kind: 1985 };
+  const EVENT_C = { id: 'c'.repeat(64), kind: 1985, created_at: 1234 };
+  const frameLength = (subId: string, event: object) => JSON.stringify(['EVENT', subId, event]).length;
+
+  it('stops at the event that would take the read past its budget and hangs up', async () => {
+    const relay = scriptedRelay();
+    // Room for exactly two event frames; the subscription id is only known
+    // once the REQ is sent, so the budget is measured on a stand-in id of the
+    // same shape and the three events have frames of equal length.
+    const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test', { byteBudget: 2 * frameLength(`query-${Date.now()}`, EVENT_A) });
+    await relay.ready;
+    relay.message(['EVENT', relay.subId, EVENT_A]);
+    relay.message(['EVENT', relay.subId, EVENT_B]);
+    relay.message(['EVENT', relay.subId, EVENT_C]);
+    relay.message(['EOSE', relay.subId]);
+
+    const res = await pending;
+    expect(res.success).toBe(false);
+    expect(res.byteBudgetReached).toBe(true);
+    expect(res.error).toMatch(/byte budget/i);
+    expect(res.events).toEqual([EVENT_A, EVENT_B]);
+    // The event it dropped: everything newer than it was kept.
+    expect(res.cutAt).toBe(1234);
+    const socket = vi.mocked(globalThis.WebSocket).mock.results[0].value as { close: ReturnType<typeof vi.fn> };
+    expect(socket.close).toHaveBeenCalled();
+  });
+
+  it('keeps the first event even when it alone is over the budget, so a page always moves', async () => {
+    const relay = scriptedRelay();
+    const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test', { byteBudget: 10 });
+    await relay.ready;
+    relay.message(['EVENT', relay.subId, EVENT_A]);
+    relay.message(['EVENT', relay.subId, EVENT_B]);
+
+    const res = await pending;
+    expect(res.byteBudgetReached).toBe(true);
+    expect(res.events).toEqual([EVENT_A]);
+  });
+
+  it('reads to EOSE as before when the events fit the budget', async () => {
+    const relay = scriptedRelay();
+    const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test', { byteBudget: 1_000_000 });
+    await relay.ready;
+    relay.message(['EVENT', relay.subId, EVENT_A]);
+    relay.message(['EVENT', relay.subId, EVENT_B]);
+    relay.message(['EOSE', relay.subId]);
+
+    const res = await pending;
+    expect(res).toMatchObject({ success: true, complete: true });
+    expect(res.byteBudgetReached).toBeUndefined();
+    expect(res.events).toEqual([EVENT_A, EVENT_B]);
+  });
+});
+
 // The relay answers nothing until its whole query finishes, and keeps running it
 // for up to 30s after we hang up, so a slow page is waited out once, never
 // retried. Only the paged walks behind the queue get the longer bound.

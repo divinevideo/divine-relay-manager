@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { finalizeEvent, generateSecretKey, type Event as NostrEvent } from 'nostr-tools';
+import * as relayProfile from './relay-profile';
 import { walkRelayEvents, type WalkOptions } from './relay-walk';
 
 const sk = generateSecretKey();
@@ -204,5 +205,150 @@ describe('walkRelayEvents', () => {
     expect(got.map((e) => e.id).sort()).toEqual([a.id, g.id, b.id].sort());
     expect(result.rejected).toBe(1);
     expect(result.complete).toBe(true);
+  });
+});
+
+// A relay read that ran out of byte budget: the first `fit` rows of what the
+// relay would have sent (newest first), flagged as cut short. `fit` can vary
+// by query (0-based), as it does when events differ in size. `cutPage` picks
+// which queries are cut; the rest are answered whole.
+function budgetedRelayOver(corpus: NostrEvent[], fit: number | ((n: number) => number), cutPage: (n: number) => boolean = () => true) {
+  const whole = relayOver(corpus);
+  let n = 0;
+  const fetchPage = vi.fn(async (filter: Record<string, unknown>) => {
+    const rows = await whole.fetchPage(filter);
+    const fits = typeof fit === 'number' ? fit : fit(n);
+    const cut = cutPage(n++) && rows.length > fits;
+    // cutAt: the created_at of the first row that did not fit, as queryRelay reports it.
+    return cut ? { events: rows.slice(0, fits), byteBudgetReached: true as const, cutAt: rows[fits].created_at } : rows;
+  });
+  return { fetchPage, requests: whole.requests };
+}
+
+describe('walkRelayEvents with pages cut short by a byte budget', () => {
+  it('collects everything and ends complete when pages are cut short across many seconds', async () => {
+    const corpus = series(12);
+    const { fetchPage } = budgetedRelayOver(corpus, 3);
+    const { got, result } = await collect(opts(fetchPage));
+    expect(got.map((e) => e.id).sort()).toEqual(corpus.map((e) => e.id).sort());
+    expect(result).toMatchObject({ complete: true, truncated: false });
+  });
+
+  it('stops on the first page when a cut-short page lies in one second', async () => {
+    // More of second 2000 exists than one read can hold; the cursor cannot
+    // move below it without skipping the rest, and reading it again returns
+    // the same cut-short prefix.
+    const corpus = [...Array.from({ length: 4 }, () => signed(2000)), signed(1000)];
+    const { fetchPage } = budgetedRelayOver(corpus, 2);
+    const { result } = await collect(opts(fetchPage));
+    expect(result).toMatchObject({ complete: false, truncated: true, stopReason: 'byte_budget', pages: 1 });
+  });
+
+  it('never reads a cut-short page of already-seen rows as the end', async () => {
+    // Page 1 holds 2001 and the first two rows of 2000, so it is not a
+    // one-second page. Page 2 asks for 2000 again and its third row is large:
+    // only the two rows page 1 already had fit. The rest of 2000 is unread.
+    const corpus = [signed(2001), ...Array.from({ length: 4 }, () => signed(2000)), signed(1000)];
+    const { fetchPage } = budgetedRelayOver(corpus, (n) => (n === 0 ? 3 : 2));
+    const { result } = await collect(opts(fetchPage));
+    expect(result).toMatchObject({ complete: false, truncated: true, stopReason: 'byte_budget', pages: 2 });
+  });
+
+  it('reads on when the row that did not fit is from an older second, so the cursor second was read in full', async () => {
+    // Page 1 keeps 2001 and both rows of 2000 and is cut on the 1999 row:
+    // 2000 is complete, so the walk reads on from 1999 rather than stop.
+    const corpus = [signed(2001), signed(2000), signed(2000), signed(1999), signed(1998)];
+    const { fetchPage, requests } = budgetedRelayOver(corpus, (n) => (n === 0 ? 3 : 2));
+    const { got, result } = await collect(opts(fetchPage));
+    expect(got.map((e) => e.id).sort()).toEqual(corpus.map((e) => e.id).sort());
+    expect(result).toMatchObject({ complete: true, truncated: false });
+    expect(requests[1].until).toBe(1999);
+  });
+
+  it('reads on when a page of already-seen rows is cut on an older second after a whole page', async () => {
+    // Page 1 is whole (limit 3) and ends on 2000. Page 2 re-reads 2000, holds
+    // only the two rows page 1 already had, and is cut on the 1999 row: 2000
+    // was read in full, so this is no reason to stop or alert.
+    const corpus = [signed(2001), signed(2000), signed(2000), signed(1999), signed(1998)];
+    const { fetchPage, requests } = budgetedRelayOver(corpus, 2, (n) => n === 1);
+    const { got, result } = await collect(opts(fetchPage, { pageSize: 3 }));
+    expect(got.map((e) => e.id).sort()).toEqual(corpus.map((e) => e.id).sort());
+    expect(result).toMatchObject({ complete: true, truncated: false });
+    expect(requests[2].until).toBe(1999);
+  });
+
+  it('reads on from a one-second cut-short page when the row that did not fit is older', async () => {
+    const corpus = [signed(2000), signed(2000), signed(1999), signed(1000)];
+    const { fetchPage } = budgetedRelayOver(corpus, 2, (n) => n === 0);
+    const { got, result } = await collect(opts(fetchPage));
+    expect(got).toHaveLength(4);
+    expect(result).toMatchObject({ complete: true, truncated: false });
+  });
+
+  it('stops as before when a cut-short page does not say where it was cut', async () => {
+    const corpus = [signed(2000), signed(2000), signed(1999), signed(1000)];
+    const fetchPage = vi.fn(async (filter: Record<string, unknown>) => {
+      const rows = await relayOver(corpus).fetchPage(filter);
+      return { events: rows.slice(0, 2), byteBudgetReached: true as const };
+    });
+    const { result } = await collect(opts(fetchPage));
+    expect(result).toMatchObject({ complete: false, truncated: true, stopReason: 'byte_budget', pages: 1 });
+  });
+
+  it('fails a cut-short page whose rows are not newest first', async () => {
+    // A cut-short page is safe only in that order; out of order, rows that
+    // did not fit could be newer than the cursor.
+    const a = signed(1999);
+    const b = signed(2000);
+    const fetchPage = vi.fn(async () => ({ events: [a, b], byteBudgetReached: true as const, cutAt: 1000 }));
+    await expect(collect(opts(fetchPage))).rejects.toThrow(/not newest first/);
+  });
+
+  it('fails a cut-short page cut on an event newer than the rows it kept', async () => {
+    const fetchPage = vi.fn(async () => ({ events: [signed(2000), signed(1999)], byteBudgetReached: true as const, cutAt: 2001 }));
+    await expect(collect(opts(fetchPage))).rejects.toThrow(/not newest first/);
+  });
+
+  it('does not take a cut-short page as evidence that the relay caps limit', async () => {
+    // Read as a short relay page, page 1 (two rows) followed by older rows
+    // would mark a cap of two, and the final zero-new page of two rows in the
+    // cursor second would then read as truncated instead of the end.
+    const corpus = [signed(3000), signed(2999), signed(2998), signed(1000), signed(1000)];
+    const { fetchPage } = budgetedRelayOver(corpus, 2, (n) => n === 0);
+    const { got, result } = await collect(opts(fetchPage));
+    expect(got).toHaveLength(5);
+    expect(result).toMatchObject({ complete: true, truncated: false });
+  });
+
+  it('asks the relay with the page byte budget and walks on from a read that ran out of it', async () => {
+    const corpus = series(4);
+    const byAge = [...corpus].sort((a, b) => b.created_at - a.created_at);
+    const query = vi.spyOn(relayProfile, 'queryRelay')
+      .mockResolvedValueOnce({
+        success: false, events: byAge.slice(0, 2), error: 'byte budget', byteBudgetReached: true, cutAt: byAge[2].created_at,
+      })
+      .mockResolvedValueOnce({ success: true, complete: true, events: byAge.slice(2) })
+      .mockResolvedValueOnce({ success: true, complete: true, events: byAge.slice(3) });
+    try {
+      const { got, result } = await collect(opts(undefined, { pageByteBudget: 4096 }));
+      expect(query).toHaveBeenCalledTimes(3);
+      // Read on from where the first read was cut.
+      expect((query.mock.calls[1][0] as { until?: number }).until).toBe(byAge[2].created_at);
+      for (const call of query.mock.calls) expect(call[2]).toEqual({ timeoutMs: 15000, byteBudget: 4096 });
+      expect(got.map((e) => e.id).sort()).toEqual(corpus.map((e) => e.id).sort());
+      expect(result.complete).toBe(true);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  it('still fails the walk on a read that failed for any other reason', async () => {
+    const query = vi.spyOn(relayProfile, 'queryRelay')
+      .mockResolvedValueOnce({ success: false, events: [signed(1000)], error: 'Relay closed before EOSE (1 events received)' });
+    try {
+      await expect(collect(opts(undefined, { pageByteBudget: 4096 }))).rejects.toThrow(/closed before EOSE/);
+    } finally {
+      query.mockRestore();
+    }
   });
 });
