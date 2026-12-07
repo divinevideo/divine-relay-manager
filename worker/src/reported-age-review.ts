@@ -132,6 +132,19 @@ export async function openReportedAgeReviewCase(
   logDecision: (decision: ReportedAgeReviewDecision) => Promise<boolean>,
   logPrefix: string,
 ): Promise<ReportedAgeReviewResult> {
+  // A restart can replay a report after its arrival write failed. Check its
+  // original case before attaching it to any active family application.
+  // Private reports use their own intake row for idempotency.
+  const sourceReportId = caseReportId(source);
+  if (sourceReportId !== null) {
+    const linked = await db.prepare(`SELECT id FROM age_review_cases WHERE pubkey = ? AND report_id = ? LIMIT 1`)
+      .bind(reportedPubkey, sourceReportId).first<{ id: string }>();
+    if (linked) {
+      console.log(`${logPrefix} This report already opened or was attached to an age review case; skipping`);
+      return { outcome: 'exists', caseId: linked.id };
+    }
+  }
+
   // Skip if an active case already exists for this pubkey
   const existing = await db.prepare(`
     SELECT id, state FROM age_review_cases
@@ -143,23 +156,6 @@ export async function openReportedAgeReviewCase(
     await attachReportToFamilyApplication(db, source, reportedPubkey);
     console.log(`${logPrefix} Active age review case already exists; skipping duplicate`);
     return { outcome: 'exists', caseId: existing.id };
-  }
-
-  // A report that already opened or was attached to a case, open or closed, is being
-  // handled a second time: the listener can re-run a report after a restart
-  // loses its in-memory claim and its arrival write had failed. One report
-  // opens at most one case, so a moderator's close is not undone by a second
-  // case from the same report. A different report still opens one. Only a
-  // public report carries an id here; a private report's intake row is its
-  // own idempotency (private-reports.ts).
-  const sourceReportId = caseReportId(source);
-  if (sourceReportId !== null) {
-    const linked = await db.prepare(`SELECT id FROM age_review_cases WHERE pubkey = ? AND report_id = ? LIMIT 1`)
-      .bind(reportedPubkey, sourceReportId).first<{ id: string }>();
-    if (linked) {
-      console.log(`${logPrefix} This report already opened or was attached to an age review case; skipping`);
-      return { outcome: 'exists', caseId: linked.id };
-    }
   }
 
   // Auto-clear: an approved minor (registry or keycast) is recorded as already cleared

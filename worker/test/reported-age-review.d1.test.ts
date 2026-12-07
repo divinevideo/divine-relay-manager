@@ -55,6 +55,14 @@ const intake = (reportEventId: string) => openReportedAgeReviewCase(
 const cases = async () => (await DB.prepare('SELECT id, state, report_id FROM age_review_cases ORDER BY created_at, id')
   .all<{ id: string; state: string; report_id: string | null }>()).results;
 
+async function startFamilyApplication(): Promise<string> {
+  const caseId = crypto.randomUUID();
+  await DB.prepare(`INSERT INTO age_review_cases (id, pubkey, suspected_age_band, state, allowed_resolution, created_via)
+    VALUES (?, ?, 'age_13_15', 'open_reported', 'parent_video_or_email', 'greenlight_application')`)
+    .bind(caseId, REPORTED).run();
+  return caseId;
+}
+
 describe('under-16 report intake run again for the same report', () => {
   it('opens no second case after a moderator closed the case that report opened', async () => {
     const first = await intake(REPORT_ID);
@@ -70,10 +78,7 @@ describe('under-16 report intake run again for the same report', () => {
 
   it('opens no case for a report a family application took, after that case closed', async () => {
     // A family started Greenlight first; the report was then attached to that case.
-    const familyCase = crypto.randomUUID();
-    await DB.prepare(`INSERT INTO age_review_cases (id, pubkey, suspected_age_band, state, allowed_resolution, created_via)
-      VALUES (?, ?, 'age_13_15', 'open_reported', 'parent_video_or_email', 'greenlight_application')`)
-      .bind(familyCase, REPORTED).run();
+    const familyCase = await startFamilyApplication();
     expect((await intake(REPORT_ID)).outcome).toBe('exists');
     await DB.prepare(`UPDATE age_review_cases SET state = 'denied_closed', closed_at = datetime('now')`).run();
 
@@ -81,6 +86,21 @@ describe('under-16 report intake run again for the same report', () => {
 
     expect(again).toEqual({ outcome: 'exists', caseId: familyCase });
     expect((await cases()).map(c => c.id)).toEqual([familyCase]);
+  });
+
+  it('leaves a newer family application available for a new report when an old report is replayed', async () => {
+    const original = await intake(REPORT_ID);
+    expect(original.outcome).toBe('opened');
+    await DB.prepare(`UPDATE age_review_cases SET state = 'cleared', closed_at = datetime('now') WHERE id = ?`)
+      .bind(original.caseId).run();
+    const familyCase = await startFamilyApplication();
+
+    const replay = await intake(REPORT_ID);
+    expect(await cases()).toContainEqual({ id: familyCase, state: 'open_reported', report_id: null });
+    expect(replay).toEqual({ outcome: 'exists', caseId: original.caseId });
+
+    expect(await intake(OTHER_REPORT_ID)).toEqual({ outcome: 'exists', caseId: familyCase });
+    expect(await cases()).toContainEqual({ id: familyCase, state: 'open_reported', report_id: OTHER_REPORT_ID });
   });
 
   it('still opens a case for a different report once the earlier case closed', async () => {
