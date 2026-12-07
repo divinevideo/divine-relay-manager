@@ -193,7 +193,6 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
       // again returns the same rows: stop.
       if (cutShort) {
         if (cutAt !== undefined && until !== undefined && cutAt < until) {
-          prevShort = null;
           until = cutAt;
           continue;
         }

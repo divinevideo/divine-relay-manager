@@ -927,6 +927,10 @@ describe('catch-up when the listener connects', () => {
     await w.post('/start');
     await settle(w.pending);
 
+    // Most of the crowded second fits and is recorded; the rest is skipped.
+    const recorded = (await DB.prepare('SELECT COUNT(*) AS n FROM report_index WHERE created_at = ?').bind(second).first<{ n: number }>())?.n;
+    expect(recorded).toBeGreaterThan(50);
+    expect(recorded).toBeLessThan(flood.length);
     expect(bansFor(olderTarget)).toHaveLength(1);
     expect(w.data.get('report-catchup-windows')).toEqual([]);
     expect(alerts()).toHaveLength(1);

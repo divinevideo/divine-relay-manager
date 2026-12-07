@@ -628,8 +628,10 @@ export async function runPendingCatchUp(deps: CatchUpDeps): Promise<CatchUpSumma
           // age-review intake and are not recorded here: nothing reads them
           // again (no reconcile is built yet). They stay on the relay, so the
           // moderator queue, which reads the relay itself, lists them unless its
-          // own read is cut short first. The alert at the end of the pass names
-          // the second so a person can look.
+          // own read is cut short first, or a decision on the target is dated
+          // after the report (with no recorded arrival, the queue compares the
+          // report's own date). The alert at the end of the pass names the
+          // second so a person can look.
           const second = cursor;
           // A second the relay may not show in full yet lies in the unseen
           // tail, which a later pass walks again: that pass, once the second
@@ -683,8 +685,8 @@ export async function runPendingCatchUp(deps: CatchUpDeps): Promise<CatchUpSumma
       `Restart catch-up could not page past ${steps.length === 1 ? 'a second' : `${steps.length} seconds`} and stepped `
       + `one second down past each: ${steps.join('; ')}. Reports in each such second past what was read got no `
       + 'auto-hide or age-review intake, and nothing will retry them. They stay on the relay, and the moderator queue '
-      + 'lists them unless its own read is cut short: check the queue for reports filed in each named second and '
-      + 'review them by hand.',
+      + 'lists them unless its own read is cut short or a decision on the target is dated after the report: check the '
+      + 'queue for reports filed in each named second and review them by hand.',
     );
   }
 

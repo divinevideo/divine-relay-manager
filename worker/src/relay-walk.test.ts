@@ -309,6 +309,22 @@ describe('walkRelayEvents with pages cut short by a byte budget', () => {
     await expect(collect(opts(fetchPage))).rejects.toThrow(/not newest first/);
   });
 
+  it('keeps the evidence of a relay cap across a cut-short page of already-seen rows', async () => {
+    // The relay returns 2 rows however many are asked for. Page 1 is whole and
+    // short; page 2 holds only the 2000 row again and is cut on a 1999 row.
+    // Rows older than page 1 then show its shortness was a cap, so a page of
+    // the 1999 second that repeats is not the end: one 1999 row is out of reach.
+    const corpus = [signed(2001), signed(2000), signed(1999), signed(1999), signed(1999)];
+    let n = 0;
+    const fetchPage = vi.fn(async (filter: Record<string, unknown>) => {
+      const rows = corpus.filter(e => e.created_at <= ((filter.until as number | undefined) ?? Infinity)).slice(0, 2);
+      n += 1;
+      return n === 2 ? { events: rows.slice(0, 1), byteBudgetReached: true as const, cutAt: rows[1].created_at } : rows;
+    });
+    const { result } = await collect(opts(fetchPage, { pageSize: 5 }));
+    expect(result).toMatchObject({ complete: false, truncated: true, stopReason: 'evidenced_cap' });
+  });
+
   it('does not take a cut-short page as evidence that the relay caps limit', async () => {
     // Read as a short relay page, page 1 (two rows) followed by older rows
     // would mark a cap of two, and the final zero-new page of two rows in the
