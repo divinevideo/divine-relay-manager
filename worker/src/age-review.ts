@@ -272,12 +272,22 @@ async function lookupUsernamePubkey(query: string, env: AgeReviewEnv): Promise<U
       console.warn('[age-review search] username lookup returned a malformed pubkey');
       return { status: 'unavailable' };
     }
-    // The answer is keyed by the name as queried, not the name matched. The
-    // name server's dotless fallback (divine-name-server src/routes/nip05.ts)
-    // would answer a dotted query with the holder of the name minus its dots,
-    // so only a dotless query is known to be that exact username. Today that
-    // server refuses dotted names (validateUsername), so this is defensive.
-    return { status: 'found', name, pubkey: pubkey as string, exact: !name.includes('.') };
+    // The answer is keyed by the name as queried, not the name matched, so
+    // `exact` claims the query is that username only when the name server
+    // cannot have matched another spelling. Its dotless fallback
+    // (divine-name-server src/routes/nip05.ts) would answer a dotted query
+    // with the holder of the name minus its dots; today that server refuses
+    // dotted names (validateUsername), so that part is defensive. It also
+    // folds compatibility letters (styled, fullwidth, ligatures) to the plain
+    // username through IDNA, so a query NFKC changes is another spelling.
+    // Comparing against NFC keeps a decomposed accent, the same letter, exact.
+    // IDNA also drops most default-ignorable characters (a zero-width space, a
+    // soft hyphen), which NFKC keeps, so a query holding one is another
+    // spelling. The joiners it keeps in context (ZWNJ, ZWJ) are caught too,
+    // which only errs toward the "resolves to" wording.
+    const exact = !name.includes('.') && name.normalize('NFC') === name.normalize('NFKC')
+      && !/\p{Default_Ignorable_Code_Point}/u.test(name);
+    return { status: 'found', name, pubkey: pubkey as string, exact };
   } catch (err) {
     console.warn('[age-review search] username lookup failed:', errorNameOnly(err));
     return { status: 'unavailable' };

@@ -100,7 +100,9 @@ export interface AgeReviewSearchResponse {
   /** The username and the account that holds it NOW, which need not be the
    *  account a case was opened about if the name changed hands. `exact` is
    *  false when the name server may have matched a different spelling (a
-   *  dotted query), so the client does not claim that username is held. */
+   *  dotted query, styled or fullwidth letters it folds to plain ones, or an
+   *  invisible character it drops), so the client does not claim that
+   *  username is held. */
   username: { name: string; pubkey: string; exact: boolean } | null;
 }
 

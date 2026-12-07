@@ -524,6 +524,37 @@ describe('handleSearchAgeReviewCases: username lookup', () => {
     expect(body.username).toEqual({ name: 'kid.skater', pubkey: PK_C, exact: false });
   });
 
+  it('does not call a styled or fullwidth spelling the exact username', async () => {
+    // The name server folds compatibility letters (styled, fullwidth, ligature)
+    // to the plain username through IDNA and keys its answer by the name as
+    // queried, so a styled display name pasted from a report comes back held
+    // by whoever holds the plain username: another spelling, not that name.
+    stubFetch(url => nostrJson({ names: { [new URL(url).searchParams.get('name')!]: PK_C } }));
+    for (const spelling of ['𝓴𝓲𝓭𝓼𝓴𝓪𝓽𝓮𝓻', 'ｋｉｄｓｋａｔｅｒ', 'ﬁsh']) {
+      const { body } = await lookup(spelling);
+      expect(body.username).toEqual({ name: spelling, pubkey: PK_C, exact: false });
+    }
+  });
+
+  it('does not call a spelling with an invisible character the exact username', async () => {
+    // IDNA also drops default-ignorable characters, which NFKC keeps, so a
+    // zero-width space or soft hyphen inside the name comes back held by
+    // whoever holds the plain username.
+    stubFetch(url => nostrJson({ names: { [new URL(url).searchParams.get('name')!]: PK_C } }));
+    for (const spelling of ['kid\u200Bskater', 'kid\u00ADskater']) {
+      const { body } = await lookup(spelling);
+      expect(body.username).toEqual({ name: spelling, pubkey: PK_C, exact: false });
+    }
+  });
+
+  it('keeps a decomposed accent an exact username match', async () => {
+    // "é" typed as "e" plus a combining accent is the same letter, which IDNA
+    // composes, not another spelling.
+    stubFetch(url => nostrJson({ names: { [new URL(url).searchParams.get('name')!]: PK_C } }));
+    const { body } = await lookup('Cafe\u0301');
+    expect(body.username).toEqual({ name: 'cafe\u0301', pubkey: PK_C, exact: true });
+  });
+
   it('skips the lookup for a query that is not a valid NIP-05 local part', async () => {
     const fetchFn = stubFetch(() => nostrJson({ names: {} }));
     const { body } = await lookup('kid skater');
