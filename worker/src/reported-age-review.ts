@@ -1,4 +1,4 @@
-// ABOUTME: Opens the age-review case an under-16 report asks for, one active case per pubkey.
+// ABOUTME: Opens the age-review case an under-16 report asks for: one active case per pubkey, one case per report.
 // ABOUTME: Shared by ReportWatcher (kind-1984 reports) and the private-report intake route.
 
 import {
@@ -45,7 +45,9 @@ export interface ReportedAgeReviewDecision {
 export type ReportedAgeReviewResult =
   | { outcome: 'opened'; caseId: string }
   | { outcome: 'auto_cleared'; caseId: string }
-  // caseId is null when a concurrent start won the insert.
+  // An active case exists, or this report already opened or was attached to
+  // a case, which may be closed. caseId is null when a concurrent start won
+  // the insert.
   | { outcome: 'exists'; caseId: string | null };
 
 function caseReportId(source: ReportedAgeReviewSource): string | null {
@@ -114,7 +116,8 @@ async function attachReportToFamilyApplication(
 
 /**
  * Open the age-review case an under-16 report asks for, unless the account
- * already has an active one. The caller has ensured the schema. Opening a case
+ * already has an active one, or this report already opened or was attached to
+ * a case in any state. The caller has ensured the schema. Opening a case
  * enforces nothing: a case starts `open_reported`, which the deadline cron
  * never auto-closes, and only a moderator moves it into a restricted state.
  *
@@ -140,6 +143,23 @@ export async function openReportedAgeReviewCase(
     await attachReportToFamilyApplication(db, source, reportedPubkey);
     console.log(`${logPrefix} Active age review case already exists; skipping duplicate`);
     return { outcome: 'exists', caseId: existing.id };
+  }
+
+  // A report that already opened or was attached to a case, open or closed, is being
+  // handled a second time: the listener can re-run a report after a restart
+  // loses its in-memory claim and its arrival write had failed. One report
+  // opens at most one case, so a moderator's close is not undone by a second
+  // case from the same report. A different report still opens one. Only a
+  // public report carries an id here; a private report's intake row is its
+  // own idempotency (private-reports.ts).
+  const sourceReportId = caseReportId(source);
+  if (sourceReportId !== null) {
+    const linked = await db.prepare(`SELECT id FROM age_review_cases WHERE pubkey = ? AND report_id = ? LIMIT 1`)
+      .bind(reportedPubkey, sourceReportId).first<{ id: string }>();
+    if (linked) {
+      console.log(`${logPrefix} This report already opened or was attached to an age review case; skipping`);
+      return { outcome: 'exists', caseId: linked.id };
+    }
   }
 
   // Auto-clear: an approved minor (registry or keycast) is recorded as already cleared
