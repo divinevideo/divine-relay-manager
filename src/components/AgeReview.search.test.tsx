@@ -128,7 +128,7 @@ describe('AgeReview search', () => {
 
     await user.type(box(), 'oldvine');
 
-    expect((await screen.findByText('Kid')).parentElement).toHaveTextContent('Kid · kid@example.test · oldvine');
+    expect((await screen.findByText('Kid')).parentElement).toHaveTextContent('Kid · kid@example.test(unverified) · oldvine');
   });
 
   it('isolates each saved name, so a direction override in one cannot reorder the rest', async () => {
@@ -213,6 +213,47 @@ describe('AgeReview search', () => {
     // it can shrink below its content. jsdom has no layout.
     renderPage();
     expect(await screen.findByText('ffffffff')).toHaveClass('min-w-0');
+  });
+
+  it('marks the saved NIP-05 unverified, as the account surfaces mark a claimed NIP-05', async () => {
+    // The saved NIP-05 is normally the account's own kind-0 claim. Any account
+    // can claim `_@kidskater.<domain>`, so shown bare it read like the holder
+    // of that username, most of all when the username check could not run.
+    searchAgeReviewCases.mockResolvedValue({
+      success: true,
+      truncated: false,
+      match: 'name',
+      username_lookup: 'unavailable',
+      cases: [makeCase({ id: 'claim-case', account_name: 'Skater', account_nip05: '_@kidskater.example.test' })],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'kidskater');
+
+    const nip05 = await screen.findByText('kidskater.example.test');
+    expect(screen.getByText('(unverified)').parentElement).toBe(nip05.parentElement);
+    expect(nip05.closest('[title]')).toHaveAttribute('title', expect.stringContaining('Nothing has checked it with the domain'));
+    // It flows in the wrapping line, and one longer than the line truncates
+    // before its mark instead of overflowing (jsdom has no layout to measure).
+    expect(nip05.parentElement).toHaveClass('inline-flex', 'max-w-full');
+    expect(nip05).toHaveClass('truncate');
+  });
+
+  it('keeps the unverified mark when the saved name repeats the NIP-05', async () => {
+    searchAgeReviewCases.mockResolvedValue({
+      success: true,
+      truncated: false,
+      match: 'name',
+      cases: [makeCase({ id: 'same-case', account_name: 'kidskater.example.test', account_nip05: '_@kidskater.example.test' })],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'kidskater');
+
+    expect(await screen.findAllByText('kidskater.example.test')).toHaveLength(1);
+    expect(screen.getByText('(unverified)')).toBeInTheDocument();
   });
 
   it('shows a name once when two stored fields hold the same value', async () => {

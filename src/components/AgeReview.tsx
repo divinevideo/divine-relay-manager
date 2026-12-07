@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/select";
 import { Clock, RefreshCw, Filter, AlertTriangle, Search } from "lucide-react";
 import { AgeReviewDetail } from "@/components/AgeReviewDetail";
+import { ClaimedNip05 } from "@/components/ClaimedNip05";
 import { AgeReviewFunnel } from "@/components/AgeReviewFunnel";
 import { CreateMinorAccountDialog } from "@/components/CreateMinorAccountDialog";
 import { UserIdentifier } from "@/components/UserIdentifier";
@@ -93,24 +94,40 @@ function cleanIdentity(value: string | null): string | null {
 // account's profile from the relay, so this can be the only name left to
 // recognise it by. A `_@` NIP-05 is the domain's root identifier, which
 // clients show as the bare domain. Each field is shown in its own isolate
-// (StoredIdentity below).
-function storedIdentity(c: AgeReviewCase): string[] {
+// (StoredIdentity below). The NIP-05 is normally the account's own kind-0
+// claim, which nothing here has checked, so it is `claimed`: shown marked
+// unverified, as the account surfaces show one through ClaimedNip05. A value
+// two fields share shows once, and stays marked if either was the NIP-05.
+type StoredField = { text: string; claimed: boolean };
+function storedIdentity(c: AgeReviewCase): StoredField[] {
   const nip05 = c.account_nip05?.startsWith('_@') ? c.account_nip05.slice(2) : c.account_nip05;
-  const fields = [c.account_name, nip05, c.account_vine_username].map(cleanIdentity);
-  return [...new Set(fields.filter((f): f is string => f !== null))];
+  const shown: StoredField[] = [];
+  for (const [value, claimed] of [[c.account_name, false], [nip05, true], [c.account_vine_username, false]] as const) {
+    const text = cleanIdentity(value);
+    if (!text) continue;
+    const same = shown.find(f => f.text === text);
+    if (same) same.claimed ||= claimed;
+    else shown.push({ text, claimed });
+  }
+  return shown;
 }
 
 // The fields are account-written and may carry direction controls, so each
 // gets its own <bdi>, as ClaimedNip05 does: one field cannot reorder the
 // others, including the one the search matched. The line wraps rather than
 // truncating, so a long name cannot push the others out of sight.
-function StoredIdentity({ fields }: { fields: string[] }) {
+function StoredIdentity({ fields }: { fields: StoredField[] }) {
   return (
     <div className="text-[11px] text-muted-foreground break-words mb-0.5">
       {fields.map((field, i) => (
-        <Fragment key={field}>
+        <Fragment key={field.text}>
           {i > 0 && ' · '}
-          <bdi>{displaySafe(field)}</bdi>
+          {field.claimed
+            // inline-flex keeps it in the line. One longer than the line ends in
+            // an ellipsis before its mark; the hover note holds the saved
+            // value, capped at 80 characters like every field.
+            ? <ClaimedNip05 nip05={field.text} className="inline-flex max-w-full" />
+            : <bdi>{displaySafe(field.text)}</bdi>}
         </Fragment>
       ))}
     </div>
