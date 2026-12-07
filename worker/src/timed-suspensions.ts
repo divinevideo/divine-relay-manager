@@ -79,6 +79,20 @@ export function compareListedSuspension(listed: string, target: string): ListedS
   return l > t ? 'newer' : l < t ? 'earlier' : 'same';
 }
 
+// Whether a listed suspension is newer than anything the record describes: later than both the
+// record's start and its last end-date change. Relay Manager writes a record only after the relay
+// answers, so the suspension a record is for is never later than the record, however slow that
+// answer was. A later one is a suspension whose own record is missing: its call reported an error,
+// its write failed, or its write has not happened yet. The record's end date is not for that one.
+// The relay and this worker stamp these times from different clocks, hence the allowance. A record
+// with no readable time describes nothing, so every suspension is newer than it.
+const RECORD_CLOCK_ALLOWANCE_MS = 60_000;
+function newerThanRecord(listed: string, row: Pick<SuspensionRecord, 'set_at' | 'changed_at'>): boolean {
+  const l = parseRelayTime(listed);
+  const known = [row.set_at, row.changed_at].map(t => (t === null ? null : parseRelayTime(t)) ?? -Infinity);
+  return l !== null && l > Math.max(...known) + RECORD_CLOCK_ALLOWANCE_MS;
+}
+
 export async function getSuspensionRecord(db: D1Database, pubkey: string): Promise<SuspensionRecord | null> {
   return db.prepare('SELECT * FROM timed_suspensions WHERE pubkey = ?').bind(pubkey).first<SuspensionRecord>();
 }
@@ -164,11 +178,14 @@ export type ChangeEndResult =
 // Read-then-write under a version guard, so a lift or a second moderator landing in between
 // makes this write lose ('conflict') instead of silently overriding it. `ifShown` (the unban
 // dialog's version, see suspensionAsShown) also makes it lose when the record has moved since
-// that read; every write below compares against the version it checked.
+// that read; every write below compares against the version it checked. `ifVersion` is for a caller
+// that read the record before it read the relay (null: there was no record): a record that has
+// moved since, by a lift that finished in between, say, is a conflict too. Without it, the row a
+// finished lift left would be taken for an old period and restarted on an unsuspended account.
 export async function changeSuspensionEnd(
   db: D1Database,
   a: {
-    pubkey: string; endsAt: string | null; moderator: string | null; ifShown?: number | null;
+    pubkey: string; endsAt: string | null; moderator: string | null; ifShown?: number | null; ifVersion?: number | null;
     // The relay's suspended_at for the suspension the caller read, when it read one.
     relaySuspendedAt?: string | null;
   },
@@ -180,13 +197,14 @@ export async function changeSuspensionEnd(
   // conflict, so the unban reports 'changed' as it does for the other choices.
   if (a.ifShown !== undefined && !suspensionAsShown(row, a.ifShown)) return { kind: 'conflict' };
   if (row && (row.status === 'lifting' || row.status === 'keycast_pending')) return { kind: 'ending' };
+  if (a.ifVersion !== undefined && (row?.version ?? null) !== a.ifVersion) return { kind: 'conflict' };
 
   // The same relay suspension with a new end, so its lift target (lift_suspended_at) stays.
   // Unless the caller read a newer suspension on the relay (one whose record write failed): the
   // old target is cleared, so the end is not closed as replaced. An earlier suspended_at is the
   // list still catching up (compareListedSuspension) and keeps the target. The next lift then
-  // targets whichever suspension the due tick reads, as for a row with no target, so a still
-  // newer suspension whose record write also failed would be lifted on this end. The suspension
+  // targets the suspension the due tick reads, as for a row with no target, unless that one landed
+  // after this edit (newerThanRecord: changed_at is what adopts the one standing now). The suspension
   // read is not stored as the target: a target means a lift was claimed, which this edit is not.
   // A stored target that is not a valid time is cleared too: no lift can be conditional on it, and
   // the tick's failure for it says to set the end date again.
@@ -241,10 +259,10 @@ export async function changeSuspensionEnd(
 
 type CasFields = Partial<Pick<SuspensionRecord,
   'status' | 'attempts' | 'last_error' | 'last_attempt_at' | 'last_alerted_at' | 'claimed_at' | 'end_told'
-  | 'lift_suspended_at' | 'lift_sent_at' | 'last_prompted_at'>>;
+  | 'lift_suspended_at' | 'lift_sent_at' | 'last_prompted_at' | 'changed_by' | 'changed_at'>>;
 const CAS_COLUMNS = [
   'status', 'attempts', 'last_error', 'last_attempt_at', 'last_alerted_at', 'claimed_at', 'end_told',
-  'lift_suspended_at', 'lift_sent_at', 'last_prompted_at',
+  'lift_suspended_at', 'lift_sent_at', 'last_prompted_at', 'changed_by', 'changed_at',
 ] as const;
 
 // Which notice the told-end flag describes: the period (`set_at`) and the end date (`ends_at`)
@@ -252,8 +270,11 @@ const CAS_COLUMNS = [
 // after the unban path set ends_at to NULL, must mark nothing. NULL is matched with IS.
 // `liftSuspendedAt`, when set, restricts clearing to while the row still holds that stale lift
 // target, so a late withdrawal acknowledgement cannot erase `end_told` after a concurrent
-// explicit resume cleared `lift_suspended_at` and re-announced the same date.
-export type EndToldKey = { pubkey: string; setAt: string; endsAt: string | null; liftSuspendedAt?: string };
+// explicit resume cleared `lift_suspended_at` and re-announced the same date. `changedAt`, when
+// set, does the same where there is no target: an adopting resume or a new end moves changed_at.
+export type EndToldKey = {
+  pubkey: string; setAt: string; endsAt: string | null; liftSuspendedAt?: string; changedAt?: string | null;
+};
 
 // Sets the flag on exactly the record instance the notice was sent for. Does not touch
 // `version`: the flag is bookkeeping, and bumping it would make an in-flight CAS lose for nothing.
@@ -263,15 +284,18 @@ export type EndToldKey = { pubkey: string; setAt: string; endsAt: string | null;
 // from someone already restored. 'lifting' counts as live (the lift has not landed yet);
 // 'keycast_pending' does not (the relay lift has landed). Clearing (told = 0) is always safe
 // except when a stale-target withdrawal races an explicit resume adopting the same date
-// (guarded by `liftSuspendedAt`).
+// (guarded by `liftSuspendedAt` or `changedAt`).
 export async function markEndTold(db: D1Database, key: EndToldKey, told: 0 | 1): Promise<boolean> {
   const live = told === 1 ? ` AND status IN ('active','lifting','cancelled_ban')` : '';
   const target = key.liftSuspendedAt !== undefined ? ' AND lift_suspended_at = ?' : '';
-  const bindings = key.liftSuspendedAt !== undefined
-    ? [told, key.pubkey, key.setAt, key.endsAt, key.liftSuspendedAt]
-    : [told, key.pubkey, key.setAt, key.endsAt];
+  const changed = key.changedAt !== undefined ? ' AND changed_at IS ?' : '';
+  const bindings = [
+    told, key.pubkey, key.setAt, key.endsAt,
+    ...(key.liftSuspendedAt !== undefined ? [key.liftSuspendedAt] : []),
+    ...(key.changedAt !== undefined ? [key.changedAt] : []),
+  ];
   const res = await db.prepare(
-    `UPDATE timed_suspensions SET end_told = ? WHERE pubkey = ? AND set_at = ? AND ends_at IS ?${live}${target}`,
+    `UPDATE timed_suspensions SET end_told = ? WHERE pubkey = ? AND set_at = ? AND ends_at IS ?${live}${target}${changed}`,
   ).bind(...bindings).run();
   return res.meta.changes > 0;
 }
@@ -629,9 +653,9 @@ export async function applyUnbanChoice(
 
   // The record moved during the relay unban, so no choice is applied and the timer and the
   // person's messages are left as they are. The relay suspension still stands (read above), so
-  // Keycast follows it to suspended, as for end_failed. Left banned, the timer would cancel on
-  // the Keycast ban and Change end date would refuse it, with no Unban offered (the relay is not
-  // banned): a stuck timer. Keycast's signing gate treats banned and suspended alike, so the
+  // Keycast follows it to suspended, as for end_failed. Left banned, the timer would not lift it
+  // (it alerts instead) and Change end date would refuse it, with no Unban offered (the relay is
+  // not banned): a stuck timer. Keycast's signing gate treats banned and suspended alike, so the
   // account is no less restricted.
   // Not while a lift is running: the timer sets Keycast active when it finishes, and a suspend
   // landing after that would never be repaired, so Keycast is left as it is and the outcome is
@@ -756,15 +780,19 @@ export async function applyUnbanChoice(
   }
 
   // resume, and the default when no choice was sent. The end stays as it is, so it is never
-  // rewritten (nor changed_by): only a cancelled_ban row needs its status back to active.
+  // rewritten (nor changed_by, unless the resume adopts a newer suspension, below): only a
+  // cancelled_ban row needs its status back to active.
   // Every write compares against the version read here, so a moderator's change or a timer
   // claim landing since wins (F7) rather than being overwritten with this read's end.
   let endsAt: string | null = null;
   let reactivated = false;
   // The resumed record, for the told-end flag: set_at plus ends_at name the notice it describes.
-  let resumed: { setAt: string; endTold: boolean } | null = null;
+  let resumed: { setAt: string; changedAt: string | null; endTold: boolean } | null = null;
   // Kept targets that no longer identify a suspension this timer can lift.
   let keptUnusableTarget: string | null = null;
+  // The relay lists a suspension newer than the record, with no target naming it, and this unban
+  // does not adopt it: the timer will refuse to lift it at this end (newerThanRecord).
+  let unadopted = false;
   if (db) {
     try {
       const row = await getSuspensionRecord(db, pubkey);
@@ -773,7 +801,7 @@ export async function applyUnbanChoice(
         // A lift in flight wins (F7).
         if (row.status === 'lifting' || row.status === 'keycast_pending') return unknown();
         endsAt = row.ends_at;
-        resumed = { setAt: row.set_at, endTold: row.end_told === 1 };
+        resumed = { setAt: row.set_at, changedAt: row.changed_at, endTold: row.end_told === 1 };
         if (endsAt !== null || row.status === 'cancelled_ban') {
           // An active row otherwise changes nothing but its version: a tick that read it before
           // this unban then loses its claim and re-reads next time, after this unban's Keycast
@@ -795,7 +823,14 @@ export async function applyUnbanChoice(
           const invalidTarget = row.lift_suspended_at !== null && parseRelayTime(row.lift_suspended_at) === null;
           const resetTarget = (willTellEnd && newerOnRelay) || (choice === 'resume' && invalidTarget);
           keptUnusableTarget = !resetTarget && (newerOnRelay || invalidTarget) ? row.lift_suspended_at : null;
+          // The same explicit resume adopts a suspension newer than the record: with no target
+          // stored, the tick otherwise refuses to lift it, breaking the end about to be told.
+          // Stamped as an end-date change, which is what Change end date does to adopt one.
+          const newer = entry.suspendedAt !== null && newerThanRecord(entry.suspendedAt, row);
+          const adopts = willTellEnd && newer;
+          unadopted = newer && !adopts && (resetTarget || row.lift_suspended_at === null);
           const won = await casSuspensionRecord(db, pubkey, row.version, {
+            ...(adopts && { changed_by: moderator, changed_at: new Date().toISOString() }),
             // Restarting a paused timer resets its attempts and alert stamps, and so forgets a lift
             // sent before the ban (as Change end date does). A cleared target takes its sent lift with it.
             ...(row.status === 'cancelled_ban' && {
@@ -822,22 +857,24 @@ export async function applyUnbanChoice(
   // lifts automatically, so the told date no longer applies, whatever end the record holds), or
   // when the record has no end (an earlier withdrawal was not accepted), as an undated suspend
   // does. Not for an age_review relay row either.
-  // An unusable target leaves the timer unable to lift the current suspension. Withdraw any
-  // future end the person was told.
+  // An unusable target, or a newer suspension not adopted, leaves the timer unable to lift the
+  // current suspension. Withdraw any future end the person was told.
+  const cannotLift = keptUnusableTarget !== null || unadopted;
   const recordDb = db;
   if (recordDb && resumed && entry.reason !== 'age_review') {
     const key = { pubkey, setAt: resumed.setAt, endsAt };
-    if (keptUnusableTarget === null && a.autoLift && endsAt !== null && new Date(endsAt).getTime() > a.now.getTime()) {
+    if (!cannotLift && a.autoLift && endsAt !== null && new Date(endsAt).getTime() > a.now.getTime()) {
       waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', 'Suspension resumed', endsAt,
         () => markEndTold(recordDb, key, 1)));
     } else if (resumed.endTold && (!a.autoLift || endsAt === null
-      || (keptUnusableTarget !== null && new Date(endsAt).getTime() > a.now.getTime()))) {
-      const withdrawKey = keptUnusableTarget !== null ? { ...key, liftSuspendedAt: keptUnusableTarget } : key;
+      || (cannotLift && new Date(endsAt).getTime() > a.now.getTime()))) {
+      const withdrawKey = keptUnusableTarget !== null ? { ...key, liftSuspendedAt: keptUnusableTarget }
+        : unadopted ? { ...key, changedAt: resumed.changedAt } : key;
       waitUntil.push(noticeLeg(io, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, END_WITHDRAWN,
         () => markEndTold(recordDb, withdrawKey, 0)));
     }
   }
-  const reportedEndsAt = keptUnusableTarget !== null ? null : endsAt;
+  const reportedEndsAt = cannotLift ? null : endsAt;
   const reason = `Unbanned; suspension resumed ${reportedEndsAt ? `until ${formatSuspensionEnd(reportedEndsAt)}` : 'with no end date'}`;
   const decisionRecorded = await decide(SUSPENSION_ACTIONS.change, reason);
   // The default writes no row of its own, but restarting a timer the ban had paused is a
@@ -908,9 +945,20 @@ export async function handleChangeSuspensionEnd(
     { failClosed: true });
   if (guarded) return guarded;
 
+  // Before the relay reads, so a lift that finishes after them moves the version and the write
+  // below loses, rather than giving an account already unsuspended a new end date.
+  let before: SuspensionRecord | null;
+  try {
+    before = await getSuspensionRecord(db, pubkey);
+  } catch (error) {
+    console.error('[handleChangeSuspensionEnd] record read failed:', error);
+    return refuse(corsHeaders, 503, 'db_unavailable', 'Could not read the suspension. Try again.');
+  }
   const [ban, entry, keycast] = await Promise.all([
     io.readBan(pubkey), io.readSuspension(pubkey), io.readKeycastStatus(pubkey),
   ]);
+  const ending = () =>
+    refuse(corsHeaders, 409, 'suspension_ending', 'This suspension is ending now. Check again in a few minutes.');
   const banned = refuse(corsHeaders, 409, 'account_banned', 'This account is banned. A ban has no end date to change.');
   // A known ban wins over an unreadable suspension list. Keycast 'unknown' does not block.
   if (ban === true || keycast === 'banned') return banned;
@@ -928,20 +976,25 @@ export async function handleChangeSuspensionEnd(
     return refuse(corsHeaders, 409, 'age_review_suspension',
       'This suspension is from age review, so it has no end date to change.');
   }
+  // The timer lifted the suspension at lift_suspended_at, so a list still showing that one, or an
+  // earlier one, is catching up. Only a newer one (or one with no time to compare) can stand.
+  if (before?.status === 'lifted' && before.lift_suspended_at !== null && entry.suspendedAt !== null
+    && ['same', 'earlier'].includes(compareListedSuspension(entry.suspendedAt, before.lift_suspended_at))) {
+    return ending();
+  }
 
   const endsAt = suspensionEndsAt(checked.duration, new Date());
   let changed: ChangeEndResult;
   try {
     changed = await changeSuspensionEnd(db, {
       pubkey, endsAt, moderator: moderator ?? null, relaySuspendedAt: entry.suspendedAt,
+      ifVersion: before?.version ?? null,
     });
   } catch (error) {
     console.error('[handleChangeSuspensionEnd] save failed:', error);
     return refuse(corsHeaders, 503, 'db_unavailable', 'Could not save the suspension end date. Try again.');
   }
-  if (changed.kind === 'ending') {
-    return refuse(corsHeaders, 409, 'suspension_ending', 'This suspension is ending now. Check again in a few minutes.');
-  }
+  if (changed.kind === 'ending') return ending();
   if (changed.kind === 'conflict') {
     return refuse(corsHeaders, 409, 'conflict', 'The suspension changed while you were editing it. Refresh and try again.');
   }
@@ -1422,8 +1475,8 @@ export async function runTimedSuspensionTick(
         // The lift never landed: back to active, and Phase 1 retries it. The target is kept,
         // or taken from this read when the claim has none (an older build's) and the read is a
         // valid time, so the retry lifts only that suspension. A null or malformed read never
-        // becomes a target.
-        const readTarget = listed !== null && parseRelayTime(listed) !== null ? listed : null;
+        // becomes a target, nor does a suspension newer than the record, which Phase 1 refuses.
+        const readTarget = listed !== null && parseRelayTime(listed) !== null && !newerThanRecord(listed, row) ? listed : null;
         if (await cas(cur, {
           status: 'active', claimed_at: null, lift_suspended_at: target ?? readTarget,
         })) {
@@ -1484,14 +1537,15 @@ export async function runTimedSuspensionTick(
       const pubkey = row.pubkey;
       handledInPhase1.add(pubkey);
       // allSettled, so a read that throws never leaves the other running unawaited. A throw
-      // reads as unknown, and a known ban from the other source still wins.
+      // reads as unknown.
       const [banRead, keycastRead] = await Promise.allSettled([io.readBan(pubkey), io.readKeycastStatus(pubkey)]);
       const ban = banRead.status === 'fulfilled' ? banRead.value : 'unknown';
       const keycast = keycastRead.status === 'fulfilled' ? keycastRead.value : 'unknown';
       const why = (read: PromiseSettledResult<unknown>) =>
         (read.status === 'rejected' ? `: ${errorText(read.reason)}` : '');
-      // A known ban wins, even over an unreadable answer from the other source.
-      if (ban === true || keycast === 'banned') {
+      // A relay ban cancels the timer, whatever Keycast answers: every ban goes to the relay. A ban
+      // in Keycast alone is handled below, once the relay suspension has been read.
+      if (ban === true) {
         if (await cas(cur, { status: 'cancelled_ban' })) {
           summary.cancelledByBan += 1;
           await recordSuspensionDecision(db, {
@@ -1501,7 +1555,7 @@ export async function runTimedSuspensionTick(
         return;
       }
       if (ban !== false) return fail(cur, `relay ban list unreadable${why(banRead)}`);
-      if (keycast !== 'active' && keycast !== 'suspended' && keycast !== 'none') {
+      if (keycast !== 'banned' && keycast !== 'active' && keycast !== 'suspended' && keycast !== 'none') {
         return fail(cur, `Keycast status unreadable${why(keycastRead)}`);
       }
 
@@ -1511,6 +1565,18 @@ export async function runTimedSuspensionTick(
 
       const entry = await io.readSuspension(pubkey);
       if (entry === 'unknown') return fail(cur, 'relay suspended list unreadable');
+      // A ban in Keycast alone is a half-done ban or unban (its other write failed), so nothing is
+      // lifted or restored. It does not cancel the timer either: an unban's failed Keycast write
+      // would then silently drop the end date the person was told. A failed attempt, so a person is
+      // asked which it was; Change end date refuses a Keycast ban, so the advice leaves it out.
+      if (keycast === 'banned') {
+        if (!entry.suspended) return closeNotSuspended(cur, row);
+        // For an age-review suspension it may be the denial's relay ban that failed, so the case decides.
+        // An open case was held above, and a closed one has no further steps in the Age Review flow.
+        return fail(cur, 'banned in Keycast but not on the relay, so not lifted; ' + (entry.reason === 'age_review'
+          ? 'this is an age-review suspension: if the case was denied, ban it again; if it was cleared, unsuspend by hand'
+          : 'if it should be banned, ban it again, otherwise unsuspend by hand'));
+      }
       const storedTarget = row.lift_suspended_at;
       if (storedTarget !== null && parseRelayTime(storedTarget) === null) {
         if (!entry.suspended) return closeNotSuspended(cur, row);
@@ -1555,6 +1621,12 @@ export async function runTimedSuspensionTick(
         // action must sit before it to survive Phase 3's shortened errors.
         return fail(cur, 'relay listed a suspended_at that is not a valid time, so the lift cannot be conditional. '
           + `If this persists, check it with listsuspendedpubkeys or unsuspend by hand. Listed: ${listed}`);
+      } else if (listed !== null && newerThanRecord(listed, row)) {
+        // This end date is not for that suspension, so it is neither lifted nor prompted for. Not
+        // closed as replaced either: the moderator who set it may have been told it failed, or that
+        // its end date was saved, so a person is asked. A record write still on its way settles it.
+        return fail(cur, 'the relay suspension is newer than its record, so not lifted; to end it, set the end date again '
+          + `or unsuspend by hand. Listed: ${listed}`);
       }
 
       // Automatic lifting off: everything above said this row would be lifted now. No claim,
