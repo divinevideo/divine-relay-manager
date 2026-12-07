@@ -8,6 +8,8 @@ import {
   applyUnbanChoice, changeSuspensionEnd, endSuspensionRecord, replaceSuspensionRecord, runTimedSuspensionTick, TICK_BATCH,
   type SuspensionIo, type SuspensionRecord,
 } from '../src/timed-suspensions';
+import { liveSuspensionIo, tickSuspensionIo } from '../src/timed-suspensions-io';
+import { emptyManagementState, managementFake, suspension } from '../src/test-helpers/management-fake';
 
 const PK = 'e5'.repeat(32);
 const PK2 = 'f6'.repeat(32);
@@ -2192,6 +2194,128 @@ describe('isolation', () => {
     expect((await record(PK2))!.status).toBe('lifted');
     expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK2, SA1]]);
     expect(summary).toMatchObject({ lifted: 1, failed: 1 });
+  });
+});
+
+// The io the cron builds (tickSuspensionIo), over the fake relay and Keycast, with short limits.
+describe('a hung outside call', () => {
+  const PK3 = '1a'.repeat(32);
+  const ALL = [PK, PK2, PK3];
+  const LIMITS = { noticeMs: 50, keycastWriteMs: 50 };
+  const hang = () => new Promise<never>(() => {});
+
+  // keycastWrite: 'hangs' never reaches Keycast; 'lands' is applied there but never answers; a
+  // promise is a request already sent that Keycast acts on only once the promise resolves.
+  async function setup(keycastWrite: () => 'answers' | 'hangs' | 'lands' | Promise<void>, notify: () => Promise<boolean>) {
+    for (const pk of ALL) await seed(pk);
+    const fake = managementFake({
+      ...emptyManagementState(),
+      suspended: new Map(ALL.map(pk => [pk, suspension('policy', SA1)])),
+      keycast: new Map(ALL.map(pk => [pk, 'suspended'])),
+    });
+    const answer = fake.spy.getMockImplementation()!;
+    const attemptedPuts: string[] = [];
+    fake.spy.mockImplementation(async (input, init) => {
+      if (init?.method !== 'PUT') return answer(input, init);
+      attemptedPuts.push(String(init.body));
+      const mode = keycastWrite();
+      if (mode === 'hangs') return hang();
+      if (mode instanceof Promise) {
+        await mode;
+        // Already sent, so the caller's abort no longer stops it.
+        return answer(input, { ...init, signal: null });
+      }
+      const res = await answer(input, init);
+      return mode === 'lands' ? hang() : res;
+    });
+    const notified: string[] = [];
+    const live = {
+      RELAY_URL: 'wss://relay.example', NOSTR_NSEC: 'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5',
+      KEYCAST_URL: 'https://login.example', KEYCAST_SERVICE_TOKEN: 'keycast-token', DB,
+    } as unknown as Parameters<typeof liveSuspensionIo>[0];
+    const io = tickSuspensionIo(live, (_signal, pk) => { notified.push(pk); return notify(); }, LIMITS);
+    return { fake, io, notified, attemptedPuts };
+  }
+
+  it('a message service that never answers: every account is lifted, each told at most once', async () => {
+    const { fake, io, notified, attemptedPuts } = await setup(() => 'answers', hang);
+
+    expect(await runTimedSuspensionTick(env(), io, NOW)).toMatchObject({ lifted: 3, failed: 0 });
+    await runTimedSuspensionTick(env(), io, at(5));
+    await runTimedSuspensionTick(env(), io, at(30));
+
+    expect(fake.state.suspended.size).toBe(0);
+    for (const pk of ALL) {
+      expect(await record(pk)).toMatchObject({ status: 'lifted' });
+      expect(fake.state.keycast.get(pk)).toBe('active');
+    }
+    expect([...notified].sort()).toEqual([...ALL].sort());
+    expect(attemptedPuts).toHaveLength(3);
+  });
+
+  it('a Keycast write that never answers: every relay lift lands, and the next tick retries Keycast conditionally, with no second message', async () => {
+    let mode: 'answers' | 'hangs' = 'hangs';
+    const { fake, io, notified, attemptedPuts } = await setup(() => mode, async () => true);
+
+    expect(await runTimedSuspensionTick(env(), io, NOW)).toMatchObject({ lifted: 3, failed: 3 });
+    expect(fake.state.suspended.size).toBe(0);
+    for (const pk of ALL) expect(await record(pk)).toMatchObject({ status: 'keycast_pending', attempts: 1 });
+
+    // Still hanging: the retry phase reaches every account too, and says why it failed.
+    expect(await runTimedSuspensionTick(env(), io, at(5))).toMatchObject({ failed: 3 });
+    expect((await record(PK3))!.last_error).toContain('timed out');
+
+    mode = 'answers';
+    expect(await runTimedSuspensionTick(env(), io, at(10))).toMatchObject({ keycastSettled: 3, failed: 0 });
+    for (const pk of ALL) expect(await record(pk)).toMatchObject({ status: 'lifted' });
+    expect([...notified].sort()).toEqual([...ALL].sort());
+    expect(attemptedPuts).toHaveLength(9);
+    expect(new Set(attemptedPuts)).toEqual(new Set([JSON.stringify({ status: 'active', expected_status: 'suspended' })]));
+  });
+
+  it('a Keycast write that landed but never answered: the next tick sees it and settles without writing again', async () => {
+    const { fake, io, notified, attemptedPuts } = await setup(() => 'lands', async () => true);
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    for (const pk of ALL) expect(await record(pk)).toMatchObject({ status: 'keycast_pending' });
+    expect(await runTimedSuspensionTick(env(), io, at(5))).toMatchObject({ keycastSettled: 3, failed: 0 });
+
+    for (const pk of ALL) expect(fake.state.keycast.get(pk)).toBe('active');
+    expect(attemptedPuts).toHaveLength(3);
+    expect(notified).toHaveLength(3);
+  });
+
+  it('a moderator bans the account in Keycast after a write timed out: the ban stands', async () => {
+    let mode: 'answers' | 'hangs' = 'hangs';
+    const { fake, io } = await setup(() => mode, async () => true);
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    fake.state.keycast.set(PK, 'banned');
+    mode = 'answers';
+    await runTimedSuspensionTick(env(), io, at(5));
+
+    expect(fake.state.keycast.get(PK)).toBe('banned');
+    expect(await record(PK)).toMatchObject({ status: 'lifted' });
+  });
+
+  // The timed-out write itself arrives late, not a retry: only its expected_status protects the ban.
+  it('a timed-out write that reaches Keycast after a ban leaves the ban in place', async () => {
+    let release!: () => void;
+    const held = new Promise<void>(r => { release = r; });
+    const { fake, io } = await setup(() => held, async () => true);
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(await record(PK)).toMatchObject({ status: 'keycast_pending', attempts: 1 });
+    expect(fake.keycastPuts).toHaveLength(0);
+
+    fake.state.keycast.set(PK, 'banned');
+    release();
+    await vi.waitFor(() => expect(fake.keycastPuts).toHaveLength(3));
+
+    expect(fake.state.keycast.get(PK)).toBe('banned');
+    // The other late writes did take effect, so the ban was not spared by a write that never ran.
+    expect(fake.state.keycast.get(PK2)).toBe('active');
+    expect(fake.state.keycast.get(PK3)).toBe('active');
   });
 });
 

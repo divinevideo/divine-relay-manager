@@ -1,7 +1,10 @@
 // ABOUTME: Unit tests for liveSuspensionIo: how each live read maps to the timer's answers,
-// ABOUTME: the Keycast status timeout, the fail-closed age-review check, and the Slack alert.
-import { describe, it, expect, vi, afterEach } from 'vitest';
-import { liveSuspensionIo, KEYCAST_STATUS_TIMEOUT_MS, type SuspensionIoEnv } from './timed-suspensions-io';
+// ABOUTME: the Keycast status timeout, the tick's time limits, the fail-closed age-review check, and the Slack alert.
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  liveSuspensionIo, tickSuspensionIo, KEYCAST_STATUS_TIMEOUT_MS, TICK_KEYCAST_WRITE_TIMEOUT_MS, TICK_NOTICE_TIMEOUT_MS,
+  type SuspensionIoEnv,
+} from './timed-suspensions-io';
 import { RELAY_NOT_SUSPENDED, RELAY_SUSPENSION_CHANGED } from './nip86';
 import { emptyManagementState, managementFake, suspension } from './test-helpers/management-fake';
 
@@ -283,5 +286,98 @@ describe('liveSuspensionIo.alert', () => {
     const logged = JSON.stringify(errors.mock.calls);
     expect(logged).toContain('TypeError');
     expect(logged).not.toContain('secret');
+  });
+});
+
+describe('tickSuspensionIo time limits', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const never = () => new Promise<never>(() => {});
+  // Headers arrive, the body never does, and it ignores the abort signal.
+  const hungBody = () => new Response(new ReadableStream({ pull: never }), { status: 500 });
+
+  // Where the call stands: 'waiting', or what it settled with.
+  function watch<T>(p: Promise<T>) {
+    const seen: { now: unknown } = { now: 'waiting' };
+    p.then(v => { seen.now = v; }, e => { seen.now = e; });
+    return seen;
+  }
+
+  async function expectKeycastTimeout(e: SuspensionIoEnv) {
+    const seen = watch(tickSuspensionIo(e, async () => true).keycastActivate(PK, undefined, { expectedStatus: 'suspended' }));
+    await vi.advanceTimersByTimeAsync(TICK_KEYCAST_WRITE_TIMEOUT_MS - 1);
+    expect(seen.now).toBe('waiting');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(seen.now).toEqual({ success: false, error: expect.stringContaining('timed out after') });
+  }
+
+  it('a Keycast write that never answers is a failed result at the limit', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(never);
+    await expectKeycastTimeout(env());
+  });
+
+  it('a Keycast write whose answer body never ends is a failed result at the limit', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => hungBody());
+    await expectKeycastTimeout(env());
+  });
+
+  it('the limit aborts the Keycast request', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(never);
+    await expectKeycastTimeout(env());
+    expect((spy.mock.calls[0][1] as RequestInit).signal?.aborted).toBe(true);
+  });
+
+  // A write sent after the timer gave up could land on an account a moderator has changed since.
+  it('a Keycast token that resolves after the limit sends no write', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(never);
+    let resolveToken!: (v: string) => void;
+    await expectKeycastTimeout(env({ KEYCAST_SERVICE_TOKEN: { get: () => new Promise<string>(r => { resolveToken = r; }) } }));
+    resolveToken('late-token');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('passes the Keycast write and its answer through, still conditional, and leaves no timer behind', async () => {
+    const fake = managementFake({ ...emptyManagementState(), keycast: new Map([[PK, 'banned']]) });
+    const io = tickSuspensionIo(env(), async () => true);
+    expect(await io.keycastActivate(PK, MOD, { expectedStatus: 'suspended' })).toMatchObject({ conflict: true });
+    expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', actor: MOD, expected_status: 'suspended' }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a notice that never answers rejects at the limit and is told to stop', async () => {
+    let signal: AbortSignal | undefined;
+    const io = tickSuspensionIo(env(), (s) => { signal = s; return never(); });
+    const seen = watch(io.notify(PK, 'ACCOUNT_RESTORED', 'r'));
+    await vi.advanceTimersByTimeAsync(TICK_NOTICE_TIMEOUT_MS - 1);
+    expect(seen.now).toBe('waiting');
+    expect(signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(seen.now).toMatchObject({ name: 'TimeoutError', message: expect.stringContaining('timed out after') });
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it.each([true, false])('passes the notice and its answer %s through, and leaves no timer behind', async (answer) => {
+    const notify = vi.fn(async () => answer);
+    const io = tickSuspensionIo(env(), notify);
+    expect(await io.notify(PK, 'ACCOUNT_SUSPENDED', 'r', '2030-01-01T00:00:00.000Z')).toBe(answer);
+    expect(notify).toHaveBeenCalledWith(expect.any(AbortSignal), PK, 'ACCOUNT_SUSPENDED', 'r', '2030-01-01T00:00:00.000Z');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  // Moderator paths keep waiting for the answer: a notice that timed out but was delivered
+  // would lose the "person was told a date" flag there.
+  it('liveSuspensionIo, the moderator io, has no such limits', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(never);
+    const io = liveSuspensionIo(env(), never);
+    const keycast = watch(io.keycastActivate(PK, MOD));
+    const notice = watch(io.notify(PK, 'ACCOUNT_RESTORED', 'r'));
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect([keycast.now, notice.now]).toEqual(['waiting', 'waiting']);
+    expect((spy.mock.calls[0][1] as RequestInit).signal).toBeUndefined();
   });
 });

@@ -411,8 +411,9 @@ function started<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 // What follows a relay unsuspend, for both the manual Unsuspend and the timer: the one
-// "restored" notice and Keycast back to active, started together. Never throws. The notice
-// has no timeout and waitUntil work is cut off about 30s after the response, so a slow
+// "restored" notice and Keycast back to active, started together. Never throws. On moderator
+// paths the notice has no timeout and waitUntil work is cut off about 30s after the response (the
+// timer limits both legs, see tickSuspensionIo), so a slow
 // moderation-service must not hold the Keycast step back, and neither leg's failure stops
 // the other. Send-once does not depend on the ordering: Phase 2 never notifies. The Keycast
 // result is returned because the timer retries a failed leg without sending the notice again.
