@@ -354,9 +354,14 @@ export async function handleSearchAgeReviewCases(
   } else {
     // instr, not LIKE: D1 caps a LIKE pattern at 50 bytes, which a mistyped
     // npub exceeds. It also matches % and _ as typed.
-    where = ['account_name', 'account_nip05', 'account_vine_username']
-      .map(column => `instr(lower(${column}), lower(?)) > 0`).join(' OR ');
-    binds = [query, query, query];
+    // instr compares code points, and an accented name can be saved composed
+    // (NFC, "é") or decomposed (NFD, "e" plus a combining accent), so the query
+    // is tried in both forms, and as typed: some text is in neither form as
+    // saved (a Kelvin sign, which both rewrite as K). An ASCII query has one.
+    const forms = [...new Set([query, query.normalize('NFC'), query.normalize('NFD')])];
+    const columns = ['account_name', 'account_nip05', 'account_vine_username'];
+    where = forms.flatMap(() => columns.map(column => `instr(lower(${column}), lower(?)) > 0`)).join(' OR ');
+    binds = forms.flatMap(form => columns.map(() => form));
   }
   // Open cases first, as the likelier reason to search; newest first within
   // each. One row past the limit tells us the list was cut short.

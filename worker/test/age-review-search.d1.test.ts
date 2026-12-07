@@ -193,6 +193,26 @@ describe('handleSearchAgeReviewCases: by stored identity', () => {
     expect(ids((await search('OLDVINE')).body)).toEqual([id]);
   });
 
+  it('matches a name saved with composed or decomposed accents, typed either way', async () => {
+    // "é" is one code point when composed (NFC, what keyboards type) or "e"
+    // plus a combining accent when decomposed (NFD). The match compares code
+    // points, so a name saved in one form was missed when typed in the other.
+    const decomposed = await insertCase({ name: 'Jose\u0301 Ramirez' });
+    const composed = await insertCase({ name: 'Jos\u00e9 Lopez' });
+    await insertCase({ name: 'Jose Plain' });
+    expect(ids((await search('Jos\u00e9')).body)).toEqual([decomposed, composed].sort());
+    expect(ids((await search('Jose\u0301')).body)).toEqual([decomposed, composed].sort());
+  });
+
+  it('still matches a saved name exactly as pasted when normalizing would change it', async () => {
+    // Some characters are in neither normal form as saved: NFC and NFD both
+    // rewrite the Kelvin sign as a plain K. Searching only the two normal forms
+    // missed a name that holds one, even when pasted exactly.
+    const kelvin = await insertCase({ name: '\u212Aate Smith' });
+    await insertCase({ name: 'Someone Else' });
+    expect(ids((await search('\u212Aate')).body)).toEqual([kelvin]);
+  });
+
   it('says a text query matched by saved name, which can miss cases', async () => {
     expect((await search('skater')).body.match).toBe('name');
     expect((await search('npub1notvalid')).body.match).toBe('name');
