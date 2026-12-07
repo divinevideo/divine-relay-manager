@@ -80,7 +80,11 @@ function cleanIdentity(value: string | null): string | null {
     return code < 0x20 || code === 0x7f ? ' ' : ch;
   }).join('').replace(/\s+/g, ' ').trim();
   if (!cleaned) return null;
-  return cleaned.length > IDENTITY_MAX_LEN ? `${cleaned.slice(0, IDENTITY_MAX_LEN)}…` : cleaned;
+  // Counted in code points, so the cut never leaves half of a surrogate pair.
+  // An emoji built from several code points (a flag, a family) can still be
+  // cut between them, which leaves well-formed text.
+  const chars = Array.from(cleaned);
+  return chars.length > IDENTITY_MAX_LEN ? `${chars.slice(0, IDENTITY_MAX_LEN).join('')}…` : cleaned;
 }
 
 // The identity stored on the case when it opened, every field search matches,

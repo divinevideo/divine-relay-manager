@@ -491,6 +491,23 @@ describe('AgeReview search', () => {
     expect(await screen.findByText(`line one ${'x'.repeat(71)}…`)).toBeInTheDocument();
   });
 
+  it('caps a saved name without cutting an emoji in half', async () => {
+    // The cap counted UTF-16 units, so an emoji across the 80th character kept
+    // only its first half, drawn as a replacement character.
+    searchAgeReviewCases.mockResolvedValue({
+      success: true,
+      truncated: false,
+      match: 'name',
+      cases: [makeCase({ id: 'emoji-case', account_name: `${'a'.repeat(79)}\u{1F600}zz` })],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'aaa');
+
+    expect(await screen.findByText(`${'a'.repeat(79)}\u{1F600}…`)).toBeInTheDocument();
+  });
+
   it('reloads the shown search when Refresh is clicked', async () => {
     const user = userEvent.setup();
     renderPage();
