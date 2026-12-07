@@ -199,6 +199,17 @@ export function AgeReview() {
           : `${matched} ${matched === 1 ? 'case matches' : 'cases match'}, across every status and age`;
 
   const inFilteredList = filteredCases.find(c => c.id === selectedCaseId) ?? null;
+  // Keep the per-case entry the pane falls back to (below) in step with the
+  // row it shows. Typing a search hides the list until its results come back,
+  // and clearing one returns to a tab that may not hold the case; with that
+  // entry empty the pane showed "Select a case" until a read answered, so the
+  // detail unmounted, dropping an unsaved resolution note, and the mobile
+  // sheet closed. The entry is read again while it stands in (see the
+  // fallback read below, and Refresh).
+  useEffect(() => {
+    if (!inFilteredList) return;
+    queryClient.setQueryData(['age-review-case', inFilteredList.id], { success: true, case: inFilteredList });
+  }, [inFilteredList, queryClient]);
 
   const { data: activeData } = useQuery({
     queryKey: ['age-review-cases', { state: 'active' }],
@@ -220,11 +231,14 @@ export function AgeReview() {
   const chipStates = statesForTab(filterMode);
 
   // Fallback fetch so a deep-linked case outside the current filter still opens.
+  // It polls like the lists while it stands in for them, so a case another
+  // moderator or the cron closed does not stay open here with live actions.
   const { data: fetchedCaseData } = useQuery({
     queryKey: ['age-review-case', selectedCaseId],
     queryFn: () => api.getAgeReviewCase(selectedCaseId!),
     enabled: !!selectedCaseId && !inFilteredList,
     staleTime: 30_000,
+    refetchInterval: 30_000,
   });
   const selectedCase = inFilteredList ?? fetchedCaseData?.case ?? null;
 
@@ -315,7 +329,14 @@ export function AgeReview() {
               // Refresh both, or the chip counts keep their old numbers beside a
               // freshly refetched list until the 30s interval catches up. While
               // searching, the results are what is on screen, so reload them too.
-              onClick={() => { refetch(); refetchCounts(); if (searching && !waitingForSearch) search.refetch(); }}
+              // The open case's entry is marked stale as well: if the reload
+              // drops the case from the list, it is read again at once.
+              onClick={() => {
+                refetch();
+                refetchCounts();
+                if (searching && !waitingForSearch) search.refetch();
+                if (selectedCaseId) queryClient.invalidateQueries({ queryKey: ['age-review-case', selectedCaseId] });
+              }}
               aria-label="Refresh cases"
               className="h-7"
             >

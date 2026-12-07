@@ -1,13 +1,19 @@
 // ABOUTME: Tests the age-review queue's search box (#446): it asks the worker
 // ABOUTME: (the loaded list is capped), shows matches from every state, and opens one.
 
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { useEffect } from 'react';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import type { AgeReviewCase } from '../../shared/age-review';
 import { AgeReview } from './AgeReview';
+
+// How many times the detail pane mounted. The real one keeps an unsaved
+// resolution note in its own state, so a remount loses it.
+const detail = vi.hoisted(() => ({ mounts: 0 }));
+const viewport = vi.hoisted(() => ({ mobile: false }));
 
 const getAgeReviewCases = vi.fn();
 const getActiveAgeReviewCase = vi.fn();
@@ -26,9 +32,12 @@ vi.mock('@/hooks/useAdminApi', () => ({
   }),
 }));
 
-vi.mock('@/hooks/useIsMobile', () => ({ useIsMobile: () => false }));
+vi.mock('@/hooks/useIsMobile', () => ({ useIsMobile: () => viewport.mobile }));
 vi.mock('@/components/AgeReviewDetail', () => ({
-  AgeReviewDetail: ({ caseData }: { caseData: AgeReviewCase }) => <div>Detail for {caseData.id}</div>,
+  AgeReviewDetail: function MockAgeReviewDetail({ caseData }: { caseData: AgeReviewCase }) {
+    useEffect(() => { detail.mounts += 1; }, []);
+    return <div data-version={caseData.version}>Detail for {caseData.id}</div>;
+  },
 }));
 vi.mock('@/components/AgeReviewFunnel', () => ({ AgeReviewFunnel: () => null }));
 vi.mock('@/components/CreateMinorAccountDialog', () => ({ CreateMinorAccountDialog: () => null }));
@@ -68,6 +77,8 @@ function renderPage() {
 }
 
 beforeEach(() => {
+  detail.mounts = 0;
+  viewport.mobile = false;
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
   for (const fn of [getAgeReviewCases, getActiveAgeReviewCase, getAgeReviewCase, getAgeReviewCaseCounts, searchAgeReviewCases]) {
     fn.mockReset();
@@ -287,6 +298,150 @@ describe('AgeReview search', () => {
     await user.click(await screen.findByRole('button', { name: /Found/ }));
 
     expect(await screen.findByText('Detail for hit-case')).toBeInTheDocument();
+  });
+
+  it('keeps an open case on screen while a search is typed over its list', async () => {
+    // The pane read the open case from the list on screen. Typing a search
+    // hides that list until the results come back, so the pane unmounted,
+    // dropping an unsaved resolution note, until a read of the case answered.
+    getAgeReviewCase.mockImplementation(() => new Promise(() => {}));
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole('button', { name: /ffffffff/ }));
+    await screen.findByText('Detail for listed-case');
+
+    await user.type(box(), 'sk');
+    await waitFor(() => expect(searchAgeReviewCases).toHaveBeenCalledWith('sk'));
+
+    expect(screen.getByText('Detail for listed-case')).toBeInTheDocument();
+    expect(detail.mounts).toBe(1);
+  });
+
+  it('keeps a case opened from the results on screen when the search is cleared', async () => {
+    const hit = makeCase({ id: 'hit-case', state: 'cleared', account_name: 'Found' });
+    searchAgeReviewCases.mockResolvedValue({ success: true, truncated: false, match: 'name', cases: [hit] });
+    getAgeReviewCase.mockImplementation(() => new Promise(() => {}));
+    const user = userEvent.setup();
+    renderPage();
+    await user.type(box(), 'found');
+    await user.click(await screen.findByRole('button', { name: /Found/ }));
+    await screen.findByText('Detail for hit-case');
+
+    // The tab's list is back, and the closed case is not in it.
+    await user.clear(box());
+    await screen.findByText('ffffffff');
+
+    expect(screen.getByText('Detail for hit-case')).toBeInTheDocument();
+    expect(detail.mounts).toBe(1);
+  });
+
+  it("shows the list's latest row, not an older read of the case, once the list hides it", async () => {
+    // A read of the case kept from an earlier visit can predate the list row.
+    // Shown instead, its older resolution note would reset the unsaved one.
+    getAgeReviewCases.mockResolvedValue({ success: true, cases: [{ ...listed, version: 2 }] });
+    getAgeReviewCase.mockImplementation(() => new Promise(() => {}));
+    const user = userEvent.setup();
+    renderPage();
+    client.setQueryData(['age-review-case', 'listed-case'], { success: true, case: { ...listed, version: 1 } });
+    await user.click(await screen.findByRole('button', { name: /ffffffff/ }));
+    expect(await screen.findByText('Detail for listed-case')).toHaveAttribute('data-version', '2');
+
+    await user.type(box(), 'sk');
+    await waitFor(() => expect(searchAgeReviewCases).toHaveBeenCalledWith('sk'));
+
+    expect(screen.getByText('Detail for listed-case')).toHaveAttribute('data-version', '2');
+    expect(detail.mounts).toBe(1);
+  });
+
+  it('reads the open case again when Refresh drops it from the list', async () => {
+    // Seeded from the list a moment before, the entry looked fresh, so a case
+    // another moderator had closed stayed open here, actions and all.
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole('button', { name: /ffffffff/ }));
+    await screen.findByText('Detail for listed-case');
+    getAgeReviewCases.mockResolvedValue({ success: true, cases: [] });
+    getAgeReviewCase.mockResolvedValue({ success: true, case: { ...listed, state: 'denied_closed', version: 2 } });
+
+    await user.click(screen.getByRole('button', { name: 'Refresh cases' }));
+
+    await waitFor(() => expect(screen.getByText('Detail for listed-case')).toHaveAttribute('data-version', '2'));
+    expect(detail.mounts).toBe(1);
+  });
+
+  it('keeps reading an open case the list does not hold, every 30 seconds', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const hit = makeCase({ id: 'hit-case', state: 'cleared', account_name: 'Found' });
+      searchAgeReviewCases.mockResolvedValue({ success: true, truncated: false, match: 'name', cases: [hit] });
+      getAgeReviewCase.mockResolvedValue({ success: true, case: hit });
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderPage();
+      await user.type(box(), 'found');
+      await user.click(await screen.findByRole('button', { name: /Found/ }));
+      // Back to the tab list, which does not hold the closed case.
+      await user.clear(box());
+      await screen.findByText('ffffffff');
+      const readsBefore = getAgeReviewCase.mock.calls.length;
+
+      await vi.advanceTimersByTimeAsync(30_500);
+
+      await waitFor(() => expect(getAgeReviewCase.mock.calls.length).toBeGreaterThan(readsBefore));
+      expect(screen.getByText('Detail for hit-case')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('lets an environment switch clear the open case with the cache', async () => {
+    // RelayManager clears the query cache on a switch without remounting this
+    // screen, so nothing outside the cache may keep the old environment's case
+    // open with live actions.
+    getAgeReviewCase.mockImplementation(() => new Promise(() => {}));
+    const user = userEvent.setup();
+    const view = renderPage();
+    await user.click(await screen.findByRole('button', { name: /ffffffff/ }));
+    await screen.findByText('Detail for listed-case');
+
+    getAgeReviewCases.mockResolvedValue({ success: true, cases: [] });
+    act(() => client.clear());
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/age-review']}>
+          <AgeReview />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    await waitFor(() => expect(screen.queryByText('Detail for listed-case')).not.toBeInTheDocument());
+    expect(screen.getByText('Select a case to view details')).toBeInTheDocument();
+  });
+
+  it('keeps the mobile case sheet open when a refresh drops the case from the results, and still closes it', async () => {
+    // On mobile the case opens in a sheet. A poll whose username check fails
+    // can drop a case found only through the username, and the sheet closed.
+    viewport.mobile = true;
+    const hit = makeCase({ id: 'hit-case', state: 'cleared', account_name: 'Found' });
+    searchAgeReviewCases
+      .mockResolvedValueOnce({ success: true, truncated: false, match: 'name', cases: [hit] })
+      .mockResolvedValue({ success: true, truncated: false, match: 'name', username_lookup: 'unavailable', cases: [] });
+    getAgeReviewCase.mockImplementation(() => new Promise(() => {}));
+    const user = userEvent.setup();
+    renderPage();
+    await user.type(box(), 'found');
+    await user.click(await screen.findByRole('button', { name: /Found/ }));
+    await screen.findByText('Detail for hit-case');
+
+    await client.invalidateQueries({ queryKey: ['age-review-cases'] });
+    await waitFor(() => expect(searchAgeReviewCases).toHaveBeenCalledTimes(2));
+
+    expect(screen.getByText('Detail for hit-case')).toBeInTheDocument();
+    expect(detail.mounts).toBe(1);
+
+    // The seeded entry stands in only for the open case, so closing the
+    // sheet, which clears ?case=, still closes it.
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByText('Detail for hit-case')).not.toBeInTheDocument());
   });
 
   it('says a name miss is not proof, and points to the npub', async () => {
