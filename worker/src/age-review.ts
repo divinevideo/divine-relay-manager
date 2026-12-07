@@ -380,17 +380,25 @@ export async function handleSearchAgeReviewCases(
     pubkey ? Promise.resolve<UsernameLookup>({ status: 'skipped' }) : lookupUsernamePubkey(query, env),
   ]);
   let rows = result.results ?? [];
+  let truncated = rows.length > AGE_REVIEW_SEARCH_LIMIT;
   if (username.status === 'found') {
-    // The top 51 of the union are within the top 51 of each part, so merging
-    // the two capped lists and cutting again is exact.
+    // The username's holder is the account the query names (for a non-exact
+    // query, the account the name server resolved it to), so its cases take
+    // their places under the cap first and the name matches fill the rest. In
+    // plain order, 50 newer open name matches pushed them out.
     const owned = (await select('pubkey = ?', [username.pubkey])).results ?? [];
-    const seen = new Set(rows.map(r => r.id));
-    rows = [...rows, ...owned.filter(r => !seen.has(r.id))].sort(compareSearchRows);
+    const ownedIds = new Set(owned.map(r => r.id));
+    const others = rows.filter(r => !ownedIds.has(r.id));
+    // Each query stops one row past the cap, so more than 50 between the two
+    // (they share no case) means some were left out, and 50 or fewer means
+    // both lists are complete.
+    truncated = owned.length + others.length > AGE_REVIEW_SEARCH_LIMIT;
+    rows = [...owned, ...others].slice(0, AGE_REVIEW_SEARCH_LIMIT).sort(compareSearchRows);
   }
   return json({
     success: true,
     cases: rows.slice(0, AGE_REVIEW_SEARCH_LIMIT),
-    truncated: rows.length > AGE_REVIEW_SEARCH_LIMIT,
+    truncated,
     // An empty pubkey result is definitive. A name miss can still leave
     // cases that are only findable by pubkey.
     match: pubkey ? 'pubkey' : 'name',

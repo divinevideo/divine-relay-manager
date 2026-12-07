@@ -373,6 +373,41 @@ describe('handleSearchAgeReviewCases: username lookup', () => {
     expect(body.cases?.map(c => c.id)).toEqual([byBoth, byUsernameOnly, byName]);
   });
 
+  it('keeps the username holder\'s cases when more than 50 other names match', async () => {
+    // Merged into the name matches in plain open-first, newest-first order and
+    // then cut at 50, the holder's older closed case was pushed out by newer
+    // open name matches: the one account the moderator named went missing.
+    const owned = await insertCase({ pubkey: PK_C, name: 'Unrelated Name', state: 'denied_closed', createdAt: '2025-01-01T00:00:00Z' });
+    // Each inserted later than the one before, so the last is the newest.
+    const fans: string[] = [];
+    for (let i = 0; i < 51; i++) fans.push(await insertCase({ name: `leo fan ${i}` }));
+    stubFetch(() => nostrJson({ names: { leo: PK_C } }));
+
+    const { body } = await lookup('leo');
+
+    expect(body.cases).toHaveLength(50);
+    expect(body.truncated).toBe(true);
+    // Still listed in the usual order: open first, so the closed case is last.
+    expect(body.cases?.at(-1)?.id).toBe(owned);
+    // The 49 places left go to the newest name matches; the two oldest drop.
+    expect(body.cases?.slice(0, 49).map(c => c.id)).toEqual(fans.slice(2).reverse());
+  });
+
+  it('says the merged list was cut short only once its matches pass 50', async () => {
+    await insertCase({ pubkey: PK_C, name: 'Unrelated Name', state: 'denied_closed' });
+    for (let i = 0; i < 49; i++) await insertCase({ name: `leo fan ${i}` });
+    stubFetch(() => nostrJson({ names: { leo: PK_C } }));
+
+    const full = await lookup('leo');
+    expect(full.body.cases).toHaveLength(50);
+    expect(full.body.truncated).toBe(false);
+
+    await insertCase({ name: 'leo fan 49' });
+    const over = await lookup('leo');
+    expect(over.body.cases).toHaveLength(50);
+    expect(over.body.truncated).toBe(true);
+  });
+
   it('lowercases the query and URL-encodes it', async () => {
     const fetchFn = stubFetch(() => nostrJson({ names: {} }));
     await lookup('Kid.Skater_1');
