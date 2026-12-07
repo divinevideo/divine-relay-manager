@@ -16,18 +16,29 @@ import { parseKind0Profile, type ReportedProfile } from './report-note';
 // `opts.timeoutMs` bounds connect + query + streaming together. The default
 // stays 5000 for every caller that does not ask; only the paged walks behind
 // the queue pass a longer one (RELAY_WALK_PAGE_TIMEOUT_MS).
+//
+// `opts.byteBudget` caps how much event text one read holds: the relay sends a
+// whole page at once and every event is kept until the read ends, so a page of
+// maximum-size events could outgrow a Durable Object's memory. The read stops
+// before the event that would take it past the budget, hangs up, and resolves
+// `success: false` with `byteBudgetReached: true`, the events it kept, and
+// `cutAt`, the created_at of the event it dropped (when it has one). It always
+// keeps the first event, so a caller can make progress whatever the budget.
+// Measured as the length of each EVENT frame's text in UTF-16 code units,
+// close to its size in bytes for ASCII. No budget by default.
 export const DEFAULT_QUERY_TIMEOUT_MS = 5000;
 
 export async function queryRelay(
   filter: object,
   relayUrl: string,
-  opts?: { timeoutMs?: number }
-): Promise<{ success: boolean; events?: object[]; error?: string; complete?: boolean }> {
+  opts?: { timeoutMs?: number; byteBudget?: number }
+): Promise<{ success: boolean; events?: object[]; error?: string; complete?: boolean; byteBudgetReached?: true; cutAt?: number }> {
   return new Promise((resolve) => {
     try {
       const ws = new WebSocket(relayUrl);
       let resolved = false;
       const events: object[] = [];
+      let eventBytes = 0;
       const subId = `query-${Date.now()}`;
 
       // Closing is best-effort cleanup, so a throw from it must not escape and
@@ -58,6 +69,23 @@ export async function queryRelay(
         try {
           const data = JSON.parse(msg.data as string);
           if (data[0] === 'EVENT' && data[1] === subId) {
+            // A text frame: JSON.parse above has already read it as a string.
+            const frameBytes = (msg.data as string).length;
+            if (opts?.byteBudget !== undefined && events.length > 0 && eventBytes + frameBytes > opts.byteBudget) {
+              clearTimeout(timeout);
+              resolved = true;
+              const droppedAt = (data[2] as { created_at?: unknown } | null)?.created_at;
+              resolve({
+                success: false,
+                events: events.slice(),
+                error: `Relay read stopped at its byte budget of ${opts.byteBudget} (${events.length} events kept)`,
+                byteBudgetReached: true,
+                ...(typeof droppedAt === 'number' && Number.isFinite(droppedAt) ? { cutAt: droppedAt } : {}),
+              });
+              closeQuietly();
+              return;
+            }
+            eventBytes += frameBytes;
             events.push(data[2]);
           } else if (data[0] === 'EOSE' && data[1] === subId) {
             clearTimeout(timeout);

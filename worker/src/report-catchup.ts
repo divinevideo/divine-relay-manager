@@ -34,6 +34,17 @@ export const CATCHUP_CLOCK_MARGIN_SECONDS = 120;
 export const CATCHUP_RELAY_CLOCK_ALLOWANCE_SECONDS = 5;
 // At or under the relay's maximum `limit` (see WalkOptions.pageSize).
 export const CATCHUP_PAGE_SIZE = 500;
+// Caps the report text one page holds (WalkOptions.pageByteBudget), counted in
+// UTF-16 code units of the frames: about bytes for ASCII text, and stored at up
+// to two bytes each for other text. A report can be close to the relay's
+// maximum message size (funnelcake's default is 512 KB; production unverified),
+// so 500 of them could take one page far past the 128 MB a Workers isolate has
+// (shared by whatever runs in it) and reset the listener on every pass. 8 MiB
+// of frame text should leave room for parsing at a few times its size (an
+// estimate, not a measurement), and still holds a whole page of ordinary
+// reports (a few hundred bytes to a few KB each), so only an unusual page is
+// cut short.
+export const CATCHUP_PAGE_BYTE_BUDGET = 8 * 1024 * 1024;
 export const CATCHUP_MAX_PAGES = 40;
 // After a failed pass: under the five-minute cron, so the cron can resume a
 // failed window on its next run.
@@ -299,6 +310,7 @@ const STEP_REASON_TEXT: Record<Exclude<WalkStopReason, 'page_cap'>, string> = {
   saturated_second: `a full page of ${CATCHUP_PAGE_SIZE} reports lies in that one second`,
   evidenced_cap: 'the relay returns fewer rows per page than that second holds',
   no_cursor: 'the relay returned a page with no usable timestamps',
+  byte_budget: `the reports in that one second are more than one page budget of ${CATCHUP_PAGE_BYTE_BUDGET} characters of report text holds`,
 };
 
 /** Thrown from a page handler when the watcher stopped: no further id is claimed, and the page's cursor is not saved. */
@@ -517,6 +529,7 @@ export async function runPendingCatchUp(deps: CatchUpDeps): Promise<CatchUpSumma
               since: window.since,
               until: cursor,
               pageSize: CATCHUP_PAGE_SIZE,
+              pageByteBudget: CATCHUP_PAGE_BYTE_BUDGET,
               maxPages: pagesLeft,
               pageTimeoutMs: RELAY_WALK_PAGE_TIMEOUT_MS,
             },
@@ -611,8 +624,14 @@ export async function runPendingCatchUp(deps: CatchUpDeps): Promise<CatchUpSumma
           // full page in one second, anyone can cause this: reporters set
           // created_at). Resuming there would re-read the same page forever, so
           // step one second down and keep walking within the budget. Reports
-          // past the first page in that second are left to the later reconcile;
-          // the alert at the end of the pass makes the skip visible.
+          // past what the walk read in that second get no auto-hide or
+          // age-review intake and are not recorded here: nothing reads them
+          // again (no reconcile is built yet). They stay on the relay, so the
+          // moderator queue, which reads the relay itself, lists them unless its
+          // own read is cut short first, or a decision on the target is dated
+          // after the report (with no recorded arrival, the queue compares the
+          // report's own date). The alert at the end of the pass names the
+          // second so a person can look.
           const second = cursor;
           // A second the relay may not show in full yet lies in the unseen
           // tail, which a later pass walks again: that pass, once the second
@@ -664,8 +683,10 @@ export async function runPendingCatchUp(deps: CatchUpDeps): Promise<CatchUpSumma
     await alertQuietly(
       deps,
       `Restart catch-up could not page past ${steps.length === 1 ? 'a second' : `${steps.length} seconds`} and stepped `
-      + `one second down past each: ${steps.join('; ')}. Reports past the first page in each such second are left to `
-      + 'the later reconcile.',
+      + `one second down past each: ${steps.join('; ')}. Reports in each such second past what was read got no `
+      + 'auto-hide or age-review intake, and nothing will retry them. They stay on the relay, and the moderator queue '
+      + 'lists them unless its own read is cut short or a decision on the target is dated after the report: check the '
+      + 'queue for reports filed in each named second and review them by hand.',
     );
   }
 
