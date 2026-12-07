@@ -4,7 +4,13 @@
 import { verifyEvent, type Event as NostrEvent } from 'nostr-tools';
 import { callNip86Rpc, type Nip86Env } from './nip86';
 import { ensureSchema } from './db';
-import { reportArrivalStatements } from './report-arrivals';
+import {
+  REPORT_PROCESSING_GRACE_SECONDS,
+  REPORT_RETRY_BATCH_SIZE,
+  findUnprocessedReports,
+  markReportProcessed,
+  reportArrivalStatements,
+} from './report-arrivals';
 import { metaStatement, readMeta, reportIndexRefStatements, reportIndexRowStatements, runStatements, type ReportIndexSource, type SignedReport } from './report-index';
 import {
   CATCHUP_INDEX_BATCH_SIZE,
@@ -18,6 +24,7 @@ import {
   stoppedPeriodReachFloor,
   type StoppedPeriod,
   planCatchUpWindow,
+  reportHandlerEnabled,
   runPendingCatchUp,
   type CatchUpSummary,
   type CatchUpWindow,
@@ -1118,7 +1125,7 @@ export class ReportWatcher implements DurableObject {
     this.autoActionedReportIds = autoActioned;
     const pass = (async (): Promise<CatchUpSummary> => {
       try {
-        return await runPendingCatchUp({
+        const summary = await runPendingCatchUp({
           db,
           relayUrl: this.env.RELAY_URL,
           storage: this.state.storage,
@@ -1147,6 +1154,10 @@ export class ReportWatcher implements DurableObject {
           alert: (text) => sendReportIndexAlert(this.env, text),
           nowMs: () => Date.now(),
         });
+        // Only when this call read no relay pages: a pass can use most of the
+        // invocation's D1 budget, and the retry waits for the next cron then.
+        if (!summary.ran) await this.retryUnprocessedReports(db);
+        return summary;
       } catch (error) {
         console.error('[ReportWatcher] Restart catch-up pass failed:', error);
         return { ...IDLE_CATCHUP };
@@ -1417,6 +1428,9 @@ export class ReportWatcher implements DurableObject {
     // write errors so unrecorded reports remain pending for retry. Only a
     // verified event is recorded, since the relay does not vouch for the id.
     const db = this.activeDb;
+    // Whether this report has an arrival row to stamp processed at the end. A
+    // retry records again; INSERT OR IGNORE keeps the original rows.
+    let recorded = false;
     if (db) {
       try {
         if (verifyEvent(event as unknown as NostrEvent)) {
@@ -1424,6 +1438,7 @@ export class ReportWatcher implements DurableObject {
           // verifyEvent above only passes a signed event, so sig is present.
           const signed = { ...event, sig: event.sig as string };
           await this.recordVerifiedReports([signed], source, now, db);
+          recorded = true;
         }
       } catch (error) {
         console.error('[ReportWatcher] Failed to record report arrival and index row:', error);
@@ -1434,8 +1449,30 @@ export class ReportWatcher implements DurableObject {
       }
     }
 
-    if (!sideEffects) return;
+    if (sideEffects) await this.runReportSideEffects(event, category, targetEventId, targetPubkeyTag);
 
+    // Processed, whatever the side effects decided: a ban the relay rejected is
+    // logged and left to moderators, never retried. Only a report recorded
+    // and then never stamped (the listener was evicted in between, or this
+    // write failed) is processed again, by retryUnprocessedReports. Non-critical:
+    // a missing stamp costs a re-run, which the handler's own checks keep from
+    // acting twice.
+    if (db && recorded) {
+      try {
+        await markReportProcessed(db, canonicalHex64(event.id) ?? event.id, Math.floor(Date.now() / 1000));
+      } catch (error) {
+        console.error('[ReportWatcher] Failed to stamp report processed:', error);
+      }
+    }
+  }
+
+  /** Auto-hide, then age-review intake. Each logs its own failure and never throws. */
+  private async runReportSideEffects(
+    event: ReportEvent,
+    category: string,
+    targetEventId: string | null,
+    targetPubkeyTag: string[] | undefined,
+  ): Promise<void> {
     // Process auto-hide if enabled and category qualifies
     if (targetEventId) {
       try {
@@ -1490,9 +1527,58 @@ export class ReportWatcher implements DurableObject {
         verified.push({ ...report, sig: report.sig as string });
       }
     }
-    await this.recordVerifiedReports(verified, 'catchup', Math.floor(Date.now() / 1000), db);
+    // These need no auto-hide or age review (canBatchCatchUpReport), so they
+    // are stamped processed as they are recorded.
+    await this.recordVerifiedReports(verified, 'catchup', Math.floor(Date.now() / 1000), db, true);
     this.lastEventAt = Date.now();
     this.eventsProcessed += reports.length;
+  }
+
+  /**
+   * Runs the handler again on reports recorded but never stamped processed, past the grace
+   * period: the listener was evicted between recording a report and finishing
+   * its handler, or the stamp failed. Oldest first, a batch per call. Never
+   * throws.
+   *
+   * A re-run must not act twice, and relies on the handler's own checks: a
+   * target already auto-hidden is skipped (isAlreadyAutoHidden), as is one a
+   * moderator has since handled (hasBlockingHumanResolution); the threshold
+   * tier counts distinct reporters, so a second pending row for the same
+   * report does not move the count; the sexual quarantine keeps per-report
+   * markers in storage; and age-review intake opens no case while the account
+   * has an active one, nor (with its report guard) one this report already
+   * opened or joined. A report created in a deliberate stop gets no
+   * automation, as in catch-up. The id is claimed first, so a report this
+   * instance is still handling is skipped, and so is one already retried here
+   * whose stamp failed: that waits for a restart rather than re-running on
+   * every cron.
+   */
+  private async retryUnprocessedReports(db: D1Database): Promise<void> {
+    let rows: Awaited<ReturnType<typeof findUnprocessedReports>>;
+    try {
+      rows = await findUnprocessedReports(db, Math.floor(Date.now() / 1000) - REPORT_PROCESSING_GRACE_SECONDS, REPORT_RETRY_BATCH_SIZE);
+    } catch (error) {
+      console.error('[ReportWatcher] Could not read unprocessed reports:', error);
+      return;
+    }
+    for (const row of rows) {
+      if (!this.running) return;
+      try {
+        const report = row.event_json === null ? null : JSON.parse(row.event_json) as SignedReport;
+        if (!report || canonicalHex64(report.id) !== row.report_id) {
+          // No stored copy (none was kept, or it was erased): nothing to handle.
+          console.warn('[ReportWatcher] Unprocessed report has no stored copy; marking it processed');
+          await markReportProcessed(db, row.report_id, Math.floor(Date.now() / 1000));
+          continue;
+        }
+        if (!this.claimReport(report.id)) continue;
+        const handlerEnabled = reportHandlerEnabled(report.created_at, await this.currentStoppedPeriods());
+        console.log('[ReportWatcher] Processing a report that was recorded but never processed');
+        await this.handleReportEvent(report, { source: 'catchup', preClaimed: true, sideEffects: handlerEnabled });
+      } catch (error) {
+        console.error('[ReportWatcher] Retry of an unprocessed report failed:', error);
+      }
+    }
   }
 
   private async recordVerifiedReports(
@@ -1500,6 +1586,9 @@ export class ReportWatcher implements DurableObject {
     source: ReportIndexSource,
     now: number,
     db: D1Database,
+    // True when the reports have nothing to run, so they are stamped processed
+    // in the same write that records them.
+    processed = false,
   ): Promise<void> {
     if (reports.length === 0) return;
     if (!this.schemaReady) {
@@ -1509,12 +1598,13 @@ export class ReportWatcher implements DurableObject {
     for (let i = 0; i < reports.length; i += CATCHUP_INDEX_BATCH_SIZE) {
       const chunk = reports.slice(i, i + CATCHUP_INDEX_BATCH_SIZE);
       // First batch: arrivals and index rows, atomic and well within D1's
-      // 50-statement and 100-parameter limits (1 arrival statement + up to 5
-      // index-row statements for 50 reports). Anyone can publish a kind 1984
-      // with thousands of e/p tags, and putting refs in the same batch would
-      // overflow D1's 50-statement limit and leave the report unseen.
+      // 50-statement and 100-parameter limits (1 arrival statement, or 2 when
+      // stamped processed, + up to 5 index-row statements for 50 reports).
+      // Anyone can publish a kind 1984 with thousands of e/p tags, and putting
+      // refs in the same batch would overflow D1's 50-statement limit and
+      // leave the report unseen.
       await db.batch([
-        ...reportArrivalStatements(db, chunk.map(r => r.id), now),
+        ...reportArrivalStatements(db, chunk.map(r => r.id), now, processed ? now : undefined),
         ...reportIndexRowStatements(db, chunk, source, now),
       ]);
       // Write refs separately after recording the report as seen. Catch-up
