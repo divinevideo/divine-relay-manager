@@ -617,6 +617,23 @@ describe('AgeReview search', () => {
       'No case has that name saved. Names are the ones recorded when each case opened, so search by npub or hex pubkey to be sure.'));
   });
 
+  it.each([
+    ['a cut-short npub', `npub1${'q'.repeat(35)}`],
+    ['a mistyped nostr: link', `nostr:NPUB1${'Q'.repeat(58)}`],
+    ['a hex pubkey one character short', 'a'.repeat(63)],
+  ])('says %s was searched as a name, not to search by npub', async (_label, query) => {
+    // It does not decode, so the worker searches it as text, and the empty
+    // state advised searching by npub: what the moderator had just done.
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(box());
+    await user.paste(query);
+
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(
+      "That isn't a valid npub or hex pubkey, so it was searched as a name, and no case has that name saved. Check it was copied in full."));
+  });
+
   it('says a pubkey miss plainly, since a pubkey search is exhaustive', async () => {
     searchAgeReviewCases.mockResolvedValue({ success: true, cases: [], truncated: false, match: 'pubkey' });
     const user = userEvent.setup();

@@ -57,6 +57,12 @@ const STATE_SHORT: Record<AgeReviewState, string> = {
 
 type FilterMode = 'active' | 'closed' | 'all';
 
+// A search the worker read as a name although it looks like a pubkey: its
+// bech32 prefix check (npub1 or nprofile1, optionally as a nostr: link) passed
+// but decoding failed, or it is 40 or more hex digits but not exactly 64. No
+// plausible saved name looks like either, so it was cut short or mistyped.
+const PUBKEY_SHAPED = /^(?:nostr:)?(?:npub|nprofile)1|^[0-9a-f]{40,}$/i;
+
 // Search asks the worker, so it waits for typing to pause. The worker refuses a
 // one-character name search, which would match nearly every case.
 const SEARCH_DEBOUNCE_MS = 250;
@@ -231,7 +237,12 @@ export function AgeReview() {
           // has no case: say that, not that the name went unmatched.
           : searchData.username
             ? `${usernameHolder(searchData.username)} an account with no age-review case, and no case has that name saved.`
-            : 'No case has that name saved. Names are the ones recorded when each case opened, so search by npub or hex pubkey to be sure.'
+            // Shaped like a pubkey but not one the worker could read, so it
+            // was searched as text: advising "search by npub" would send the
+            // moderator back to what they just did.
+            : PUBKEY_SHAPED.test(appliedSearch)
+              ? "That isn't a valid npub or hex pubkey, so it was searched as a name, and no case has that name saved. Check it was copied in full."
+              : 'No case has that name saved. Names are the ones recorded when each case opened, so search by npub or hex pubkey to be sure.'
         : searchData.truncated
           ? searchData.match === 'pubkey'
             ? `Showing the first ${matched} cases for this account.`
@@ -417,7 +428,7 @@ export function AgeReview() {
             {!searchFailed && searchData?.username_lookup === 'unavailable' && (
               // The name server did not answer, so cases findable only through
               // the username are missing; say so rather than imply completeness.
-              // With no matches, the status above already points to the npub.
+              // With no matches, the status above already says what to try next.
               <p className="text-amber-700 dark:text-amber-400">
                 {matched > 0
                   ? 'The username check could not run, so these are matches on saved names only. Search by npub to be sure.'
