@@ -351,6 +351,15 @@ describe('handleSearchAgeReviewCases: username lookup', () => {
     expect(body.username).toBeNull();
   });
 
+  it('reports a missing username that is also an inherited object property', async () => {
+    const id = await insertCase({ name: 'constructor' });
+
+    const { body } = await lookup('constructor');
+
+    expect(ids(body)).toEqual([id]);
+    expect(body.username_lookup).toBe('not_found');
+  });
+
   it('falls back to saved names when the lookup is slower than 2 seconds', async () => {
     const id = await insertCase({ name: 'kidskater' });
     // Never answers; only the timeout's abort ends it.

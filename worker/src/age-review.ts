@@ -266,8 +266,8 @@ async function lookupUsernamePubkey(query: string, env: AgeReviewEnv): Promise<U
       return { status: 'unavailable' };
     }
     // The name server keys the answer by the name as queried.
+    if (!Object.hasOwn(names, name)) return { status: 'not_found' };
     const pubkey = (names as Record<string, unknown>)[name];
-    if (pubkey === undefined) return { status: 'not_found' };
     if (!isLowerHex64(pubkey)) {
       console.warn('[age-review search] username lookup returned a malformed pubkey');
       return { status: 'unavailable' };
