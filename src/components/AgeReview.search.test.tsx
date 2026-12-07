@@ -261,6 +261,22 @@ describe('AgeReview search', () => {
     expect(screen.getByText('ffffffff')).toBeInTheDocument();
   });
 
+  it('hides the previous matches as soon as the search text changes', async () => {
+    searchAgeReviewCases
+      .mockResolvedValueOnce({ success: true, truncated: false, match: 'name', cases: [makeCase({ account_name: 'Skater' })] })
+      .mockResolvedValueOnce({ success: true, truncated: false, match: 'name', cases: [] });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'skater');
+    expect(await screen.findByText('Skater')).toBeInTheDocument();
+
+    await user.type(box(), 'x');
+
+    expect(screen.queryByText('Skater')).not.toBeInTheDocument();
+    await waitFor(() => expect(searchAgeReviewCases).toHaveBeenLastCalledWith('skaterx'));
+  });
+
   it('opens the case a result names', async () => {
     const hit = makeCase({ id: 'hit-case', state: 'cleared', account_name: 'Found' });
     searchAgeReviewCases.mockResolvedValue({ success: true, truncated: false, match: 'name', cases: [hit] });

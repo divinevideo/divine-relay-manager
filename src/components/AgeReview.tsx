@@ -147,29 +147,33 @@ export function AgeReview() {
   // band, so the tab, band and chip filters step aside while it is in use.
   const [searchText, setSearchText] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
+  const searchTerm = searchText.trim();
+  const searching = searchTerm.length >= SEARCH_MIN_CHARS;
+  const waitingForSearch = searching && searchTerm !== appliedSearch;
   useEffect(() => {
-    const term = searchText.trim();
-    if (term === appliedSearch) return;
-    // Clearing the box returns to the list at once; only typing waits.
-    if (!term) { setAppliedSearch(''); return; }
-    const timer = setTimeout(() => setAppliedSearch(term), SEARCH_DEBOUNCE_MS);
+    if (!searching) {
+      setAppliedSearch('');
+      return;
+    }
+    const timer = setTimeout(() => setAppliedSearch(searchTerm), SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [searchText, appliedSearch]);
-  const searching = appliedSearch.length >= SEARCH_MIN_CHARS;
-  // One character is not searched; say so rather than leave the whole list up
-  // as if everything matched.
-  const tooShort = searchText.trim().length > 0 && searchText.trim().length < SEARCH_MIN_CHARS;
+  }, [searching, searchTerm]);
+  const tooShort = searchTerm !== '' && !searching;
   // Keyed under 'age-review-cases' so a case action reconciles its row into the
   // results and refetches them, as it does every list (AgeReviewDetail).
   // Polls like the list: a case opened from the results renders their row.
-  const { data: searchData, isLoading: searchLoading, isError: searchFailed, refetch: refetchSearch } = useQuery({
+  const search = useQuery({
     queryKey: ['age-review-cases', { q: appliedSearch }],
     queryFn: () => api.searchAgeReviewCases(appliedSearch),
-    enabled: searching,
+    enabled: searching && !waitingForSearch,
     staleTime: 30_000,
     refetchInterval: 30_000,
   });
 
+  // Keep results hidden while the input and the debounced query differ.
+  const searchData = waitingForSearch ? undefined : search.data;
+  const searchLoading = waitingForSearch || search.isLoading;
+  const searchFailed = !waitingForSearch && search.isError;
   const filteredCases = (searching ? searchData?.cases : data?.cases) ?? [];
   const matched = searchData?.cases.length ?? 0;
   const searchStatus = searchFailed
@@ -309,7 +313,7 @@ export function AgeReview() {
               // Refresh both, or the chip counts keep their old numbers beside a
               // freshly refetched list until the 30s interval catches up. While
               // searching, the results are what is on screen, so reload them too.
-              onClick={() => { refetch(); refetchCounts(); if (searching) refetchSearch(); }}
+              onClick={() => { refetch(); refetchCounts(); if (searching && !waitingForSearch) search.refetch(); }}
               aria-label="Refresh cases"
               className="h-7"
             >
@@ -331,7 +335,7 @@ export function AgeReview() {
           />
         </div>
 
-        {tooShort && !searching && (
+        {tooShort && (
           <p role="status" className="text-xs text-muted-foreground">
             Type at least 2 characters, or paste an npub or hex pubkey
           </p>
