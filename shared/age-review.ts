@@ -85,7 +85,7 @@ export interface AgeReviewCountsResponse {
   by_state: Record<string, number>;
 }
 
-/** GET /api/age-review/search: cases across every state and band, open first.
+/** POST /api/age-review/search: cases across every state and band, open first.
  *  `truncated` means more cases matched than the worker returns. `match` says
  *  how the query was read: an exact pubkey, or the names saved on each case. */
 export interface AgeReviewSearchResponse {

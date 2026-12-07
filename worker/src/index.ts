@@ -1111,7 +1111,7 @@ export default {
         if (env.DB) await ensureSchemaOnce(env.DB);
         return handleGetAgeReviewCaseCounts(request, env, corsHeaders);
       }
-      if (path === '/api/age-review/search' && request.method === 'GET') {
+      if (path === '/api/age-review/search' && request.method === 'POST') {
         if (env.DB) await ensureSchemaOnce(env.DB);
         return handleSearchAgeReviewCases(request, env, corsHeaders);
       }

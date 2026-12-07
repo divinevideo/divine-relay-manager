@@ -77,11 +77,14 @@ type SearchBody = {
   error?: string;
 };
 
-async function search(q: string | null) {
-  const url = new URL('https://api.example.com/api/age-review/search');
-  if (q !== null) url.searchParams.set('q', q);
-  const res = await handleSearchAgeReviewCases(new Request(url), env, cors);
-  return { status: res.status, body: await res.json() as SearchBody };
+const searchUrl = 'https://api.example.com/api/age-review/search';
+
+async function search(q: unknown, searchEnv = env) {
+  const res = await handleSearchAgeReviewCases(new Request(searchUrl, {
+    method: 'POST',
+    body: JSON.stringify({ q }),
+  }), searchEnv, cors);
+  return { status: res.status, headers: res.headers, body: await res.json() as SearchBody };
 }
 
 const ids = (body: SearchBody) => (body.cases ?? []).map(c => c.id).sort();
@@ -219,7 +222,7 @@ describe('handleSearchAgeReviewCases: ordering and cap', () => {
 
 describe('handleSearchAgeReviewCases: input checks', () => {
   it('refuses a missing query', async () => {
-    expect((await search(null)).status).toBe(400);
+    expect((await search(undefined)).status).toBe(400);
   });
 
   it('refuses a blank query', async () => {
@@ -244,13 +247,18 @@ describe('handleSearchAgeReviewCases: input checks', () => {
     expect(ids((await search('  trimmed  ')).body)).toEqual([id]);
   });
 
+  it('rejects malformed JSON and non-string queries', async () => {
+    const request = new Request(searchUrl, { method: 'POST', body: 'not JSON' });
+    expect((await handleSearchAgeReviewCases(request, env, cors)).status).toBe(400);
+    expect((await search(42)).status).toBe(400);
+  });
+
+  it('prevents caching the search response', async () => {
+    expect((await search('skater')).headers.get('Cache-Control')).toBe('private, no-store');
+  });
+
   it('answers 500 without a database binding', async () => {
-    const res = await handleSearchAgeReviewCases(
-      new Request('https://api.example.com/api/age-review/search?q=abc'),
-      partialEnv<typeof env>({}),
-      cors,
-    );
-    expect(res.status).toBe(500);
+    expect((await search('abc', partialEnv<typeof env>({}))).status).toBe(500);
   });
 });
 
@@ -282,11 +290,8 @@ describe('handleSearchAgeReviewCases: username lookup', () => {
   const nostrJson = (body: unknown, status = 200) =>
     Promise.resolve(new Response(typeof body === 'string' ? body : JSON.stringify(body), { status }));
 
-  async function lookup(q: string, e = lookupEnv) {
-    const url = new URL('https://api.example.com/api/age-review/search');
-    url.searchParams.set('q', q);
-    const res = await handleSearchAgeReviewCases(new Request(url), e, cors);
-    return { status: res.status, body: await res.json() as SearchBody };
+  function lookup(q: string, searchEnv = lookupEnv) {
+    return search(q, searchEnv);
   }
 
   it('adds the cases of the account that currently holds the username', async () => {

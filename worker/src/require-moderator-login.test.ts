@@ -141,7 +141,7 @@ describe('REQUIRE_MODERATOR_LOGIN on', () => {
     },
   );
 
-  it.each(['/api/summarize-user', '/api/moderate-media/lift-check'])('leaves the read-only POST %s alone', async (path) => {
+  it.each(['/api/summarize-user', '/api/moderate-media/lift-check', '/api/age-review/search'])('leaves the read-only POST %s alone', async (path) => {
     const res = await call({ url: `https://api.test${path}`, body: {}, headers: await browser() });
     expect(res.code).not.toBe('moderator_login_required');
   });

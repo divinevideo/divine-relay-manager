@@ -300,7 +300,7 @@ function searchQueryPubkey(query: string): string | null {
 }
 
 /**
- * GET /api/age-review/search?q=<text>
+ * POST /api/age-review/search with a JSON body containing the search term as q.
  *
  * Finds cases across every state and age band, for the queue's search box
  * (#446). It runs here rather than over the loaded list because that list is
@@ -324,12 +324,14 @@ export async function handleSearchAgeReviewCases(
   env: AgeReviewEnv,
   corsHeaders: Record<string, string>,
 ): Promise<Response> {
-  const query = (new URL(request.url).searchParams.get('q') ?? '').trim();
+  const headers = { ...corsHeaders, 'Cache-Control': 'private, no-store' };
+  const body = await request.json().catch(() => null) as { q?: unknown } | null;
+  const query = typeof body?.q === 'string' ? body.q.trim() : '';
   const pubkey = searchQueryPubkey(query);
   if (!pubkey && query.length < AGE_REVIEW_SEARCH_MIN_TEXT) {
-    return json({ success: false, error: `Search needs at least ${AGE_REVIEW_SEARCH_MIN_TEXT} characters` }, 400, corsHeaders);
+    return json({ success: false, error: `Search needs at least ${AGE_REVIEW_SEARCH_MIN_TEXT} characters` }, 400, headers);
   }
-  if (!env.DB) return json({ success: false, error: 'Database not configured' }, 500, corsHeaders);
+  if (!env.DB) return json({ success: false, error: 'Database not configured' }, 500, headers);
 
   let where: string;
   let binds: string[];
@@ -378,7 +380,7 @@ export async function handleSearchAgeReviewCases(
     username: username.status === 'found'
       ? { name: username.name, pubkey: username.pubkey, exact: username.exact }
       : null,
-  }, 200, corsHeaders);
+  }, 200, headers);
 }
 
 export async function handleGetAgeReviewCase(
