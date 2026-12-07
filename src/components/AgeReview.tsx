@@ -417,8 +417,11 @@ export function AgeReview() {
             {!searchFailed && searchData?.username_lookup === 'unavailable' && (
               // The name server did not answer, so cases findable only through
               // the username are missing; say so rather than imply completeness.
+              // With no matches, the status above already points to the npub.
               <p className="text-amber-700 dark:text-amber-400">
-                The username check could not run, so these are matches on saved names only. Search by npub to be sure.
+                {matched > 0
+                  ? 'The username check could not run, so these are matches on saved names only. Search by npub to be sure.'
+                  : 'The username check could not run, so only saved names were searched.'}
               </p>
             )}
           </div>

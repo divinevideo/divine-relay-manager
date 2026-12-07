@@ -381,6 +381,21 @@ describe('AgeReview search', () => {
       'The username check could not run, so these are matches on saved names only. Search by npub to be sure.')).toBeInTheDocument();
   });
 
+  it('words the username-check note for an empty result without calling it matches', async () => {
+    // Beside "No case has that name saved... to be sure", the note said "these
+    // are matches on saved names only. Search by npub to be sure" over no rows.
+    searchAgeReviewCases.mockResolvedValue({
+      success: true, truncated: false, match: 'name', username_lookup: 'unavailable', username: null, cases: [],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.type(box(), 'kidskater');
+
+    expect(await screen.findByText('The username check could not run, so only saved names were searched.')).toBeInTheDocument();
+    expect(screen.queryByText(/these are matches/)).not.toBeInTheDocument();
+  });
+
   it.each(['not_found', 'skipped'])('shows no username note when the check was %s', async (status) => {
     searchAgeReviewCases.mockResolvedValue({
       success: true, truncated: false, match: 'name', username_lookup: status, username: null,
