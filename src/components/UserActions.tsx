@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -89,6 +89,10 @@ interface UserActionsProps {
    * current.
    */
   statusStale?: boolean;
+  /** Offer only Unban and Unsuspend: the host hasn't confirmed this is the right account. */
+  undoOnly?: boolean;
+  /** The actions' group, for a host that moves focus to it. */
+  groupRef?: RefObject<HTMLDivElement>;
   reportTarget?: AccountActionTarget['reportTarget'];
   onActionComplete?: (change: UserActionChange) => void;
 }
@@ -141,6 +145,8 @@ export function UserActions({
   isSuspended = false,
   statusPending = false,
   statusStale = false,
+  undoOnly = false,
+  groupRef,
   reportTarget,
   onActionComplete,
 }: UserActionsProps) {
@@ -485,6 +491,8 @@ export function UserActions({
     setTargetsFor(pubkey);
     setUnbanDialogPubkey(null);
   }
+  // Nor may the duration dialog reopen by itself when the actions come back.
+  if (undoOnly && durationDialog?.open) setDurationDialog({ ...durationDialog, open: false });
 
   const anyPending = suspendUserMutation.isPending || unsuspendUserMutation.isPending ||
     banUserMutation.isPending || unbanUserMutation.isPending || changeEnd.isPending || bulkJob.isRunning;
@@ -505,9 +513,14 @@ export function UserActions({
   const notesJob = bulkJob.job && bulkJob.job.pubkey === pubkey && isTerminal(bulkJob.job.status) ? bulkJob.job : undefined;
   const notes = useBulkJobNotes(notesJob);
   const [dismissedNotesJob, setDismissedNotesJob] = useState<string | null>(null);
-  const actionsRef = useRef<HTMLDivElement>(null);
+  const ownRef = useRef<HTMLDivElement>(null);
+  const actionsRef = groupRef ?? ownRef;
   const showNotes = notesJob !== undefined && notesJob.jobId !== dismissedNotesJob
     && (notesJob.failures.length > 0 || notes.isLoading || notes.isError || (notes.data?.length ?? 0) > 0);
+
+  // With nothing to undo and nothing to say, the group would be empty.
+  const canUndo = isBanned || (isSuspended === true && !isUnderageReport);
+  if (undoOnly && !canUndo && !bulkJob.trackingLost && !showStatusNote && !showNotes) return null;
 
   return (
     <div ref={actionsRef} role="group" aria-label="Account actions" tabIndex={-1} className="flex flex-wrap gap-2 outline-none">
@@ -558,7 +571,7 @@ export function UserActions({
           {/* The underage hand-off comes first (F18): Age Review owns that
               account's suspension, so it gets no end line or Change end date
               here even when it is suspended. */}
-          {isUnderageReport ? (
+          {isUnderageReport ? !undoOnly && (
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button variant="outline" className="border-blue-500 text-blue-600 hover:bg-blue-50"
@@ -582,12 +595,14 @@ export function UserActions({
                 </TooltipTrigger>
                 <TooltipContent><p>Unsuspend this user. Their content will be visible again.</p></TooltipContent>
               </Tooltip>
-              <Button variant="outline" onClick={() => openDurationDialog('change')} disabled={anyPending}>
-                <CalendarClock className="h-4 w-4 mr-1" />
-                Change end date
-              </Button>
+              {!undoOnly && (
+                <Button variant="outline" onClick={() => openDurationDialog('change')} disabled={anyPending}>
+                  <CalendarClock className="h-4 w-4 mr-1" />
+                  Change end date
+                </Button>
+              )}
             </>
-          ) : (
+          ) : !undoOnly && (
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button variant="outline" className="border-amber-500 text-amber-600 hover:bg-amber-50"
@@ -635,7 +650,9 @@ export function UserActions({
             }}
           />
 
-          <ConfirmDialog
+          {/* Keyed, like Delete All Content's: an open one closes if the account changes. */}
+          {!undoOnly && <ConfirmDialog
+            key={`ban:${pubkey}`}
             trigger={
               <Button variant="destructive" disabled={anyPending}>
                 <UserX className="h-4 w-4 mr-1" />
@@ -650,11 +667,11 @@ export function UserActions({
             pendingLabel="Banning..."
             onConfirm={async () => { await banUserMutation.mutateAsync(accountTarget); }}
             isPending={banUserMutation.isPending}
-          />
+          />}
         </>
       )}
 
-      {showBulkActions && (
+      {showBulkActions && !undoOnly && (
         <>
           <Tooltip>
             <TooltipTrigger asChild>
@@ -668,6 +685,7 @@ export function UserActions({
           </Tooltip>
 
           <ConfirmDialog
+            key={`delete-all:${pubkey}`}
             trigger={
               <Button variant="destructive" disabled={bulkBlocked}>
                 <Trash2 className="h-4 w-4 mr-1" />

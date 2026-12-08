@@ -9,6 +9,7 @@ import { ReportDetail } from './ReportDetail';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { moderationStatusMock } from '@/test/moderationStatusMock';
 import { bannedEventQueryKey, isBannedEventReadTainted, suspendBannedEventReads } from '@/lib/bannedEventKey';
+import { rememberPostAuthor } from '@/lib/postAuthors';
 import type { UserActionChange } from './UserActions';
 
 const REPORTED_PUBKEY = 'd'.repeat(64);
@@ -385,6 +386,8 @@ describe('ReportDetail after a restore', () => {
     let release!: () => void;
     relay.hold = new Promise(resolve => { release = resolve; });
     client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    // Its author was read earlier, so the account actions are offered already.
+    rememberPostAuthor(client, EVENT_ID, REPORTED_PUBKEY);
     render(
       <QueryClientProvider client={client}>
         <TooltipProvider><ReportDetail report={REPORT} /></TooltipProvider>
