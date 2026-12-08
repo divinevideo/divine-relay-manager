@@ -562,6 +562,38 @@ describe('handleSearchAgeReviewCases: username lookup', () => {
     expect(body.username_lookup).toBe('skipped');
   });
 
+  // The lookup puts the query in a URL, which request logs can keep, and a
+  // pasted nsec is a private key. Each is 63 characters or fewer, so the
+  // username length limit alone would let it through.
+  it.each([
+    // Not a real key: the bech32 alphabet's first letter, at an nsec's length.
+    ['an nsec', `nsec1${'q'.repeat(58)}`],
+    ['an uppercase nsec', `NSEC1${'Q'.repeat(58)}`],
+    ['a cut-short nsec', 'nsec1qqqq'],
+    ['an nsec pasted after other text', `key-nsec1${'q'.repeat(50)}`],
+    ['a mistyped npub', `npub1${'q'.repeat(58)}`],
+    ['an uppercase cut-short npub', `NPUB1${'Q'.repeat(35)}`],
+    ['a cut-short nprofile', `nprofile1${'q'.repeat(50)}`],
+    ['63 hex digits', 'a'.repeat(63)],
+    ['40 uppercase hex digits', 'A1'.repeat(20)],
+  ])('never sends %s to the name server, and still searches saved names', async (_label, query) => {
+    const id = await insertCase({ name: `saved ${query}` });
+    const { body } = await lookup(query);
+    expect(bindingFetch).not.toHaveBeenCalled();
+    expect(body.username_lookup).toBe('skipped');
+    expect(ids(body)).toEqual([id]);
+  });
+
+  it.each([
+    ['39 hex digits', 'a'.repeat(39)],
+    ['a name that starts like an nsec', 'nsecfan'],
+    ['a name with npub1 inside it', 'my-npub1'],
+    ['a long name that is not all hex', `${'a'.repeat(40)}z`],
+  ])('still looks up %s', async (_label, query) => {
+    await lookup(query);
+    expect(bindingFetch).toHaveBeenCalledTimes(1);
+  });
+
   it('skips the lookup for a pubkey query', async () => {
     const fetchFn = stubFetch(() => nostrJson({ names: {} }));
     const { body } = await lookup(PK_A);

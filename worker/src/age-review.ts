@@ -205,7 +205,14 @@ const USERNAME_LOOKUP_TIMEOUT_MS = 2000;
 // NIP-05 limits a local part to these characters.
 const NIP05_LOCAL_PART = /^[a-z0-9._-]+$/;
 
+// Keys pasted into the search box (lowercased by then), never looked up:
+// a lookup puts the name in a URL, which request logs can keep. An nsec is a private
+// key, so it is refused anywhere in the text. An npub or nprofile reaches here
+// only if it did not decode, and 40 or more hex digits only if not exactly 64.
+const KEY_SHAPED = /nsec1|^(?:npub|nprofile)1|^[0-9a-f]{40,}$/;
+
 function isUsernameCandidate(name: string): boolean {
+  if (KEY_SHAPED.test(name)) return false;
   if (name.length > 63) return false;
   if (NIP05_LOCAL_PART.test(name)) return true;
   // The Divine name server also accepts internationalized DNS labels.

@@ -234,9 +234,11 @@ export function AgeReview() {
         ? searchData.match === 'pubkey'
           ? 'No age-review case for this account'
           // The name server resolved the username, so the account is known and
-          // has no case: say that, not that the name went unmatched.
+          // has no case: say that, not that the name went unmatched. That is
+          // today's holder: an earlier one's case can be unfindable by name,
+          // since saved names are cleared 30 days after a case closes.
           : searchData.username
-            ? `${usernameHolder(searchData.username)} an account with no age-review case, and no case has that name saved.`
+            ? `${usernameHolder(searchData.username)} an account with no age-review case, and no case has that name saved. If the username changed hands, search by the earlier account's npub to be sure.`
             // Shaped like a pubkey but not one the worker could read, so it
             // was searched as text: advising "search by npub" would send the
             // moderator back to what they just did.
@@ -263,10 +265,12 @@ export function AgeReview() {
   // entry empty the pane showed "Select a case" until a read answered, so the
   // detail unmounted, dropping an unsaved resolution note, and the mobile
   // sheet closed. The entry is read again while it stands in (see the
-  // fallback read below, and Refresh).
+  // fallback read below, and Refresh). Marked stale (updatedAt 0) so that read
+  // starts at once: a poll drops the row when another moderator closes the
+  // case, and a copy that counted as fresh showed it open for up to 30s more.
   useEffect(() => {
     if (!inFilteredList) return;
-    queryClient.setQueryData(['age-review-case', inFilteredList.id], { success: true, case: inFilteredList });
+    queryClient.setQueryData(['age-review-case', inFilteredList.id], { success: true, case: inFilteredList }, { updatedAt: 0 });
   }, [inFilteredList, queryClient]);
 
   const { data: activeData } = useQuery({

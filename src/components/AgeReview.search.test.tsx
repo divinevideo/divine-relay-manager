@@ -324,8 +324,7 @@ describe('AgeReview search', () => {
     await user.type(box(), 'kidskater');
 
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(
-      'Username kidskater currently belongs to an account with no age-review case, and no case has that name saved.'));
-    expect(screen.getByRole('status')).not.toHaveTextContent(/to be sure/);
+      'Username kidskater currently belongs to an account with no age-review case, and no case has that name saved. If the username changed hands, search by the earlier account\'s npub to be sure.'));
     // Said once: the line shown beside other matches stays out of the empty state.
     expect(within(screen.getByRole('status')).getAllByText(/an account with no age-review case/)).toHaveLength(1);
   });
@@ -360,7 +359,7 @@ describe('AgeReview search', () => {
     await user.type(box(), 'kid.skater');
 
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(
-      'kid.skater resolves to an account with no age-review case, and no case has that name saved.'));
+      'kid.skater resolves to an account with no age-review case, and no case has that name saved. If the username changed hands, search by the earlier account\'s npub to be sure.'));
   });
 
   it('says when the username check could not run, alongside the saved-name results', async () => {
@@ -530,6 +529,52 @@ describe('AgeReview search', () => {
 
     await waitFor(() => expect(screen.getByText('Detail for listed-case')).toHaveAttribute('data-version', '2'));
     expect(detail.mounts).toBe(1);
+  });
+
+  it('reads the open case again as soon as a list poll drops it, once', async () => {
+    // The copy kept from the list row counted as fresh, so a case another
+    // moderator closed just after it was opened here stayed open, actions and
+    // all, until the read's own 30 second poll.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderPage();
+      const row = await screen.findByRole('button', { name: /ffffffff/ });
+      // Opened part way to the poll, so the copy is under 30 seconds old at it.
+      await vi.advanceTimersByTimeAsync(15_000);
+      await user.click(row);
+      await screen.findByText('Detail for listed-case');
+      expect(getAgeReviewCase).not.toHaveBeenCalled();
+      getAgeReviewCases.mockResolvedValue({ success: true, cases: [] });
+      getAgeReviewCase.mockResolvedValue({ success: true, case: { ...listed, state: 'denied_closed', version: 2 } });
+
+      await vi.advanceTimersByTimeAsync(16_000);
+
+      expect(screen.queryByText('ffffffff')).not.toBeInTheDocument();
+      expect(screen.getByText('Detail for listed-case')).toHaveAttribute('data-version', '2');
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(getAgeReviewCase).toHaveBeenCalledTimes(1);
+      expect(detail.mounts).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reads an open case the list does not hold again when Refresh is clicked', async () => {
+    const hit = makeCase({ id: 'hit-case', state: 'cleared', account_name: 'Found' });
+    searchAgeReviewCases.mockResolvedValue({ success: true, truncated: false, match: 'name', cases: [hit] });
+    getAgeReviewCase.mockResolvedValue({ success: true, case: { ...hit, version: 2 } });
+    const user = userEvent.setup();
+    renderPage();
+    await user.type(box(), 'found');
+    await user.click(await screen.findByRole('button', { name: /Found/ }));
+    await user.clear(box());
+    await waitFor(() => expect(screen.getByText('Detail for hit-case')).toHaveAttribute('data-version', '2'));
+    getAgeReviewCase.mockResolvedValue({ success: true, case: { ...hit, version: 3 } });
+
+    await user.click(screen.getByRole('button', { name: 'Refresh cases' }));
+
+    await waitFor(() => expect(screen.getByText('Detail for hit-case')).toHaveAttribute('data-version', '3'));
   });
 
   it('keeps reading an open case the list does not hold, every 30 seconds', async () => {

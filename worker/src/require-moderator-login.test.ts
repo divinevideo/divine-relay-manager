@@ -204,6 +204,14 @@ describe('needsModeratorLogin: which requests are writes', () => {
     expect(await needsModeratorLogin(req('POST', path, '{}'), path)).toBe(false);
   });
 
+  // Only the POST reads: the exemption must not cover a write added later on
+  // the same path.
+  it.each(['/api/summarize-user', '/api/moderate-media/lift-check', '/api/age-review/search'].flatMap(
+    path => ['PUT', 'PATCH', 'DELETE'].map(method => [method, path]),
+  ))('%s %s still needs a login', async (method, path) => {
+    expect(await needsModeratorLogin(req(method, path, '{}'), path)).toBe(true);
+  });
+
   it('POST /api/report-watcher/start needs no login', async () => {
     const path = '/api/report-watcher/start';
     expect(await needsModeratorLogin(req('POST', path, '{}'), path)).toBe(false);
