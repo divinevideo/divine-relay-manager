@@ -411,8 +411,9 @@ function started<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 // What follows a relay unsuspend, for both the manual Unsuspend and the timer: the one
-// "restored" notice and Keycast back to active, started together. Never throws. The notice
-// has no timeout and waitUntil work is cut off about 30s after the response, so a slow
+// "restored" notice and Keycast back to active, started together. Never throws. On moderator
+// paths the notice has no timeout and waitUntil work is cut off about 30s after the response (the
+// timer limits both legs, see tickSuspensionIo), so a slow
 // moderation-service must not hold the Keycast step back, and neither leg's failure stops
 // the other. Send-once does not depend on the ordering: Phase 2 never notifies. The Keycast
 // result is returned because the timer retries a failed leg without sending the notice again.
@@ -1361,9 +1362,9 @@ export async function runTimedSuspensionTick(
     if (check !== 'clear') return;
     // The restore is going out: the suspension has ended, so the told date no longer applies.
     // Cleared with the restore, not on its acknowledgement; every stand-down above keeps it.
-    // Cleared here, not only by the 'lifted' write below: a failed Keycast leg leaves the row
-    // keycast_pending (re-suspendable) after the restored message went out. That failure's own
-    // write clears it as well, so a failed best-effort clear here cannot leave the date set.
+    // Clear here because a failed Keycast leg leaves the row keycast_pending (re-suspendable)
+    // after the restored notice has been attempted. If this best-effort clear fails, the
+    // Keycast failure write below clears it.
     await clearEndTold(db, pubkey, setAt);
     // Start the restored notice and Keycast activation together. Keycast activates only an
     // account it still reads as suspended.
@@ -1375,7 +1376,7 @@ export async function runTimedSuspensionTick(
       console.log(`[timedSuspensionTick] ${pubkey}: Keycast was no longer suspended at the activate; `
         + 'left as it is, and the lift settled');
     }
-    // The restored message has gone out (a Keycast conflict included), so the flag is 0 here.
+    // The suspension ended even if delivery of the restored notice is unconfirmed.
     await cas(cur, { status: 'lifted', end_told: 0 });
   };
 

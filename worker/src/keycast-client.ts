@@ -92,6 +92,7 @@ async function callKeycast(
   body: { status: string; reason?: KeycastReason; expected_status?: 'suspended' },
   env: KeycastEnv,
   actor?: string,
+  signal?: AbortSignal,
 ): Promise<KeycastResult> {
   if (!env.KEYCAST_URL || !env.KEYCAST_SERVICE_TOKEN) {
     return { success: false, error: 'not configured' };
@@ -121,6 +122,8 @@ async function callKeycast(
   }
 
   try {
+    // The caller may have given up during the token lookup; a late write could undo a newer change.
+    signal?.throwIfAborted();
     const res = await fetch(`${env.KEYCAST_URL}/api/admin/users/${pubkey}/status`, {
       method: 'PUT',
       headers: {
@@ -128,6 +131,7 @@ async function callKeycast(
         'Authorization': `Bearer ${token}`,
       },
       body: JSON.stringify(payload),
+      ...(signal && { signal }),
     });
 
     if (!res.ok) {
@@ -167,12 +171,12 @@ export async function unsuspendUser(
   pubkey: string,
   env: KeycastEnv,
   actor?: string,
-  opts?: { expectedStatus?: 'suspended' },
+  opts?: { expectedStatus?: 'suspended'; signal?: AbortSignal },
 ): Promise<KeycastResult> {
-  // Only the timer passes expectedStatus; moderator lifts stay unconditional.
+  // Only the timer passes expectedStatus and signal; moderator lifts stay unconditional and unlimited.
   const body: { status: string; expected_status?: 'suspended' } = { status: 'active' };
   if (opts?.expectedStatus) body.expected_status = opts.expectedStatus;
-  return callKeycast(pubkey, body, env, actor);
+  return callKeycast(pubkey, body, env, actor, opts?.signal);
 }
 
 export async function banUser(pubkey: string, reason: KeycastReason, env: KeycastEnv, actor?: string): Promise<KeycastResult> {

@@ -96,7 +96,7 @@ import {
 } from './timed-suspensions';
 import { maybeRunReportCleanup } from './report-cleanup';
 import { liveCleanupIo } from './report-cleanup-io';
-import { liveSuspensionIo } from './timed-suspensions-io';
+import { liveSuspensionIo, tickSuspensionIo } from './timed-suspensions-io';
 import {
   checkSuspensionDuration, DURATION_ERROR, isUnbanSuspensionChoice, SUSPENSION_ACTIONS, suspensionEndsAt,
   type SuspensionDuration, type UnbanSuspensionChoice, type UnbanSuspensionState,
@@ -259,7 +259,9 @@ export async function notifyModerationService(
   // back a stated end. A moderation-service that predates endsAt ignores it on ACCOUNT_SUSPENDED
   // and sends today's wording. One that predates endDateWithdrawn answers a withdrawal with a
   // 400 (it requires endsAt on ACCOUNT_SUSPENSION_CHANGED), logged below and returned as not sent.
-  end?: NoticeEnd
+  end?: NoticeEnd,
+  // Only the scheduler tick passes one (tickSuspensionIo).
+  signal?: AbortSignal
 ): Promise<boolean> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -281,9 +283,12 @@ export async function notifyModerationService(
     headers['CF-Access-Client-Secret'] = cfAccess.clientSecret;
   }
 
+  // The caller may have given up during the secret lookup: send nothing late.
+  signal?.throwIfAborted();
   const notifyRequest = new Request(`${getModerationAdminUrl(env)}/api/v1/notify`, {
     method: 'POST',
     headers,
+    ...(signal && { signal }),
     body: JSON.stringify({
       recipientPubkey,
       action,
@@ -1205,8 +1210,8 @@ export default {
       // and restart catch-up still run if the relay, notify or Keycast calls fail.
       try {
         await ensureSchemaOnce(env.DB);
-        const io = liveSuspensionIo(env, (pk, action, text, end) =>
-          notifyModerationService(env, pk, action, text, undefined, undefined, end));
+        const io = tickSuspensionIo(env, (signal, pk, action, text, end) =>
+          notifyModerationService(env, pk, action, text, undefined, undefined, end, signal));
         const summary = await runTimedSuspensionTick({
           DB: env.DB, ENVIRONMENT: env.ENVIRONMENT, TIMED_SUSPENSION_AUTO_LIFT_ENABLED: env.TIMED_SUSPENSION_AUTO_LIFT_ENABLED,
         }, io);

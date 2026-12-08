@@ -336,6 +336,34 @@ describe('notifyModerationService sent report', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  describe('with an abort signal', () => {
+    it('passes it to the moderation-service binding', async () => {
+      const controller = new AbortController();
+      const binding = { fetch: vi.fn((_req: Request) => new Promise<Response>(() => {})) };
+      void notifyModerationService({ ...(env as object), MODERATION_API: binding } as never, PK, 'ACCOUNT_RESTORED', 'r',
+        undefined, undefined, undefined, controller.signal);
+      await vi.waitFor(() => expect(binding.fetch).toHaveBeenCalledTimes(1));
+      const req = binding.fetch.mock.calls[0][0];
+      expect(req.signal.aborted).toBe(false);
+      controller.abort();
+      expect(req.signal.aborted).toBe(true);
+    });
+
+    // A message sent after the caller gave up could reach someone suspended again since.
+    it('sends nothing once aborted, even through a binding that ignores the signal', async () => {
+      const controller = new AbortController();
+      const binding = { fetch: vi.fn(async () => Response.json({ dm_sent: true })) };
+      let resolveToken!: (v: string) => void;
+      const token = { get: () => new Promise<string>(r => { resolveToken = r; }) };
+      const sent = notifyModerationService({ ...(env as object), SERVICE_API_TOKEN: token, MODERATION_API: binding } as never,
+        PK, 'ACCOUNT_RESTORED', 'r', undefined, undefined, undefined, controller.signal);
+      controller.abort();
+      resolveToken('late-token');
+      await expect(sent).rejects.toThrow();
+      expect(binding.fetch).not.toHaveBeenCalled();
+    });
+  });
+
   async function sentBody(end: Parameters<typeof notifyModerationService>[6]) {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     const fetchSpy = answer(new Response(JSON.stringify({ dm_sent: true }), { status: 200 }));
@@ -3045,6 +3073,41 @@ describe('scheduled cron — timed-suspension tick', () => {
     await worker.scheduled(event, cronEnv(recordingDb().db), ctx);
     expect(tickLogs()).toHaveLength(2);
     expect(String(tickLogs()[1][0])).toContain('"dueForManualLift":1');
+  });
+
+  it.each([
+    { which: 'notify', timeoutMs: 15_000 },
+    { which: 'keycast', timeoutMs: 10_000 },
+  ])('stops waiting on a hung $which call after $timeoutMs ms', async ({ which, timeoutMs }) => {
+    const tick = vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+    const hung = vi.fn((_req: Request) => new Promise<Response>(() => {}));
+    const env = {
+      ...(cronEnv(recordingDb().db) as object), MODERATION_API: { fetch: hung }, MODERATION_ADMIN_URL: 'https://m.example.test',
+      SERVICE_API_TOKEN: 't', KEYCAST_URL: 'https://login.example.test', KEYCAST_SERVICE_TOKEN: 't',
+    } as never;
+    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx);
+    const io = tick.mock.calls[0][1];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise<Response>(() => {}));
+    vi.useFakeTimers();
+    try {
+      let outcome: unknown = 'waiting';
+      const call: Promise<unknown> = which === 'notify'
+        ? io.notify('ab'.repeat(32), 'ACCOUNT_RESTORED', 'r')
+        : io.keycastActivate('ab'.repeat(32), undefined, { expectedStatus: 'suspended' });
+      call.then(v => { outcome = v; }, e => { outcome = e; });
+      await vi.advanceTimersByTimeAsync(timeoutMs - 1);
+      expect(outcome).toBe('waiting');
+      await vi.advanceTimersByTimeAsync(1);
+      if (which === 'notify') {
+        expect(outcome).toMatchObject({ name: 'TimeoutError' });
+        // The request the binding was given is aborted too.
+        expect(hung.mock.calls[0][0].signal.aborted).toBe(true);
+      } else {
+        expect(outcome).toMatchObject({ success: false, error: expect.stringContaining('timed out') });
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('passes the automatic-lift switch through to the tick, as set', async () => {
