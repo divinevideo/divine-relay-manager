@@ -1518,6 +1518,35 @@ describe('UserActions timed suspensions', () => {
           fireEvent.click(screen.getByRole('button', { name: /^Suspend User/i }));
           expect(screen.getByRole('textbox', { name: /^Note to the person/ })).toHaveValue('');
         });
+
+        it('starts a fresh draft when the same account is reopened during the exit animation', () => {
+          renderWithProvider(<UserActions pubkey={PUBKEY} />, client());
+          const trigger = screen.getByRole('button', { name: /^Suspend User/i });
+          fireEvent.click(trigger);
+          fireEvent.change(screen.getByRole('textbox', { name: /^Note to the person/ }), { target: { value: NOTE } });
+          fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+          expect(dialogNode()).toHaveAttribute('data-state', 'closed');
+          fireEvent.click(trigger);
+          expect(screen.getByRole('textbox', { name: /^Note to the person/ })).toHaveValue('');
+        });
+      });
+
+      it('discards the draft on an environment switch for the same account', () => {
+        const qc = client();
+        const tree = (env: string) => (
+          <AppContext.Provider value={{ config: { relayUrl: `wss://relay.${env}.test`, apiUrl: `https://api.${env}.test` } } as AppContextType}>
+            <QueryClientProvider client={qc}><TooltipProvider><UserActions pubkey={PUBKEY} /></TooltipProvider></QueryClientProvider>
+          </AppContext.Provider>
+        );
+        const { rerender } = render(tree('staging'));
+        fireEvent.click(screen.getByRole('button', { name: /^Suspend User/i }));
+        fireEvent.change(screen.getByRole('textbox', { name: /^Note to the person/ }), { target: { value: NOTE } });
+        rerender(tree('production'));
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+        rerender(tree('staging'));
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: /^Suspend User/i }));
+        expect(screen.getByRole('textbox', { name: /^Note to the person/ })).toHaveValue('');
       });
 
       describe('whether they are told when it ends', () => {

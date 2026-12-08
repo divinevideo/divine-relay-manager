@@ -442,19 +442,28 @@ export function UserActions({
   });
 
   const changeEnd = useChangeSuspensionEnd();
-  // The dialog is open for one account: if another is shown (ReportDetail keeps
-  // this mounted across reports) it closes rather than act on the new one. The
-  // mode outlives the close so the title doesn't change while it animates out.
-  const [dialogMode, setDialogMode] = useState<'suspend' | 'change'>('suspend');
-  const [dialogPubkey, setDialogPubkey] = useState<string | null>(null);
-  const openDurationDialog = (mode: 'suspend' | 'change') => { setDialogMode(mode); setDialogPubkey(pubkey); };
+  // A draft belongs to one account and environment, including when another tab
+  // switches environments. Keep the mode during the close animation.
+  const dialogTarget = JSON.stringify([restoreEnvironment, bannedEventApiUrl, pubkey]);
+  const [durationDialog, setDurationDialog] = useState<{
+    mode: 'suspend' | 'change'; target: string; opening: number; open: boolean;
+  }>();
+  const dialogTargetChanged = durationDialog?.target !== dialogTarget;
+  if (durationDialog?.open && dialogTargetChanged) {
+    setDurationDialog({ ...durationDialog, open: false });
+  }
+  const dialogMode = durationDialog?.mode ?? 'suspend';
+  const durationDialogOpen = durationDialog?.open === true && !dialogTargetChanged;
+  const openDurationDialog = (mode: 'suspend' | 'change') => {
+    setDurationDialog(current => ({ mode, target: dialogTarget, opening: (current?.opening ?? 0) + 1, open: true }));
+  };
   // The end-time line and Change end date show only for a confirmed suspension
   // (St7), and the timer read runs only then: null (unconfirmed) shows neither.
   const confirmedSuspended = isSuspended === true && !isBanned && !isUnderageReport;
   // Unban asks what happens to the suspension unless the account is confirmed
   // not suspended (St7): an unconfirmed status (null) asks, failing toward asking.
   const unbanAsks = isSuspended !== false;
-  const suspendDialogOpen = dialogMode === 'suspend' && dialogPubkey === pubkey;
+  const suspendDialogOpen = dialogMode === 'suspend' && durationDialogOpen;
   // The timer is also read for a banned account that may be suspended, so the
   // unban prompt can name its end, and for the suspend dialog, which says when
   // automatic lifting is off.
@@ -468,14 +477,11 @@ export function UserActions({
     unbanPromptFor.current = unbanPromptShown;
     return () => { unbanPromptFor.current = null; };
   }, [unbanPromptShown]);
-  // A prop-driven close fires no onOpenChange, so an account switch also drops
-  // both targets: otherwise going back to the first account would reopen the
-  // dialog it abandoned. Set during render, React's pattern for state that
-  // follows a prop.
+  // An account switch does not fire onOpenChange. Drop the unban target so
+  // going back to the first account cannot reopen its abandoned prompt.
   const [targetsFor, setTargetsFor] = useState(pubkey);
   if (targetsFor !== pubkey) {
     setTargetsFor(pubkey);
-    setDialogPubkey(null);
     setUnbanDialogPubkey(null);
   }
 
@@ -594,12 +600,14 @@ export function UserActions({
           )}
 
           <SuspensionDurationDialog
-            // A closing dialog's form stays mounted while it fades out. Without
-            // the key it would become the next account's form, and could send
-            // that account a note typed for this one.
-            key={pubkey}
-            open={dialogPubkey === pubkey}
-            onOpenChange={(open) => { if (!open) setDialogPubkey(null); }}
+            // Exit animations can keep the previous form mounted after closing.
+            key={`${dialogTarget}:${durationDialog?.opening ?? 0}`}
+            open={durationDialogOpen}
+            onOpenChange={(open) => {
+              if (!open) {
+                setDurationDialog(current => current && current === durationDialog ? { ...current, open: false } : current);
+              }
+            }}
             mode={dialogMode}
             // undefined while the timer is unknown, so the dialog states no end it doesn't have.
             currentEndsAt={timer.record === undefined ? undefined : timer.record?.endsAt ?? null}
