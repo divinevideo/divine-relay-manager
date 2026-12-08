@@ -620,8 +620,8 @@ export interface SuspendOutcome {
   recorded: boolean;
   decisionRecorded: boolean;
   /**
-   * The message (its note included) was saved in the account's history. Says nothing about
-   * whether the person was sent it. Absent when no message was sent, or from an older worker.
+   * Whether the worker confirmed saving the message in the account's history.
+   * Independent of delivery. Absent when the request has no message or the worker predates this field.
    */
   messageRecorded?: boolean;
 }

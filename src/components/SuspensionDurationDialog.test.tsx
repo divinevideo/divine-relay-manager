@@ -128,9 +128,9 @@ describe('SuspensionDurationDialog', () => {
     // Everything but the part under test is filled in, so a disabled Suspend is that part's doing.
     const open = (over: Partial<Props> = {}) => { const p = renderDialog(over); setLength('3'); return p; };
 
-    it('says above the reason that they will be messaged', () => {
+    it('explains how the reason and details will be used', () => {
       open();
-      const line = screen.getByText("We'll message them with the reason and anything you add below.");
+      const line = screen.getByText("We'll try to send them a message with this reason and any details you add.");
       expect(line.compareDocumentPosition(reason()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     });
 
@@ -153,7 +153,7 @@ describe('SuspensionDurationDialog', () => {
       }));
     });
 
-    // toStrictEqual: an undefined key would fail, and JSON would send a null.
+    // Check the draft was converted to the canonical message with unused fields omitted.
     it('leaves out what was cleared again', async () => {
       const onConfirm = vi.fn();
       open({ onConfirm });
@@ -296,7 +296,7 @@ describe('SuspensionDurationDialog', () => {
       renderDialog({ mode: 'change', endNotTold: true });
       expect(screen.queryByRole('combobox', { name: 'Reason' })).not.toBeInTheDocument();
       expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
-      expect(screen.queryByText(/We'll message them/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/We'll try to send them a message/)).not.toBeInTheDocument();
       expect(screen.queryByText(/won't be told/)).not.toBeInTheDocument();
     });
 

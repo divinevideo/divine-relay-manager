@@ -47,7 +47,7 @@ export function SuspensionMessageFields({ draft, onChange, disabled }: {
 
   return (
     <>
-      <p className="text-sm text-muted-foreground">We'll message them with the reason and anything you add below.</p>
+      <p className="text-sm text-muted-foreground">We'll try to send them a message with this reason and any details you add.</p>
 
       <div className="space-y-1.5">
         <div className="flex items-baseline justify-between gap-2">
