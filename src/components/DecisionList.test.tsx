@@ -51,8 +51,17 @@ describe('DecisionList', () => {
     const reason = 'Suspended by moderator, no end date; reason: other';
     const { container } = render(<DecisionList decisions={[row(1, { reason, ...over as Partial<ModerationDecision> })]} />);
     expect(container).toHaveTextContent(
-      `suspend user${reason}${new Date('2026-10-22 12:00:00').toLocaleDateString()}`, { normalizeWhitespace: true });
+      `suspend user${reason}${new Date(Date.UTC(2026, 9, 22, 12)).toLocaleDateString()}`, { normalizeWhitespace: true });
     expect(container).not.toHaveTextContent(/note|null|undefined/i);
+  });
+
+  // created_at is SQLite's CURRENT_TIMESTAMP, UTC with no zone. Root vitest pins America/Los_Angeles,
+  // where 02:00 UTC on 22 October is still the 21st.
+  it('dates a decision by the UTC time it was stored at', () => {
+    const utcDay = new Date(Date.UTC(2026, 9, 22, 2)).toLocaleDateString();
+    expect(utcDay).not.toBe(new Date('2026-10-22 02:00:00').toLocaleDateString());
+    render(<DecisionList decisions={[row(1, { created_at: '2026-10-22 02:00:00' })]} />);
+    expect(screen.getByText(utcDay)).toBeInTheDocument();
   });
 
   // An older suspension's note has nowhere else to be read.

@@ -81,6 +81,7 @@ import { ReportedListCard } from "@/components/ReportedListCard";
 import { LIST_KIND_LABEL, isListKind } from "../../shared/list-report";
 import { canonicalHex64 } from "../../shared/hex-id";
 import type { ReportTarget } from "../../shared/report-target";
+import { toUtcIso } from "../../shared/age-review";
 import { handledBeforeBanText, type HandledBeforeView } from "@/lib/reportResolution";
 import type { NostrEvent } from "@nostrify/nostrify";
 
@@ -1001,7 +1002,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             <div className="bg-green-50 dark:bg-green-950/30 border border-green-200 dark:border-green-800 rounded-lg px-3 py-2 flex items-center gap-2">
               <CheckCircle className="h-4 w-4 text-green-600 shrink-0" />
               <p className="text-sm text-green-700 dark:text-green-400">
-                Last action: {lastHandlingDecision.action.replace(/_/g, ' ')} on {new Date(lastHandlingDecision.created_at || '').toLocaleDateString()}
+                Last action: {lastHandlingDecision.action.replace(/_/g, ' ')} on {new Date(toUtcIso(lastHandlingDecision.created_at) ?? '').toLocaleDateString()}
               </p>
             </div>
           )}
@@ -1054,7 +1055,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                       <p className="text-xs">
                         Deleted via relay admin
                         {decisionLog.decisions.find(d => d.action === 'delete_event' || d.action === 'delete')?.created_at &&
-                          ` on ${new Date(decisionLog.decisions.find(d => d.action === 'delete_event' || d.action === 'delete')!.created_at).toLocaleDateString()}`
+                          ` on ${new Date(toUtcIso(decisionLog.decisions.find(d => d.action === 'delete_event' || d.action === 'delete')!.created_at) ?? '').toLocaleDateString()}`
                         }
                       </p>
                     ) : (

@@ -184,6 +184,18 @@ describe('ReportDetail on a target the worker has decided on', () => {
     expect(heading.closest('[class*="bg-green-50"]')).not.toBeNull();
   });
 
+  // The banner and the history below read the same row, so they must show it on the same date.
+  it('dates the Last action banner and the history row by the UTC time stored', async () => {
+    decisionsByTarget.value = { [REPORTED_PUBKEY]: [{ ...REVIEWED_ROW, created_at: '2026-10-22 02:00:00' }] };
+    const utcDay = new Date(Date.UTC(2026, 9, 22, 2)).toLocaleDateString();
+    expect(utcDay).not.toBe(new Date('2026-10-22 02:00:00').toLocaleDateString());
+
+    renderDetail();
+
+    expect(await screen.findByText(`Last action: reviewed on ${utcDay}`)).toBeInTheDocument();
+    expect(screen.getByText(utcDay)).toBeInTheDocument();
+  });
+
   it('does not call a post handled when its only auto-hide failed', async () => {
     reportTarget.value = { type: 'event', value: EVENT_ID };
     decisionsByTarget.value = { [EVENT_ID]: [AUTO_HIDE_FAILED_ROW] };

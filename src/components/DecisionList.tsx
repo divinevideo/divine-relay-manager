@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import type { ModerationDecision } from '@/lib/adminApi';
+import { toUtcIso } from '../../shared/age-review';
 import { RETENTION_DAYS } from '../../shared/retention';
 
 const SHOWN = 5;
@@ -60,8 +61,9 @@ export function DecisionList({ decisions }: { decisions: ModerationDecision[] })
               </div>
             )}
           </div>
+          {/* created_at is SQLite's CURRENT_TIMESTAMP: UTC, with no zone that new Date() would see. */}
           <span className="text-muted-foreground shrink-0">
-            {new Date(decision.created_at).toLocaleDateString()}
+            {new Date(toUtcIso(decision.created_at) ?? '').toLocaleDateString()}
           </span>
         </div>
       ))}
