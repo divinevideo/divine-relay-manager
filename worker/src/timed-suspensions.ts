@@ -4,8 +4,11 @@ import {
   checkSuspensionDuration, DURATION_ERROR, formatSuspensionEnd, SUSPENSION_ACTIONS, suspensionEndsAt,
   type TimedSuspensionView, type UnbanSuspensionChoice, type UnbanSuspensionState,
 } from '../../shared/suspension';
+import type { SuspensionMessage } from '../../shared/suspension-message';
 import { ageReviewActiveGuard, type AgeReviewEnv } from './age-review';
+import { errorNameOnly } from './error-name';
 import { markHumanReviewed } from './human-decision';
+import { SUSPENSION_NOTE_EXPIRED } from './retention';
 import type { KeycastResult } from './keycast-client';
 import type { SuspensionEntry } from './suspended-content';
 
@@ -349,25 +352,74 @@ export async function casSuspensionRecord(
   return res.meta.changes > 0;
 }
 
+type SuspensionDecision = { pubkey: string; action: string; reason: string; moderator: string | null; human: boolean };
+const decisionInsert = (db: D1Database, a: SuspensionDecision) => db.prepare(`
+      INSERT INTO moderation_decisions (target_type, target_id, action, reason, moderator_pubkey)
+      VALUES ('pubkey', ?, ?, ?, ?)
+    `).bind(a.pubkey, a.action, a.reason, a.moderator);
+
 // Best effort: a failure here never blocks the suspension change itself. Only a human action
 // marks the account human reviewed; the timer's own rows must not. False also covers a failed
 // markHumanReviewed: deliberately stricter than handleLogDecision, because that mark is what
 // stops auto-hide overriding the decision.
-export async function recordSuspensionDecision(
-  db: D1Database,
-  a: { pubkey: string; action: string; reason: string; moderator: string | null; human: boolean },
-): Promise<boolean> {
+export async function recordSuspensionDecision(db: D1Database, a: SuspensionDecision): Promise<boolean> {
   try {
-    await db.prepare(`
-      INSERT INTO moderation_decisions (target_type, target_id, action, reason, moderator_pubkey)
-      VALUES ('pubkey', ?, ?, ?, ?)
-    `).bind(a.pubkey, a.action, a.reason, a.moderator).run();
+    await decisionInsert(db, a).run();
     if (a.human && !(await markHumanReviewed(db, 'pubkey', a.pubkey))) return false;
     return true;
   } catch (error) {
     console.error('[recordSuspensionDecision] Failed to record decision:', error);
     return false;
   }
+}
+
+// A human suspend that came with a message: the decision and the message in one transaction, so a
+// message always has its decision. If that fails the decision is recorded alone, because it
+// matters more; after a failure that did commit, the history shows the suspension twice.
+export async function recordSuspensionWithMessage(
+  db: D1Database,
+  a: Omit<SuspensionDecision, 'human'>,
+  message: SuspensionMessage,
+): Promise<{ decisionRecorded: boolean; messageRecorded: boolean }> {
+  const decision = { ...a, human: true };
+  try {
+    await db.batch([
+      decisionInsert(db, decision),
+      db.prepare(`
+        INSERT INTO suspension_messages (decision_id, reason, qualifier, ban_warning, note)
+        VALUES (last_insert_rowid(), ?, ?, ?, ?)
+      `).bind(message.reason, message.qualifier ?? null, message.banWarning ? 1 : 0, message.note ?? null),
+    ]);
+  } catch (error) {
+    // The name only: the failing statement holds the note.
+    console.error('[recordSuspensionWithMessage] Failed to save the suspension message:', errorNameOnly(error));
+    return { decisionRecorded: await recordSuspensionDecision(db, decision), messageRecorded: false };
+  }
+  return { decisionRecorded: await markHumanReviewed(db, 'pubkey', a.pubkey), messageRecorded: true };
+}
+
+// An account's decisions, newest first, each with the message its suspension was given. Relay
+// Manager's only read that returns the note.
+export async function readDecisionsWithMessages(db: D1Database, targetId: string): Promise<Record<string, unknown>[]> {
+  type MessageColumns = { m_reason: string | null; m_qualifier: string | null; m_ban_warning: number | null; m_note: string | null };
+  const { results } = await db.prepare(`
+    SELECT d.*, m.reason AS m_reason, m.qualifier AS m_qualifier, m.ban_warning AS m_ban_warning,
+      CASE WHEN ${SUSPENSION_NOTE_EXPIRED} THEN NULL ELSE m.note END AS m_note
+    FROM moderation_decisions d LEFT JOIN suspension_messages m ON m.decision_id = d.id
+    WHERE d.target_id = ?
+    ORDER BY d.created_at DESC, d.id DESC
+  `).bind(targetId).all<Record<string, unknown> & MessageColumns>();
+  return results.map(({ m_reason, m_qualifier, m_ban_warning, m_note, ...decision }) => ({
+    ...decision,
+    ...(m_reason !== null && {
+      suspension_message: {
+        reason: m_reason,
+        ...(m_qualifier !== null && { qualifier: m_qualifier }),
+        ...(m_ban_warning === 1 && { banWarning: true }),
+        ...(m_note !== null && { note: m_note }),
+      },
+    }),
+  }));
 }
 
 // The row must be one still in force (see listInForceSuspensions): any status other than

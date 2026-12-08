@@ -199,7 +199,37 @@ Execute NIP-86 relay management commands. This is the low-level interface used b
 | `allowpubkey` | `[pubkey, reason?]` | Add to allowlist |
 | `listbannedpubkeys` | `[]` | Get all banned pubkeys |
 | `listallowedpubkeys` | `[]` | Get all allowed pubkeys |
+| `suspendpubkey` | `[pubkey, reason?]` | Suspend a pubkey |
 | `deleteevents` | `[eventId, reason?]` | Delete events |
+
+`suspendpubkey` also takes an optional `suspension`:
+
+```json
+{
+  "method": "suspendpubkey",
+  "params": ["<hex-pubkey>", "Suspended by moderator"],
+  "suspension": {
+    "duration": { "value": 7, "unit": "days" },
+    "message": { "reason": "harassment_comments", "qualifier": "follows_earlier", "banWarning": true, "note": "..." }
+  }
+}
+```
+
+`duration` is `null` for no end date. `message` is optional, and so is everything in it but `reason`
+(`note` is required when `reason` is `other`); the rules are in `shared/suspension-message.ts`. A bad
+message answers 400 `invalid_suspension_message` and suspends nobody. Never put the note in `params`: the relay stores those.
+
+With a message, the response's `suspension` includes `messageRecorded`: whether the message was saved in
+the account's history (`GET /api/decisions/<pubkey>`). It does not say whether the person was sent it.
+Moderation-service attempts to save the sent message, including the note, in its conversation history
+for moderators.
+
+**Note retention.** A note is kept here for a year after the suspension (`RETENTION_DAYS.suspensionNote`),
+the limit Trust & Safety set for moderation messages (divine-moderation-service#219). After that the
+account history no longer shows it, and the hourly retention run's `suspension-note-delete` stage deletes
+it. The suspension, its reason, qualifier and ban warning stay, so an old `other` has no note.
+`retention_legal_holds` has no record type for moderation decisions, so no legal hold can keep a note.
+Moderation-service's copy follows its own retention.
 
 **Response:**
 ```json

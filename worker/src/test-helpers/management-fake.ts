@@ -28,6 +28,9 @@ export interface ManagementState {
   legacyKeycast?: boolean;
   // What moderation-service answers to a notify. Defaults to a sent DM.
   notifyAnswer?: { dm_sent: boolean };
+  // A moderation-service that predates the suspension reason and note: it ignores `suspension`,
+  // so it refuses a withdrawn end on ACCOUNT_SUSPENDED.
+  legacyNotify?: boolean;
 }
 
 export interface SuspendedRow { reason: string | null; suspendedAt: string }
@@ -61,6 +64,8 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 export function managementFake(state: ManagementState) {
   const rpcCalls: RpcCall[] = [];
   const keycastPuts: KeycastPut[] = [];
+  // Each status write's body as sent, for what keycastPuts leaves out.
+  const keycastBodies: string[] = [];
   const keycastGets: string[] = [];
   const notifies: NotifyBody[] = [];
   const alerts: string[] = [];
@@ -70,9 +75,19 @@ export function managementFake(state: ManagementState) {
     const url = new URL(req.url);
 
     if (url.pathname === '/api/v1/notify') {
-      notifies.push(await req.json() as NotifyBody);
+      const body = await req.json() as NotifyBody;
+      notifies.push(body);
       if (state.fail?.notify) return new Response('notify failed', { status: 500 });
-      return json({ success: true, ...(state.notifyAnswer ?? { dm_sent: true }) });
+      const suspension = state.legacyNotify ? undefined : body.suspension as Record<string, unknown> | null | undefined;
+      // moderation-service's own refusals, so a request it would not accept does not pass here.
+      if (suspension !== undefined && (suspension === null || body.action !== 'ACCOUNT_SUSPENDED'
+        || ('length' in suspension) !== ('endsAt' in body))) {
+        return json({ error: 'bad suspension' }, 400);
+      }
+      if (body.endDateWithdrawn && body.action !== 'ACCOUNT_SUSPENSION_CHANGED' && !suspension) {
+        return json({ error: 'endDateWithdrawn is only valid for ACCOUNT_SUSPENSION_CHANGED' }, 400);
+      }
+      return json({ success: true, ...(suspension && { suspension_message: true }), ...(state.notifyAnswer ?? { dm_sent: true }) });
     }
 
     if (url.pathname === '/api/nostr') {
@@ -94,7 +109,9 @@ export function managementFake(state: ManagementState) {
         const current = state.keycast.get(pubkey);
         return current === undefined ? json({ error: 'user not found' }, 404) : json({ pubkey, status: current });
       }
-      const body = await req.json() as { status: string; actor?: string; expected_status?: string };
+      const raw = await req.text();
+      keycastBodies.push(raw);
+      const body = JSON.parse(raw) as { status: string; actor?: string; expected_status?: string };
       keycastPuts.push({
         pubkey, status: body.status,
         ...(body.actor && { actor: body.actor }),
@@ -171,5 +188,5 @@ export function managementFake(state: ManagementState) {
   // Calls that change account state on the relay (reads excluded).
   const relayWrites = () => rpcCalls.filter(c => !c.method.startsWith('list'));
 
-  return { spy, state, rpcCalls, relayWrites, keycastPuts, keycastGets, notifies, alerts };
+  return { spy, state, rpcCalls, relayWrites, keycastPuts, keycastBodies, keycastGets, notifies, alerts };
 }

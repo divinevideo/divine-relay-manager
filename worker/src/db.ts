@@ -518,6 +518,18 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     if (!String(error).includes('duplicate column name')) throw error;
   }
 
+  // What the moderator told the person when suspending them. Its own table because several reads
+  // select every column of moderation_decisions, the Zendesk sidebar's included, and only the
+  // account's own history should show the note. Retention deletes the note after a year. Keep in
+  // sync with migration 0027.
+  await db.prepare(`CREATE TABLE IF NOT EXISTS suspension_messages (
+    decision_id INTEGER PRIMARY KEY REFERENCES moderation_decisions(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL,
+    qualifier TEXT,
+    ban_warning INTEGER NOT NULL DEFAULT 0,
+    note TEXT
+  )`).run();
+
   // The relay suspension a lift targets, so the lift removes only that one. Keep in sync with migration 0024.
   try {
     await db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN lift_suspended_at TEXT`).run();

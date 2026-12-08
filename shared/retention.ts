@@ -16,6 +16,9 @@ export const RETENTION_DAYS = {
   privateReportCoopLink: 365,
   // Unfinished handoffs keep a reporter link for at most a year from receipt.
   privateReportPendingLink: 365,
+  // The note a moderator sent with a suspension: deleted a year after the suspension, the limit
+  // Trust & Safety set for moderation messages (divine-moderation-service#219). The rest stays.
+  suspensionNote: 365,
   pendingOperationalDeadline: 1,
 } as const;
 

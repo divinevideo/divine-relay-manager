@@ -391,6 +391,113 @@ describe('notifyModerationService sent report', () => {
   });
 });
 
+describe('notifyModerationService with a suspension reason and note', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+  const PK = 'e5'.repeat(32);
+  const END = '2030-01-01T00:00:00.000Z';
+  const NOTE = 'PRIVATE-NOTE';
+  const env = { MODERATION_ADMIN_URL: 'https://moderation.example', SERVICE_API_TOKEN: 'test-token' };
+  const message = { reason: 'other', note: NOTE } as const;
+  type End = Parameters<typeof notifyModerationService>[6];
+
+  async function send(answers: Response[], end?: End, suspension: Parameters<typeof notifyModerationService>[8] = message) {
+    const logged: string[] = [];
+    const errors: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...a) => { logged.push(a.join(' ')); });
+    vi.spyOn(console, 'error').mockImplementation((...a) => { logged.push(a.join(' ')); errors.push(a.join(' ')); });
+    const bodies: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      bodies.push(await (input as Request).json());
+      return answers.shift() ?? Response.json({ dm_sent: true });
+    });
+    const sent = await notifyModerationService(env as never, PK, 'ACCOUNT_SUSPENDED', 'r', undefined, undefined, end, undefined, suspension);
+    expect(logged.join()).not.toContain(NOTE);
+    return { sent, bodies, errors, logged };
+  }
+  const confirmed = () => Response.json({ dm_sent: true, suspension_message: true });
+  const refused = () => Response.json({ error: `bad note ${NOTE}` }, { status: 400 });
+
+  it('sends it, and logs no error when moderation-service confirms it', async () => {
+    const { sent, bodies, errors } = await send([confirmed()]);
+    expect(sent).toBe(true);
+    expect(bodies).toEqual([{ recipientPubkey: PK, action: 'ACCOUNT_SUSPENDED', reason: 'r', suspension: message }]);
+    expect(errors).toEqual([]);
+  });
+
+  it.each([['missing', { dm_sent: true }], ['not true', { dm_sent: true, suspension_message: 'yes' }]])(
+    'logs an error when the confirmation is %s, and still counts the send', async (_name, answer) => {
+      const { sent, bodies, errors } = await send([Response.json(answer)]);
+      expect(sent).toBe(true);
+      expect(bodies).toHaveLength(1);
+      expect(errors).toEqual([expect.stringContaining('did not confirm')]);
+    });
+
+  it('expects no confirmation when there was nothing to confirm', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ dm_sent: true }));
+    await notifyModerationService(env as never, PK, 'ACCOUNT_SUSPENDED', 'r');
+    expect(errors).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, End, Record<string, unknown>]>([
+    ['no end', undefined, { action: 'ACCOUNT_SUSPENDED', reason: 'r' }],
+    ['an end', END, { action: 'ACCOUNT_SUSPENDED', reason: 'r', endsAt: END }],
+    ['a withdrawn end', { withdrawn: true }, { action: 'ACCOUNT_SUSPENSION_CHANGED', reason: 'Suspension end date withdrawn', endDateWithdrawn: true }],
+  ])('a 400 is followed by the notice without it, once: %s', async (_name, end, expected) => {
+    const { sent, bodies, errors } = await send([refused()], end);
+    expect(sent).toBe(true);
+    expect(bodies.slice(1)).toEqual([{ recipientPubkey: PK, ...expected }]);
+    expect(errors.join()).toContain('without the reason and note');
+  });
+
+  it('gives up when the notice without it is refused too', async () => {
+    const { sent, bodies } = await send([refused(), Response.json({ error: 'no' }, { status: 400 })]);
+    expect(sent).toBe(false);
+    expect(bodies).toHaveLength(2);
+  });
+
+  // The message may have gone out already.
+  it.each([500, 503])('does not send again after a %i, and does not log a body that repeats the note', async status => {
+    const { sent, bodies, errors } = await send([new Response(`failed on ${NOTE}`, { status })]);
+    expect(sent).toBe(false);
+    expect(bodies).toHaveLength(1);
+    expect(errors).toEqual([expect.stringContaining(String(status))]);
+  });
+
+  it('does not log a reason that repeats the note', async () => {
+    await send([Response.json({ dm_sent: false, reason: `could not send ${NOTE}`, suspension_message: true })]);
+  });
+
+  it('logs a boolean delivery status even when the service sends an unexpected type', async () => {
+    const { sent, logged } = await send([Response.json({ dm_sent: 'unknown', suspension_message: true })]);
+    expect(sent).toBe(false);
+    expect(logged).toEqual(['[notifyModerationService] DM sent=false']);
+  });
+
+  it('logs only the error name when a notification with a note throws', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const serviceFetch = vi.fn().mockRejectedValue(new Error('notification failed'));
+    const waitUntil = vi.fn();
+    notifyAccountState({ ...env, MODERATION_API: { fetch: serviceFetch } } as never,
+      PK, 'ACCOUNT_SUSPENDED', 'r', { waitUntil } as unknown as ExecutionContext, undefined, undefined, message);
+    await Promise.all(waitUntil.mock.calls.map(c => c[0]));
+    expect(errors.mock.calls).toEqual([['[notifyAccountState] DM notification error:', 'Error']]);
+  });
+
+  it('still sends the notice without it when the 400 cannot be read', async () => {
+    const unreadable = { ok: false, status: 400, text: async () => { throw new Error('cut off'); } } as unknown as Response;
+    const { sent, bodies } = await send([unreadable], undefined, { reason: 'harassment_dms' });
+    expect(sent).toBe(true);
+    expect(bodies).toHaveLength(2);
+  });
+
+  it('still logs the error body when there is no note in the request', async () => {
+    const { errors } = await send([new Response('no such relay', { status: 500 })], undefined, { reason: 'harassment_dms' });
+    expect(errors.join()).toContain('no such relay');
+  });
+});
+
 describe('notifyAccountState onSent', () => {
   afterEach(() => { vi.restoreAllMocks(); });
   const PK = 'e5'.repeat(32);
@@ -3027,7 +3134,7 @@ describe('scheduled cron — timed-suspension tick', () => {
       order.push('retention');
       return {
         claimLinksCleared: 0, casesRedacted: 0, casesDeleted: 0, projectionsDeleted: 0, bindingsDeleted: 0,
-        operationsCompacted: 0, subjectsDeleted: 0, privateReportsRedacted: 0,
+        operationsCompacted: 0, subjectsDeleted: 0, privateReportsRedacted: 0, suspensionNotesDeleted: 0,
       } as never;
     });
     vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockImplementation(async () => {
@@ -3044,7 +3151,7 @@ describe('scheduled cron — timed-suspension tick', () => {
     vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockRejectedValue(new Error('tick down'));
     const disposal = vi.spyOn(retention, 'runRetentionDisposal').mockResolvedValue({
       claimLinksCleared: 0, casesRedacted: 0, casesDeleted: 0, projectionsDeleted: 0, bindingsDeleted: 0,
-      operationsCompacted: 0, subjectsDeleted: 0, privateReportsRedacted: 0,
+      operationsCompacted: 0, subjectsDeleted: 0, privateReportsRedacted: 0, suspensionNotesDeleted: 0,
     } as never);
 
     await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 0) } as ScheduledEvent, cronEnv(recordingDb().db), ctx);
