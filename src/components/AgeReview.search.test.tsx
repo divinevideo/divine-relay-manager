@@ -344,8 +344,9 @@ describe('AgeReview search', () => {
     await user.type(box(), 'sam');
 
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('1 case matches, across every status and age'));
-    expect(within(screen.getByRole('status'))
-      .getByText('Username sam currently belongs to an account with no age-review case.')).toBeInTheDocument();
+    expect(within(screen.getByRole('status')).getByText(
+      'Username sam currently belongs to an account with no age-review case. If the username changed hands, search by the earlier account\'s npub to be sure.',
+    )).toBeInTheDocument();
   });
 
   it('words the no-case state without claiming ownership when the match may not be exact', async () => {

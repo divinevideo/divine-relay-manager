@@ -253,7 +253,8 @@ export function AgeReview() {
   // The username resolved but no match is its holder's. The worker puts the
   // holder's cases under the cap first, so the holder has none: say so, or a
   // match on another saved name could pass for the username's account. (With
-  // no matches at all, the status above already says it.)
+  // no matches at all, the status above already says it.) Like that status, it
+  // points to an earlier holder, whose case can be unfindable by name.
   const holderWithoutCase = !searchFailed && matched > 0 && searchData?.username
     && !searchData.cases.some(c => c.pubkey === searchData.username?.pubkey)
     ? searchData.username : null;
@@ -428,7 +429,11 @@ export function AgeReview() {
         {searching ? (
           <div role="status" className={`text-xs space-y-1 ${searchFailed ? 'text-red-600' : 'text-muted-foreground'}`}>
             <p>{searchStatus}</p>
-            {holderWithoutCase && <p>{usernameHolder(holderWithoutCase)} an account with no age-review case.</p>}
+            {holderWithoutCase && (
+              <p>
+                {usernameHolder(holderWithoutCase)} an account with no age-review case. If the username changed hands, search by the earlier account&apos;s npub to be sure.
+              </p>
+            )}
             {!searchFailed && searchData?.username_lookup === 'unavailable' && (
               // The name server did not answer, so cases findable only through
               // the username are missing; say so rather than imply completeness.
