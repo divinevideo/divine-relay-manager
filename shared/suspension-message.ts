@@ -16,14 +16,14 @@ export const SUSPENSION_QUALIFIERS = {
 } as const;
 export type SuspensionQualifier = keyof typeof SUSPENSION_QUALIFIERS;
 
-/** An absent field means none: no field is ever null, and `note` is never blank. */
+/** An absent field means none: no field is ever null, and `note` is never blank. A saved one loses its `note` after a year. */
 export interface SuspensionMessage {
   reason: SuspensionReason;
   qualifier?: SuspensionQualifier;
   banWarning?: true;
   /**
-   * Sent to the person, and kept in their account history here. moderation-service also keeps the
-   * sent message in its conversation history. Never log it or put it in an error.
+   * Sent to the person, and kept in their account history here for a year. moderation-service also
+   * keeps the sent message in its conversation history. Never log it or put it in an error.
    */
   note?: string;
 }

@@ -485,6 +485,13 @@ describe('notifyModerationService with a suspension reason and note', () => {
     expect(errors.mock.calls).toEqual([['[notifyAccountState] DM notification error:', 'Error']]);
   });
 
+  it('still sends the notice without it when the 400 cannot be read', async () => {
+    const unreadable = { ok: false, status: 400, text: async () => { throw new Error('cut off'); } } as unknown as Response;
+    const { sent, bodies } = await send([unreadable], undefined, { reason: 'harassment_dms' });
+    expect(sent).toBe(true);
+    expect(bodies).toHaveLength(2);
+  });
+
   it('still logs the error body when there is no note in the request', async () => {
     const { errors } = await send([new Response('no such relay', { status: 500 })], undefined, { reason: 'harassment_dms' });
     expect(errors.join()).toContain('no such relay');
@@ -3127,7 +3134,7 @@ describe('scheduled cron — timed-suspension tick', () => {
       order.push('retention');
       return {
         claimLinksCleared: 0, casesRedacted: 0, casesDeleted: 0, projectionsDeleted: 0, bindingsDeleted: 0,
-        operationsCompacted: 0, subjectsDeleted: 0, privateReportsRedacted: 0,
+        operationsCompacted: 0, subjectsDeleted: 0, privateReportsRedacted: 0, suspensionNotesDeleted: 0,
       } as never;
     });
     vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockImplementation(async () => {
@@ -3144,7 +3151,7 @@ describe('scheduled cron — timed-suspension tick', () => {
     vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockRejectedValue(new Error('tick down'));
     const disposal = vi.spyOn(retention, 'runRetentionDisposal').mockResolvedValue({
       claimLinksCleared: 0, casesRedacted: 0, casesDeleted: 0, projectionsDeleted: 0, bindingsDeleted: 0,
-      operationsCompacted: 0, subjectsDeleted: 0, privateReportsRedacted: 0,
+      operationsCompacted: 0, subjectsDeleted: 0, privateReportsRedacted: 0, suspensionNotesDeleted: 0,
     } as never);
 
     await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 0) } as ScheduledEvent, cronEnv(recordingDb().db), ctx);

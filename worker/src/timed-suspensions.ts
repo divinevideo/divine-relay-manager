@@ -8,6 +8,7 @@ import type { SuspensionMessage } from '../../shared/suspension-message';
 import { ageReviewActiveGuard, type AgeReviewEnv } from './age-review';
 import { errorNameOnly } from './error-name';
 import { markHumanReviewed } from './human-decision';
+import { SUSPENSION_NOTE_EXPIRED } from './retention';
 import type { KeycastResult } from './keycast-client';
 import type { SuspensionEntry } from './suspended-content';
 
@@ -402,7 +403,8 @@ export async function recordSuspensionWithMessage(
 export async function readDecisionsWithMessages(db: D1Database, targetId: string): Promise<Record<string, unknown>[]> {
   type MessageColumns = { m_reason: string | null; m_qualifier: string | null; m_ban_warning: number | null; m_note: string | null };
   const { results } = await db.prepare(`
-    SELECT d.*, m.reason AS m_reason, m.qualifier AS m_qualifier, m.ban_warning AS m_ban_warning, m.note AS m_note
+    SELECT d.*, m.reason AS m_reason, m.qualifier AS m_qualifier, m.ban_warning AS m_ban_warning,
+      CASE WHEN ${SUSPENSION_NOTE_EXPIRED} THEN NULL ELSE m.note END AS m_note
     FROM moderation_decisions d LEFT JOIN suspension_messages m ON m.decision_id = d.id
     WHERE d.target_id = ?
     ORDER BY d.created_at DESC, d.id DESC

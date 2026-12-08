@@ -224,6 +224,13 @@ the account's history (`GET /api/decisions/<pubkey>`). It does not say whether t
 Moderation-service attempts to save the sent message, including the note, in its conversation history
 for moderators.
 
+**Note retention.** A note is kept here for a year after the suspension (`RETENTION_DAYS.suspensionNote`),
+the limit Trust & Safety set for moderation messages (divine-moderation-service#219). After that the
+account history no longer shows it, and the hourly retention run's `suspension-note-delete` stage deletes
+it. The suspension, its reason, qualifier and ban warning stay, so an old `other` has no note.
+`retention_legal_holds` has no record type for moderation decisions, so no legal hold can keep a note.
+Moderation-service's copy follows its own retention.
+
 **Response:**
 ```json
 {

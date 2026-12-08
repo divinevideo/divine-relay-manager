@@ -1,4 +1,4 @@
-// ABOUTME: Hold-aware, bounded disposal for protected-minor and age-review D1 records.
+// ABOUTME: Hold-aware, bounded disposal for protected-minor and age-review D1 records, and suspension notes.
 // ABOUTME: Compacts retry records before deletion and never mutates active classifications.
 
 import { RETENTION_DAYS } from '../../shared/retention';
@@ -30,6 +30,7 @@ export interface RetentionResult {
   unknownReasonsAlerted: number;
   consentVideosDeleted: number;
   privateReportsRedacted: number;
+  suspensionNotesDeleted: number;
 }
 
 function emptyResult(): RetentionResult {
@@ -38,7 +39,7 @@ function emptyResult(): RetentionResult {
     projectionsDeleted: 0, bindingsDeleted: 0, operationsCompacted: 0,
     subjectsDeleted: 0, pendingOperationsOverdue: 0,
     pendingProjectionsOverdue: 0, unknownReasonsAlerted: 0,
-    consentVideosDeleted: 0, privateReportsRedacted: 0,
+    consentVideosDeleted: 0, privateReportsRedacted: 0, suspensionNotesDeleted: 0,
   };
 }
 
@@ -138,6 +139,10 @@ const noHold = (recordType: string, recordKey: string, stage: string) => `NOT EX
     AND h.released_at IS NULL
     AND (h.expires_at IS NULL OR datetime(h.expires_at) > datetime('now'))
 )`;
+
+// Whether a suspension note's year is up, for a query that calls its moderation_decisions row `d`.
+// The account history uses it too, so a late run never shows a note past its year.
+export const SUSPENSION_NOTE_EXPIRED = `datetime(d.created_at) <= datetime('now', '-${RETENTION_DAYS.suspensionNote} days')`;
 
 export async function runRetentionDisposal(env: RetentionEnv): Promise<RetentionResult> {
   if (!env.DB) return emptyResult();
@@ -404,6 +409,17 @@ export async function runRetentionDisposal(env: RetentionEnv): Promise<Retention
         WHERE redacted_at IS NULL AND completed_at IS NULL AND first_received_at <= ?
         LIMIT ${BATCH_LIMIT})`).bind(cutoff).run();
     result.privateReportsRedacted += redacted.meta.changes;
+  });
+
+  // Only the note text goes; the suspension and its reason stay in the history.
+  // retention_legal_holds has no record type for moderation decisions, so no hold applies.
+  await runStage('suspension-note-delete', async () => {
+    const deleted = await db.prepare(`UPDATE suspension_messages SET note = NULL
+      WHERE decision_id IN (SELECT m.decision_id FROM suspension_messages m
+        JOIN moderation_decisions d ON d.id = m.decision_id
+        WHERE m.note IS NOT NULL AND ${SUSPENSION_NOTE_EXPIRED}
+        LIMIT ${BATCH_LIMIT})`).run();
+    result.suspensionNotesDeleted = deleted.meta.changes;
   });
 
   return result;

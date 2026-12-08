@@ -520,7 +520,8 @@ export async function ensureSchema(db: D1Database): Promise<void> {
 
   // What the moderator told the person when suspending them. Its own table because several reads
   // select every column of moderation_decisions, the Zendesk sidebar's included, and only the
-  // account's own history should show the note. Keep in sync with migration 0027.
+  // account's own history should show the note. Retention deletes the note after a year. Keep in
+  // sync with migration 0027.
   await db.prepare(`CREATE TABLE IF NOT EXISTS suspension_messages (
     decision_id INTEGER PRIMARY KEY REFERENCES moderation_decisions(id) ON DELETE CASCADE,
     reason TEXT NOT NULL,

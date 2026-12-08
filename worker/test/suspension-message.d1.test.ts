@@ -5,6 +5,7 @@ import { Miniflare } from 'miniflare';
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import worker from '../src/index';
 import { ensureSchema } from '../src/db';
+import { RETENTION_DAYS } from '../../shared/retention';
 import { emptyManagementState, managementFake, type ManagementState } from '../src/test-helpers/management-fake';
 
 const TEST_NSEC = 'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5';
@@ -325,6 +326,38 @@ describe('reading a saved message', () => {
     expect(Object.keys(rows[1]).sort()).toEqual([...Object.keys(rows[2]), 'suspension_message'].sort());
     expect(rows[1].reason).toContain('Suspended by moderator, no end date');
     expect((await call(`/api/decisions/${'b2'.repeat(32)}`)).json.decisions).toEqual([]);
+  });
+
+  describe('a year later', () => {
+    const age = (minutes: string) => DB.prepare(`UPDATE moderation_decisions SET created_at = datetime('now', ?, ?)`)
+      .bind(`-${RETENTION_DAYS.suspensionNote} days`, minutes).run();
+    const history = async () => ((await call(`/api/decisions/${PK}`)).json.decisions as Record<string, unknown>[])
+      .map(r => r.suspension_message);
+    const OTHER = { reason: 'other', qualifier: 'more_serious', note: NOTE };
+    const withoutNote = [{ reason: 'other', qualifier: 'more_serious' }, { reason: 'harassment_comments', qualifier: 'follows_earlier', banWarning: true }];
+
+    it('no longer shows the note, even before it is deleted', async () => {
+      setup();
+      await suspend({ duration: null, message: FULL });
+      await suspend({ duration: null, message: OTHER });
+      await age('+1 minute');
+      expect(await history()).toEqual([OTHER, FULL]);
+      await age('-1 minute');
+      expect((await messages()).map(m => m.note)).toEqual([NOTE, NOTE]);
+      expect(await history()).toEqual(withoutNote);
+    });
+
+    it('the hourly cron deletes the note, and the history still reads', async () => {
+      const fake = setup();
+      await suspend({ duration: null, message: FULL });
+      await suspend({ duration: null, message: OTHER });
+      await age('-1 minute');
+      await worker.scheduled({ scheduledTime: Date.UTC(2027, 0, 1, 14, 0) } as ScheduledEvent, env() as never, { waitUntil() {} } as never);
+      expect((await messages()).map(m => m.note)).toEqual([null, null]);
+      expect(await history()).toEqual(withoutNote);
+      expect(fake.logged).toContain('[scheduled] Disposed 2 expired protected record(s)');
+      expect(fake.logged.join()).not.toContain('PRIVATE-NOTE');
+    });
   });
 
   it('shows the note in no other read', async () => {
