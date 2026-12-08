@@ -1,0 +1,61 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import type { ModerationDecision } from '@/lib/adminApi';
+import { DecisionList } from './DecisionList';
+
+const row = (id: number, over: Partial<ModerationDecision> = {}): ModerationDecision => ({
+  id, target_type: 'pubkey', target_id: 'a'.repeat(64), action: 'suspend_user', reason: `Reason ${id}`,
+  created_at: '2026-10-22 12:00:00', ...over,
+});
+
+describe('DecisionList', () => {
+  it('shows a note as plain text with its line breaks, without saying it was sent', () => {
+    const note = '<b>One</b> **two**\n\nThree https://example.com';
+    const { container } = render(<DecisionList decisions={[
+      row(1, { suspension_message: { reason: 'other', note } }),
+    ]} />);
+    const shown = screen.getByText((_t, el) => el?.tagName === 'P' && el.textContent === note);
+    expect(shown).toHaveClass('whitespace-pre-wrap');
+    expect(container.querySelector('b, a')).toBeNull();
+    expect(screen.getByText('Note written for the person')).toBeInTheDocument();
+    expect(container).not.toHaveTextContent(/sent|delivered|received|told/i);
+  });
+
+  it('shows no note label on a decision without one', () => {
+    render(<DecisionList decisions={[row(1, { suspension_message: { reason: 'harassment_dms' } }), row(2)]} />);
+    expect(screen.queryByText('Note written for the person')).not.toBeInTheDocument();
+  });
+
+  // Notes are deleted after a year. The row keeps its words, whatever is left of the message.
+  it.each([
+    ['the message without its note', { suspension_message: { reason: 'other' } }],
+    ['an emptied note', { suspension_message: { reason: 'other', note: null } }],
+    ['no message', {}],
+  ])('reads normally once the note is gone, left with %s', (_name, over) => {
+    const reason = 'Suspended by moderator, no end date; reason: other';
+    const { container } = render(<DecisionList decisions={[row(1, { reason, ...over as Partial<ModerationDecision> })]} />);
+    expect(container).toHaveTextContent(
+      `suspend user${reason}${new Date('2026-10-22 12:00:00').toLocaleDateString()}`, { normalizeWhitespace: true });
+    expect(container).not.toHaveTextContent(/note|null|undefined/i);
+  });
+
+  // An older suspension's note has nowhere else to be read.
+  it('shows five, then all of them on request, keeping keyboard focus on the button', () => {
+    render(<DecisionList decisions={[1, 2, 3, 4, 5, 6].map((id) => row(id))} />);
+    expect(screen.queryByText('Reason 6')).not.toBeInTheDocument();
+    const toggle = screen.getByRole('button', { name: 'Show all 6' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    toggle.focus();
+    fireEvent.click(toggle);
+    expect(screen.getByText('Reason 6')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Show fewer' })).toHaveFocus();
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(toggle);
+    expect(screen.queryByText('Reason 6')).not.toBeInTheDocument();
+  });
+
+  it('offers no more when there are five', () => {
+    render(<DecisionList decisions={[1, 2, 3, 4, 5].map((id) => row(id))} />);
+    expect(screen.queryByRole('button')).not.toBeInTheDocument();
+  });
+});

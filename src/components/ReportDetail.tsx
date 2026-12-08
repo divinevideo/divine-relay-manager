@@ -60,6 +60,8 @@ import { invalidateResolutionState } from "@/lib/queueInvalidation";
 import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
+import { AccountHistory } from "@/components/AccountHistory";
+import { DecisionList } from "@/components/DecisionList";
 import { HiveAIReport } from "@/components/HiveAIReport";
 import { AIDetectionReport } from "@/components/AIDetectionReport";
 import { MediaPreview } from "@/components/MediaPreview";
@@ -1232,23 +1234,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 </CardTitle>
               </CardHeader>
               <CardContent className="py-0 pb-3">
-                <div className="space-y-2">
-                  {decisionLog.decisions.slice(0, 5).map((decision) => (
-                    <div key={decision.id} className="flex items-start justify-between text-xs p-2 bg-background rounded">
-                      <div>
-                        <Badge variant="outline" className="text-xs mb-1">
-                          {decision.action.replace(/_/g, ' ')}
-                        </Badge>
-                        {decision.reason && (
-                          <p className="text-muted-foreground mt-1">{decision.reason}</p>
-                        )}
-                      </div>
-                      <span className="text-muted-foreground shrink-0">
-                        {new Date(decision.created_at).toLocaleDateString()}
-                      </span>
-                    </div>
-                  ))}
-                </div>
+                <DecisionList key={context.target?.value} decisions={decisionLog.decisions} />
               </CardContent>
             </Card>
           )}
@@ -1544,6 +1530,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               }
             }}
           />
+          {/* A suspension is recorded under the account, so on a post report it is not in the
+              decision history above. Down here, so a long one doesn't push the post down. */}
+          {context.target?.type === 'event' && <AccountHistory pubkey={context.reportedUser.pubkey} />}
           </>
           )}
 

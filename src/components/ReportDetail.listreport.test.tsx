@@ -70,6 +70,8 @@ vi.mock('@/hooks/useDecisionLog', () => ({
     refetch: vi.fn(),
   }),
 }));
+// The mock above answers the same for every target, so the account's history would repeat the list's.
+vi.mock('@/components/AccountHistory', () => ({ AccountHistory: () => null }));
 vi.mock('@/hooks/useModerationStatus', () => ({
   useModerationStatus: () => status.value,
 }));

@@ -1,0 +1,35 @@
+// ABOUTME: Actions taken on an account itself (not on its posts), for screens that are not a report about it.
+// ABOUTME: A suspension is recorded under the account, so a report on its video does not list it.
+import { History } from 'lucide-react';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { useDecisionLog } from '@/hooks/useDecisionLog';
+import { canonicalHex64 } from '../../shared/hex-id';
+import { DecisionList } from './DecisionList';
+
+export function AccountHistory({ pubkey }: { pubkey: string | null | undefined }) {
+  // The id goes into the request path, and can come from a report's tags or the address bar.
+  const account = canonicalHex64(pubkey);
+  const { decisions, hasDecisions, isPending, error } = useDecisionLog(account);
+
+  if (!hasDecisions) {
+    // Nothing on screen means nothing was done, so loading and failing say so. (With no account
+    // to read, the query never runs and stays pending.)
+    const status = error ? 'Actions on this account could not be loaded.'
+      : account && isPending ? 'Loading actions on this account...' : null;
+    return status && <p className="text-xs text-muted-foreground">{status}</p>;
+  }
+  return (
+    <Card>
+      <CardHeader className="py-3">
+        <CardTitle className="text-sm flex items-center gap-2 text-muted-foreground">
+          <History className="h-4 w-4" />
+          Actions on this account ({decisions.length})
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="py-0 pb-3">
+        {/* Keyed, so Show all does not carry over to the next account. */}
+        <DecisionList key={account} decisions={decisions} />
+      </CardContent>
+    </Card>
+  );
+}

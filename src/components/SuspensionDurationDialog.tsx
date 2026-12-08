@@ -1,6 +1,6 @@
-// ABOUTME: Asks how long to suspend an account for, or what its new end should be,
-// ABOUTME: and previews the end. The worker checks the same rule (checkSuspensionDuration).
-import { useId, useState } from 'react';
+// ABOUTME: Asks how long to suspend an account for and what to tell the person, or what its new end
+// ABOUTME: should be, and previews the end. The worker checks the same rules.
+import { useId, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
@@ -13,6 +13,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { SuspensionMessageFields, type SuspensionMessageDraft } from './SuspensionMessageFields';
 import { cn } from '@/lib/utils';
 import { SUSPENSION_END_UNAVAILABLE } from '@/lib/suspensionEndText';
 import {
@@ -23,6 +24,7 @@ import {
   type SuspensionDuration,
   type SuspensionUnit,
 } from '../../shared/suspension';
+import { checkSuspensionMessage, type SuspensionMessage } from '../../shared/suspension-message';
 
 interface SuspensionDurationDialogProps {
   open: boolean;
@@ -30,9 +32,11 @@ interface SuspensionDurationDialogProps {
   mode: 'suspend' | 'change';
   /** Change mode: the end now. null is a suspension with no end; undefined is not known, and leaves the line out. */
   currentEndsAt?: string | null;
+  /** Suspend mode: the server is known not to tell people the length or end (automatic lifting is off). */
+  endNotTold?: boolean;
   isPending: boolean;
-  /** null: no end date (suspend mode only). The dialog closes once this resolves, and stays open if it throws. */
-  onConfirm(duration: SuspensionDuration | null): void | Promise<void>;
+  /** null: no end date (suspend mode only). `message` is what to tell the person, always given in suspend mode and never in change mode. The dialog closes once this resolves, and stays open if it throws. */
+  onConfirm(duration: SuspensionDuration | null, message?: SuspensionMessage): void | Promise<void>;
 }
 
 // An end that won't parse is unknown, so it gets the end line's words rather
@@ -47,21 +51,32 @@ export function SuspensionDurationDialog(p: SuspensionDurationDialogProps) {
   // Without a "Currently" line there is no description; say so, so Radix does
   // not point aria-describedby at nothing.
   const described = p.mode === 'change' && p.currentEndsAt !== undefined;
+  // A suspend dialog may hold a typed note, so the easy ways to lose one are blocked: a stray click
+  // outside, and closing before the request answers (if it failed, the note would be gone). Cancel,
+  // Escape or the host showing another account still discard it. The form closes itself after a
+  // success through p.onOpenChange, which this does not block.
+  const suspending = p.mode === 'suspend';
+  const onOpenChange = (open: boolean) => { if (!(suspending && p.isPending)) p.onOpenChange(open); };
   return (
-    <Dialog open={p.open} onOpenChange={p.onOpenChange}>
+    <Dialog open={p.open} onOpenChange={onOpenChange}>
       {/* The form lives inside the content, which unmounts on close, so each opening starts fresh. */}
-      <DialogContent className="sm:max-w-md" {...(described ? {} : { 'aria-describedby': undefined })}>
+      <DialogContent
+        className="max-h-dvh overflow-y-auto sm:max-h-[90dvh] sm:max-w-md"
+        onInteractOutside={(e) => { if (suspending) e.preventDefault(); }}
+        {...(described ? {} : { 'aria-describedby': undefined })}
+      >
         <DurationForm {...p} />
       </DialogContent>
     </Dialog>
   );
 }
 
-function DurationForm({ onOpenChange, mode, currentEndsAt, isPending, onConfirm }: SuspensionDurationDialogProps) {
+function DurationForm({ open, onOpenChange, mode, currentEndsAt, endNotTold, isPending, onConfirm }: SuspensionDurationDialogProps) {
   const ids = useId();
   const [length, setLength] = useState('');
   const [unit, setUnit] = useState<SuspensionUnit>('days');
   const [noEnd, setNoEnd] = useState(false);
+  const [draft, setDraft] = useState<SuspensionMessageDraft>({ banWarning: false, note: '' });
 
   const openEnded = mode === 'suspend' && noEnd;
   // An empty field is not a number: Number('') is 0, which the rule would
@@ -69,15 +84,23 @@ function DurationForm({ onOpenChange, mode, currentEndsAt, isPending, onConfirm 
   const checked = length.trim() === ''
     ? { ok: false as const }
     : checkSuspensionDuration({ value: Number(length), unit });
-  const valid = openEnded || checked.ok;
+  const message = mode === 'suspend' ? checkSuspensionMessage(draft) : undefined;
+  const valid = (openEnded || checked.ok) && message?.ok !== false;
 
+  // isPending arrives a render late, so a second click straight after the first still reads false.
+  const inFlight = useRef(false);
   const confirm = async () => {
-    if (!valid || isPending) return;
+    // Not open: the form stays mounted, and clickable, while the dialog fades out.
+    if (!open || !valid || isPending || inFlight.current) return;
+    inFlight.current = true;
     try {
-      await onConfirm(openEnded ? null : (checked as { ok: true; duration: SuspensionDuration }).duration);
+      const duration = openEnded ? null : (checked as { ok: true; duration: SuspensionDuration }).duration;
+      await (message?.ok ? onConfirm(duration, message.message) : onConfirm(duration));
       onOpenChange(false);
     } catch {
       // The caller has said what went wrong; stay open so the moderator can retry.
+    } finally {
+      inFlight.current = false;
     }
   };
 
@@ -148,7 +171,12 @@ function DurationForm({ onOpenChange, mode, currentEndsAt, isPending, onConfirm 
             </p>
           )
         )}
+        {mode === 'suspend' && !openEnded && endNotTold && (
+          <p className="text-sm text-muted-foreground">They won't be told a length or end date while automatic lifting is off.</p>
+        )}
       </div>
+
+      {mode === 'suspend' && <SuspensionMessageFields draft={draft} onChange={setDraft} disabled={isPending} />}
 
       <DialogFooter>
         <Button variant="outline" onClick={() => onOpenChange(false)} disabled={isPending}>Cancel</Button>

@@ -901,6 +901,12 @@ describe('adminApi', () => {
         .toEqual({ endsAt: '2026-11-21T00:00:00.000Z', recorded: true, decisionRecorded: false });
     });
 
+    it.each([true, false])('suspendPubkey returns messageRecorded %s', async (messageRecorded) => {
+      answer({ result: null, suspension: { endsAt: null, recorded: true, decisionRecorded: true, messageRecorded } });
+      expect(await suspendPubkey(API_URL, 'pk', 'r', { duration: null, message: { reason: 'harassment_dms' } }))
+        .toEqual({ endsAt: null, recorded: true, decisionRecorded: true, messageRecorded });
+    });
+
     it('unbanPubkey maps a worker with no suspension key to state none', async () => {
       answer({ result: null });
       expect(await unbanPubkey(API_URL, 'pk')).toEqual({ suspension: { state: 'none' } });

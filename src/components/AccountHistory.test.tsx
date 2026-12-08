@@ -1,0 +1,51 @@
+import { render, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { AccountHistory } from './AccountHistory';
+
+const getDecisions = vi.hoisted(() => vi.fn());
+vi.mock('@/hooks/useAdminApi', () => ({ useAdminApi: () => ({ getDecisions }) }));
+
+const PUBKEY = 'a'.repeat(64);
+const show = (pubkey: string) => render(
+  <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <AccountHistory pubkey={pubkey} />
+  </QueryClientProvider>,
+);
+
+describe('AccountHistory', () => {
+  beforeEach(() => { getDecisions.mockReset(); });
+
+  it('reads the account by its lowercase id', async () => {
+    getDecisions.mockResolvedValue([{ id: 1, target_type: 'pubkey', target_id: PUBKEY, action: 'ban_user', created_at: '2026-10-22 12:00:00' }]);
+    show(PUBKEY.toUpperCase());
+    expect(await screen.findByText('Actions on this account (1)')).toBeInTheDocument();
+    expect(getDecisions).toHaveBeenCalledWith(PUBKEY);
+  });
+
+  // The Users page takes it from the address bar.
+  it('asks for nothing when it is not an account id', () => {
+    const { container } = show('../settings');
+    expect(getDecisions).not.toHaveBeenCalled();
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it('says so when the history could not be read', async () => {
+    getDecisions.mockRejectedValue(new Error('down'));
+    show(PUBKEY);
+    expect(await screen.findByText('Actions on this account could not be loaded.')).toBeInTheDocument();
+  });
+
+  // Until then, nothing on screen would read as nothing done.
+  it('says it is loading until the answer comes', () => {
+    getDecisions.mockReturnValue(new Promise(() => {}));
+    show(PUBKEY);
+    expect(screen.getByText('Loading actions on this account...')).toBeInTheDocument();
+  });
+
+  it('shows nothing for an account with none', async () => {
+    getDecisions.mockResolvedValue([]);
+    const { container } = show(PUBKEY);
+    await waitFor(() => expect(container).toBeEmptyDOMElement());
+  });
+});

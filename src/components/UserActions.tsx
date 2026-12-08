@@ -15,6 +15,7 @@ import { isTerminal, useBulkModerateJob } from '@/hooks/useBulkModerateJob';
 import { useBulkJobNotes } from '@/hooks/useBulkJobNotes';
 import { countIssues } from '../../shared/bulk-moderation';
 import { formatSuspensionEnd, type SuspensionDuration, type UnbanSuspensionChoice } from '../../shared/suspension';
+import type { SuspensionMessage } from '../../shared/suspension-message';
 import { ApiError, isSuspensionChanged, type SuspendOutcome } from '@/lib/adminApi';
 import { TIMED_SUSPENSIONS_KEY, useTimedSuspension } from '@/hooks/useTimedSuspensions';
 import { useChangeSuspensionEnd } from '@/hooks/useChangeSuspensionEnd';
@@ -48,6 +49,14 @@ function suspendToast(outcome: SuspendOutcome, duration: SuspensionDuration | nu
   }
   const done = outcome.endsAt ? `User suspended until ${formatSuspensionEnd(outcome.endsAt)}` : 'User suspended, no end date';
   return outcome.decisionRecorded ? { title: done } : { title: AUDIT_NOT_RECORDED, description: done };
+}
+
+// Adds that the note may be missing from the history. It may still have been sent, so this says
+// nothing about that. Only the note: the decision row has the other choices in words.
+function withNoteNotSaved(base: { title: string; description?: string }): { title: string; description: string } {
+  const unsaved = "We couldn't confirm the note was saved in this account's history.";
+  if (!base.description) return { ...base, description: unsaved };
+  return { ...base, description: `${base.description.replace(/\.$/, '')}. ${unsaved}` };
 }
 
 interface UserActionsProps {
@@ -121,7 +130,7 @@ export type UserActionChange =
   });
 
 // Only the account and report a change reports, not the action's other
-// variables (a suspend's duration, an unban's choice and version).
+// variables (a suspend's duration and message, an unban's choice and version).
 const accountOf = ({ pubkey, reportTarget }: AccountActionTarget): AccountActionTarget => ({ pubkey, reportTarget });
 
 export function UserActions({
@@ -225,10 +234,12 @@ export function UserActions({
   const suspendUserMutation = useMutation({
     // The environment the click happened in, not the one on screen when it lands.
     onMutate: () => ({ bannedEventApiUrl }),
-    mutationFn: async ({ pubkey: target, duration }: AccountActionTarget & { duration: SuspensionDuration | null }) => {
+    mutationFn: async ({ pubkey: target, duration, message }: AccountActionTarget & {
+      duration: SuspensionDuration | null; message?: SuspensionMessage;
+    }) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       const env = restoreEnvironment; // the environment the action ran in
-      return runHidingAction(queryClient, target, env, () => act.suspendPubkey(target, 'Suspended by moderator', duration));
+      return runHidingAction(queryClient, target, env, () => act.suspendPubkey(target, 'Suspended by moderator', duration, message));
     },
     onSuccess: (outcome, variables, started) => {
       // Suspend resolution comes only from the decision row, already written.
@@ -238,7 +249,8 @@ export function UserActions({
       // timer, or an old end) must not stand in for the new end if the re-read
       // fails; the line then says the end is unavailable.
       void queryClient.resetQueries({ queryKey: TIMED_SUSPENSIONS_KEY });
-      toast(suspendToast(outcome, variables.duration));
+      const done = suspendToast(outcome, variables.duration);
+      toast(variables.message?.note !== undefined && outcome.messageRecorded !== true ? withNoteNotSaved(done) : done);
       onActionComplete?.({ ...accountOf(variables), accountStatusChanged: true, action: 'suspend' });
       // A banned-event read cached before this Suspend must not show the
       // author's post outside the audited viewer, in any host (#445). The report
@@ -442,9 +454,11 @@ export function UserActions({
   // Unban asks what happens to the suspension unless the account is confirmed
   // not suspended (St7): an unconfirmed status (null) asks, failing toward asking.
   const unbanAsks = isSuspended !== false;
+  const suspendDialogOpen = dialogMode === 'suspend' && dialogPubkey === pubkey;
   // The timer is also read for a banned account that may be suspended, so the
-  // unban prompt can name its end.
-  const timer = useTimedSuspension(confirmedSuspended || (isBanned && unbanAsks) ? pubkey : null);
+  // unban prompt can name its end, and for the suspend dialog, which says when
+  // automatic lifting is off.
+  const timer = useTimedSuspension(confirmedSuspended || (isBanned && unbanAsks) || suspendDialogOpen ? pubkey : null);
   // Open for one account, like the duration dialog above.
   const [unbanDialogPubkey, setUnbanDialogPubkey] = useState<string | null>(null);
   // The prompt shows only under isBanned (see below), and Unban is disabled while one is
@@ -580,13 +594,19 @@ export function UserActions({
           )}
 
           <SuspensionDurationDialog
+            // A closing dialog's form stays mounted while it fades out. Without
+            // the key it would become the next account's form, and could send
+            // that account a note typed for this one.
+            key={pubkey}
             open={dialogPubkey === pubkey}
             onOpenChange={(open) => { if (!open) setDialogPubkey(null); }}
             mode={dialogMode}
             // undefined while the timer is unknown, so the dialog states no end it doesn't have.
             currentEndsAt={timer.record === undefined ? undefined : timer.record?.endsAt ?? null}
+            // autoLift is also false while the list is unread; a record or null means it has answered.
+            endNotTold={timer.record !== undefined && !timer.autoLift}
             isPending={dialogMode === 'change' ? changeEnd.isPending : suspendUserMutation.isPending}
-            onConfirm={async (duration) => {
+            onConfirm={async (duration, message) => {
               // The account and report are taken at the click, like every action here.
               const target = accountTarget;
               if (dialogMode === 'change') {
@@ -601,7 +621,7 @@ export function UserActions({
                   throw error;
                 });
               } else {
-                await suspendUserMutation.mutateAsync({ ...target, duration });
+                await suspendUserMutation.mutateAsync({ ...target, duration, message });
               }
             }}
           />
