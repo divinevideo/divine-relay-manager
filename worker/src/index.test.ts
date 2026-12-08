@@ -396,7 +396,7 @@ describe('notifyModerationService with a suspension reason and note', () => {
   const PK = 'e5'.repeat(32);
   const END = '2030-01-01T00:00:00.000Z';
   const NOTE = 'PRIVATE-NOTE';
-  const env = { MODERATION_ADMIN_URL: 'https://moderation.example', SERVICE_API_TOKEN: 'test-token' } as never;
+  const env = { MODERATION_ADMIN_URL: 'https://moderation.example', SERVICE_API_TOKEN: 'test-token' };
   const message = { reason: 'other', note: NOTE } as const;
   type End = Parameters<typeof notifyModerationService>[6];
 
@@ -410,9 +410,9 @@ describe('notifyModerationService with a suspension reason and note', () => {
       bodies.push(await (input as Request).json());
       return answers.shift() ?? Response.json({ dm_sent: true });
     });
-    const sent = await notifyModerationService(env, PK, 'ACCOUNT_SUSPENDED', 'r', undefined, undefined, end, undefined, suspension);
+    const sent = await notifyModerationService(env as never, PK, 'ACCOUNT_SUSPENDED', 'r', undefined, undefined, end, undefined, suspension);
     expect(logged.join()).not.toContain(NOTE);
-    return { sent, bodies, errors };
+    return { sent, bodies, errors, logged };
   }
   const confirmed = () => Response.json({ dm_sent: true, suspension_message: true });
   const refused = () => Response.json({ error: `bad note ${NOTE}` }, { status: 400 });
@@ -436,7 +436,7 @@ describe('notifyModerationService with a suspension reason and note', () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ dm_sent: true }));
-    await notifyModerationService(env, PK, 'ACCOUNT_SUSPENDED', 'r');
+    await notifyModerationService(env as never, PK, 'ACCOUNT_SUSPENDED', 'r');
     expect(errors).not.toHaveBeenCalled();
   });
 
@@ -467,6 +467,22 @@ describe('notifyModerationService with a suspension reason and note', () => {
 
   it('does not log a reason that repeats the note', async () => {
     await send([Response.json({ dm_sent: false, reason: `could not send ${NOTE}`, suspension_message: true })]);
+  });
+
+  it('logs a boolean delivery status even when the service sends an unexpected type', async () => {
+    const { sent, logged } = await send([Response.json({ dm_sent: 'unknown', suspension_message: true })]);
+    expect(sent).toBe(false);
+    expect(logged).toEqual(['[notifyModerationService] DM sent=false']);
+  });
+
+  it('logs only the error name when a notification with a note throws', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const serviceFetch = vi.fn().mockRejectedValue(new Error('notification failed'));
+    const waitUntil = vi.fn();
+    notifyAccountState({ ...env, MODERATION_API: { fetch: serviceFetch } } as never,
+      PK, 'ACCOUNT_SUSPENDED', 'r', { waitUntil } as unknown as ExecutionContext, undefined, undefined, message);
+    await Promise.all(waitUntil.mock.calls.map(c => c[0]));
+    expect(errors.mock.calls).toEqual([['[notifyAccountState] DM notification error:', 'Error']]);
   });
 
   it('still logs the error body when there is no note in the request', async () => {

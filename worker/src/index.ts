@@ -315,12 +315,12 @@ export async function notifyModerationService(
     ? await env.MODERATION_API.fetch(notifyRequest)
     : await fetch(notifyRequest);
 
-  // Nothing it answers is logged when a note was sent, in case it repeats the note.
-  const loggable = (text: string) => suspension?.note === undefined ? text : 'not logged, a note was sent';
+  // Log free-form response details only when the request carried no note.
+  const hasNote = suspension?.note !== undefined;
 
   if (!response.ok) {
-    const errorText = await response.text();
-    console.error(`[notifyModerationService] Failed: ${response.status} - ${loggable(errorText)}`);
+    const detail = hasNote ? '' : ` - ${await response.text().catch(() => 'unreadable response body')}`;
+    console.error(`[notifyModerationService] Failed: ${response.status}${detail}`);
     // A 400 means nothing was sent: an older moderation-service, or one whose rules have drifted
     // from ours. The person is already suspended, so they get the notice they would have had
     // without the message, rather than none. Any other failure may have sent it.
@@ -334,7 +334,7 @@ export async function notifyModerationService(
   }
   // Only an explicit dm_sent true counts as sent; a body we cannot read is not a send, and
   // neither is valid JSON that is not an object (null, say).
-  let result: { dm_sent?: unknown; reason?: string; suspension_message?: unknown };
+  let result: { dm_sent?: unknown; reason?: unknown; suspension_message?: unknown };
   try {
     const body: unknown = await response.json();
     if (body === null || typeof body !== 'object') {
@@ -350,8 +350,10 @@ export async function notifyModerationService(
     console.error(`[notifyModerationService] moderation-service did not confirm the suspension reason and note for ${recipientPubkey}: `
       + 'it may predate them and have sent the standard wording');
   }
-  console.log(`[notifyModerationService] DM sent=${result.dm_sent}${result.reason ? ` (${loggable(result.reason)})` : ''}`);
-  return result.dm_sent === true;
+  const sent = result.dm_sent === true;
+  const detail = !hasNote && typeof result.reason === 'string' && result.reason ? ` (${result.reason})` : '';
+  console.log(`[notifyModerationService] DM sent=${sent}${detail}`);
+  return sent;
 }
 
 /**
@@ -387,7 +389,8 @@ export function notifyAccountState(
         console.error('[notifyAccountState] onSent failed:', err);
       }
     })
-    .catch(err => console.error('[notifyAccountState] DM notification error:', err));
+    .catch(err => console.error('[notifyAccountState] DM notification error:',
+      suspension?.note === undefined ? err : errorNameOnly(err)));
   ctx.waitUntil(dmPromise);
 }
 
