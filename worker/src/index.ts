@@ -86,7 +86,9 @@ import {
   getSuspensionRecord,
   handleChangeSuspensionEnd,
   handleListSuspensions,
+  readDecisionsWithMessages,
   recordSuspensionDecision,
+  recordSuspensionWithMessage,
   replaceSuspensionRecord,
   type ReplaceResult,
   restoreAfterManualUnsuspend,
@@ -101,6 +103,11 @@ import {
   checkSuspensionDuration, DURATION_ERROR, isUnbanSuspensionChoice, SUSPENSION_ACTIONS, suspensionEndsAt,
   type SuspensionDuration, type UnbanSuspensionChoice, type UnbanSuspensionState,
 } from '../../shared/suspension';
+import { checkSuspensionMessage, describeSuspensionMessage, type SuspensionMessage } from '../../shared/suspension-message';
+
+// The message as sent to moderation-service, which refuses a `length` without an end date (endsAt)
+// and an end date without one.
+type SuspensionNotice = SuspensionMessage & { length?: SuspensionDuration };
 
 const COORDINATED_AUTO_HIDE_ACTIONS = new Set<string>(AUTO_HIDE_STATE_ACTIONS);
 
@@ -261,7 +268,10 @@ export async function notifyModerationService(
   // 400 (it requires endsAt on ACCOUNT_SUSPENSION_CHANGED), logged below and returned as not sent.
   end?: NoticeEnd,
   // Only the scheduler tick passes one (tickSuspensionIo).
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  // ACCOUNT_SUSPENDED only. An older moderation-service ignores it and sends today's wording,
+  // except that it refuses a withdrawn end on ACCOUNT_SUSPENDED with a 400.
+  suspension?: SuspensionNotice
 ): Promise<boolean> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -297,6 +307,7 @@ export async function notifyModerationService(
       ...(eventId && { eventId }),
       ...(typeof end === 'string' && end && { endsAt: end }),
       ...(typeof end === 'object' && end?.withdrawn === true && { endDateWithdrawn: true }),
+      ...(suspension && { suspension }),
     }),
   });
 
@@ -304,26 +315,42 @@ export async function notifyModerationService(
     ? await env.MODERATION_API.fetch(notifyRequest)
     : await fetch(notifyRequest);
 
+  // Nothing it answers is logged when a note was sent, in case it repeats the note.
+  const loggable = (text: string) => suspension?.note === undefined ? text : 'not logged, a note was sent';
+
   if (!response.ok) {
     const errorText = await response.text();
-    console.error(`[notifyModerationService] Failed: ${response.status} - ${errorText}`);
+    console.error(`[notifyModerationService] Failed: ${response.status} - ${loggable(errorText)}`);
+    // A 400 means nothing was sent: an older moderation-service, or one whose rules have drifted
+    // from ours. The person is already suspended, so they get the notice they would have had
+    // without the message, rather than none. Any other failure may have sent it.
+    if (response.status === 400 && suspension) {
+      console.error(`[notifyModerationService] Sending ${recipientPubkey} the suspension notice without the reason and note`);
+      return typeof end === 'object'
+        ? notifyModerationService(env, recipientPubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, sha256, eventId, end, signal)
+        : notifyModerationService(env, recipientPubkey, action, reason, sha256, eventId, end, signal);
+    }
     return false;
   }
   // Only an explicit dm_sent true counts as sent; a body we cannot read is not a send, and
   // neither is valid JSON that is not an object (null, say).
-  let result: { dm_sent?: unknown; reason?: string };
+  let result: { dm_sent?: unknown; reason?: string; suspension_message?: unknown };
   try {
     const body: unknown = await response.json();
     if (body === null || typeof body !== 'object') {
       console.error('[notifyModerationService] Response body is not an object');
       return false;
     }
-    result = body as { dm_sent?: unknown; reason?: string };
+    result = body;
   } catch {
     console.error('[notifyModerationService] Unreadable response body');
     return false;
   }
-  console.log(`[notifyModerationService] DM sent=${result.dm_sent}${result.reason ? ` (${result.reason})` : ''}`);
+  if (suspension && result.suspension_message !== true) {
+    console.error(`[notifyModerationService] moderation-service did not confirm the suspension reason and note for ${recipientPubkey}: `
+      + 'it may predate them and have sent the standard wording');
+  }
+  console.log(`[notifyModerationService] DM sent=${result.dm_sent}${result.reason ? ` (${loggable(result.reason)})` : ''}`);
   return result.dm_sent === true;
 }
 
@@ -344,13 +371,14 @@ export function notifyAccountState(
   end?: NoticeEnd,
   // Runs inside the same waitUntil, only after the send was accepted. Its failure is logged,
   // never thrown: it is a follow-up to a non-critical side effect.
-  onSent?: () => Promise<unknown>
+  onSent?: () => Promise<unknown>,
+  suspension?: SuspensionNotice
 ): void {
   if (!ctx) {
     console.warn(`[notifyAccountState] No ExecutionContext; skipping ${action} DM for ${pubkey}`);
     return;
   }
-  const dmPromise = notifyModerationService(env, pubkey, action, reason, undefined, undefined, end)
+  const dmPromise = notifyModerationService(env, pubkey, action, reason, undefined, undefined, end, undefined, suspension)
     .then(async sent => {
       if (!sent || !onSent) return;
       try {
@@ -1829,8 +1857,9 @@ type RelayRpcBody = {
   params?: (string | number | undefined)[];
   // suspendpubkey only. Present (from the suspend dialog): `duration` is a
   // SuspensionDuration, or null for no end date. Absent: a legacy suspend, which
-  // still replaces the record, open-ended, but writes no decision row.
-  suspension?: { duration: unknown };
+  // still replaces the record, open-ended, but writes no decision row. `message` is a
+  // SuspensionMessage for the person. Absent (an older tab): they get the standard wording.
+  suspension?: { duration: unknown; message?: unknown };
   // unbanpubkey only: what happens to a running suspension (resume | end_now | open_ended).
   // Absent means resume.
   suspensionChoice?: unknown;
@@ -1871,7 +1900,13 @@ async function handleRelayRpc(
   // as an argument because internal callers build a fresh Request with no headers.
   moderator?: string
 ): Promise<Response> {
-  const body = (await request.json()) as RelayRpcBody;
+  let body: RelayRpcBody;
+  try {
+    body = await request.json() as RelayRpcBody;
+  } catch {
+    // The parser's error quotes the body, which may hold a note to the person.
+    return jsonResponse({ success: false, error: 'Invalid JSON body' }, 400, corsHeaders);
+  }
   const response = runRelayRpc(body, env, corsHeaders, ctx, moderator);
   // A slow banpubkey now usually ends in success, so its Keycast mirror and DM
   // are registered late; keep the whole ban alive if the caller gives up first.
@@ -2058,6 +2093,7 @@ async function runRelayRpc(
   // value suspends nobody (Review Focus 5). duration null is an explicit "no end date".
   const suspensionField = body.method === 'suspendpubkey' && body.suspension != null ? body.suspension : undefined;
   let suspensionDuration: SuspensionDuration | null = null;
+  let suspensionMessage: SuspensionMessage | undefined;
   if (suspensionField !== undefined) {
     const duration = (suspensionField as { duration?: unknown }).duration;
     if (duration !== null) {
@@ -2066,6 +2102,15 @@ async function runRelayRpc(
         return jsonResponse({ success: false, error: DURATION_ERROR, code: 'invalid_duration' }, 400, corsHeaders);
       }
       suspensionDuration = checked.duration;
+    }
+    // Checked here for the same reason: moderation-service would refuse it only once the account
+    // is suspended.
+    if (suspensionField.message !== undefined) {
+      const checked = checkSuspensionMessage(suspensionField.message);
+      if (!checked.ok) {
+        return jsonResponse({ success: false, error: checked.error, code: 'invalid_suspension_message' }, 400, corsHeaders);
+      }
+      suspensionMessage = checked.message;
     }
   }
 
@@ -2140,7 +2185,8 @@ async function runRelayRpc(
   }
 
   // Only set for a suspend that came with the `suspension` field; legacy responses are unchanged.
-  let suspensionResponse: { endsAt: string | null; recorded: boolean; decisionRecorded: boolean } | undefined;
+  // messageRecorded only when it also came with a message.
+  let suspensionResponse: { endsAt: string | null; recorded: boolean; decisionRecorded: boolean; messageRecorded?: boolean } | undefined;
   // Only set for an unban: what became of a running suspension.
   let unbanSuspension: { state: UnbanSuspensionState; endsAt: string | null; decisionRecorded?: boolean } | undefined;
   let skippedChoice: 'non_canonical_pubkey' | undefined;
@@ -2237,12 +2283,18 @@ async function runRelayRpc(
             + `its timed suspension record, so a timed lift may have been in progress. ${checkAccount}`);
         }
         let decisionRecorded = false;
+        let messageRecorded = false;
         if (suspensionField !== undefined && env.DB) {
           const until = endsAt ? ` until ${endsAt}${recorded ? '' : ' (end date not saved)'}` : ', no end date';
-          decisionRecorded = await recordSuspensionDecision(env.DB, {
-            pubkey, action: SUSPENSION_ACTIONS.set, reason: `Suspended by moderator${until}`,
-            moderator: moderator ?? null, human: true,
-          });
+          const decision = {
+            pubkey, action: SUSPENSION_ACTIONS.set, reason: `Suspended by moderator${until}`, moderator: moderator ?? null,
+          };
+          if (suspensionMessage) {
+            ({ decisionRecorded, messageRecorded } = await recordSuspensionWithMessage(env.DB,
+              { ...decision, reason: `${decision.reason}; ${describeSuspensionMessage(suspensionMessage)}` }, suspensionMessage));
+          } else {
+            decisionRecorded = await recordSuspensionDecision(env.DB, { ...decision, human: true });
+          }
         }
         enforceKeycastState('suspend', pubkey, () => suspendUser(pubkey, 'moderation', env, moderator), ctx);
         // Which message follows what the person was last told. A recorded end is stated only
@@ -2251,21 +2303,28 @@ async function runRelayRpc(
         // told an end date, that date is withdrawn when this suspend has no end, or when lifting
         // is off (nothing lifts automatically, so the told date no longer applies); this is
         // gated by the flag, not the switch. Otherwise today's plain notice, no flag write.
+        // A message goes with whichever it is. Its length is stated only beside the end date, and
+        // a withdrawal becomes part of it, so the person gets one notice with the reason in it.
         const db = env.DB;
+        const noticeReason = reason || 'Account suspended by moderator';
         if (db && replaced.recorded && endsAt && autoLiftEnabled(env)) {
           const key = { pubkey, setAt: replaced.setAt, endsAt };
-          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', reason || 'Account suspended by moderator', ctx,
-            endsAt, () => markEndTold(db, key, 1));
+          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', noticeReason, ctx, endsAt, () => markEndTold(db, key, 1),
+            suspensionMessage && { ...suspensionMessage, ...(suspensionDuration && { length: suspensionDuration }) });
         } else if (db && replaced.recorded && replaced.endToldBefore && (endsAt === null || !autoLiftEnabled(env))) {
           // The last clause restates what the branch order already implies, to keep the rule readable.
           const key = { pubkey, setAt: replaced.setAt, endsAt };
-          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, ctx,
-            END_WITHDRAWN, () => markEndTold(db, key, 0));
+          const [action, text] = suspensionMessage
+            ? ['ACCOUNT_SUSPENDED', noticeReason] as const
+            : ['ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON] as const;
+          notifyAccountState(env, pubkey, action, text, ctx, END_WITHDRAWN, () => markEndTold(db, key, 0), suspensionMessage);
         } else {
-          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', reason || 'Account suspended by moderator', ctx);
+          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', noticeReason, ctx, undefined, undefined, suspensionMessage);
         }
         if (suspensionField !== undefined) {
-          suspensionResponse = { endsAt: recorded ? endsAt : null, recorded, decisionRecorded };
+          suspensionResponse = {
+            endsAt: recorded ? endsAt : null, recorded, decisionRecorded, ...(suspensionMessage && { messageRecorded }),
+          };
         }
         break;
       }
@@ -2774,15 +2833,11 @@ async function handleGetDecisions(
     // lowercase (#313). Widening it would also fold in a machine auto-hide row
     // written in uppercase before #315, which never hid the lowercase target
     // (see pendingReviewTargetStates).
-    const decisions = await env.DB.prepare(`
-      SELECT * FROM moderation_decisions
-      WHERE target_id = ?
-      ORDER BY created_at DESC, id DESC
-    `).bind(targetId).all();
+    const decisions = await readDecisionsWithMessages(env.DB, targetId);
 
     return new Response(JSON.stringify({
       success: true,
-      decisions: decisions.results || [],
+      decisions,
     }), {
       status: 200,
       headers: { 'Content-Type': 'application/json', ...corsHeaders },
