@@ -3075,7 +3075,10 @@ describe('scheduled cron — timed-suspension tick', () => {
     expect(String(tickLogs()[1][0])).toContain('"dueForManualLift":1');
   });
 
-  it.each(['notify', 'keycast'] as const)('gives the tick an io that stops waiting on a hung %s call', async (which) => {
+  it.each([
+    { which: 'notify', timeoutMs: 15_000 },
+    { which: 'keycast', timeoutMs: 10_000 },
+  ])('stops waiting on a hung $which call after $timeoutMs ms', async ({ which, timeoutMs }) => {
     const tick = vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
     const hung = vi.fn((_req: Request) => new Promise<Response>(() => {}));
     const env = {
@@ -3092,7 +3095,9 @@ describe('scheduled cron — timed-suspension tick', () => {
         ? io.notify('ab'.repeat(32), 'ACCOUNT_RESTORED', 'r')
         : io.keycastActivate('ab'.repeat(32), undefined, { expectedStatus: 'suspended' });
       call.then(v => { outcome = v; }, e => { outcome = e; });
-      await vi.advanceTimersByTimeAsync(15_000);
+      await vi.advanceTimersByTimeAsync(timeoutMs - 1);
+      expect(outcome).toBe('waiting');
+      await vi.advanceTimersByTimeAsync(1);
       if (which === 'notify') {
         expect(outcome).toMatchObject({ name: 'TimeoutError' });
         // The request the binding was given is aborted too.
