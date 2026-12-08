@@ -7,9 +7,9 @@ const getDecisions = vi.hoisted(() => vi.fn());
 vi.mock('@/hooks/useAdminApi', () => ({ useAdminApi: () => ({ getDecisions }) }));
 
 const PUBKEY = 'a'.repeat(64);
-const show = (pubkey: string) => render(
+const show = (pubkey: string, title?: string) => render(
   <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-    <AccountHistory pubkey={pubkey} />
+    <AccountHistory pubkey={pubkey} title={title} />
   </QueryClientProvider>,
 );
 
@@ -41,6 +41,17 @@ describe('AccountHistory', () => {
     getDecisions.mockReturnValue(new Promise(() => {}));
     show(PUBKEY);
     expect(screen.getByText('Loading actions on this account...')).toBeInTheDocument();
+  });
+
+  // A report pane can show two of these, for the reported account and the post's author, so each says whose.
+  it('names the account the way its title does while loading and on failure', async () => {
+    getDecisions.mockReturnValue(new Promise(() => {}));
+    const { unmount } = show(PUBKEY, "Actions on the post's author");
+    expect(screen.getByText("Loading actions on the post's author...")).toBeInTheDocument();
+    unmount();
+    getDecisions.mockRejectedValue(new Error('down'));
+    show(PUBKEY, "Actions on the post's author");
+    expect(await screen.findByText("Actions on the post's author could not be loaded.")).toBeInTheDocument();
   });
 
   it('shows nothing for an account with none', async () => {

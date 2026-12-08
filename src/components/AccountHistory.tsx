@@ -21,9 +21,10 @@ export function AccountHistoryCard({ account, history, title = 'Actions on this 
   const { decisions, hasDecisions, isPending, error } = history;
   if (!hasDecisions) {
     // Nothing on screen means nothing was done, so loading and failing say so. (With no account
-    // to read, the query never runs and stays pending.)
-    const status = error ? 'Actions on this account could not be loaded.'
-      : account && isPending ? 'Loading actions on this account...' : null;
+    // to read, the query never runs and stays pending.) Worded from the title, so when a report
+    // pane shows two of these, each says whose it is.
+    const status = error ? `${title} could not be loaded.`
+      : account && isPending ? `Loading ${title.charAt(0).toLowerCase()}${title.slice(1)}...` : null;
     return status && <p className="text-xs text-muted-foreground">{status}</p>;
   }
   return (
