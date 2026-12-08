@@ -41,8 +41,11 @@ export function SuspensionMessageFields({ draft, onChange, disabled }: {
 }) {
   const ids = useId();
   const noteRequired = draft.reason === 'other';
-  const used = suspensionNoteLength(draft.note);
-  const tooLong = used > SUSPENSION_NOTE_MAX;
+  const length = suspensionNoteLength(draft.note);
+  const tooLong = length > SUSPENSION_NOTE_MAX;
+  // Past its raw cap suspensionNoteLength gives UTF-16 units, so 1,001 emoji would show as 2002.
+  // Count characters there instead; under the cap the cleaned count is never the larger.
+  const used = tooLong ? Math.min(length, [...draft.note].length) : length;
   const missing = noteRequired && !tooLong && cleanSuspensionNote(draft.note) === null;
 
   return (

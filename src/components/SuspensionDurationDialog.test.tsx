@@ -203,6 +203,22 @@ describe('SuspensionDurationDialog', () => {
       expect(suspend()).toBeDisabled();
     });
 
+    // suspensionNoteLength stops counting characters past 2,000 UTF-16 units, so 1,001 emoji
+    // (2,002 units) must not jump to 2002. Under that cap the cleaned count stays: trailing spaces
+    // are not sent, so they are not counted.
+    it('keeps counting characters in a note far over the limit', () => {
+      open();
+      setReason('harassment_dms');
+      setNote(`${'a'.repeat(501)}${' '.repeat(100)}`);
+      expect(screen.getByText('501/500')).toBeInTheDocument();
+      setNote('\u{1F600}'.repeat(1000));
+      expect(screen.getByText('1000/500')).toBeInTheDocument();
+      setNote('\u{1F600}'.repeat(1001));
+      expect(screen.getByText('1001/500')).toBeInTheDocument();
+      expect(screen.getByText('Shorten the note to 500 characters.')).toBeInTheDocument();
+      expect(suspend()).toBeDisabled();
+    });
+
     it('keeps what was typed after a failure, and sends the same again', async () => {
       const onConfirm = vi.fn().mockRejectedValue(new Error('refused'));
       open({ onConfirm });
