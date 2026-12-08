@@ -26,6 +26,7 @@ import type { SexualCase } from "../../shared/sexual-quarantine";
 import type {
   SuspensionDuration, TimedSuspensionList, TimedSuspensionView, UnbanSuspensionChoice, UnbanSuspensionState,
 } from "../../shared/suspension";
+import type { SuspensionMessage } from "../../shared/suspension-message";
 import { handleLoginRefusal, isModeratorLoginRequired } from "./moderatorLoginRequired";
 import type {
   SuspendedAccountRequest,
@@ -618,8 +619,15 @@ export interface SuspendOutcome {
   /** The suspension record was written, including when the suspension has no end date. */
   recorded: boolean;
   decisionRecorded: boolean;
+  /**
+   * Whether the worker confirmed saving the message in the account's history.
+   * Independent of delivery. Absent when the request has no message or the worker predates this field.
+   */
+  messageRecorded?: boolean;
 }
 
+// `message` is what the person is told, and is sent only beside a duration. Its note goes
+// nowhere but suspension.message: the relay stores `params`.
 // `duration` undefined sends no `suspension` field (today's suspend); null sends
 // `{ duration: null }`, an explicit open end; a duration sets a timed suspension.
 // A response without `suspension` (a worker that predates timed suspensions)
@@ -628,20 +636,21 @@ export async function suspendPubkey(
   apiUrl: string,
   pubkey: string,
   reason?: string,
-  opts?: LoginOpts & { duration?: SuspensionDuration | null },
+  opts?: LoginOpts & { duration?: SuspensionDuration | null; message?: SuspensionMessage },
 ): Promise<SuspendOutcome> {
-  const { duration, ...login } = opts ?? {};
+  const { duration, message, ...login } = opts ?? {};
   const data = await postRelayRpc(apiUrl, {
     method: 'suspendpubkey',
     params: [pubkey, reason || 'Suspended via admin'],
-    ...(duration !== undefined && { suspension: { duration } }),
+    ...(duration !== undefined && { suspension: { duration, ...(message && { message }) } }),
   }, login);
-  const raw = data.suspension as { endsAt?: unknown; recorded?: unknown; decisionRecorded?: unknown } | undefined;
+  const raw = data.suspension as { endsAt?: unknown; recorded?: unknown; decisionRecorded?: unknown; messageRecorded?: unknown } | undefined;
   if (!raw || typeof raw !== 'object') return { endsAt: null, recorded: false, decisionRecorded: false };
   return {
     endsAt: typeof raw.endsAt === 'string' ? raw.endsAt : null,
     recorded: raw.recorded === true,
     decisionRecorded: raw.decisionRecorded === true,
+    ...(typeof raw.messageRecorded === 'boolean' && { messageRecorded: raw.messageRecorded }),
   };
 }
 
@@ -1219,6 +1228,8 @@ export interface ModerationDecision {
   moderator_pubkey?: string;
   report_id?: string;
   created_at: string;
+  /** What the moderator chose to tell the person, on a suspend that came with a message. Only getDecisions returns it. */
+  suspension_message?: SuspensionMessage;
 }
 
 // Log a moderation decision

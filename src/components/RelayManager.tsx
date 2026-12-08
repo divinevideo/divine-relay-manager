@@ -102,12 +102,10 @@ export function RelayManager() {
   // a genuine ?event= / ?pubkey= deep link whose &env= names the environment
   // just switched to: the switch was made to open that link.
   //
-  // Both are decided here, during render: Reports is not rendered at all for the
-  // pass in which the change is seen. An effect runs after the remounted
-  // screen's own mount effects, which would already have read the old cache and
-  // acted on the old URL. The effect clears the cache and cleans the URL, and
-  // settles only once the URL no longer carries the old report, so it does not
-  // depend on the router applying the navigation in the same pass.
+  // Hold Reports and Users during the switch. They share decision reads, and
+  // either could show the previous environment's history before the cache clears.
+  // The effect clears the cache and cleans the URL, then settles once the URL
+  // no longer carries the old report, even if the router navigates in a later pass.
   //
   // Not handled here: browser Back from the new environment's queue can still
   // return to an earlier report URL of the old environment. That is deferred,
@@ -127,7 +125,6 @@ export function RelayManager() {
   const linkIsForThisEnvironment = isDeepLink && !!linkEnvironment
     && linkEnvironment.relayUrl === config.relayUrl && linkEnvironment.apiUrl === config.apiUrl;
   const stripUrl = environmentChanged && urlCarriesReport && !linkIsForThisEnvironment;
-  const holdReports = environmentChanged;
   // The key whose reads the cache holds: the one it was last cleared for, and
   // the settled key whenever nothing is mid-change. A change to a different key
   // clears. A change undone before it settles must not leave the undone key
@@ -284,7 +281,7 @@ export function RelayManager() {
               Settings), so their bounded panels must scroll or long content runs
               past the shell's overflow-hidden. */}
           <TabsContent value="users" className="flex-1 min-h-0 overflow-y-auto mt-4">
-            <UserManagement selectedPubkey={params.pubkey} />
+            {!environmentChanged && <UserManagement selectedPubkey={params.pubkey} />}
           </TabsContent>
 
           <TabsContent value="reports" className="flex-1 min-h-0 mt-4">
@@ -292,7 +289,7 @@ export function RelayManager() {
                 belongs to the relay and API it was read from, so a switch starts
                 the screen over instead of leaving a report open that would act
                 on the new one. */}
-            {!holdReports && (
+            {!environmentChanged && (
               <Reports
                 key={environmentKey}
                 relayUrl={config.relayUrl}

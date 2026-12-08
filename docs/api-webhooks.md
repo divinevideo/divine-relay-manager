@@ -219,8 +219,9 @@ Execute NIP-86 relay management commands. This is the low-level interface used b
 (`note` is required when `reason` is `other`); the rules are in `shared/suspension-message.ts`. A bad
 message answers 400 `invalid_suspension_message` and suspends nobody. Never put the note in `params`: the relay stores those.
 
-With a message, the response's `suspension` includes `messageRecorded`: whether the message was saved in
-the account's history (`GET /api/decisions/<pubkey>`). It does not say whether the person was sent it.
+With a message, the response's `suspension` includes `messageRecorded`: whether saving the message in
+the account's history (`GET /api/decisions/<pubkey>`) was confirmed. `false` doesn't prove it wasn't saved,
+and isn't a reason to suspend again. It does not say whether the person was sent it.
 Moderation-service attempts to save the sent message, including the note, in its conversation history
 for moderators.
 

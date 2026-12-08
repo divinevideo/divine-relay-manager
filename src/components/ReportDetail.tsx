@@ -60,6 +60,8 @@ import { invalidateResolutionState } from "@/lib/queueInvalidation";
 import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
+import { AccountHistory, AccountHistoryCard } from "@/components/AccountHistory";
+import { DecisionList } from "@/components/DecisionList";
 import { HiveAIReport } from "@/components/HiveAIReport";
 import { AIDetectionReport } from "@/components/AIDetectionReport";
 import { MediaPreview } from "@/components/MediaPreview";
@@ -77,7 +79,9 @@ import { CopyableId, CopyableTags } from "@/components/CopyableId";
 import { RelatedReportsCard } from "@/components/RelatedReportsCard";
 import { ReportedListCard } from "@/components/ReportedListCard";
 import { LIST_KIND_LABEL, isListKind } from "../../shared/list-report";
+import { canonicalHex64 } from "../../shared/hex-id";
 import type { ReportTarget } from "../../shared/report-target";
+import { toUtcIso } from "../../shared/age-review";
 import { handledBeforeBanText, type HandledBeforeView } from "@/lib/reportResolution";
 import type { NostrEvent } from "@nostrify/nostrify";
 
@@ -346,10 +350,11 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // Get decision history for this target
   const decisionLog = useDecisionLog(context.target?.value);
 
-  // Also check decision log for the pubkey specifically (in case target is an event)
-  const pubkeyDecisionLog = useDecisionLog(
-    context.target?.type === 'event' ? context.reportedUser.pubkey : null
-  );
+  // The resolution banner uses the same account as the live moderation check.
+  const historyAccount = context.target?.type === 'event' ? canonicalHex64(reportedPubkey) : null;
+  const pubkeyDecisionLog = useDecisionLog(historyAccount);
+  // The post recovered from the admin API can name a different author than the report tag.
+  const postAuthor = context.target?.type === 'event' ? canonicalHex64(displayEvent?.pubkey) : null;
 
   // Relay is source of truth for current ban/delete status
   // D1 decisions are audit log only, not status indicators
@@ -997,7 +1002,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             <div className="bg-green-50 dark:bg-green-950/30 border border-green-200 dark:border-green-800 rounded-lg px-3 py-2 flex items-center gap-2">
               <CheckCircle className="h-4 w-4 text-green-600 shrink-0" />
               <p className="text-sm text-green-700 dark:text-green-400">
-                Last action: {lastHandlingDecision.action.replace(/_/g, ' ')} on {new Date(lastHandlingDecision.created_at || '').toLocaleDateString()}
+                Last action: {lastHandlingDecision.action.replace(/_/g, ' ')} on {new Date(toUtcIso(lastHandlingDecision.created_at) ?? '').toLocaleDateString()}
               </p>
             </div>
           )}
@@ -1050,7 +1055,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                       <p className="text-xs">
                         Deleted via relay admin
                         {decisionLog.decisions.find(d => d.action === 'delete_event' || d.action === 'delete')?.created_at &&
-                          ` on ${new Date(decisionLog.decisions.find(d => d.action === 'delete_event' || d.action === 'delete')!.created_at).toLocaleDateString()}`
+                          ` on ${new Date(toUtcIso(decisionLog.decisions.find(d => d.action === 'delete_event' || d.action === 'delete')!.created_at) ?? '').toLocaleDateString()}`
                         }
                       </p>
                     ) : (
@@ -1232,23 +1237,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 </CardTitle>
               </CardHeader>
               <CardContent className="py-0 pb-3">
-                <div className="space-y-2">
-                  {decisionLog.decisions.slice(0, 5).map((decision) => (
-                    <div key={decision.id} className="flex items-start justify-between text-xs p-2 bg-background rounded">
-                      <div>
-                        <Badge variant="outline" className="text-xs mb-1">
-                          {decision.action.replace(/_/g, ' ')}
-                        </Badge>
-                        {decision.reason && (
-                          <p className="text-muted-foreground mt-1">{decision.reason}</p>
-                        )}
-                      </div>
-                      <span className="text-muted-foreground shrink-0">
-                        {new Date(decision.created_at).toLocaleDateString()}
-                      </span>
-                    </div>
-                  ))}
-                </div>
+                <DecisionList key={context.target?.value} decisions={decisionLog.decisions} />
               </CardContent>
             </Card>
           )}
@@ -1545,6 +1534,20 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             }}
           />
           </>
+          )}
+
+          {/* Keep account decisions below the post. A recovered post can name a different author
+              than the report tag. The account actions below still act on the tagged account, so
+              its history stays on screen, and the author's is shown beside it, each one named. */}
+          {!context.threadLoading && !isBannedEventLoading && (
+            postAuthor && postAuthor !== historyAccount ? (
+              <>
+                {historyAccount && (
+                  <AccountHistoryCard account={historyAccount} history={pubkeyDecisionLog} title="Actions on the reported account" />
+                )}
+                <AccountHistory pubkey={postAuthor} title="Actions on the post's author" />
+              </>
+            ) : historyAccount && <AccountHistoryCard account={historyAccount} history={pubkeyDecisionLog} />
           )}
 
           <Separator />

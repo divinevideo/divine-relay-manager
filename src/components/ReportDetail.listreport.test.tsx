@@ -56,19 +56,23 @@ const decisionRows = vi.hoisted(() => ({
   handling: false,
 }));
 vi.mock('@/hooks/useDecisionLog', () => ({
-  useDecisionLog: () => ({
-    hasDecisions: decisionRows.value.length > 0,
-    hasHandlingDecisions: decisionRows.handling,
-    latestHandlingDecision: decisionRows.handling
-      ? decisionRows.value.find(row => !row.action.startsWith('auto_hide_'))
-      : undefined,
-    isPendingReview: false,
-    isDeleted: false,
-    isAutoHidden: false,
-    isAutoHideRestored: false,
-    decisions: decisionRows.value,
-    refetch: vi.fn(),
-  }),
+  useDecisionLog: (targetId: string | null) => {
+    const decisions = targetId === LIST_EVENT_ID ? decisionRows.value : [];
+    const hasHandlingDecisions = targetId === LIST_EVENT_ID && decisionRows.handling;
+    return {
+      decisions,
+      hasDecisions: decisions.length > 0,
+      hasHandlingDecisions,
+      latestHandlingDecision: hasHandlingDecisions
+        ? decisions.find(row => !row.action.startsWith('auto_hide_'))
+        : undefined,
+      isPendingReview: false,
+      isDeleted: false,
+      isAutoHidden: false,
+      isAutoHideRestored: false,
+      refetch: vi.fn(),
+    };
+  },
 }));
 vi.mock('@/hooks/useModerationStatus', () => ({
   useModerationStatus: () => status.value,
