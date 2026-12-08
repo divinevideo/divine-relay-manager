@@ -473,6 +473,21 @@ describe('UserActions', () => {
     );
   });
 
+  it('refreshes the account history after the bulk audit row is saved', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const historyKey = ['decisions', PUBKEY];
+    qc.setQueryData(historyKey, []);
+    let finishAudit!: () => void;
+    api.logDecision.mockImplementation(() => new Promise<void>(resolve => { finishAudit = resolve; }));
+    renderWithProvider(<UserActions pubkey={PUBKEY} />, qc);
+
+    fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'bulk_age_restrict' })));
+    expect(qc.getQueryState(historyKey)?.isInvalidated).toBe(false);
+    await act(async () => { finishAudit(); });
+    expect(qc.getQueryState(historyKey)?.isInvalidated).toBe(true);
+  });
+
   it('counts an overflow marker as the issues it stands for', async () => {
     // The worker stores 50 failures and counts the rest in "+N more".
     const failures = [...Array.from({ length: 50 }, (_, i) => `media:${i}:boom`), '+10 more'];

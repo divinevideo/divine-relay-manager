@@ -421,6 +421,7 @@ export function UserActions({
           action: job.action === 'delete-all' ? 'bulk_delete' : 'bulk_age_restrict',
           reason: `Bulk ${job.action}: ${job.mediaProcessed} media file(s)`,
         }))
+        .then(() => queryClient.invalidateQueries({ queryKey: ['decisions', job.pubkey], exact: true }))
         .catch((e) => console.warn('[UserActions] bulk audit log failed', e));
       onActionComplete?.(job.action === 'delete-all'
         ? { accountStatusChanged: false, action: 'delete-all' }
