@@ -2253,9 +2253,10 @@ async function runRelayRpc(
         if (racedLift) {
           // The timer claimed the row during the relay call. Its relay unsuspend is conditional on
           // the suspension it read, so it normally will not lift this one, and it holds back its
-          // restored message and Keycast activate if it sees the new suspension. But if its relay
-          // read came after this suspend landed (and before this record write), the suspension it
-          // read is this one and it may lift it, so neither text below promises otherwise. Its
+          // restored message and Keycast activate if it sees the new suspension. If its relay read
+          // came after this suspend landed, it read this one, and refuses one newer than its record
+          // (newerThanRecord). Only a suspend within a minute of the record's last end-date change
+          // gets past that, so neither text below promises it was not lifted. Its
           // claim is left alone. The moderator gets the pre-check's refusal; the person and
           // Keycast are told nothing here; the history records the relay suspend that did
           // happen; and a person checks the account in case the timer's writes went out.
