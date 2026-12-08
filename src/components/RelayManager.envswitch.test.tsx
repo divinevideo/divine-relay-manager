@@ -20,7 +20,7 @@ vi.mock('@/hooks/useAdminApi', () => ({
     const { config } = useAppContext();
     return {
       getDecisions: async () => [{
-        id: 1, action: 'suspend_user', target_id: account, target_type: 'pubkey', created_at: '2026-10-22 12:00:00',
+        id: 1, action: 'suspend_user', target_id: account, target_type: 'pubkey', created_at: new Date().toISOString(),
         suspension_message: { reason: 'other', note: config.apiUrl === otherApi ? newNote : oldNote },
       }],
     };

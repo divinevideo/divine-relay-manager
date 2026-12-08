@@ -1794,7 +1794,7 @@ describe('UserManagement paged Banned and Suspended lists', () => {
 
 // A suspension's reason and note are recorded under the account, so this is where to read them.
 describe('UserManagement actions on the selected account', () => {
-  const row = { id: 1, target_type: 'pubkey', target_id: PUBKEY, created_at: '2026-10-22 12:00:00' };
+  const row = { id: 1, target_type: 'pubkey', target_id: PUBKEY, created_at: new Date().toISOString() };
 
   it('shows them, and reads them again after an action on the page', async () => {
     vi.clearAllMocks();

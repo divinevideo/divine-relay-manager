@@ -1,5 +1,5 @@
-import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
 import type { ModerationDecision } from '@/lib/adminApi';
 import { DecisionList } from './DecisionList';
 
@@ -12,7 +12,7 @@ describe('DecisionList', () => {
   it('shows a note as plain text with its line breaks, without saying it was sent', () => {
     const note = '<b>One</b> **two**\n\nThree https://example.com';
     const { container } = render(<DecisionList decisions={[
-      row(1, { suspension_message: { reason: 'other', note } }),
+      row(1, { created_at: new Date().toISOString(), suspension_message: { reason: 'other', note } }),
     ]} />);
     const shown = screen.getByText((_t, el) => el?.tagName === 'P' && el.textContent === note);
     expect(shown).toHaveClass('whitespace-pre-wrap');
@@ -24,6 +24,22 @@ describe('DecisionList', () => {
   it('shows no note label on a decision without one', () => {
     render(<DecisionList decisions={[row(1, { suspension_message: { reason: 'harassment_dms' } }), row(2)]} />);
     expect(screen.queryByText('Note written for the person')).not.toBeInTheDocument();
+  });
+
+  it('hides a cached note at its UTC expiration while leaving the decision visible', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2027-10-22T11:59:59Z'));
+      render(<DecisionList decisions={[row(1, { suspension_message: { reason: 'other', note: 'About to expire' } })]} />);
+      expect(screen.getByText('About to expire')).toBeInTheDocument();
+
+      act(() => { vi.advanceTimersByTime(1_000); });
+
+      expect(screen.queryByText('About to expire')).not.toBeInTheDocument();
+      expect(screen.getByText('Reason 1')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // Notes are deleted after a year. The row keeps its words, whatever is left of the message.

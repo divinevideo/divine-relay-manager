@@ -132,7 +132,7 @@ const SUSPEND_ROW: ModerationDecision = {
   action: 'suspend_user',
   reason: 'Suspended by moderator, no end date; reason: harassment in DMs',
   moderator_pubkey: MOD_PUBKEY,
-  created_at: '2026-10-22 12:00:00',
+  created_at: new Date().toISOString(),
   suspension_message: { reason: 'harassment_dms', note: 'Please stop.' },
 };
 
