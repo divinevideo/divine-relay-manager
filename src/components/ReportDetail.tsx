@@ -60,7 +60,7 @@ import { invalidateResolutionState } from "@/lib/queueInvalidation";
 import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
-import { AccountHistory } from "@/components/AccountHistory";
+import { AccountHistoryCard } from "@/components/AccountHistory";
 import { DecisionList } from "@/components/DecisionList";
 import { HiveAIReport } from "@/components/HiveAIReport";
 import { AIDetectionReport } from "@/components/AIDetectionReport";
@@ -79,6 +79,7 @@ import { CopyableId, CopyableTags } from "@/components/CopyableId";
 import { RelatedReportsCard } from "@/components/RelatedReportsCard";
 import { ReportedListCard } from "@/components/ReportedListCard";
 import { LIST_KIND_LABEL, isListKind } from "../../shared/list-report";
+import { canonicalHex64 } from "../../shared/hex-id";
 import type { ReportTarget } from "../../shared/report-target";
 import { handledBeforeBanText, type HandledBeforeView } from "@/lib/reportResolution";
 import type { NostrEvent } from "@nostrify/nostrify";
@@ -348,10 +349,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // Get decision history for this target
   const decisionLog = useDecisionLog(context.target?.value);
 
-  // Also check decision log for the pubkey specifically (in case target is an event)
-  const pubkeyDecisionLog = useDecisionLog(
-    context.target?.type === 'event' ? context.reportedUser.pubkey : null
-  );
+  // Post reports also show the account's decisions. Its id can come from a report tag.
+  const historyAccount = context.target?.type === 'event' ? canonicalHex64(reportedPubkey) : null;
+  const pubkeyDecisionLog = useDecisionLog(historyAccount);
 
   // Relay is source of truth for current ban/delete status
   // D1 decisions are audit log only, not status indicators
@@ -1532,7 +1532,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
           />
           {/* A suspension is recorded under the account, so on a post report it is not in the
               decision history above. Down here, so a long one doesn't push the post down. */}
-          {context.target?.type === 'event' && <AccountHistory pubkey={context.reportedUser.pubkey} />}
+          {historyAccount && <AccountHistoryCard account={historyAccount} history={pubkeyDecisionLog} />}
           </>
           )}
 

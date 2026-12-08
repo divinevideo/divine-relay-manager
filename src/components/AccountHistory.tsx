@@ -7,10 +7,17 @@ import { canonicalHex64 } from '../../shared/hex-id';
 import { DecisionList } from './DecisionList';
 
 export function AccountHistory({ pubkey }: { pubkey: string | null | undefined }) {
-  // The id goes into the request path, and can come from a report's tags or the address bar.
+  // The id goes into the request path and can come from the address bar.
   const account = canonicalHex64(pubkey);
-  const { decisions, hasDecisions, isPending, error } = useDecisionLog(account);
+  const history = useDecisionLog(account);
+  return <AccountHistoryCard account={account} history={history} />;
+}
 
+export function AccountHistoryCard({ account, history }: {
+  account: string | null;
+  history: Pick<ReturnType<typeof useDecisionLog>, 'decisions' | 'hasDecisions' | 'isPending' | 'error'>;
+}) {
+  const { decisions, hasDecisions, isPending, error } = history;
   if (!hasDecisions) {
     // Nothing on screen means nothing was done, so loading and failing say so. (With no account
     // to read, the query never runs and stays pending.)
