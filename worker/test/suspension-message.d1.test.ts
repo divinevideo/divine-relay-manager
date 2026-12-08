@@ -83,7 +83,7 @@ async function call(path: string, init: RequestInit = {}, e: unknown = env()) {
   }), e as never, ctx);
   const text = await res.text();
   await Promise.allSettled(pending);
-  return { status: res.status, text, json: JSON.parse(text) as Record<string, unknown> };
+  return { status: res.status, headers: res.headers, text, json: JSON.parse(text) as Record<string, unknown> };
 }
 
 const PARAMS = [PK, 'Suspended by moderator'];
@@ -315,7 +315,8 @@ describe('reading a saved message', () => {
     await suspend({ duration: null });
     await suspend({ duration: null, message: FULL });
     await suspend({ duration: null, message: { reason: 'harassment_dms' } });
-    const { json } = await call(`/api/decisions/${PK}`);
+    const { headers, json } = await call(`/api/decisions/${PK}`);
+    expect(headers.get('Cache-Control')).toBe('private, no-store');
     const rows = json.decisions as Record<string, unknown>[];
     expect(rows.map(r => r.suspension_message)).toEqual([{ reason: 'harassment_dms' }, FULL, undefined]);
     // The oldest row has no message, so it reads exactly as before.

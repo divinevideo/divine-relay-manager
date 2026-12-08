@@ -2844,7 +2844,7 @@ async function handleGetDecisions(
       decisions,
     }), {
       status: 200,
-      headers: { 'Content-Type': 'application/json', ...corsHeaders },
+      headers: { 'Content-Type': 'application/json', ...corsHeaders, 'Cache-Control': 'private, no-store' },
     });
   } catch (error) {
     console.error('Get decisions error:', error);
