@@ -220,9 +220,9 @@ Execute NIP-86 relay management commands. This is the low-level interface used b
 message answers 400 `invalid_suspension_message` and suspends nobody. Never put the note in `params`: the relay stores those.
 
 With a message, the response's `suspension` includes `messageRecorded`: whether the message was saved in
-the account's history (`GET /api/decisions/<pubkey>`). It does not say whether the person was sent it. A
-sent message, including the note, is also kept in moderation-service's conversation history, which
-moderators can see.
+the account's history (`GET /api/decisions/<pubkey>`). It does not say whether the person was sent it.
+Moderation-service attempts to save the sent message, including the note, in its conversation history
+for moderators.
 
 **Response:**
 ```json
