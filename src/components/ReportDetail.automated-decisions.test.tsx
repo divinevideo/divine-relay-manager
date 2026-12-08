@@ -216,7 +216,7 @@ describe('ReportDetail on a target the worker has decided on', () => {
     expect(screen.queryByText(/Actions on this account/)).not.toBeInTheDocument();
   });
 
-  it('shows the history of the recovered post author when the report names another account', async () => {
+  it('shows the recovered post author history beside the reported account history the actions use', async () => {
     const author = '7'.repeat(64);
     reportTarget.value = { type: 'event', value: EVENT_ID };
     bannedEvent.value = { ...EVENT_REPORT, id: EVENT_ID, kind: 1, pubkey: author, tags: [] };
@@ -227,6 +227,8 @@ describe('ReportDetail on a target the worker has decided on', () => {
     renderDetail(EVENT_REPORT);
     expect(await screen.findByText("Actions on the post's author (1)")).toBeInTheDocument();
     expect(screen.getByText('Note for the post author.')).toBeInTheDocument();
-    expect(screen.queryByText('Please stop.')).not.toBeInTheDocument();
+    // Suspend acts on the tagged account, so its history stays on screen too.
+    expect(screen.getByText('Actions on the reported account (1)')).toBeInTheDocument();
+    expect(screen.getByText('Please stop.')).toBeInTheDocument();
   });
 });

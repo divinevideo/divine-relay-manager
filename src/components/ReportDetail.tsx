@@ -1535,12 +1535,18 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
           </>
           )}
 
-          {/* Keep account decisions below the post. A recovered post's author takes precedence
-              over the report tag, even if the profile above still shows the tagged account. */}
+          {/* Keep account decisions below the post. A recovered post can name a different author
+              than the report tag. The account actions below still act on the tagged account, so
+              its history stays on screen, and the author's is shown beside it, each one named. */}
           {!context.threadLoading && !isBannedEventLoading && (
-            postAuthor && postAuthor !== historyAccount
-              ? <AccountHistory pubkey={postAuthor} title="Actions on the post's author" />
-              : historyAccount && <AccountHistoryCard account={historyAccount} history={pubkeyDecisionLog} />
+            postAuthor && postAuthor !== historyAccount ? (
+              <>
+                {historyAccount && (
+                  <AccountHistoryCard account={historyAccount} history={pubkeyDecisionLog} title="Actions on the reported account" />
+                )}
+                <AccountHistory pubkey={postAuthor} title="Actions on the post's author" />
+              </>
+            ) : historyAccount && <AccountHistoryCard account={historyAccount} history={pubkeyDecisionLog} />
           )}
 
           <Separator />
