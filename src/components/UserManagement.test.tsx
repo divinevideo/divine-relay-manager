@@ -1813,4 +1813,22 @@ describe('UserManagement actions on the selected account', () => {
     fireEvent.click(await screen.findByRole('button', { name: /^Unsuspend$/i }));
     await waitFor(() => expect(api.getDecisions).toHaveBeenCalledTimes(2));
   });
+
+  it('reads them again after an action even while the first read is still answering', async () => {
+    vi.clearAllMocks();
+    onTestFinished(() => { api.getDecisions.mockImplementation(async () => []); });
+    // The first read hangs, as one sent before the action and answering after it would.
+    api.getDecisions.mockImplementationOnce(() => new Promise(() => {}));
+    api.getDecisions.mockResolvedValue([{ ...row, action: 'unsuspend_user' }]);
+    api.callRelayRpc.mockImplementation((method: string) =>
+      Promise.resolve(method === 'listsuspendedpubkeys' ? [{ pubkey: PUBKEY }] : []));
+    api.unsuspendPubkey.mockResolvedValue(undefined);
+    renderWithProvider();
+    await waitFor(() => expect(api.getDecisions).toHaveBeenCalledTimes(1));
+
+    fireEvent.mouseDown(screen.getByRole('tab', { name: /Suspended Users/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Unsuspend$/i }));
+    expect(await screen.findByText('unsuspend user')).toBeInTheDocument();
+    expect(api.getDecisions).toHaveBeenCalledTimes(2);
+  });
 });

@@ -246,8 +246,10 @@ export function UserManagement({ selectedPubkey }: UserManagementProps) {
     queryClient.invalidateQueries({ queryKey: ['allowed-users'] });
     queryClient.invalidateQueries({ queryKey: ['suspended-users'] });
     queryClient.invalidateQueries({ queryKey: ['suspended-pubkeys'] });
-    // The selected account's history.
-    queryClient.invalidateQueries({ queryKey: ['decisions'] });
+    // The selected account's history. Cancel first: a first read still in flight
+    // may predate the action, and with no data yet an invalidate would join it
+    // instead of reading again.
+    void queryClient.cancelQueries({ queryKey: ['decisions'] }).then(() => queryClient.invalidateQueries({ queryKey: ['decisions'] }));
     // Reset, not invalidate: after an action the timers on screen may be out of
     // date, and if the re-read fails the old end must not stay as if current;
     // the end line then says the end is unavailable.
