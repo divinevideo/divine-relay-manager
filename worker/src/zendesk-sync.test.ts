@@ -958,13 +958,25 @@ describe('moderation response with slow or failing Zendesk updates', () => {
     }, ...overrides });
   }
 
-  async function advanceWithIO(totalMs: number) {
-    // Crypto and Request bodies still settle on the real event loop. Let it
-    // turn between clock steps. Worker types do not declare Node's setImmediate.
+  // Advances the fake clock, but holds it while the request is waiting only on
+  // real work. NIP-98 signing hashes on Node's thread pool, whose real duration
+  // must not count as request time. With no fake timer pending, nothing in the
+  // request is waiting on the clock, so let the real event loop run until a
+  // timer is set or the answer arrives.
+  async function advanceWithIO(totalMs: number, answered: () => boolean) {
+    // Worker types do not declare Node's setImmediate.
     const { setImmediate: turn } = globalThis as unknown as { setImmediate: (cb: () => void) => void };
+    const nextTurn = () => new Promise<void>(resolve => turn(resolve));
+    // Real time (performance is not faked). Only ends a request that hangs, and
+    // before the test's own timeout, so this loop never reaches the next test's clock.
+    const giveUpAt = performance.now() + 4_000;
     for (let elapsed = 0; elapsed < totalMs; elapsed += 100) {
+      for (let i = 0; i < 5; i++) await nextTurn();
+      while (!answered() && vi.getTimerCount() === 0) {
+        if (performance.now() > giveUpAt) throw new Error('The request hung: no answer and no timer pending');
+        await nextTurn();
+      }
       await vi.advanceTimersByTimeAsync(100);
-      for (let i = 0; i < 5; i++) await new Promise<void>(resolve => turn(resolve));
     }
   }
 
@@ -1050,7 +1062,7 @@ describe('moderation response with slow or failing Zendesk updates', () => {
       respondedAt = Date.now();
       response = r;
     });
-    await advanceWithIO(40_000);
+    await advanceWithIO(40_000, () => response !== undefined);
 
     expect(response?.status).toBe(200);
     expect(respondedAt! - arrival).toBeLessThanOrEqual(25_000);
@@ -1122,7 +1134,7 @@ describe('moderation response with slow or failing Zendesk updates', () => {
       respondedAt = Date.now();
       response = r;
     });
-    await advanceWithIO(30_000);
+    await advanceWithIO(30_000, () => response !== undefined);
 
     expect(response?.status).toBe(200);
     expect(respondedAt! - arrival).toBeLessThanOrEqual(25_000);
