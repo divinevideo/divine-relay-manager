@@ -6,16 +6,17 @@ import { useDecisionLog } from '@/hooks/useDecisionLog';
 import { canonicalHex64 } from '../../shared/hex-id';
 import { DecisionList } from './DecisionList';
 
-export function AccountHistory({ pubkey }: { pubkey: string | null | undefined }) {
+export function AccountHistory({ pubkey, title }: { pubkey: string | null | undefined; title?: string }) {
   // The id goes into the request path and can come from the address bar.
   const account = canonicalHex64(pubkey);
   const history = useDecisionLog(account);
-  return <AccountHistoryCard account={account} history={history} />;
+  return <AccountHistoryCard account={account} history={history} title={title} />;
 }
 
-export function AccountHistoryCard({ account, history }: {
+export function AccountHistoryCard({ account, history, title = 'Actions on this account' }: {
   account: string | null;
   history: Pick<ReturnType<typeof useDecisionLog>, 'decisions' | 'hasDecisions' | 'isPending' | 'error'>;
+  title?: string;
 }) {
   const { decisions, hasDecisions, isPending, error } = history;
   if (!hasDecisions) {
@@ -30,7 +31,7 @@ export function AccountHistoryCard({ account, history }: {
       <CardHeader className="py-3">
         <CardTitle className="text-sm flex items-center gap-2 text-muted-foreground">
           <History className="h-4 w-4" />
-          Actions on this account ({decisions.length})
+          {title} ({decisions.length})
         </CardTitle>
       </CardHeader>
       <CardContent className="py-0 pb-3">

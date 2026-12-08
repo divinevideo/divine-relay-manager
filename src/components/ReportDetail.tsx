@@ -60,7 +60,7 @@ import { invalidateResolutionState } from "@/lib/queueInvalidation";
 import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
-import { AccountHistoryCard } from "@/components/AccountHistory";
+import { AccountHistory, AccountHistoryCard } from "@/components/AccountHistory";
 import { DecisionList } from "@/components/DecisionList";
 import { HiveAIReport } from "@/components/HiveAIReport";
 import { AIDetectionReport } from "@/components/AIDetectionReport";
@@ -349,9 +349,11 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // Get decision history for this target
   const decisionLog = useDecisionLog(context.target?.value);
 
-  // Post reports also show the account's decisions. Its id can come from a report tag.
+  // The resolution banner uses the same account as the live moderation check.
   const historyAccount = context.target?.type === 'event' ? canonicalHex64(reportedPubkey) : null;
   const pubkeyDecisionLog = useDecisionLog(historyAccount);
+  // The post recovered from the admin API can name a different author than the report tag.
+  const postAuthor = context.target?.type === 'event' ? canonicalHex64(displayEvent?.pubkey) : null;
 
   // Relay is source of truth for current ban/delete status
   // D1 decisions are audit log only, not status indicators
@@ -1530,10 +1532,15 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               }
             }}
           />
-          {/* A suspension is recorded under the account, so on a post report it is not in the
-              decision history above. Down here, so a long one doesn't push the post down. */}
-          {historyAccount && <AccountHistoryCard account={historyAccount} history={pubkeyDecisionLog} />}
           </>
+          )}
+
+          {/* Keep account decisions below the post. A recovered post's author takes precedence
+              over the report tag, even if the profile above still shows the tagged account. */}
+          {!context.threadLoading && !isBannedEventLoading && (
+            postAuthor && postAuthor !== historyAccount
+              ? <AccountHistory pubkey={postAuthor} title="Actions on the post's author" />
+              : historyAccount && <AccountHistoryCard account={historyAccount} history={pubkeyDecisionLog} />
           )}
 
           <Separator />
