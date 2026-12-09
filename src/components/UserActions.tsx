@@ -553,6 +553,9 @@ export function UserActions({
             <TooltipContent><p>Unban this user. They can post new content, but previously purged content is not restored.</p></TooltipContent>
           </Tooltip>
           <UnbanSuspensionDialog
+            // Keyed like Ban's: on an account change the old prompt unmounts at
+            // once, so its closing animation can't confirm for the new account.
+            key={`unban:${pubkey}`}
             open={unbanDialogPubkey === pubkey}
             onOpenChange={(open) => { if (!open) setUnbanDialogPubkey(null); }}
             // A failed refresh over an older copy is unknown here: that copy may

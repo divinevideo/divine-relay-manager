@@ -637,6 +637,25 @@ describe("while the post's author is being read", () => {
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
   });
 
+  // Both accounts are banned, and the named one's Unban prompt is open. The
+  // author is found: the prompt closes. (jsdom runs no closing animation, so the
+  // key that unmounts the old prompt during one is not what this pins.)
+  it('drops an open Unban prompt for the named account when the author is found', async () => {
+    vi.useFakeTimers();
+    status.value = { isUserBanned: true, isUserSuspended: null };
+    let answer!: (events: NostrEvent[]) => void;
+    query.mockReturnValueOnce(new Promise(resolve => { answer = resolve; })).mockReturnValue(new Promise(() => {}));
+    open();
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    fireEvent.click(screen.getByRole('button', { name: /Unban/ }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    expect(screen.getByRole('dialog', { name: 'Unban account' })).toBeInTheDocument();
+
+    await act(async () => { answer([POST]); await vi.advanceTimersByTimeAsync(10); });
+    expect(screen.getByTestId('reported-user')).toHaveTextContent(AUTHOR);
+    expect(screen.queryByRole('dialog', { name: 'Unban account', hidden: true })).not.toBeInTheDocument();
+  });
+
   it('gives way to the warning when the read fails', async () => {
     query.mockRejectedValue(new Error('relay down'));
     open();
