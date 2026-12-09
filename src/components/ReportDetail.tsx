@@ -1772,13 +1772,16 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
 
             {/* Report-specific actions */}
             <div className="flex flex-wrap gap-2">
-              {context.reportedUser.pubkey && !withholdAccountActions && (
+              {context.reportedUser.pubkey && (
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <div>
+                    {/* Withheld rather than unmounted, so a job started from an
+                        earlier report on this account is still followed. */}
+                    <div className={withholdAccountActions ? 'hidden' : undefined}>
                       <BulkDeleteByKind
                         // An open dialog closes if the account changes.
                         key={context.reportedUser.pubkey}
+                        withheld={withholdAccountActions}
                         pubkey={context.reportedUser.pubkey}
                         reportId={report?.id}
                         getModeratorToken={getModeratorToken}

@@ -91,13 +91,23 @@ vi.mock('@/components/HiveAIReport', () => ({ HiveAIReport: () => null }));
 vi.mock('@/components/AIDetectionReport', () => ({ AIDetectionReport: () => null }));
 vi.mock('@/components/MediaPreview', () => ({ MediaPreview: () => null }));
 vi.mock('@/components/ThreadModal', () => ({ ThreadModal: () => null }));
-// Holds an open state of its own, as the real one's dialog does.
+// Holds an open state of its own, as the real one's dialog does, and a job it
+// follows. Withheld, it closes the dialog and shows nothing, as the real one.
 vi.mock('@/components/BulkDeleteByKind', async () => {
   const { useState } = await import('react');
   return {
-    BulkDeleteByKind: ({ pubkey }: { pubkey: string }) => {
+    BulkDeleteByKind: ({ pubkey, withheld }: { pubkey: string; withheld?: boolean }) => {
       const [open, setOpen] = useState(false);
-      return <><button onClick={() => setOpen(true)}>Bulk Delete by Kind</button>{open && <div>bulk dialog for {pubkey}</div>}</>;
+      const [job, setJob] = useState(false);
+      if (withheld && open) setOpen(false);
+      if (withheld) return null;
+      return (
+        <>
+          <button onClick={() => setOpen(true)}>Bulk Delete by Kind</button>
+          {open && <div>bulk dialog for {pubkey}<button onClick={() => setJob(true)}>Start bulk job</button></div>}
+          {job && <div>bulk job for {pubkey}</div>}
+        </>
+      );
     },
   };
 });
@@ -280,6 +290,21 @@ describe('a post whose author could not be read', () => {
     // Beside the missing post, and in Technical Details.
     expect(screen.getAllByText('Account named in report:')).toHaveLength(2);
     expect(screen.queryByText('Author:')).not.toBeInTheDocument();
+  });
+
+  // A job started from a report where the moderator confirmed the account is
+  // still followed on another report about it that hasn't been confirmed.
+  it('keeps following a delete-by-kind job on another report about the same account', async () => {
+    const { show } = open();
+    await confirmNamedAccount();
+    fireEvent.click(screen.getByRole('button', { name: 'Bulk Delete by Kind' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Start bulk job' }));
+    show({ ...REPORT, id: '1'.repeat(64), tags: [['e', '2'.repeat(64)], ['p', NAMED]] });
+    await screen.findByRole('button', { name: ACT });
+    expect(shown()).toEqual([]);
+    expect(screen.queryByText(/bulk dialog for/)).not.toBeInTheDocument();
+    await confirmNamedAccount();
+    expect(screen.getByText(`bulk job for ${NAMED}`)).toBeInTheDocument();
   });
 
   it('keeps Unban available', async () => {
@@ -575,6 +600,18 @@ describe("while the post's author is being read", () => {
     expect(screen.getByText(BANNER)).toBeInTheDocument();
     await act(async () => { answer([POST]); await vi.advanceTimersByTimeAsync(10); });
     expect(screen.queryByText(BANNER)).not.toBeInTheDocument();
+    expect(screen.getByTestId('reported-user')).toHaveTextContent(AUTHOR);
+  });
+
+  // The post is found, but the thread's reads after it (ancestors, replies)
+  // have no time limit. The author found first still counts.
+  it('takes the author found before the rest of the thread answers', async () => {
+    vi.useFakeTimers();
+    query.mockResolvedValueOnce([POST]).mockReturnValue(new Promise(() => {}));
+    open();
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(screen.queryByText(BANNER)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: ACT })).not.toBeInTheDocument();
     expect(screen.getByTestId('reported-user')).toHaveTextContent(AUTHOR);
   });
 

@@ -562,6 +562,7 @@ export function UserActions({
             isPending={unbanUserMutation.isPending}
             timersLoading={timer.isLoading}
             autoLift={timer.autoLift}
+            undoOnly={undoOnly}
             // The account and report are taken at the click, like every action here.
             onConfirm={async (choice, version) => { await unbanUserMutation.mutateAsync({ ...accountTarget, choice, version }); }}
           />
