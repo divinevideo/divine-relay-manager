@@ -18,7 +18,6 @@ const MOD_PUBKEY = 'e'.repeat(64);
 const decisionsByTarget = vi.hoisted(() => ({ value: {} as Record<string, ModerationDecision[]> }));
 // The report's target, when a test needs a post instead of the account.
 const reportTarget = vi.hoisted(() => ({ value: null as { type: 'event' | 'pubkey'; value: string } | null }));
-const bannedEvent = vi.hoisted(() => ({ value: null as NostrEvent | null }));
 
 // The account-type label has its own tests; here it would need the account-status query.
 vi.mock('@/components/AccountTypeBadge', () => ({ AccountTypeLabel: () => null }));
@@ -46,7 +45,7 @@ vi.mock('@/hooks/useAppContext', () => ({
 vi.mock('@/hooks/useModerationStatus', () => ({
   useModerationStatus: () => moderationStatusMock({ isUserBanned: false, isEventGone: false }),
 }));
-vi.mock('@/hooks/useBannedEvent', () => ({ useBannedEvent: () => ({ data: bannedEvent.value, isLoading: false }) }));
+vi.mock('@/hooks/useBannedEvent', () => ({ useBannedEvent: () => ({ data: null, isLoading: false }) }));
 vi.mock('@/hooks/useUserSummary', () => ({ useUserSummary: () => ({ data: null, isLoading: false }) }));
 vi.mock('@/hooks/useMediaStatus', () => ({ useMediaStatus: () => ({ results: [] }) }));
 vi.mock('@/hooks/useReportContext', () => ({
@@ -54,6 +53,7 @@ vi.mock('@/hooks/useReportContext', () => ({
     target: reportTarget.value ?? { type: 'pubkey', value: REPORTED_PUBKEY },
     thread: { event: undefined, ancestors: [], replies: [] },
     threadLoading: false,
+    accountCheck: 'confirmed',
     reportedUser: { profile: undefined, pubkey: REPORTED_PUBKEY, isFunnelcakeUser: false },
     userStats: undefined,
     isLoading: false,
@@ -155,7 +155,6 @@ describe('ReportDetail on a target the worker has decided on', () => {
     vi.clearAllMocks();
     decisionsByTarget.value = {};
     reportTarget.value = null;
-    bannedEvent.value = null;
   });
 
   it('lists the decision without calling the target handled when it is the only one', async () => {
@@ -226,21 +225,5 @@ describe('ReportDetail on a target the worker has decided on', () => {
     expect(await screen.findByText('Already Handled (1 action)')).toBeInTheDocument();
     expect(screen.getAllByText('Please stop.')).toHaveLength(1);
     expect(screen.queryByText(/Actions on this account/)).not.toBeInTheDocument();
-  });
-
-  it('shows the recovered post author history beside the reported account history the actions use', async () => {
-    const author = '7'.repeat(64);
-    reportTarget.value = { type: 'event', value: EVENT_ID };
-    bannedEvent.value = { ...EVENT_REPORT, id: EVENT_ID, kind: 1, pubkey: author, tags: [] };
-    decisionsByTarget.value = {
-      [REPORTED_PUBKEY]: [SUSPEND_ROW],
-      [author]: [{ ...SUSPEND_ROW, id: 5, target_id: author, suspension_message: { reason: 'other', note: 'Note for the post author.' } }],
-    };
-    renderDetail(EVENT_REPORT);
-    expect(await screen.findByText("Actions on the post's author (1)")).toBeInTheDocument();
-    expect(screen.getByText('Note for the post author.')).toBeInTheDocument();
-    // Suspend acts on the tagged account, so its history stays on screen too.
-    expect(screen.getByText('Actions on the reported account (1)')).toBeInTheDocument();
-    expect(screen.getByText('Please stop.')).toBeInTheDocument();
   });
 });

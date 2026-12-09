@@ -1,12 +1,14 @@
 // ABOUTME: Panels that show moderators a suspended account's hidden content: one post, or the
 // ABOUTME: account's posts and profile. Opened by a click, audited, emptied on sign-out.
 
-import type { ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { NSchema as n, type NostrEvent } from '@nostrify/nostrify';
 import { EyeOff, LogIn, RefreshCw } from 'lucide-react';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { Button } from '@/components/ui/button';
 import { CopyableId } from '@/components/CopyableId';
+import { rememberPostAuthor } from '@/lib/postAuthors';
 import { ForeignAuthorWarning } from '@/components/ForeignAuthorWarning';
 import { MediaPreview } from '@/components/MediaPreview';
 import { useStartSignIn } from '@/hooks/useStartSignIn';
@@ -265,6 +267,16 @@ export function SuspendedPostViewer({ eventId, surface, showMediaByDefault, expe
   subject?: string;
 }) {
   const view = useSuspendedPost({ eventId, surface });
+  // The post's id fixes its author, so a hidden post this viewer opened names
+  // its author for any screen that asks (the report pane follows it). Only
+  // when it is the post asked for. Only the post's id and author are kept, never
+  // the post, which the hook drops whenever the session changes.
+  const queryClient = useQueryClient();
+  const opened = view.data?.event;
+  const openedAuthor = opened && opened.id.toLowerCase() === eventId.toLowerCase() ? opened.pubkey : undefined;
+  useEffect(() => {
+    if (openedAuthor) rememberPostAuthor(queryClient, eventId, openedAuthor);
+  }, [queryClient, eventId, openedAuthor]);
   // Checked first, at every render: no ready session shows nothing fetched.
   if (view.session !== 'ready') return <SessionGate session={view.session} />;
   if (view.status === 'idle') return <OpenButton label="View hidden post" onOpen={view.load} />;

@@ -10,13 +10,21 @@ import { useReportContext } from './useReportContext';
 
 vi.mock('@/hooks/useAppContext', () => ({ useAppContext: () => ({ config: { apiUrl: 'https://api.example.test' } }) }));
 // What the thread read holds right now: a post, a read that found none, or no read.
-const threadState = vi.hoisted(() => ({ event: undefined as NostrEvent | null | undefined }));
+const threadState = vi.hoisted(() => ({ event: undefined as NostrEvent | null | undefined, isLoading: false }));
 vi.mock('@/hooks/useThread', () => ({
   useThread: () => ({
     data: threadState.event === undefined ? undefined : { event: threadState.event, ancestors: [], replies: [] },
-    isLoading: false,
+    isLoading: threadState.isLoading,
     error: null,
   }),
+}));
+// What the admin read of a banned post answers: the post, or null for none.
+const bannedState = vi.hoisted(() => ({ event: null as NostrEvent | null, asked: false }));
+vi.mock('@/hooks/useBannedEvent', () => ({
+  useBannedEvent: (_id: string | undefined, enabled: boolean) => {
+    bannedState.asked = enabled;
+    return { data: enabled ? bannedState.event : undefined };
+  },
 }));
 vi.mock('@/hooks/useUserStats', () => ({ useUserStats: () => ({ data: undefined, isLoading: false, error: null }) }));
 
@@ -46,13 +54,16 @@ const report: NostrEvent = {
   sig: 'f'.repeat(128),
 };
 
+let client: QueryClient;
 function wrapper({ children }: { children: ReactNode }) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 
 beforeEach(() => {
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   threadState.event = undefined;
+  threadState.isLoading = false;
+  bannedState.event = null;
   authorState.loadingFor = undefined;
   authorState.result = { data: undefined, isLoading: true, error: null };
 });
@@ -155,5 +166,65 @@ describe('useReportContext reported account after a re-read finds no post', () =
     current = { ...report, tags: [['e', '5'.repeat(64)], ['p', OTHER]] };
     rerender();
     expect(result.current.reportedUser.pubkey).toBe(OTHER);
+  });
+});
+
+describe('useReportContext reported account on a banned post', () => {
+  // The p tag is the reporter's claim and isn't verified. The relay withholds a
+  // banned post from the thread read, but the admin read still returns it.
+  const POST_ID = '2'.repeat(64);
+  const AUTHOR = '3'.repeat(64);
+  const NAMED = '4'.repeat(64);
+  const post: NostrEvent = { ...report, id: POST_ID, pubkey: AUTHOR, kind: 1, tags: [] };
+  const postReport: NostrEvent = { ...report, tags: [['e', POST_ID], ['p', NAMED]] };
+
+  beforeEach(() => {
+    threadState.event = null;
+    bannedState.event = post;
+  });
+
+  it("takes the banned post's author over the p tag", () => {
+    const { result } = renderHook(() => useReportContext(postReport), { wrapper });
+    expect(result.current.reportedUser.pubkey).toBe(AUTHOR);
+    expect(result.current.postAuthor).toBe(AUTHOR);
+  });
+
+  // Suspending the author makes the worker refuse the next admin read.
+  it('keeps that author when a later admin read returns nothing', () => {
+    const { result, rerender } = renderHook(() => useReportContext(postReport), { wrapper });
+    bannedState.event = null;
+    rerender();
+    expect(result.current.reportedUser.pubkey).toBe(AUTHOR);
+  });
+
+  it('ignores a thread read that returned another post', () => {
+    threadState.event = { ...post, id: '5'.repeat(64) };
+    const { result } = renderHook(() => useReportContext(postReport), { wrapper });
+    expect(result.current.reportedUser.pubkey).toBe(NAMED);
+    expect(result.current.postAuthor).toBeUndefined();
+    expect(result.current.accountCheck).toBe('unconfirmed');
+  });
+
+  it('ignores an admin read that returned another post', () => {
+    bannedState.event = { ...post, id: '5'.repeat(64) };
+    const { result } = renderHook(() => useReportContext(postReport), { wrapper });
+    expect(result.current.reportedUser.pubkey).toBe(NAMED);
+    expect(result.current.postAuthor).toBeUndefined();
+  });
+
+  // ReportDetail asks on these terms too. Asking sooner would send the admin
+  // read for every report opened, not only those whose post is missing.
+  it.each([
+    ['the thread read is still out', () => { threadState.isLoading = true; }],
+    ['the thread read has the post', () => { threadState.event = post; }],
+  ])('does not ask for the banned post while %s', (_, arrange) => {
+    arrange();
+    renderHook(() => useReportContext(postReport), { wrapper });
+    expect(bannedState.asked).toBe(false);
+  });
+
+  it('asks for the banned post once the thread read finds none', () => {
+    renderHook(() => useReportContext(postReport), { wrapper });
+    expect(bannedState.asked).toBe(true);
   });
 });

@@ -117,6 +117,7 @@ vi.mock('@/hooks/useReportContext', () => ({
     target: { type: ctx.targetType, value: ctx.targetValue },
     thread: { event: TARGET_EVENT_OBJ, ancestors: [], replies: [] },
     threadLoading: false,
+    accountCheck: 'confirmed',
     reportedUser: { profile: undefined, pubkey: ctx.reportedPubkey, isFunnelcakeUser: false },
     userStats: undefined,
     isLoading: false,

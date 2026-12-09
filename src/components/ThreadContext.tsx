@@ -221,7 +221,7 @@ function ReportTagsFallback({ reportTags, targetEventId }: { reportTags?: string
           )}
           {reportedPubkey && (
             <div className="flex items-center gap-2 min-w-0">
-              <span className="font-medium w-20 shrink-0">Author:</span>
+              <span className="font-medium shrink-0">Account named in report:</span>
               <code className="bg-muted px-1 rounded truncate min-w-0">
                 {(() => { try { return nip19.npubEncode(reportedPubkey); } catch { return reportedPubkey; } })()}
               </code>

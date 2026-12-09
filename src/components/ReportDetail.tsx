@@ -39,6 +39,7 @@ import {
 import { useUserSummary } from "@/hooks/useUserSummary";
 import { useModerationStatus } from "@/hooks/useModerationStatus";
 import { ThreadContext } from "@/components/ThreadContext";
+import { NamedAccountNotice } from "@/components/NamedAccountNotice";
 import { UserProfileCard } from "@/components/UserProfileCard";
 import { SuspendedPostViewer } from "@/components/suspended/SuspendedContentPanel";
 import { deriveGoneCause } from "@/lib/goneCause";
@@ -60,7 +61,7 @@ import { invalidateResolutionState } from "@/lib/queueInvalidation";
 import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
-import { AccountHistory, AccountHistoryCard } from "@/components/AccountHistory";
+import { AccountHistoryCard } from "@/components/AccountHistory";
 import { DecisionList } from "@/components/DecisionList";
 import { HiveAIReport } from "@/components/HiveAIReport";
 import { AIDetectionReport } from "@/components/AIDetectionReport";
@@ -194,6 +195,17 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
 
   const context = useReportContext(report);
   const reportedPubkey = context.reportedUser.pubkey;
+  // Until the post's author is read, the pane's account is only the one the
+  // reporter named, which isn't verified. So what restricts that account waits
+  // for the moderator to confirm it. For this report and account only: cleared,
+  // not just ignored, when either changes, so coming back asks again.
+  const accountNamedOnly = context.accountCheck !== 'confirmed' && !!reportedPubkey;
+  const namedAccountKey = `${report?.id}:${reportedPubkey}`;
+  const [confirmedNamedAccount, setConfirmedNamedAccount] = useState<string | null>(null);
+  if (confirmedNamedAccount !== null && confirmedNamedAccount !== namedAccountKey) setConfirmedNamedAccount(null);
+  const namedAccountConfirmed = confirmedNamedAccount === namedAccountKey;
+  const accountActionsRef = useRef<HTMLDivElement>(null);
+  const withholdAccountActions = accountNamedOnly && !namedAccountConfirmed;
   // Linked-ticket panel inputs, scoped to the report's own target (see
   // linkedTicketTarget): an event-scoped report looks up only its event, a
   // pubkey-scoped report looks up the author.
@@ -353,8 +365,6 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // The resolution banner uses the same account as the live moderation check.
   const historyAccount = context.target?.type === 'event' ? canonicalHex64(reportedPubkey) : null;
   const pubkeyDecisionLog = useDecisionLog(historyAccount);
-  // The post recovered from the admin API can name a different author than the report tag.
-  const postAuthor = context.target?.type === 'event' ? canonicalHex64(displayEvent?.pubkey) : null;
 
   // Relay is source of truth for current ban/delete status
   // D1 decisions are audit log only, not status indicators
@@ -1457,7 +1467,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
           {/* Reported User - who created the reported content. Don't show skeleton while still searching for event. */}
           {(context.reportedUser.pubkey || (!context.isLoading && !isBannedEventLoading)) && (
           <>
-          <h4 className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Reported User</h4>
+          <h4 className="text-xs font-medium text-muted-foreground uppercase tracking-wide">{accountNamedOnly ? 'Account named by the reporter' : 'Reported User'}</h4>
           <AccountTypeLabel pubkey={context.reportedUser.pubkey} />
           <UserProfileCard
             key={report.id}
@@ -1477,7 +1487,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               // 1984 event, so it isn't guaranteed to be clean hex.
               navigate(`/events?pubkey=${encodeURIComponent(reportedPubkey)}`);
             } : undefined}
-            onDeleteEvent={async (eventId) => {
+            onDeleteEvent={withholdAccountActions ? undefined : async (eventId) => {
               try {
                 const act = api.asModerator(getModeratorToken()); // take the login at the click
                 await act.deleteEvent(eventId, 'Deleted from report review');
@@ -1536,18 +1546,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
           </>
           )}
 
-          {/* Keep account decisions below the post. A recovered post can name a different author
-              than the report tag. The account actions below still act on the tagged account, so
-              its history stays on screen, and the author's is shown beside it, each one named. */}
-          {!context.threadLoading && !isBannedEventLoading && (
-            postAuthor && postAuthor !== historyAccount ? (
-              <>
-                {historyAccount && (
-                  <AccountHistoryCard account={historyAccount} history={pubkeyDecisionLog} title="Actions on the reported account" />
-                )}
-                <AccountHistory pubkey={postAuthor} title="Actions on the post's author" />
-              </>
-            ) : historyAccount && <AccountHistoryCard account={historyAccount} history={pubkeyDecisionLog} />
+          {historyAccount && (
+            <AccountHistoryCard
+              account={historyAccount}
+              history={pubkeyDecisionLog}
+              title={accountNamedOnly ? 'Actions on the account named by the reporter' : undefined}
+            />
           )}
 
           <Separator />
@@ -1630,7 +1634,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                       size="xs"
                     />
                     {context.reportedUser.pubkey && context.target.type === 'event' && (
-                      <CopyableId value={context.reportedUser.pubkey} type="npub" label="Author:" size="xs" />
+                      <CopyableId value={context.reportedUser.pubkey} type="npub" label={accountNamedOnly ? 'Account named in report:' : 'Author:'} size="xs" />
                     )}
                   </div>
                 </div>
@@ -1713,7 +1717,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 eventId={context.target.value}
                 onEventRestored={rereadRestoredPost}
                 onEventBanned={markBannedEventStale}
-                pubkey={context.reportedUser.pubkey || ''}
+                // Deleting the post messages this account that its post was
+                // removed, so never the p tag's: that is the reporter's claim.
+                pubkey={context.postAuthor || ''}
                 mediaHashes={mediaHashes}
                 thumbnailHashes={thumbnailHashes}
                 mediaHashStatuses={mediaStatus.results}
@@ -1734,10 +1740,23 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             )}
 
             {/* User actions */}
+            {accountNamedOnly && reportedPubkey && (
+              <NamedAccountNotice
+                key={namedAccountKey}
+                pubkey={reportedPubkey}
+                name={context.reportedUser.profile?.display_name || context.reportedUser.profile?.name}
+                checking={context.accountCheck === 'checking'}
+                confirmed={namedAccountConfirmed}
+                onConfirm={() => setConfirmedNamedAccount(namedAccountKey)}
+                focusActions={() => accountActionsRef.current?.focus()}
+              />
+            )}
             {context.reportedUser.pubkey && (
               <UserActions
                 pubkey={context.reportedUser.pubkey}
                 context="report"
+                undoOnly={withholdAccountActions}
+                groupRef={accountActionsRef}
                 reportTarget={{ eventId: targetEventId, selection: selection.current.epoch }}
                 reportCategory={ageReviewCategory(report)}
                 // Pass null through. `?? undefined` handed UserActions an
@@ -1756,8 +1775,13 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               {context.reportedUser.pubkey && (
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <div>
+                    {/* Withheld rather than unmounted, so a job started from an
+                        earlier report on this account is still followed. */}
+                    <div className={withholdAccountActions ? 'hidden' : undefined}>
                       <BulkDeleteByKind
+                        // An open dialog closes if the account changes.
+                        key={context.reportedUser.pubkey}
+                        withheld={withholdAccountActions}
                         pubkey={context.reportedUser.pubkey}
                         reportId={report?.id}
                         getModeratorToken={getModeratorToken}

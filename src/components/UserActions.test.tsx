@@ -2293,3 +2293,34 @@ describe('UserActions suspend and cached banned-event reads', () => {
     expect(isBannedEventReadTainted(qc, OTHER, EVENT)).toBe(false);
   });
 });
+
+// The report pane hides its account actions again when it moves to a report whose
+// post's author isn't confirmed. What the group tells the moderator stays.
+describe('UserActions with only undo offered', () => {
+  const group = () => screen.queryByRole('group', { name: 'Account actions' });
+
+  it.each([
+    ['lost track of', () => api.getBulkJobStatus.mockRejectedValue(new Error('Network connection lost')), 'Lost track of the bulk action'],
+    ['finished with problems', () => api.getBulkJobStatus.mockResolvedValue(doneJob('age-gate-all', { failures: ['enumeration:x:y'] })), /The job finished/],
+  ])('still shows a bulk job it %s', async (_, arrange, text) => {
+    arrange();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const tree = (undoOnly: boolean) => (
+      <QueryClientProvider client={qc}>
+        <TooltipProvider><UserActions pubkey={PUBKEY} undoOnly={undoOnly} /></TooltipProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(tree(false));
+    fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+    await screen.findByText(text);
+    rerender(tree(true));
+    expect(screen.getByText(text)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Age Restrict All/i })).not.toBeInTheDocument();
+  });
+
+  // Age Review owns that account's suspension, so there is no Unsuspend here.
+  it('shows no empty group for a suspended account reported as under 16', () => {
+    renderWithProvider(<UserActions pubkey={PUBKEY} undoOnly isSuspended context="report" reportCategory="NS-underageUser" />);
+    expect(group()).not.toBeInTheDocument();
+  });
+});

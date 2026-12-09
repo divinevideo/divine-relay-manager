@@ -6,11 +6,11 @@ import { useDecisionLog } from '@/hooks/useDecisionLog';
 import { canonicalHex64 } from '../../shared/hex-id';
 import { DecisionList } from './DecisionList';
 
-export function AccountHistory({ pubkey, title }: { pubkey: string | null | undefined; title?: string }) {
+export function AccountHistory({ pubkey }: { pubkey: string | null | undefined }) {
   // The id goes into the request path and can come from the address bar.
   const account = canonicalHex64(pubkey);
   const history = useDecisionLog(account);
-  return <AccountHistoryCard account={account} history={history} title={title} />;
+  return <AccountHistoryCard account={account} history={history} />;
 }
 
 export function AccountHistoryCard({ account, history, title = 'Actions on this account' }: {
@@ -21,8 +21,8 @@ export function AccountHistoryCard({ account, history, title = 'Actions on this 
   const { decisions, hasDecisions, isPending, error } = history;
   if (!hasDecisions) {
     // Nothing on screen means nothing was done, so loading and failing say so. (With no account
-    // to read, the query never runs and stays pending.) Worded from the title, so when a report
-    // pane shows two of these, each says whose it is.
+    // to read, the query never runs and stays pending.) Worded from the title, which says whose
+    // history it is.
     const status = error ? `${title} could not be loaded.`
       : account && isPending ? `Loading ${title.charAt(0).toLowerCase()}${title.slice(1)}...` : null;
     return status && <p className="text-xs text-muted-foreground">{status}</p>;
