@@ -415,22 +415,46 @@ describe('a post whose author could not be read', () => {
 });
 
 // Each opening of the hidden post is recorded, so the pane must not take the post
-// away again. Real viewer and real account status: the status starts over, and the
-// viewer goes with it, if the pane changes account.
-it('keeps a hidden post a moderator opened on screen, whoever wrote it', async () => {
+// away again while it stays on the same account. Real viewer and real account
+// status: the status starts over, and the viewer goes with it, if the pane changes account.
+it('keeps a hidden post a moderator opened on screen when the named account wrote it', async () => {
   status.real = true;
   api.listBannedPubkeys.mockResolvedValue([]);
   api.listBannedEvents.mockResolvedValue([]);
   api.listSuspendedPubkeys.mockResolvedValue([{ pubkey: NAMED }]);
   api.verifyPubkeyBanned.mockResolvedValue(false);
   api.verifyEventDeleted.mockResolvedValue(true);
-  api.viewSuspendedPost.mockResolvedValue({ success: true, event: POST });
+  api.viewSuspendedPost.mockResolvedValue({ success: true, event: { ...POST, pubkey: NAMED } });
   open();
   fireEvent.click(await screen.findByRole('button', { name: 'View hidden post' }));
   expect(await screen.findByText('the reported post')).toBeInTheDocument();
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
   expect(screen.getByText('the reported post')).toBeInTheDocument();
+  expect(screen.getByTestId('reported-user')).toHaveTextContent(NAMED);
   expect(api.viewSuspendedPost).toHaveBeenCalledTimes(1);
+});
+
+// The audited viewer reads the post itself, so it can name the author too.
+it('moves to the author of a hidden post the moderator opened, closing a dialog left open', async () => {
+  status.real = true;
+  api.listBannedPubkeys.mockResolvedValue([]);
+  api.listBannedEvents.mockResolvedValue([]);
+  api.listSuspendedPubkeys.mockResolvedValue([{ pubkey: NAMED }, { pubkey: AUTHOR }]);
+  api.verifyPubkeyBanned.mockResolvedValue(false);
+  api.verifyEventDeleted.mockResolvedValue(true);
+  let answer!: (value: unknown) => void;
+  api.viewSuspendedPost.mockReturnValue(new Promise(resolve => { answer = resolve; }));
+  open();
+  await confirmNamedAccount();
+  fireEvent.click(await screen.findByRole('button', { name: 'View hidden post' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Ban User' }));
+  expect(await screen.findByRole('alertdialog')).toBeInTheDocument();
+
+  await act(async () => { answer({ success: true, event: POST }); });
+  await waitFor(() => expect(screen.getByTestId('reported-user')).toHaveTextContent(AUTHOR));
+  expect(screen.queryByText(BANNER)).not.toBeInTheDocument();
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+  expect(api.banPubkey).not.toHaveBeenCalled();
 });
 
 describe("when the post's author is read after all", () => {

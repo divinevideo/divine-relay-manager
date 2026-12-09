@@ -1,7 +1,9 @@
 // ABOUTME: Pins the suspended-content viewer panels: a click opens them, they are labelled,
 // ABOUTME: they follow the screen's media rule, they empty on sign-out, and errors map by code.
 import { useLayoutEffect, type ReactElement } from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render as renderInto, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { knownPostAuthor } from '@/lib/postAuthors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nip19 } from 'nostr-tools';
 import { MemoryRouter } from 'react-router-dom';
@@ -76,12 +78,20 @@ function accountPage(changes: Partial<SuspendedAccountResponse> = {}): Suspended
   };
 }
 
+// The post viewer records the author of a post it opened in the query cache's
+// author map, so every render gets a cache of its own.
+let queryClient: QueryClient;
+function render(ui: ReactElement) {
+  return renderInto(ui, { wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider> });
+}
+
 const fetchMock = vi.fn();
 function answerWith(body: unknown, status = 200) {
   fetchMock.mockImplementation(async () => Response.json(body, { status }));
 }
 
 beforeEach(() => {
+  queryClient = new QueryClient();
   ctx.isSignedIn = true;
   ctx.isResolving = false;
   ctx.pubkey = MOD;
@@ -132,6 +142,30 @@ function withCommitProbe(viewer: () => ReactElement, text: string) {
 const MOD_B = 'b'.repeat(64);
 
 describe('SuspendedPostViewer', () => {
+  // The report pane follows it, so its actions act on the post's real author.
+  it('records who wrote the post once it is open, and not before', async () => {
+    render(post());
+    expect(knownPostAuthor(queryClient, EVENT_ID)).toBeUndefined();
+    fireEvent.click(screen.getByRole('button', { name: 'View hidden post' }));
+    await waitFor(() => expect(knownPostAuthor(queryClient, EVENT_ID)).toBe(AUTHOR));
+  });
+
+  it('records it for the id asked for, however the answer spells it', async () => {
+    answerWith({ success: true, event: event(EVENT_ID.toUpperCase(), 'the hidden post') });
+    render(post());
+    fireEvent.click(screen.getByRole('button', { name: 'View hidden post' }));
+    await waitFor(() => expect(knownPostAuthor(queryClient, EVENT_ID)).toBe(AUTHOR));
+  });
+
+  it('records no author for an answer that is another post', async () => {
+    answerWith({ success: true, event: event(OLDER_ID, 'another post') });
+    render(post());
+    fireEvent.click(screen.getByRole('button', { name: 'View hidden post' }));
+    expect(await screen.findByText('another post')).toBeInTheDocument();
+    expect(knownPostAuthor(queryClient, EVENT_ID)).toBeUndefined();
+    expect(knownPostAuthor(queryClient, OLDER_ID)).toBeUndefined();
+  });
+
   it('starts closed, says viewing is recorded, and requests nothing', async () => {
     render(post());
 
