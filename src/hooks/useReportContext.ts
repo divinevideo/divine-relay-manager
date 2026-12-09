@@ -10,7 +10,7 @@ import { useUserStats } from "@/hooks/useUserStats";
 import { useAppContext } from "@/hooks/useAppContext";
 import type { NostrEvent } from "@nostrify/nostrify";
 import { getReportTarget } from "../../shared/report-target";
-import { knownPostAuthor, rememberPostAuthor } from "@/lib/postAuthors";
+import { rememberPostAuthor, usePostAuthor } from "@/lib/postAuthors";
 import { canonicalHex64 } from "../../shared/hex-id";
 
 // How long the pane waits to learn who wrote the post before it says it
@@ -77,7 +77,7 @@ export function useReportContext(report: NostrEvent | null) {
   const queryClient = useQueryClient();
   const readAuthor = authorOf(thread.data?.event) || authorOf(bannedPost);
   if (readAuthor && reportedEventId) rememberPostAuthor(queryClient, reportedEventId, readAuthor);
-  const knownAuthor = reportedEventId ? knownPostAuthor(queryClient, reportedEventId) : undefined;
+  const knownAuthor = usePostAuthor(queryClient, reportedEventId);
   // Only an author read from the post itself. The p tag is the reporter's
   // claim and isn't verified.
   const postAuthor = readAuthor || knownAuthor;

@@ -117,9 +117,9 @@ export function useThread(
       }
 
       // The post's author is known now, before the ancestor and reply reads,
-      // which have no time limit of their own. The report pane's author check
-      // reads it when its own limit runs out, so it doesn't fall back to the
-      // account the report names while this read is still going.
+      // which have no time limit of their own. The report pane follows it from
+      // here (usePostAuthor), so it never acts on the account the report names
+      // while this read is still going, even after its own limit ran out.
       if (event.id?.toLowerCase() === eventId.toLowerCase()) {
         rememberPostAuthor(queryClient, eventId, event.pubkey);
       }

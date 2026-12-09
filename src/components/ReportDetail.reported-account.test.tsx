@@ -615,6 +615,28 @@ describe("while the post's author is being read", () => {
     expect(screen.getByTestId('reported-user')).toHaveTextContent(AUTHOR);
   });
 
+  // The post answers only after the limit, once the moderator has confirmed
+  // the named account and opened Ban User, and the thread's reads after it are
+  // still out. The pane moves to the author at once and closes the dialog.
+  it('moves to an author found after the limit while the rest of the thread is out', async () => {
+    vi.useFakeTimers();
+    let answer!: (events: NostrEvent[]) => void;
+    query.mockReturnValueOnce(new Promise(resolve => { answer = resolve; })).mockReturnValue(new Promise(() => {}));
+    open();
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    fireEvent.click(screen.getByRole('button', { name: ACT }));
+    fireEvent.click(screen.getByRole('button', { name: 'Yes, show account actions' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    fireEvent.click(screen.getByRole('button', { name: 'Ban User' }));
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+
+    await act(async () => { answer([POST]); await vi.advanceTimersByTimeAsync(10); });
+    expect(screen.getByTestId('reported-user')).toHaveTextContent(AUTHOR);
+    expect(screen.queryByText(BANNER)).not.toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+
   it('gives way to the warning when the read fails', async () => {
     query.mockRejectedValue(new Error('relay down'));
     open();
