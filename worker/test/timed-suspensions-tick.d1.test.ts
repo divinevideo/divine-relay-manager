@@ -2816,17 +2816,18 @@ describe('the restored message', () => {
     expect(noticeAlerts(io)).toHaveLength(1);
   });
 
-  it('a definite failure on the resend alerts with the hand-send line', async () => {
+  // The resend's certain failure says nothing about the first send, which may have arrived.
+  it.each([['not_sent'], ['unknown']] as const)('a definite failure on the resend, after a first send that was %s, says to check the Messages view', async (first) => {
     await seed(PK);
-    const io = fakeIo({ notifyOutcome: inTurn<Outcome>('not_sent', 'not_sent') });
+    const io = fakeIo({ notifyOutcome: inTurn<Outcome>(first, 'not_sent') });
 
     await runTimedSuspensionTick(env(), io, NOW);
     await runTimedSuspensionTick(env(), io, at(5));
 
     expect(await notice()).toMatchObject({ restore_notice: 'failed', restore_notice_attempts: 2 });
     expect(noticeAlerts(io)[0]).toContain(
-      `• ${PK}: the restored message could not be sent after the automatic resend. `
-      + 'Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
+      `• ${PK}: the automatic resend of the restored message could not be sent. Check the Messages view first: an earlier one `
+      + 'may be there. Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
   });
 
   it('an undelivered alert is not marked, and the next tick alerts again', async () => {

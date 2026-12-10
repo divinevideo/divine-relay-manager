@@ -2306,12 +2306,16 @@ export async function runTimedSuspensionTick(
       const lineFor = (row: SuspensionRecord) => {
         const failed = row.restore_notice === 'failed';
         const resent = row.restore_notice_attempts >= RESTORE_NOTICE_MAX_ATTEMPTS;
-        return `• ${row.pubkey}: the restored message ${failed ? 'could not be sent' : 'may not have arrived'}`
-          + (resent
-            ? `${failed ? '' : ', even'} after the automatic resend. `
-            : `, and no automatic resend went out within ${RESTORE_NOTICE_WINDOW_HOURS} hours. `)
-          + (failed ? '' : 'Check the Messages view first: it may be there. ')
-          + MANUAL_RESTORE_NOTICE_CHECK;
+        // A resend that certainly failed says nothing about the first send, which may have arrived:
+        // only a single failed attempt rules out a message already there.
+        const what = failed && resent ? 'the automatic resend of the restored message could not be sent. '
+          : `the restored message ${failed ? 'could not be sent' : 'may not have arrived'}${resent
+            ? ', even after the automatic resend. '
+            : `, and no automatic resend went out within ${RESTORE_NOTICE_WINDOW_HOURS} hours. `}`;
+        const check = failed
+          ? (resent ? 'Check the Messages view first: an earlier one may be there. ' : '')
+          : 'Check the Messages view first: it may be there. ';
+        return `• ${row.pubkey}: ${what}${check}${MANUAL_RESTORE_NOTICE_CHECK}`;
       };
       const named = givenUp.slice(0, ALERT_MAX_LINES);
       const more = givenUp.length - named.length;
