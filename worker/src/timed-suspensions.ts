@@ -1152,6 +1152,14 @@ const ALERT_ERROR_CHARS = 200;
 const ALERT_MAX_LINES = 50;
 const STORED_ERROR_CHARS = 1000;
 const TIMER_REASON = 'Timed suspension ended';
+// The restored message after a timer lift (Matt's decision, 2026-12-10): a first send that did not
+// certainly go out (unconfirmed, failed, or a 'sending' claim left by a crash) is resent once, on
+// a later tick and only after the account is re-checked as clear to restore. A person may get the
+// message twice: accepted. If the resend does not go out either, or none could be made within
+// RESTORE_NOTICE_WINDOW_HOURS of the first, a person is alerted and the timer stops.
+export const RESTORE_NOTICE_MAX_ATTEMPTS = 2;
+export const RESTORE_NOTICE_WINDOW_HOURS = 24;
+const NOTICE_STATE: Record<NoticeOutcome, RestoreNoticeState> = { sent: 'sent', not_sent: 'failed', unknown: 'unconfirmed' };
 const RECOVERED_REASON = 'Timed suspension ended (recovered; restored message may not have gone out)';
 const NOT_SUSPENDED_REASON = 'Account was no longer suspended';
 // The timer cannot always know whether its own lift landed before the newer suspension (the
@@ -1384,9 +1392,14 @@ export async function runTimedSuspensionTick(
   // message. Phase 2 finishes Keycast later but never sends that message (decision 14), so an
   // unreadable re-read there means the person would never be told: alert, for a hand send.
   // (A ban needs no message; a moderator's change sends its own.)
-  const clearToRestore = async (
-    cur: RowCursor, a: { messageWithheld: boolean },
-  ): Promise<'clear' | 'retry' | 'suspended_again'> => {
+  // The reads behind clearToRestore, with no writes and no alert lines, so the resend of a
+  // restored message (Phase 2b) can make the same check. Same reads in the same order: ban, case,
+  // relay suspended list, then the record. `why` carries a thrown read's error text.
+  type RestoreRead =
+    | { kind: 'clear' } | { kind: 'banned' } | { kind: 'ban_unreadable'; why: string }
+    | { kind: 'case_open' } | { kind: 'case_unreadable'; why: string }
+    | { kind: 'suspended_again' } | { kind: 'list_unreadable'; why: string } | { kind: 'changed' };
+  const restoreRead = async (cur: RowCursor): Promise<RestoreRead> => {
     let ban: boolean | 'unknown';
     let why = '';
     try {
@@ -1395,17 +1408,8 @@ export async function runTimedSuspensionTick(
       ban = 'unknown';
       why = `: ${errorText(error)}`;
     }
-    if (ban !== false) {
-      if (ban !== true && a.messageWithheld) {
-        eventLines.set(cur.pubkey,
-          `• ${cur.pubkey}: keycast step, the relay lift landed but the ban list could not be re-read, so the `
-          + 'restored message was not sent. ' + MANUAL_RESTORE_NOTICE_CHECK);
-      }
-      await fail(cur, ban === true
-        ? 'banned before the restore'
-        : `relay ban list unreadable before the restore${why}`);
-      return 'retry';
-    }
+    if (ban === true) return { kind: 'banned' };
+    if (ban !== false) return { kind: 'ban_unreadable', why };
     let caseOpen: unknown;
     let caseWhy = '';
     try {
@@ -1414,20 +1418,8 @@ export async function runTimedSuspensionTick(
       caseOpen = 'unknown';
       caseWhy = `: ${errorText(error)}`;
     }
-    if (caseOpen !== false) {
-      if (a.messageWithheld) {
-        // Phase 2 never sends the message. A closed case alone does not show that an account
-        // is restored: the relay can still have a newer suspension or a ban.
-        const what = caseOpen === true ? 'an age-review case opened' : 'the age-review case check failed';
-        eventLines.set(cur.pubkey,
-          `• ${cur.pubkey}: keycast step, the relay lift landed but ${what} before the restore, so the `
-          + 'restored message was not sent and Keycast was left as it is. ' + MANUAL_RESTORE_NOTICE_CHECK);
-      }
-      await fail(cur, caseOpen === true
-        ? 'age-review case open before the restore'
-        : `age-review check failed before the restore${caseWhy}`);
-      return 'retry';
-    }
+    if (caseOpen === true) return { kind: 'case_open' };
+    if (caseOpen !== false) return { kind: 'case_unreadable', why: caseWhy };
     let entry: SuspensionEntry | 'unknown' | undefined;
     let entryWhy = '';
     try {
@@ -1437,23 +1429,71 @@ export async function runTimedSuspensionTick(
       entryWhy = `: ${errorText(error)}`;
     }
     // Any suspended entry, an age_review one included: the newer suspension owns the account.
-    if (typeof entry === 'object' && entry !== null && entry.suspended === true) return 'suspended_again';
-    if (typeof entry !== 'object' || entry === null || entry.suspended !== false) {
-      if (a.messageWithheld) {
-        eventLines.set(cur.pubkey,
-          `• ${cur.pubkey}: keycast step, the relay lift landed but the suspended list could not be re-read, so the `
-          + 'restored message was not sent. ' + MANUAL_RESTORE_NOTICE_CHECK);
-      }
-      await fail(cur, `relay suspended list unreadable before the restore${entryWhy}`);
-      return 'retry';
-    }
+    if (typeof entry === 'object' && entry !== null && entry.suspended === true) return { kind: 'suspended_again' };
+    if (typeof entry !== 'object' || entry === null || entry.suspended !== false) return { kind: 'list_unreadable', why: entryWhy };
     const current = await getSuspensionRecord(db, cur.pubkey);
-    if (current?.version !== cur.version) {
-      // A moderator acted: their change stands, and nothing is written over it.
-      console.log(`[timedSuspensionTick] ${cur.pubkey} changed before the restore; skipped`);
-      return 'retry';
+    if (current?.version !== cur.version) return { kind: 'changed' };
+    return { kind: 'clear' };
+  };
+
+  // restoreRead in the coarser terms the resend acts on.
+  const restoreCheck = async (
+    cur: RowCursor,
+  ): Promise<'clear' | 'banned' | 'case_open' | 'suspended_again' | 'unreadable' | 'changed'> => {
+    const read = await restoreRead(cur);
+    switch (read.kind) {
+      case 'ban_unreadable': case 'case_unreadable': case 'list_unreadable': return 'unreadable';
+      default: return read.kind;
     }
-    return 'clear';
+  };
+
+  const clearToRestore = async (
+    cur: RowCursor, a: { messageWithheld: boolean },
+  ): Promise<'clear' | 'retry' | 'suspended_again'> => {
+    const read = await restoreRead(cur);
+    switch (read.kind) {
+      case 'clear':
+      case 'suspended_again':
+        return read.kind;
+      case 'banned':
+        await fail(cur, 'banned before the restore');
+        return 'retry';
+      case 'ban_unreadable':
+        if (a.messageWithheld) {
+          eventLines.set(cur.pubkey,
+            `• ${cur.pubkey}: keycast step, the relay lift landed but the ban list could not be re-read, so the `
+            + 'restored message was not sent. ' + MANUAL_RESTORE_NOTICE_CHECK);
+        }
+        await fail(cur, `relay ban list unreadable before the restore${read.why}`);
+        return 'retry';
+      case 'case_open':
+      case 'case_unreadable': {
+        if (a.messageWithheld) {
+          // Phase 2 never sends the message. A closed case alone does not show that an account
+          // is restored: the relay can still have a newer suspension or a ban.
+          const what = read.kind === 'case_open' ? 'an age-review case opened' : 'the age-review case check failed';
+          eventLines.set(cur.pubkey,
+            `• ${cur.pubkey}: keycast step, the relay lift landed but ${what} before the restore, so the `
+            + 'restored message was not sent and Keycast was left as it is. ' + MANUAL_RESTORE_NOTICE_CHECK);
+        }
+        await fail(cur, read.kind === 'case_open'
+          ? 'age-review case open before the restore'
+          : `age-review check failed before the restore${read.why}`);
+        return 'retry';
+      }
+      case 'list_unreadable':
+        if (a.messageWithheld) {
+          eventLines.set(cur.pubkey,
+            `• ${cur.pubkey}: keycast step, the relay lift landed but the suspended list could not be re-read, so the `
+            + 'restored message was not sent. ' + MANUAL_RESTORE_NOTICE_CHECK);
+        }
+        await fail(cur, `relay suspended list unreadable before the restore${read.why}`);
+        return 'retry';
+      case 'changed':
+        // A moderator acted: their change stands, and nothing is written over it.
+        console.log(`[timedSuspensionTick] ${cur.pubkey} changed before the restore; skipped`);
+        return 'retry';
+    }
   };
 
   // Decision A's hold-back: suspended again after the timer's relay lift. The timer's own
@@ -1572,18 +1612,27 @@ export async function runTimedSuspensionTick(
     // after the restored notice has been attempted. If this best-effort clear fails, the
     // Keycast failure write below clears it.
     await clearEndTold(db, pubkey, setAt);
+    // Claim the restored message before sending it, so a crash after the send leaves 'sending'
+    // (resent at most once, once stale; see Phase 2b). Losing means a moderator changed the record
+    // after the re-check: their change stands, so no message and no Keycast call.
+    if (!(await cas(cur, { restore_notice: 'sending', restore_notice_attempts: 1, restore_notice_at: nowIso }))) {
+      console.log(`[timedSuspensionTick] ${pubkey} changed before the restored message; no message sent`);
+      return;
+    }
     // Start the restored notice and Keycast activation together. Keycast activates only an
-    // account it still reads as suspended.
-    const { keycast: leg } = await restoreAfterTimedLift(io, pubkey, { reason: TIMER_REASON, expectedVersion: keycastVersion });
-    if (leg === 'failed') return fail(cur, 'Keycast activate failed', { end_told: 0 });
+    // account it still reads as suspended, at the version it read.
+    const { keycast: leg, notice } = await restoreAfterTimedLift(io, pubkey, { reason: TIMER_REASON, expectedVersion: keycastVersion });
+    // What became of the message rides in the same write that records the Keycast result.
+    const restore_notice = NOTICE_STATE[notice];
+    if (leg === 'failed') return fail(cur, 'Keycast activate failed', { end_told: 0, restore_notice });
     if (leg === 'conflict') {
       // Changed in Keycast since the tick's Keycast read. The restored message started alongside
       // the activate.
-      await settleAfterConflict(cur);
+      await settleAfterConflict(cur, { restore_notice });
       return;
     }
     // The suspension ended even if delivery of the restored notice is unconfirmed.
-    await cas(cur, { status: 'lifted', end_told: 0 });
+    await cas(cur, { status: 'lifted', end_told: 0, restore_notice });
   };
 
   // Phase 0: release 'lifting' claims a crashed or timed-out tick left behind. A claim whose
@@ -1980,6 +2029,63 @@ export async function runTimedSuspensionTick(
     console.error('[timedSuspensionTick] Keycast retry phase failed:', errorText(error));
   }
 
+  // Phase 2b: resend a restored message that did not certainly go out, once. Only rows whose
+  // relay lift landed, within RESTORE_NOTICE_WINDOW_HOURS of the first send, and never in the
+  // tick that made the first send. A 'sending' claim counts once it is STALE_CLAIM_MINUTES old (a
+  // tick that crashed after claiming); a fresher one may still be in flight. Re-checked first,
+  // like the first send: banned, under an open age-review case or suspended again means no
+  // resend ('withheld', and no alert: there is nothing to tell the person). Unreadable or changed
+  // writes nothing, so a later tick in the window tries again. Each row in its own try/catch, and
+  // never counted as a lift attempt.
+  try {
+    const { results: unconfirmed } = await db.prepare(`
+      SELECT * FROM timed_suspensions
+      WHERE status IN ('lifted','keycast_pending') AND restore_notice_attempts < ?
+        AND datetime(restore_notice_at) >= datetime(?, ?)
+        AND (restore_notice IN ('failed','unconfirmed')
+          OR (restore_notice = 'sending' AND datetime(restore_notice_at) < datetime(?, ?)))
+      ORDER BY datetime(restore_notice_at), pubkey LIMIT ?
+    `).bind(
+      RESTORE_NOTICE_MAX_ATTEMPTS, nowIso, `-${RESTORE_NOTICE_WINDOW_HOURS} hours`,
+      nowIso, `-${STALE_CLAIM_MINUTES} minutes`, TICK_BATCH,
+    ).all<SuspensionRecord>();
+    for (const row of unconfirmed.filter(r => !handledInPhase1.has(r.pubkey))) {
+      const cur: RowCursor = { pubkey: row.pubkey, version: row.version, attempts: row.attempts };
+      try {
+        const check = await restoreCheck(cur);
+        if (check === 'banned' || check === 'case_open' || check === 'suspended_again') {
+          await cas(cur, { restore_notice: 'withheld' });
+          console.log(`[timedSuspensionTick] ${row.pubkey}: restored message not resent (${check})`);
+          continue;
+        }
+        if (check !== 'clear') {
+          console.log(`[timedSuspensionTick] ${row.pubkey}: restored message resend waits (${check})`);
+          continue;
+        }
+        if (!(await cas(cur, {
+          restore_notice: 'sending', restore_notice_attempts: RESTORE_NOTICE_MAX_ATTEMPTS, restore_notice_at: nowIso,
+        }))) {
+          console.log(`[timedSuspensionTick] ${row.pubkey} changed before the restored message resend; skipped`);
+          continue;
+        }
+        let outcome: NoticeOutcome;
+        try {
+          outcome = await io.notifyOutcome(row.pubkey, 'ACCOUNT_RESTORED', TIMER_REASON);
+        } catch (error) {
+          console.error(`[timedSuspensionTick] restored message resend threw for ${row.pubkey}:`, errorText(error));
+          outcome = 'unknown';
+        }
+        const state = NOTICE_STATE[outcome] ?? 'unconfirmed';
+        await cas(cur, { restore_notice: state });
+        console.log(`[timedSuspensionTick] ${row.pubkey}: restored message resent (${state})`);
+      } catch (error) {
+        console.error(`[timedSuspensionTick] restored message resend failed for ${row.pubkey}:`, errorText(error));
+      }
+    }
+  } catch (error) {
+    console.error('[timedSuspensionTick] restored message resend phase failed:', errorText(error));
+  }
+
   // Phase 3: one alert per tick for rows that keep failing (throttled per row) and for any
   // Phase 0 recovery.
   try {
@@ -2028,6 +2134,65 @@ export async function runTimedSuspensionTick(
     }
   } catch (error) {
     console.error('[timedSuspensionTick] alert phase failed:', errorText(error));
+  }
+
+  // Phase 3, restored messages: one alert per tick naming each restored message the timer has
+  // given up on, so a person sends it by hand. Given up on: the resend did not go out (or a
+  // 'sending' claim from it is stale), or no resend went out within the window. Each row is
+  // named once: marked only when the alert was delivered, so an undelivered one is retried.
+  try {
+    const { results: givenUp } = await db.prepare(`
+      SELECT * FROM timed_suspensions
+      WHERE status IN ('lifted','keycast_pending') AND restore_notice IN ('failed','unconfirmed','sending')
+        AND restore_notice_alerted_at IS NULL
+        AND ((restore_notice_attempts >= ?
+              AND (restore_notice <> 'sending' OR datetime(restore_notice_at) < datetime(?, ?)))
+          OR datetime(restore_notice_at) < datetime(?, ?))
+      ORDER BY datetime(restore_notice_at), pubkey
+    `).bind(
+      RESTORE_NOTICE_MAX_ATTEMPTS, nowIso, `-${STALE_CLAIM_MINUTES} minutes`, nowIso, `-${RESTORE_NOTICE_WINDOW_HOURS} hours`,
+    ).all<SuspensionRecord>();
+    if (givenUp.length > 0) {
+      const lineFor = (row: SuspensionRecord) => {
+        const resent = row.restore_notice_attempts >= RESTORE_NOTICE_MAX_ATTEMPTS;
+        if (row.restore_notice === 'failed') {
+          return resent
+            ? `• ${row.pubkey}: the restored message could not be sent after the automatic resend. Send it by hand.`
+            : `• ${row.pubkey}: the restored message could not be sent, and no automatic resend went out within `
+              + `${RESTORE_NOTICE_WINDOW_HOURS} hours. Send it by hand.`;
+        }
+        return resent
+          ? `• ${row.pubkey}: the restored message may not have arrived, even after the automatic resend. `
+            + 'Check the Messages view and send it by hand if it is missing.'
+          : `• ${row.pubkey}: the restored message may not have arrived, and no automatic resend went out within `
+            + `${RESTORE_NOTICE_WINDOW_HOURS} hours. Check the Messages view and send it by hand if it is missing.`;
+      };
+      const named = givenUp.slice(0, ALERT_MAX_LINES);
+      const more = givenUp.length - named.length;
+      const text = `:envelope: [${env.ENVIRONMENT ?? 'unknown'}] ${givenUp.length} restored message(s) not confirmed\n`
+        + named.map(lineFor).join('\n') + (more > 0 ? `\n+${more} more` : '');
+      let sent = false;
+      try {
+        sent = (await io.alert(text)) === true;
+      } catch (error) {
+        console.error('[timedSuspensionTick] restored message alert threw:', errorText(error));
+      }
+      if (!sent) {
+        // The log is the trace, uncapped. Not marked, so the next tick names them again.
+        console.error(`[timedSuspensionTick] restored message alert not delivered: [${env.ENVIRONMENT ?? 'unknown'}] `
+          + `${givenUp.length} restored message(s) not confirmed\n${givenUp.map(lineFor).join('\n')}`);
+      } else {
+        for (const row of named) {
+          try {
+            await casSuspensionRecord(db, row.pubkey, row.version, { restore_notice_alerted_at: nowIso });
+          } catch (error) {
+            console.error(`[timedSuspensionTick] could not mark ${row.pubkey}'s restored message alerted:`, errorText(error));
+          }
+        }
+      }
+    }
+  } catch (error) {
+    console.error('[timedSuspensionTick] restored message alert phase failed:', errorText(error));
   }
 
   return summary;
