@@ -3290,8 +3290,8 @@ describe('scheduled cron — timed-suspension tick', () => {
       expect(outcome).toBe('waiting');
       await vi.advanceTimersByTimeAsync(1);
       if (which === 'notify') {
-        // It may still have gone out: unknown, never a rejection.
-        expect(outcome).toBe('unknown');
+        // It may still have gone out: an answer of its own, never a rejection.
+        expect(outcome).toBe('timed_out');
         // The request the binding was given is aborted too.
         expect(hung.mock.calls[0][0].signal.aborted).toBe(true);
       } else {

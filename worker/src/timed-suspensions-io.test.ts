@@ -390,7 +390,7 @@ describe('tickSuspensionIo time limits', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('a notice that never answers is unknown at the limit and is told to stop', async () => {
+  it('a notice that never answers is timed out at the limit and is told to stop', async () => {
     let signal: AbortSignal | undefined;
     const io = tickSuspensionIo(env(), (s) => { signal = s; return never(); });
     const seen = watch(io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r'));
@@ -398,7 +398,7 @@ describe('tickSuspensionIo time limits', () => {
     expect(seen.now).toBe('waiting');
     expect(signal?.aborted).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
-    expect(seen.now).toBe('unknown');
+    expect(seen.now).toBe('timed_out');
     expect(signal?.aborted).toBe(true);
   });
 

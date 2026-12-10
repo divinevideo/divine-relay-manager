@@ -22,7 +22,7 @@ const ALERT_TIMEOUT_MS = 5_000;
 // read, are not.
 // Message service: it allows itself two 5s relay steps in turn (look up the person's relays, then
 // publish) plus its own storage. A shorter limit would cut off sends that were about to finish,
-// and the tick never sends this message again.
+// and each of those is sent a second time: a message that timed out is resent once (Phase 2b).
 export const TICK_NOTICE_TIMEOUT_MS = 15_000;
 // Keycast write: longer than the 5s read, because giving up on a write leaves it unknown whether
 // it landed and puts the account's login off to the next tick.
@@ -147,7 +147,7 @@ async function withTimeLimit<T>(what: string, ms: number, work: (signal: AbortSi
  * Keycast write, so one that hangs does not hold up the other accounts. Moderator actions keep
  * liveSuspensionIo: there a message that timed out but was delivered would not be recorded as sent.
  *
- * A timed-out call may still have landed. The message: notifyOutcome answers 'unknown', which the
+ * A timed-out call may still have landed. The message: notifyOutcome answers 'timed_out', which the
  * timer records as unconfirmed and resends at most once on a later tick (an accepted chance of a
  * second message). The Keycast write: a failed result, so the record stays keycast_pending; the
  * next tick reads Keycast first and settles if the write landed, or writes again only if still
@@ -158,13 +158,13 @@ export function tickSuspensionIo(
   notify: (signal: AbortSignal, ...args: Parameters<SuspensionIo['notify']>) => Promise<NoticeOutcome>,
   limits = { noticeMs: TICK_NOTICE_TIMEOUT_MS, keycastWriteMs: TICK_KEYCAST_WRITE_TIMEOUT_MS },
 ): SuspensionIo {
-  // Never rejects: a timeout or a throw may have sent the message, so it is unknown.
+  // Never rejects: a timeout or a throw may have sent the message, so neither is 'not_sent'.
   const outcome = async (...args: Parameters<SuspensionIo['notify']>): Promise<NoticeOutcome> => {
     try {
       return await withTimeLimit('restored message', limits.noticeMs, signal => notify(signal, ...args));
     } catch (error) {
       console.error('[tickSuspensionIo] message outcome unknown:', errorNameOnly(error));
-      return 'unknown';
+      return errorNameOnly(error) === 'TimeoutError' ? 'timed_out' : 'unknown';
     }
   };
   return {

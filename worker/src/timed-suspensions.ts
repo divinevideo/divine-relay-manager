@@ -491,8 +491,9 @@ export type KeycastStatusRead = 'active' | 'suspended' | 'banned' | 'none' | 'un
 // not return one (a build without it) or the status was not readable.
 export type KeycastStatusVersioned = { status: KeycastStatusRead; version: number | null };
 // What became of a restored message: delivered (dm_sent true), certainly not delivered, or not
-// known (a timeout, a network error, an unexpected answer: it may have gone out).
-export type NoticeOutcome = 'sent' | 'not_sent' | 'unknown';
+// known (a network error, an unexpected answer: it may have gone out). 'timed_out' is not known
+// either, told apart because it means the message service is not answering (Phase 2b stops on it).
+export type NoticeOutcome = 'sent' | 'not_sent' | 'unknown' | 'timed_out';
 
 export type ConditionalLift =
   | { outcome: 'lifted' }
@@ -1177,7 +1178,9 @@ const TIMER_REASON = 'Timed suspension ended';
 // RESTORE_NOTICE_WINDOW_HOURS of the first, a person is alerted and the timer stops.
 export const RESTORE_NOTICE_MAX_ATTEMPTS = 2;
 export const RESTORE_NOTICE_WINDOW_HOURS = 24;
-const NOTICE_STATE: Record<NoticeOutcome, RestoreNoticeState> = { sent: 'sent', not_sent: 'failed', unknown: 'unconfirmed' };
+const NOTICE_STATE: Record<NoticeOutcome, RestoreNoticeState> = {
+  sent: 'sent', not_sent: 'failed', unknown: 'unconfirmed', timed_out: 'unconfirmed',
+};
 const RECOVERED_REASON = 'Timed suspension ended (recovered; restored message may not have gone out)';
 const NOT_SUSPENDED_REASON = 'Account was no longer suspended';
 // The timer cannot always know whether its own lift landed before the newer suspension (the
@@ -2135,8 +2138,13 @@ export async function runTimedSuspensionTick(
   // resend ('withheld', and no alert: there is nothing to tell the person). Unreadable or changed
   // writes nothing, so a later tick in the window tries again. Each row in its own try/catch, and
   // never counted as a lift attempt.
+  // Not with automatic lifting off: Keycast is then left as it is, so the person may have no login
+  // to read it with. The alert at the end of the window hands those messages to a person.
+  // A resend that times out ends the phase for this tick: the service is not answering, and a
+  // batch waiting out the limit in turn would outlast the cron interval. The rows not reached keep
+  // their one resend for the next tick.
   try {
-    const { results: unconfirmed } = await db.prepare(`
+    const unconfirmed = !autoLift ? [] : (await db.prepare(`
       SELECT * FROM timed_suspensions
       WHERE status IN ('lifted','keycast_pending') AND restore_notice_attempts < ?
         AND datetime(restore_notice_at) >= datetime(?, ?)
@@ -2146,7 +2154,7 @@ export async function runTimedSuspensionTick(
     `).bind(
       RESTORE_NOTICE_MAX_ATTEMPTS, nowIso, `-${RESTORE_NOTICE_WINDOW_HOURS} hours`,
       nowIso, `-${STALE_CLAIM_MINUTES} minutes`, TICK_BATCH,
-    ).all<SuspensionRecord>();
+    ).all<SuspensionRecord>()).results;
     for (const row of unconfirmed.filter(r => !handledInPhase1.has(r.pubkey))) {
       const cur: RowCursor = { pubkey: row.pubkey, version: row.version, attempts: row.attempts };
       try {
@@ -2176,6 +2184,10 @@ export async function runTimedSuspensionTick(
         const state = NOTICE_STATE[outcome] ?? 'unconfirmed';
         await recordNoticeOutcome(db, { pubkey: row.pubkey, setAt: row.set_at, attempt: RESTORE_NOTICE_MAX_ATTEMPTS }, state);
         console.log(`[timedSuspensionTick] ${row.pubkey}: restored message resent (${state})`);
+        if (outcome === 'timed_out') {
+          console.error('[timedSuspensionTick] the message service is not answering; the other resends wait for the next tick');
+          break;
+        }
       } catch (error) {
         console.error(`[timedSuspensionTick] restored message resend failed for ${row.pubkey}:`, errorText(error));
       }
@@ -2238,6 +2250,8 @@ export async function runTimedSuspensionTick(
   // given up on, so a person sends it by hand. Given up on: the resend did not go out (or a
   // 'sending' claim from it is stale), or no resend went out within the window. Each row is
   // named once: marked only when the alert was delivered, so an undelivered one is retried.
+  // Marked after the alert, not claimed before it, so two overlapping ticks can both name a row:
+  // a duplicate alert is better than one lost to a crash between the claim and the alert.
   try {
     const { results: givenUp } = await db.prepare(`
       SELECT * FROM timed_suspensions
@@ -2252,18 +2266,14 @@ export async function runTimedSuspensionTick(
     ).all<SuspensionRecord>();
     if (givenUp.length > 0) {
       const lineFor = (row: SuspensionRecord) => {
+        const failed = row.restore_notice === 'failed';
         const resent = row.restore_notice_attempts >= RESTORE_NOTICE_MAX_ATTEMPTS;
-        if (row.restore_notice === 'failed') {
-          return resent
-            ? `• ${row.pubkey}: the restored message could not be sent after the automatic resend. Send it by hand.`
-            : `• ${row.pubkey}: the restored message could not be sent, and no automatic resend went out within `
-              + `${RESTORE_NOTICE_WINDOW_HOURS} hours. Send it by hand.`;
-        }
-        return resent
-          ? `• ${row.pubkey}: the restored message may not have arrived, even after the automatic resend. `
-            + 'Check the Messages view and send it by hand if it is missing.'
-          : `• ${row.pubkey}: the restored message may not have arrived, and no automatic resend went out within `
-            + `${RESTORE_NOTICE_WINDOW_HOURS} hours. Check the Messages view and send it by hand if it is missing.`;
+        return `• ${row.pubkey}: the restored message ${failed ? 'could not be sent' : 'may not have arrived'}`
+          + (resent
+            ? `${failed ? '' : ', even'} after the automatic resend. `
+            : `, and no automatic resend went out within ${RESTORE_NOTICE_WINDOW_HOURS} hours. `)
+          + (failed ? '' : 'Check the Messages view first: it may be there. ')
+          + MANUAL_RESTORE_NOTICE_CHECK;
       };
       const named = givenUp.slice(0, ALERT_MAX_LINES);
       const more = givenUp.length - named.length;

@@ -2540,7 +2540,7 @@ describe('a Keycast refusal (409)', () => {
 // account is still clear to restore; if the resend also does not go out, a person is alerted and
 // the timer stops. A person may get the message twice: accepted.
 describe('the restored message', () => {
-  type Outcome = 'sent' | 'not_sent' | 'unknown';
+  type Outcome = Awaited<ReturnType<SuspensionIo['notifyOutcome']>>;
   type Read = Awaited<ReturnType<SuspensionIo['readSuspension']>>;
   const at1: Read = { suspended: true, reason: 'policy', suspendedAt: SA1 };
   const noticeAlerts = (io: FakeIo) =>
@@ -2635,7 +2635,8 @@ describe('the restored message', () => {
     expect(noticeAlerts(io)).toEqual([
       ':envelope: [test] 1 restored message(s) not confirmed\n'
       + `• ${PK}: the restored message may not have arrived, even after the automatic resend. `
-      + 'Check the Messages view and send it by hand if it is missing.',
+      + 'Check the Messages view first: it may be there. Confirm the account has no ban, suspension, or open age-review case '
+      + 'before sending it by hand.',
     ]);
 
     await runTimedSuspensionTick(env(), io, at(10));
@@ -2653,7 +2654,8 @@ describe('the restored message', () => {
 
     expect(await notice()).toMatchObject({ restore_notice: 'failed', restore_notice_attempts: 2 });
     expect(noticeAlerts(io)[0]).toContain(
-      `• ${PK}: the restored message could not be sent after the automatic resend. Send it by hand.`);
+      `• ${PK}: the restored message could not be sent after the automatic resend. `
+      + 'Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
   });
 
   it('an undelivered alert is not marked, and the next tick alerts again', async () => {
@@ -2758,8 +2760,12 @@ describe('the restored message', () => {
     });
   });
 
-  it('the 24-hour cutoff: no resend, one alert', async () => {
-    await seed(PK, { status: 'lifted', restore_notice: 'failed', restore_notice_attempts: 1, restore_notice_at: at(-25 * 60).toISOString() });
+  it.each([
+    ['failed', 'the restored message could not be sent, and no automatic resend went out within 24 hours. '],
+    ['unconfirmed', 'the restored message may not have arrived, and no automatic resend went out within 24 hours. '
+      + 'Check the Messages view first: it may be there. '],
+  ] as const)('the 24-hour cutoff on a message left %s: no resend, one alert', async (state, said) => {
+    await seed(PK, { status: 'lifted', restore_notice: state, restore_notice_attempts: 1, restore_notice_at: at(-25 * 60).toISOString() });
     const io = fakeIo();
 
     await runTimedSuspensionTick(env(), io, NOW);
@@ -2767,8 +2773,84 @@ describe('the restored message', () => {
 
     expect(io.notifyOutcome).not.toHaveBeenCalled();
     expect(noticeAlerts(io)).toHaveLength(1);
-    expect(noticeAlerts(io)[0]).toContain(PK);
-    expect(noticeAlerts(io)[0]).toContain('Send it by hand.');
+    expect(noticeAlerts(io)[0]).toContain(`• ${PK}: ${said}`
+      + 'Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
+  });
+
+  // Off, the timer leaves Keycast suspended, so the person may have no login to read it with.
+  it('automatic lifting off: no resend; the 24-hour alert hands the message to a person', async () => {
+    await seed(PK, { status: 'keycast_pending', attempts: 1, restore_notice: 'unconfirmed', restore_notice_attempts: 1, restore_notice_at: at(-5).toISOString() });
+    const io = fakeIo();
+
+    await runTimedSuspensionTick(envOff(), io, NOW);
+    await runTimedSuspensionTick(envOff(), io, at(60));
+    expect(noticeAlerts(io)).toEqual([]);
+    expect(await notice()).toMatchObject({ restore_notice: 'unconfirmed', restore_notice_attempts: 1 });
+    await runTimedSuspensionTick(envOff(), io, at(25 * 60));
+
+    expect(io.notifyOutcome).not.toHaveBeenCalled();
+    expect(noticeAlerts(io)).toHaveLength(1);
+  });
+
+  describe('many messages waiting', () => {
+    const pks = (n: number) => Array.from({ length: n }, (_, i) => i.toString(16).padStart(2, '0').repeat(32));
+    // Oldest first, a second apart, so the order the timer takes them in is the order listed.
+    const waiting = async (keys: string[], over: Seed = {}) => {
+      for (const [i, pk] of keys.entries()) {
+        await seed(pk, {
+          status: 'lifted', restore_notice: 'unconfirmed', restore_notice_attempts: 1,
+          restore_notice_at: new Date(at(-10).getTime() + i * 1000).toISOString(), ...over,
+        });
+      }
+    };
+    const sentTo = (io: FakeIo) => io.notifyOutcome.mock.calls.map(c => c[0]);
+
+    it('resends a batch per tick and the rest on the next', async () => {
+      const keys = pks(TICK_BATCH + 2);
+      await waiting(keys);
+      const io = fakeIo();
+
+      await runTimedSuspensionTick(env(), io, NOW);
+      expect(sentTo(io)).toEqual(keys.slice(0, TICK_BATCH));
+      await runTimedSuspensionTick(env(), io, at(5));
+
+      expect(sentTo(io)).toEqual(keys);
+    });
+
+    it('a resend that times out ends the resends for that tick, leaving the rest untouched for the next', async () => {
+      const keys = pks(4);
+      await waiting(keys);
+      const io = fakeIo({ notifyOutcome: inTurn<Outcome>('unknown', 'timed_out', 'sent') });
+      const untouched = [await record(keys[2]), await record(keys[3])];
+
+      await runTimedSuspensionTick(env(), io, NOW);
+      // An answer that leaves the outcome unknown is no sign of a hang: only the timeout stops.
+      expect(sentTo(io)).toEqual(keys.slice(0, 2));
+      expect(await notice(keys[1])).toMatchObject({ restore_notice: 'unconfirmed', restore_notice_attempts: 2 });
+      expect([await record(keys[2]), await record(keys[3])]).toEqual(untouched);
+
+      await runTimedSuspensionTick(env(), io, at(5));
+      expect(sentTo(io)).toEqual(keys);
+      for (const pk of keys.slice(2)) expect(await notice(pk)).toMatchObject({ restore_notice: 'sent', restore_notice_attempts: 2 });
+    });
+
+    it('caps the alert at 50 lines plus "+N more", and marks only the rows it named', async () => {
+      const keys = pks(52);
+      await waiting(keys, { restore_notice_attempts: 2 });
+      const io = fakeIo();
+
+      await runTimedSuspensionTick(env(), io, NOW);
+      const lines = noticeAlerts(io)[0].split('\n');
+      expect(lines[0]).toBe(':envelope: [test] 52 restored message(s) not confirmed');
+      expect(lines.filter(l => l.startsWith('• '))).toHaveLength(50);
+      expect(lines[lines.length - 1]).toBe('+2 more');
+      for (const pk of keys.slice(0, 50)) expect((await notice(pk)).restore_notice_alerted_at).toBe(NOW.toISOString());
+      for (const pk of keys.slice(50)) expect((await notice(pk)).restore_notice_alerted_at).toBeNull();
+
+      await runTimedSuspensionTick(env(), io, at(5));
+      expect(noticeAlerts(io)).toHaveLength(2);
+      expect(noticeAlerts(io)[1].split('\n').slice(1).map(l => l.slice(2, 66))).toEqual(keys.slice(50));
+    });
   });
 
   it('only lifted and keycast_pending rows are resent', async () => {
@@ -3415,16 +3497,20 @@ describe('a hung outside call', () => {
     return { fake, io, notified, attemptedPuts };
   }
 
-  // A timed-out message may have gone out, so it is resent once on the next tick (a person may get
-  // it twice: accepted), and after that a person is asked to check.
-  it('a message service that never answers: every account is lifted, each sent at most twice, then a person is asked', async () => {
+  // A timed-out message may have gone out, so it is resent once (a person may get it twice:
+  // accepted), and after that a person is asked to check. One hung resend per tick, so the tick
+  // is not held up for every account in turn.
+  it('a message service that never answers: every account is lifted, each sent at most twice, one resend per tick, then a person is asked', async () => {
     const { fake, io, notified, attemptedPuts } = await setup(() => 'answers', hang);
     const alerts: string[] = [];
     io.alert = async (text) => { alerts.push(text); return true; };
 
     expect(await runTimedSuspensionTick(env(), io, NOW)).toMatchObject({ lifted: 3, failed: 0 });
-    await runTimedSuspensionTick(env(), io, at(5));
-    await runTimedSuspensionTick(env(), io, at(30));
+    expect(notified).toHaveLength(3);
+    for (const [i, minutes] of [5, 10, 15].entries()) {
+      await runTimedSuspensionTick(env(), io, at(minutes));
+      expect(notified).toHaveLength(4 + i);
+    }
     await runTimedSuspensionTick(env(), io, at(60));
 
     expect(fake.state.suspended.size).toBe(0);
@@ -3435,8 +3521,8 @@ describe('a hung outside call', () => {
     expect([...notified].sort()).toEqual([...ALL, ...ALL].sort());
     expect(attemptedPuts).toHaveLength(3);
     const noticeAlerts = alerts.filter(t => t.includes('restored message(s) not confirmed'));
-    expect(noticeAlerts).toHaveLength(1);
-    for (const pk of ALL) expect(noticeAlerts[0]).toContain(pk);
+    expect(noticeAlerts).toHaveLength(3);
+    for (const pk of ALL) expect(noticeAlerts.filter(t => t.includes(pk))).toHaveLength(1);
   });
 
   it('a Keycast write that never answers: every relay lift lands, and the next tick retries Keycast conditionally, with no second message', async () => {
