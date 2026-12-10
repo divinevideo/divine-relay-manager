@@ -22,7 +22,8 @@ import {
   stopPeriodFor,
   type CatchUpWindow,
 } from '../src/report-catchup';
-import { metaStatement, type SignedReport } from '../src/report-index';
+import { metaStatement, reportIndexRowStatements, type SignedReport } from '../src/report-index';
+import { REPORT_PROCESSING_GRACE_SECONDS, REPORT_RETRY_BATCH_SIZE } from '../src/report-arrivals';
 import { partialEnv } from '../src/test-helpers/partial-env';
 import { createQuarantineIO } from '../src/sexual-quarantine-io';
 import { sendReportIndexAlert } from '../src/report-index-alerts';
@@ -2355,4 +2356,233 @@ describe('catch-up when the listener connects', () => {
     expect((await DB.prepare('SELECT COUNT(*) AS n FROM report_arrivals').first<{ n: number }>())?.n).toBe(150);
     expect(w.data.get('report-catchup-windows')).toEqual([]);
   }, 60_000);
+});
+
+describe('a report recorded but never processed', () => {
+  // A report the listener recorded (arrival and index rows) and then never
+  // finished handling, as when it is evicted between the two.
+  async function seedUnprocessed(report: NostrEvent, firstSeenAt: number) {
+    await DB.batch([
+      DB.prepare('INSERT INTO report_arrivals (report_id, first_seen_at) VALUES (?, ?)').bind(report.id, firstSeenAt),
+      ...reportIndexRowStatements(DB, [report as SignedReport], 'live', firstSeenAt),
+    ]);
+  }
+  const processedAt = async (id: string) =>
+    (await DB.prepare('SELECT processed_at FROM report_arrivals WHERE report_id = ?').bind(id).first<{ processed_at: number | null }>())?.processed_at;
+  const cron = async (w: Awaited<ReturnType<typeof newWatcher>>) => {
+    const response = await w.post('/internal/report-catchup');
+    expect(response.status).toBe(200);
+    return response.json() as Promise<{ ran: boolean }>;
+  };
+  const pastGrace = () => nowSec() - REPORT_PROCESSING_GRACE_SECONDS - 60;
+  // The live handler stamps after its last await; poll D1 until it has.
+  async function untilProcessed(id: string) {
+    const deadline = Date.now() + 5000;
+    while ((await processedAt(id)) == null) {
+      if (Date.now() > deadline) throw new Error('report was never stamped processed');
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  }
+
+  async function startedWatcher() {
+    const w = await newWatcher();
+    await w.post('/start');
+    await settle(w.pending);
+    return w;
+  }
+
+  it('handles it on the next cron once the grace period has passed, and only once', async () => {
+    const w = await startedWatcher();
+    const target = hex(0xb1);
+    const report = minorsReport(target, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+
+    await cron(w);
+    expect(bansFor(target)).toHaveLength(1);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+
+    await cron(w);
+    expect(bansFor(target)).toHaveLength(1);
+  });
+
+  it('leaves it alone inside the grace period', async () => {
+    const w = await startedWatcher();
+    const target = hex(0xb2);
+    const report = minorsReport(target, nowSec() - 120);
+    await seedUnprocessed(report, nowSec() - 60);
+
+    await cron(w);
+    expect(bansFor(target)).toHaveLength(0);
+    expect(await processedAt(report.id)).toBeNull();
+  });
+
+  it('stamps a live report once its handler has run, and does not retry a ban the relay rejected', async () => {
+    const w = await startedWatcher();
+    onBan = async () => { throw new Error('relay rejected the ban'); };
+    const target = hex(0xb3);
+    const report = minorsReport(target, nowSec());
+    relay.pushLive(report);
+    await untilProcessed(report.id);
+
+    expect(await allRows(`SELECT action FROM moderation_decisions WHERE report_id = '${report.id}'`))
+      .toEqual([{ action: 'auto_hide_failed' }]);
+    const clock = shiftClock((REPORT_PROCESSING_GRACE_SECONDS + 60) * 1000);
+    try {
+      await cron(w);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(bansFor(target)).toHaveLength(1);
+  });
+
+  it('does not hide again when the first run already hid the target before it was evicted', async () => {
+    const w = await startedWatcher();
+    const target = hex(0xb4);
+    const report = minorsReport(target, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+    await DB.prepare(`INSERT INTO moderation_decisions (target_type, target_id, action, reason, moderator_pubkey, report_id, created_at)
+      VALUES ('event', ?, 'auto_hidden', 'sexual_minors', 'automated', ?, datetime('now'))`).bind(target, report.id).run();
+
+    await cron(w);
+    expect(bansFor(target)).toHaveLength(0);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+  });
+
+  it('opens no second case while the account already has an active one', async () => {
+    const w = await startedWatcher();
+    const pubkey = getPublicKey(generateSecretKey());
+    const report = underageReport(pubkey, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+    await DB.prepare(`INSERT INTO age_review_cases (id, pubkey, report_id, suspected_age_band, state, allowed_resolution, created_via)
+      VALUES (?, ?, ?, 'age_13_15', 'open_reported', 'parent_video_or_email', 'report')`).bind(crypto.randomUUID(), pubkey, report.id).run();
+
+    await cron(w);
+    expect(await allRows(`SELECT id FROM age_review_cases WHERE pubkey = '${pubkey}'`)).toHaveLength(1);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+  });
+
+  it('runs no automation for a report created while the listener was deliberately stopped', async () => {
+    const w = await startedWatcher();
+    const target = hex(0xb5);
+    const createdAt = nowSec() - 900;
+    const report = minorsReport(target, createdAt);
+    await seedUnprocessed(report, pastGrace());
+    w.data.set('report-catchup-stopped-periods', [{ after: createdAt - 10, until: createdAt + 10 }]);
+
+    await cron(w);
+    expect(bansFor(target)).toHaveLength(0);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+  });
+
+  it('marks an erased report processed without running the handler', async () => {
+    const w = await startedWatcher();
+    const target = hex(0xb6);
+    const report = minorsReport(target, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+    // Erasure clears the copy too; the erased mark alone must be enough.
+    await DB.prepare(`UPDATE report_index SET erased_at = ?, erased_reason = 'deleted' WHERE report_id = ?`)
+      .bind(nowSec(), report.id).run();
+
+    await cron(w);
+    expect(bansFor(target)).toHaveLength(0);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+  });
+
+  it('marks a report with no stored copy processed without running the handler', async () => {
+    const w = await startedWatcher();
+    const report = minorsReport(hex(0xbb), nowSec() - 900);
+    await DB.prepare('INSERT INTO report_arrivals (report_id, first_seen_at) VALUES (?, ?)').bind(report.id, pastGrace()).run();
+
+    await cron(w);
+    expect(nip86.filter(c => c.method === 'banevent')).toHaveLength(0);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+  });
+
+  it('stamps what catch-up finds: a report it only records at once, and one it handles after handling', async () => {
+    const now = nowSec();
+    const base = now - 2000;
+    const target = hex(0xb7);
+    const spam = signed([['e', hex(0xb8)], ['report', 'spam']], base - 50);
+    const minors = minorsReport(target, base - 40);
+    relay.corpus = [spam, minors];
+    const w = await newWatcher();
+    w.data.set('report-catchup-windows', [{ since: base - 100, until: base }]);
+    await w.post('/start');
+    await settle(w.pending);
+
+    expect(bansFor(target)).toHaveLength(1);
+    expect(await processedAt(spam.id)).toEqual(expect.any(Number));
+    expect(await processedAt(minors.id)).toEqual(expect.any(Number));
+  });
+
+  it('leaves the retry for the next cron when this one ran a catch-up pass', async () => {
+    const w = await startedWatcher();
+    const target = hex(0xb9);
+    const report = minorsReport(target, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+    const base = nowSec() - 3000;
+    w.data.set('report-catchup-windows', [{ since: base - 100, until: base }]);
+
+    const clock = shiftClock(CATCHUP_MIN_ATTEMPT_INTERVAL_MS + 1000);
+    try {
+      expect(await cron(w)).toMatchObject({ ran: true });
+      expect(bansFor(target)).toHaveLength(0);
+      expect(await cron(w)).toMatchObject({ ran: false });
+      expect(bansFor(target)).toHaveLength(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('handles at most a batch per cron', async () => {
+    const w = await startedWatcher();
+    const targets = Array.from({ length: REPORT_RETRY_BATCH_SIZE + 1 }, (_, i) => hex(0xc000 + i));
+    for (const [i, target] of targets.entries()) await seedUnprocessed(minorsReport(target, nowSec() - 900), pastGrace() - i);
+
+    await cron(w);
+    expect(nip86.filter(c => c.method === 'banevent')).toHaveLength(REPORT_RETRY_BATCH_SIZE);
+    await cron(w);
+    expect(nip86.filter(c => c.method === 'banevent')).toHaveLength(REPORT_RETRY_BATCH_SIZE + 1);
+  });
+
+  it('stops retrying when the listener is stopped partway through', async () => {
+    const w = await startedWatcher();
+    const first = hex(0xbc);
+    const second = hex(0xbd);
+    await seedUnprocessed(minorsReport(first, nowSec() - 900), pastGrace() - 1);
+    await seedUnprocessed(minorsReport(second, nowSec() - 900), pastGrace());
+    onBan = async (params) => { if (params[0] === first) await w.post('/stop'); };
+
+    await cron(w);
+    expect(bansFor(first)).toHaveLength(1);
+    expect(bansFor(second)).toHaveLength(0);
+  });
+
+  it('skips a report the listener is still handling', async () => {
+    const w = await startedWatcher();
+    const target = hex(0xba);
+    const report = minorsReport(target, nowSec());
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    onBan = async () => { await held; };
+    relay.pushLive(report);
+    await waitFor(() => bansFor(target).length === 1);
+
+    // The live handling is still in its ban; past the grace period the cron
+    // finds the report unstamped, but the live path holds its claim, so the
+    // cron skips it rather than queue up behind the live handling.
+    const clock = shiftClock((REPORT_PROCESSING_GRACE_SECONDS + 60) * 1000);
+    try {
+      const outcome = await Promise.race([
+        cron(w).then(() => 'returned'),
+        new Promise(resolve => setTimeout(() => resolve('waited on the live handling'), 2000)),
+      ]);
+      expect(outcome).toBe('returned');
+    } finally {
+      clock.mockRestore();
+      release();
+    }
+    await untilProcessed(report.id);
+    expect(bansFor(target)).toHaveLength(1);
+  });
 });

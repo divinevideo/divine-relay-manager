@@ -497,6 +497,40 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     report_id TEXT PRIMARY KEY,
     first_seen_at INTEGER NOT NULL
   )`).run();
+  // When the listener finished running its handler on each report (#458; not
+  // a moderator's handling), so one recorded but never processed is processed
+  // again. Keep in sync with migration 0026.
+  // Every report seen before the column existed counts as processed (history is
+  // never re-run), so the column and its backfill land in one transaction: a
+  // failed backfill leaves no column, and the next call tries both again,
+  // instead of leaving history unstamped for the retry to re-run.
+  // The same shape as the timed-suspension prompt column (PR #471): the
+  // steady-state check is a read that starts no write. Only when it fails does
+  // the schema (the PRAGMA statement form Cloudflare's D1 documents) decide:
+  // column listed, the read failed for another reason, so rethrow it; column
+  // missing, add it. A concurrent caller that added the column after the check
+  // fails this batch on the duplicate ALTER; its copy stands, and this batch
+  // rolls back with it.
+  let processedColumnMissing = false;
+  try {
+    await db.prepare(`SELECT processed_at FROM report_arrivals LIMIT 0`).run();
+  } catch (probeError) {
+    const { results: columns } = await db.prepare(`PRAGMA table_info(report_arrivals)`).all<{ name: string }>();
+    if (columns.some(column => column.name === 'processed_at')) throw probeError;
+    processedColumnMissing = true;
+  }
+  if (processedColumnMissing) {
+    try {
+      await db.batch([
+        db.prepare(`ALTER TABLE report_arrivals ADD COLUMN processed_at INTEGER`),
+        db.prepare(`UPDATE report_arrivals SET processed_at = first_seen_at WHERE processed_at IS NULL`),
+      ]);
+    } catch (upgradeError) {
+      if (!String(upgradeError).includes('duplicate column name: processed_at')) throw upgradeError;
+    }
+  }
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_report_arrivals_unprocessed
+    ON report_arrivals(first_seen_at) WHERE processed_at IS NULL`).run();
 
   // Timed suspension records and their lift state machine. Keep in sync with migration 0021.
   await db.prepare(`CREATE TABLE IF NOT EXISTS timed_suspensions (
