@@ -38,7 +38,16 @@
       "paths": [
         "src/**",
         "worker/**",
-        "shared/**"
+        "shared/**",
+        "eslint-rules/**",
+        "package.json",
+        "package-lock.json",
+        "eslint.config.js",
+        "tsconfig.json",
+        "tsconfig.app.json",
+        "worker/package.json",
+        "worker/package-lock.json",
+        "worker/tsconfig.json"
       ],
       "description": "Root frontend and Cloudflare Worker Vitest/D1 setup, offline checks, and protected configs for divine-relay-manager."
     }
