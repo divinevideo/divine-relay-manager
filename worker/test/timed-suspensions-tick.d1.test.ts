@@ -2496,6 +2496,37 @@ describe('the restored message', () => {
     expect(noticeAlerts(io)).toEqual([]);
   });
 
+  // The claim is a D1 write before the send. If it throws, nothing is sent (no record could say
+  // so) and a person is asked to send the message by hand: Phase 2 later finishes Keycast but
+  // never sends the message, so without the alert it would be lost silently.
+  it('a claim write that throws sends nothing and asks a person to send it by hand', async () => {
+    await seed(PK);
+    const failingClaim = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            if (/^UPDATE timed_suspensions SET restore_notice = \?, restore_notice_attempts = \?/.test(sql)) throw new Error('D1 blip');
+            return target.prepare(sql);
+          };
+        }
+        const v = Reflect.get(target, prop, target);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const io = fakeIo();
+
+    await runTimedSuspensionTick({ ...env(), DB: failingClaim }, io, NOW);
+
+    expect(io.notifyOutcome).not.toHaveBeenCalled();
+    expect(io.keycastActivate).not.toHaveBeenCalled();
+    const row = (await record())!;
+    expect(row).toMatchObject({ status: 'keycast_pending', restore_notice: null, attempts: 1 });
+    expect(row.last_error).toMatch(/^restored message not sent: its record could not be written/);
+    expect(io.alert.mock.calls.map(c => String(c[0])).join('\n')).toContain(
+      `• ${PK}: keycast step, the relay lift landed but the restored message could not be recorded, so it was not sent. `
+      + 'Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
+  });
+
   // A moderator's change landing after the re-check and before the claim: the claim's
   // compare-and-swap loses, so nothing is sent and Keycast is left alone.
   it('losing the sending claim sends nothing', async () => {

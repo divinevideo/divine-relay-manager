@@ -1615,7 +1615,18 @@ export async function runTimedSuspensionTick(
     // Claim the restored message before sending it, so a crash after the send leaves 'sending'
     // (resent at most once, once stale; see Phase 2b). Losing means a moderator changed the record
     // after the re-check: their change stands, so no message and no Keycast call.
-    if (!(await cas(cur, { restore_notice: 'sending', restore_notice_attempts: 1, restore_notice_at: nowIso }))) {
+    // A claim that throws sends nothing: with no record of the send, Phase 2b could not resend it
+    // and Phase 2 never sends it, so a person is asked to send it by hand.
+    let claimed: boolean;
+    try {
+      claimed = await cas(cur, { restore_notice: 'sending', restore_notice_attempts: 1, restore_notice_at: nowIso });
+    } catch (error) {
+      eventLines.set(pubkey,
+        `• ${pubkey}: keycast step, the relay lift landed but the restored message could not be recorded, so it was not sent. `
+        + MANUAL_RESTORE_NOTICE_CHECK);
+      return fail(cur, `restored message not sent: its record could not be written: ${errorText(error)}`);
+    }
+    if (!claimed) {
       console.log(`[timedSuspensionTick] ${pubkey} changed before the restored message; no message sent`);
       return;
     }
