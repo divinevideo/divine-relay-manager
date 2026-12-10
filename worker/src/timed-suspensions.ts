@@ -1557,9 +1557,12 @@ export async function runTimedSuspensionTick(
   // message, and Keycast is left as it is: still suspended from the timed suspension, which
   // matches the newer one. Losing the compare-and-swap means a moderator changed the record
   // first: they win. Returns whether it settled the row.
-  const holdBackRestore = async (cur: RowCursor, a: { messageWithheld: boolean }): Promise<boolean> => {
+  const holdBackRestore = async (
+    cur: RowCursor, a: { messageWithheld: boolean; withholdNotice?: boolean },
+  ): Promise<boolean> => {
     if (!(await cas(cur, {
-      status: 'lifted', last_error: null, ...(a.messageWithheld && { restore_notice: 'withheld' as const }),
+      status: 'lifted', last_error: null,
+      ...((a.messageWithheld || a.withholdNotice) && { restore_notice: 'withheld' as const }),
     }))) {
       console.log(`[timedSuspensionTick] ${cur.pubkey} changed before the timer could settle its held-back restore; skipped`);
       return false;
@@ -2104,7 +2107,9 @@ export async function runTimedSuspensionTick(
       // Unknown first: anything but a plain yes or no is unreadable.
       if (ban !== true && ban !== false) return fail(cur, 'relay ban list unreadable');
       // Banned since the lift: never re-activate Keycast; the ban owns the account now.
-      if (ban) return settle();
+      // Withhold any unsent restored message here too, so Phase 3 cannot alert for it if
+      // automatic lifting is off or the resend window has passed.
+      if (ban) return settle(row.restore_notice !== 'sent' ? { restore_notice: 'withheld' } : {});
 
       const hold = await ageReviewHold(cur);
       if (hold !== 'clear') return;
@@ -2130,7 +2135,9 @@ export async function runTimedSuspensionTick(
             entryWhy = `: ${errorText(error)}`;
           }
           if (typeof entry === 'object' && entry !== null && entry.suspended === true) {
-            if (await holdBackRestore(cur, { messageWithheld: false })) summary.keycastSettled += 1;
+            if (await holdBackRestore(cur, { messageWithheld: false, withholdNotice: row.restore_notice !== 'sent' })) {
+              summary.keycastSettled += 1;
+            }
             return;
           }
           if (typeof entry !== 'object' || entry === null || entry.suspended !== false) {
@@ -2147,7 +2154,9 @@ export async function runTimedSuspensionTick(
       if (!autoLift) return fail(cur, 'automatic lifting is off, so Keycast was not set active; unsuspend it by hand');
       const check = await clearToRestore(cur, { messageWithheld: false });
       if (check === 'suspended_again') {
-        if (await holdBackRestore(cur, { messageWithheld: false })) summary.keycastSettled += 1;
+        if (await holdBackRestore(cur, { messageWithheld: false, withholdNotice: row.restore_notice !== 'sent' })) {
+          summary.keycastSettled += 1;
+        }
         return;
       }
       if (check !== 'clear') return;

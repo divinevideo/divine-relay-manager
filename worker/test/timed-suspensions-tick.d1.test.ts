@@ -2958,6 +2958,46 @@ describe('the restored message', () => {
     expect(noticeAlerts(io)).toHaveLength(1);
   });
 
+  // Phase 2 settling a keycast_pending row for a relay ban or a newer relay suspension must
+  // withhold an unsent restored message in the same write, so Phase 3 cannot alert for it when
+  // automatic lifting is off or the 24-hour window has passed.
+  it.each([
+    ['relay ban with lifting off', { autoLift: false, endTold: 0, ioOpts: { readBan: async () => true } }],
+    ['re-suspend with Keycast active and lifting off', {
+      autoLift: false, endTold: 1,
+      ioOpts: { readKeycastStatus: async () => 'active' as const, readSuspension: async () => ({ suspended: true as const, reason: null, suspendedAt: NOW.toISOString() }) },
+    }],
+    ['re-suspend with Keycast suspended past the window', {
+      autoLift: true, endTold: 0,
+      ioOpts: { readKeycastStatus: async () => 'suspended' as const, readSuspension: async () => ({ suspended: true as const, reason: null, suspendedAt: NOW.toISOString() }) },
+    }],
+  ])('Phase 2 settle on %s withholds an unsent restored message with no Phase 3 alert', async (_label, c) => {
+    await seed(PK, {
+      status: 'keycast_pending', end_told: c.endTold,
+      restore_notice: 'unconfirmed', restore_notice_attempts: 1, restore_notice_at: at(-60 * 25).toISOString(),
+    });
+    const io = fakeIo(c.ioOpts);
+
+    await runTimedSuspensionTick(c.autoLift ? env() : envOff(), io, NOW);
+
+    expect(await record()).toMatchObject({ status: 'lifted', restore_notice: 'withheld', restore_notice_attempts: 1 });
+    expect(io.notifyOutcome).not.toHaveBeenCalled();
+    expect(noticeAlerts(io)).toHaveLength(0);
+  });
+
+  it('Phase 2 settle on relay ban or re-suspend preserves an already-sent restored message', async () => {
+    await seed(PK, {
+      status: 'keycast_pending',
+      restore_notice: 'sent', restore_notice_attempts: 1, restore_notice_at: at(-5).toISOString(),
+    });
+    const io = fakeIo({ readBan: async () => true });
+
+    await runTimedSuspensionTick(envOff(), io, NOW);
+
+    expect(await record()).toMatchObject({ status: 'lifted', restore_notice: 'sent', restore_notice_attempts: 1 });
+    expect(noticeAlerts(io)).toHaveLength(0);
+  });
+
   // A self-custodied account has no Keycast login to hold back.
   it('no Keycast account: resent', async () => {
     await seed(PK, { status: 'lifted', restore_notice: 'unconfirmed', restore_notice_attempts: 1, restore_notice_at: at(-5).toISOString() });
