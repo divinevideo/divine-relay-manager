@@ -6,7 +6,7 @@ import { ensureSchema } from '../src/db';
 import { formatSuspensionEnd } from '../../shared/suspension';
 import {
   applyUnbanChoice, changeSuspensionEnd, endSuspensionRecord, handleChangeSuspensionEnd, replaceSuspensionRecord, runTimedSuspensionTick, TICK_BATCH,
-  type SuspensionIo, type SuspensionRecord,
+  type KeycastStatusRead, type SuspensionIo, type SuspensionRecord,
 } from '../src/timed-suspensions';
 import { liveSuspensionIo, tickSuspensionIo } from '../src/timed-suspensions-io';
 import { emptyManagementState, managementFake, suspension } from '../src/test-helpers/management-fake';
@@ -2022,7 +2022,8 @@ describe('re-check immediately before restoring', () => {
 
     it('Phase 1 sends expectedStatus suspended; a Keycast conflict settles lifted', async () => {
       await seed(PK);
-      const io = fakeIo({ keycastActivate: async () => KEYCAST_CONFLICT });
+      // Keycast banned between the tick's read and its activate; the re-read after the 409 shows it.
+      const io = fakeIo({ keycastActivate: async () => KEYCAST_CONFLICT, readKeycastStatus: inTurn<KeycastStatusRead>('suspended', 'banned') });
 
       const summary = await runTimedSuspensionTick(env(), io, NOW);
 
@@ -2129,7 +2130,7 @@ describe('re-check immediately before restoring', () => {
 
     it('Phase 2 sends expectedStatus suspended; a conflict settles lifted', async () => {
       await seed(PK, { status: 'keycast_pending', attempts: 1, last_error: 'keycast 502' });
-      const io = fakeIo({ keycastActivate: async () => KEYCAST_CONFLICT });
+      const io = fakeIo({ keycastActivate: async () => KEYCAST_CONFLICT, readKeycastStatus: inTurn<KeycastStatusRead>('suspended', 'banned') });
 
       const summary = await runTimedSuspensionTick(env(), io, NOW);
 
@@ -2138,6 +2139,101 @@ describe('re-check immediately before restoring', () => {
       expect(await decisions()).toEqual([]);
       expect(summary).toMatchObject({ keycastSettled: 1, failed: 0 });
       expect(loggedLines()).toContain(`${PK}: Keycast was no longer suspended at the activate`);
+    });
+  });
+});
+
+// The timer's activate is conditional (status, and status_version when Keycast has it). A 409 is
+// never retried: a retry would re-read the new version and overwrite whatever caused it. One
+// re-read decides how the lift settles.
+describe('a Keycast refusal (409)', () => {
+  const LIFTED = { action: 'auto_unsuspend_user', reason: 'Timed suspension ended', moderator_pubkey: null };
+  const OUTSIDE = {
+    action: 'cancel_suspension_timer',
+    reason: 'Keycast was suspended again outside Relay Manager before the restore; the relay lift stands and Keycast was left suspended',
+    moderator_pubkey: null,
+  };
+  const KEYCAST_CONFLICT = {
+    success: false, status: 409, conflict: true,
+    error: '409: {"error":"status_mismatch: account status changed since expected_status_version"}',
+  };
+  const alertText = (io: FakeIo) => io.alert.mock.calls.map(c => String(c[0])).join('\n');
+
+  // Phase 1 seeds a due row; Phase 2 a keycast_pending one. Each tick's first Keycast read goes
+  // through readKeycastStatusVersioned (which follows readKeycastStatus in the fake), and the
+  // re-read after the 409 is the second readKeycastStatus answer.
+  const phases = [
+    ['Phase 1', () => seed(PK), [LIFTED]],
+    ['Phase 2', () => seed(PK, { status: 'keycast_pending', attempts: 1 }), []],
+  ] as const;
+
+  describe.each(phases)('%s', (_phase, seedRow, before) => {
+    it.each([['active'], ['banned'], ['none']] as const)('409 then a re-read of %s settles lifted quietly', async (reread) => {
+      await seedRow();
+      const io = fakeIo({ keycastActivate: async () => KEYCAST_CONFLICT, readKeycastStatus: inTurn<KeycastStatusRead>('suspended', reread) });
+
+      await runTimedSuspensionTick(env(), io, NOW);
+
+      expect(io.keycastActivate).toHaveBeenCalledTimes(1);
+      expect(await record()).toMatchObject({ status: 'lifted', last_error: null, end_told: 0 });
+      expect(await decisions()).toEqual([...before]);
+      expect(io.alert).not.toHaveBeenCalled();
+    });
+
+    it('409 then still suspended because Relay Manager re-suspended: the re-suspend stands, nothing more', async () => {
+      await seedRow();
+      const io = fakeIo({
+        keycastActivate: async () => { await reSuspend(); return KEYCAST_CONFLICT; },
+        readKeycastStatus: inTurn<KeycastStatusRead>('suspended', 'suspended'),
+      });
+
+      await runTimedSuspensionTick(env(), io, NOW);
+
+      expect(await record()).toMatchObject({ status: 'active', ends_at: '2026-12-01T00:00:00.000Z' });
+      expect(await decisions()).toEqual([...before]);
+      expect(io.alert).not.toHaveBeenCalled();
+    });
+
+    it('409 then still suspended with the record unchanged: re-suspended outside Relay Manager, settled with a decision row and an alert', async () => {
+      await seedRow();
+      const io = fakeIo({ keycastActivate: async () => KEYCAST_CONFLICT, readKeycastStatus: inTurn<KeycastStatusRead>('suspended', 'suspended') });
+
+      await runTimedSuspensionTick(env(), io, NOW);
+
+      expect(await record()).toMatchObject({ status: 'lifted', last_error: null });
+      expect(await decisions()).toEqual([...before, OUTSIDE]);
+      expect(io.alert).toHaveBeenCalledTimes(1);
+      expect(alertText(io)).toContain(`${PK}: keycast step, the relay lift landed but Keycast shows the account suspended again `
+        + 'by a change made outside Relay Manager. Decide which is right: suspend it again on the relay, or set Keycast active.');
+    });
+
+    it.each([
+      ['unknown', async () => 'unknown' as const],
+      ['a throw', async () => { throw new Error('keycast socket'); }],
+    ])('409 then a re-read that is %s: settled with an alert', async (_label, reread) => {
+      await seedRow();
+      const io = fakeIo({
+        keycastActivate: async () => KEYCAST_CONFLICT,
+        readKeycastStatus: inTurn<KeycastStatusRead>('suspended', reread as () => Promise<KeycastStatusRead>),
+      });
+
+      await runTimedSuspensionTick(env(), io, NOW);
+
+      expect(await record()).toMatchObject({ status: 'lifted', last_error: null });
+      expect(await decisions()).toEqual([...before]);
+      expect(alertText(io)).toContain(`${PK}: keycast step, Keycast refused the restore because the account changed, `
+        + 'and its status could not be re-read. Check Keycast and the relay suspension.');
+    });
+
+    it('never retries the activate after a 409', async () => {
+      await seedRow();
+      const io = fakeIo({ keycastActivate: async () => KEYCAST_CONFLICT, readKeycastStatus: inTurn<KeycastStatusRead>('suspended', 'suspended') });
+
+      await runTimedSuspensionTick(env(), io, NOW);
+      await runTimedSuspensionTick(env(), io, at(5));
+      await runTimedSuspensionTick(env(), io, at(10));
+
+      expect(io.keycastActivate).toHaveBeenCalledTimes(1);
     });
   });
 });
