@@ -8,7 +8,7 @@ import { runTimedSuspensionTick, type SuspensionIo } from '../src/timed-suspensi
 // Append each later migration that touches timed_suspensions here.
 const MIGRATIONS = [
   '0021_timed_suspensions.sql', '0023_timed_suspensions_end_told.sql', '0024_timed_suspensions_lift_target.sql',
-  '0025_timed_suspensions_lift_sent_prompted.sql',
+  '0025_timed_suspensions_lift_sent_prompted.sql', '0028_timed_suspensions_restore_notice.sql',
 ];
 const PK = 'a1'.repeat(32);
 
@@ -282,6 +282,34 @@ describe('timed_suspensions schema', () => {
       await loadMigrations(db2);
       await insertRow(db2);
       await expect(db2.prepare(`UPDATE timed_suspensions SET end_told = NULL WHERE pubkey = ?`).bind(PK).run())
+        .rejects.toThrow(/NOT NULL constraint/);
+    } finally { await fresh.dispose(); }
+  });
+
+  it('ensureSchema adds the restore_notice columns to a table created by 0021 and is idempotent', async () => {
+    const fresh = new Miniflare(miniflareOptions);
+    try {
+      const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
+      await loadMigrations(db2, [MIGRATIONS[0]]);
+      await insertRow(db2);
+      await ensureSchema(db2);
+      await ensureSchema(db2);
+      const row = await db2.prepare(`SELECT restore_notice, restore_notice_attempts, restore_notice_at, restore_notice_alerted_at
+        FROM timed_suspensions WHERE pubkey = ?`).bind(PK).first();
+      expect(row).toEqual({ restore_notice: null, restore_notice_attempts: 0, restore_notice_at: null, restore_notice_alerted_at: null });
+    } finally { await fresh.dispose(); }
+  });
+
+  it('restore_notice CHECK rejects an unknown state and accepts the known ones', async () => {
+    const fresh = new Miniflare(miniflareOptions);
+    try {
+      const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
+      await ensureSchema(db2);
+      await insertRow(db2);
+      const set = (v: string) => db2.prepare(`UPDATE timed_suspensions SET restore_notice = ? WHERE pubkey = ?`).bind(v, PK).run();
+      await expect(set('bogus')).rejects.toThrow(/CHECK constraint/);
+      for (const v of ['sending', 'sent', 'failed', 'unconfirmed', 'withheld']) await set(v);
+      await expect(db2.prepare(`UPDATE timed_suspensions SET restore_notice_attempts = NULL WHERE pubkey = ?`).bind(PK).run())
         .rejects.toThrow(/NOT NULL constraint/);
     } finally { await fresh.dispose(); }
   });

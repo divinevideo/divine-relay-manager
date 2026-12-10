@@ -23,7 +23,14 @@ export interface SuspensionRecord {
   end_told: number;
   lift_suspended_at: string | null;
   lift_sent_at: string | null; last_prompted_at: string | null;
+  // The restored message for this lift (migration 0028): its state, the send requests made (the
+  // first plus at most one resend), when the latest send was claimed, and when a person was asked
+  // to send it by hand.
+  restore_notice: RestoreNoticeState | null; restore_notice_attempts: number;
+  restore_notice_at: string | null; restore_notice_alerted_at: string | null;
 }
+
+export type RestoreNoticeState = 'sending' | 'sent' | 'failed' | 'unconfirmed' | 'withheld';
 
 // Automatic lifting is behind a switch, off unless the var is exactly "true". The lift is
 // conditional on the relay suspension and the Keycast status it read, so a ban or a newer
@@ -141,6 +148,7 @@ export async function replaceSuspensionRecord(
       ends_at = excluded.ends_at, status = 'active', set_by = excluded.set_by, set_at = excluded.set_at,
       changed_by = NULL, changed_at = NULL, attempts = 0, last_error = NULL, last_attempt_at = NULL,
       last_alerted_at = NULL, claimed_at = NULL, lift_suspended_at = NULL, lift_sent_at = NULL, last_prompted_at = NULL,
+      restore_notice = NULL, restore_notice_attempts = 0, restore_notice_at = NULL, restore_notice_alerted_at = NULL,
       version = timed_suspensions.version + 1
     WHERE timed_suspensions.status <> 'lifting'
     RETURNING end_told, set_at
@@ -240,7 +248,9 @@ export async function changeSuspensionEnd(
       UPDATE timed_suspensions
       SET ends_at = ?, status = 'active', set_by = ?, set_at = ?, changed_by = NULL, changed_at = NULL,
           attempts = 0, last_error = NULL, last_attempt_at = NULL, last_alerted_at = NULL, claimed_at = NULL,
-          lift_suspended_at = NULL, lift_sent_at = NULL, last_prompted_at = NULL, version = version + 1
+          lift_suspended_at = NULL, lift_sent_at = NULL, last_prompted_at = NULL,
+          restore_notice = NULL, restore_notice_attempts = 0, restore_notice_at = NULL, restore_notice_alerted_at = NULL,
+          version = version + 1
       WHERE pubkey = ? AND version = ?
       RETURNING end_told, set_at
     `).bind(a.endsAt, a.moderator, now, a.pubkey, row.version).first<{ end_told: number; set_at: string }>();
@@ -262,10 +272,12 @@ export async function changeSuspensionEnd(
 
 type CasFields = Partial<Pick<SuspensionRecord,
   'status' | 'attempts' | 'last_error' | 'last_attempt_at' | 'last_alerted_at' | 'claimed_at' | 'end_told'
-  | 'lift_suspended_at' | 'lift_sent_at' | 'last_prompted_at' | 'changed_by' | 'changed_at'>>;
+  | 'lift_suspended_at' | 'lift_sent_at' | 'last_prompted_at' | 'changed_by' | 'changed_at'
+  | 'restore_notice' | 'restore_notice_attempts' | 'restore_notice_at' | 'restore_notice_alerted_at'>>;
 const CAS_COLUMNS = [
   'status', 'attempts', 'last_error', 'last_attempt_at', 'last_alerted_at', 'claimed_at', 'end_told',
   'lift_suspended_at', 'lift_sent_at', 'last_prompted_at', 'changed_by', 'changed_at',
+  'restore_notice', 'restore_notice_attempts', 'restore_notice_at', 'restore_notice_alerted_at',
 ] as const;
 
 // Which notice the told-end flag describes: the period (`set_at`) and the end date (`ends_at`)

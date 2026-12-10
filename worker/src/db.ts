@@ -574,6 +574,21 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     }
   }
 
+  // What became of the timer's restored message for a lift. Keep in sync with migration 0028 (same
+  // columns, same order, same DDL).
+  for (const column of [
+    `restore_notice TEXT CHECK (restore_notice IS NULL OR restore_notice IN ('sending','sent','failed','unconfirmed','withheld'))`,
+    'restore_notice_attempts INTEGER NOT NULL DEFAULT 0',
+    'restore_notice_at TEXT',
+    'restore_notice_alerted_at TEXT',
+  ]) {
+    try {
+      await db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN ${column}`).run();
+    } catch (error) {
+      if (!String(error).includes('duplicate column name')) throw error;
+    }
+  }
+
   // Relay Manager's own copy of reports, plus resolution labels. Keep in sync with migration 0022.
   await db.prepare(`CREATE TABLE IF NOT EXISTS report_index (
     report_id TEXT PRIMARY KEY,
