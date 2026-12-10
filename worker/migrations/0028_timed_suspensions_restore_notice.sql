@@ -1,10 +1,10 @@
 -- Timed suspensions: what became of the "your account is restored" message the timer sends after
--- a lift. restore_notice: NULL (none attempted for this lift), 'sending' (claimed, outcome not yet
+-- a lift. restore_notice: NULL (none claimed for this lift), 'sending' (claimed, outcome not yet
 -- written: a crash leaves it here, and it is treated as unconfirmed once stale), 'sent'
 -- (moderation-service confirmed it), 'failed' (certainly not sent), 'unconfirmed' (it may or may
--- not have gone out: a timeout, a network error, an unexpected answer) or 'withheld' (the resend's
--- re-check found the account banned, suspended again or under age review, so it was not resent).
--- restore_notice_attempts: send requests made for this lift (the first, plus at most one resend).
+-- not have gone out: a timeout, a network error, an unexpected answer) or 'withheld' (the timer
+-- will not send it: the account did not read clear to restore, or Keycast refused the restore).
+-- restore_notice_attempts: sends claimed for this lift (the first, plus at most one resend).
 -- restore_notice_at: when the latest 'sending' claim was made. restore_notice_alerted_at: when a
 -- person was told the message needs a hand send.
 -- lift_keycast_version: Keycast's status_version as read by the tick whose relay lift this is, so a

@@ -167,6 +167,34 @@ function failingOnce(matches: (sql: string) => boolean): { db: D1Database; faile
   return { db, failed: () => failed };
 }
 
+// D1 that runs `first` just before the first statement that `matches` picks out.
+function runningBefore(matches: (sql: string) => boolean, first: () => Promise<unknown>): D1Database {
+  let ran = false;
+  return new Proxy(DB, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql: string) => {
+          const statement = target.prepare(sql);
+          if (ran || !matches(sql)) return statement;
+          ran = true;
+          return { bind: (...args: unknown[]) => ({ run: async () => { await first(); return statement.bind(...args).run(); } }) };
+        };
+      }
+      const v = Reflect.get(target, prop, target);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+}
+
+// A send in flight: `started` resolves when it begins, and `answer` settles it.
+function heldSend<T>() {
+  let begin!: () => void;
+  let answer!: (v: T) => void;
+  const started = new Promise<void>(resolve => { begin = resolve; });
+  const answered = new Promise<T>(resolve => { answer = resolve; });
+  return { started, answer, send: async () => { begin(); return answered; } };
+}
+
 // A Keycast with status_version: every status write moves it, and a conditional activate is
 // refused unless the account is suspended at the version named.
 function keycastAt(version: number, status: KeycastStatusRead = 'suspended') {
@@ -2414,6 +2442,8 @@ describe('a Keycast refusal (409)', () => {
 // the timer stops. A person may get the message twice: accepted.
 describe('the restored message', () => {
   type Outcome = 'sent' | 'not_sent' | 'unknown';
+  type Read = Awaited<ReturnType<SuspensionIo['readSuspension']>>;
+  const at1: Read = { suspended: true, reason: 'policy', suspendedAt: SA1 };
   const noticeAlerts = (io: FakeIo) =>
     io.alert.mock.calls.map(c => String(c[0])).filter(t => t.includes('restored message(s) not confirmed'));
   const notice = async (pubkey = PK) => {
@@ -2654,54 +2684,207 @@ describe('the restored message', () => {
     expect(noticeAlerts(io)).toEqual([]);
   });
 
-  // The claim is a D1 write before the send. If it throws, nothing is sent (no record could say
-  // so) and a person is asked to send the message by hand: Phase 2 later finishes Keycast but
-  // never sends the message, so without the alert it would be lost silently.
-  it('a claim write that throws sends nothing and asks a person to send it by hand', async () => {
+  // The claim rides in the write that records the landed relay lift, so from that write on the
+  // message is always on record, whatever stops the tick before the send.
+  it('the message is claimed in the same write that records the landed lift', async () => {
     await seed(PK);
-    const failingClaim = new Proxy(DB, {
-      get(target, prop) {
-        if (prop === 'prepare') {
-          return (sql: string) => {
-            if (/^UPDATE timed_suspensions SET restore_notice = \?, restore_notice_attempts = \?/.test(sql)) throw new Error('D1 blip');
-            return target.prepare(sql);
-          };
-        }
-        const v = Reflect.get(target, prop, target);
-        return typeof v === 'function' ? v.bind(target) : v;
-      },
+    let atRecheck: SuspensionRecord | null = null;
+    const io = fakeIo({ readBan: inTurn<boolean | 'unknown'>(false, async () => { atRecheck = await record(); return false; }) });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+
+    expect(atRecheck).toMatchObject({
+      status: 'keycast_pending', restore_notice: 'sending', restore_notice_attempts: 1, restore_notice_at: NOW.toISOString(),
     });
-    const io = fakeIo();
-
-    await runTimedSuspensionTick({ ...env(), DB: failingClaim }, io, NOW);
-
-    expect(io.notifyOutcome).not.toHaveBeenCalled();
-    expect(io.keycastActivate).not.toHaveBeenCalled();
-    const row = (await record())!;
-    expect(row).toMatchObject({ status: 'keycast_pending', restore_notice: null, attempts: 1 });
-    expect(row.last_error).toMatch(/^restored message not sent: its record could not be written/);
-    expect(io.alert.mock.calls.map(c => String(c[0])).join('\n')).toContain(
-      `• ${PK}: keycast step, the relay lift landed but the restored message could not be recorded, so it was not sent. `
-      + 'Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
+    expect(await notice()).toMatchObject({ restore_notice: 'sent', restore_notice_attempts: 1 });
   });
 
-  // A moderator's change landing after the re-check and before the claim: the claim's
-  // compare-and-swap loses, so nothing is sent and Keycast is left alone.
-  it('losing the sending claim sends nothing', async () => {
+  it('a database error at the re-check before the send: the message goes out once its claim is stale', async () => {
     await seed(PK);
-    const reSuspendAtClear = new Proxy(DB, {
-      get(target, prop) {
-        if (prop === 'prepare') {
-          return (sql: string) => {
-            const statement = target.prepare(sql);
-            if (!/SET end_told = 0 WHERE pubkey = \? AND set_at = \?/.test(sql)) return statement;
-            return { bind: (...args: unknown[]) => ({ run: async () => { await reSuspend(); return statement.bind(...args).run(); } }) };
-          };
-        }
-        const v = Reflect.get(target, prop, target);
-        return typeof v === 'function' ? v.bind(target) : v;
-      },
+    const io = fakeIo();
+    const { db, failed } = failingOnce(sql => sql === 'SELECT * FROM timed_suspensions WHERE pubkey = ?');
+
+    await runTimedSuspensionTick({ ...env(), DB: db }, io, NOW);
+    expect(failed()).toBe(true);
+    expect(io.notifyOutcome).not.toHaveBeenCalled();
+    await runTimedSuspensionTick(env(), io, at(5));
+    expect(await record()).toMatchObject({ status: 'lifted', restore_notice: 'sending' });
+    await runTimedSuspensionTick(env(), io, at(20));
+    await runTimedSuspensionTick(env(), io, at(60));
+
+    expect(io.notifyOutcome).toHaveBeenCalledTimes(1);
+    expect(await notice()).toMatchObject({ restore_notice: 'sent', restore_notice_attempts: 2 });
+  });
+
+  it('an overlapping tick that settles the row before the send: the message goes out once its claim is stale', async () => {
+    await seed(PK);
+    const overlapping = fakeIo();
+    const io = fakeIo({
+      readBan: inTurn<boolean | 'unknown'>(false, async () => { await runTimedSuspensionTick(env(), overlapping, at(5)); return false; }),
     });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(await record()).toMatchObject({ status: 'lifted', restore_notice: 'sending' });
+    expect(io.notifyOutcome).not.toHaveBeenCalled();
+    expect(overlapping.notifyOutcome).not.toHaveBeenCalled();
+    await runTimedSuspensionTick(env(), io, at(20));
+    await runTimedSuspensionTick(env(), io, at(60));
+
+    expect(io.notifyOutcome).toHaveBeenCalledTimes(1);
+    expect(await notice()).toMatchObject({ restore_notice: 'sent', restore_notice_attempts: 2 });
+  });
+
+  // The re-check held the first send back, and a person was asked to send it by hand when there is
+  // anything to send. The timer never sends it later, even once the account reads clear.
+  it.each([
+    ['a ban', { readBan: inTurn<boolean | 'unknown'>(false, true, false) }],
+    ['an unreadable ban list', { readBan: inTurn<boolean | 'unknown'>(false, 'unknown', false) }],
+    ['an open age-review case', { hasOpenAgeReviewCase: inTurn<boolean>(false, true, false) }],
+    ['an unreadable age-review check', { hasOpenAgeReviewCase: inTurn<boolean>(false, async () => { throw new Error('d1 down'); }, false) }],
+    ['a newer suspension', {
+      readSuspension: inTurn<Read>(at1, { suspended: true, reason: 'policy', suspendedAt: SA2 }, { suspended: false }),
+    }],
+    ['an unreadable suspended list', { readSuspension: inTurn<Read | 'unknown'>(at1, 'unknown', { suspended: false }) }],
+  ])('held back by %s before the first send: withheld, and never sent later', async (_label, change) => {
+    await seed(PK);
+    const io = fakeIo(change);
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(await notice()).toMatchObject({ restore_notice: 'withheld', restore_notice_attempts: 1 });
+    for (const minutes of [5, 20, 60, 60 * 30]) await runTimedSuspensionTick(env(), io, at(minutes));
+
+    expect(io.notifyOutcome).not.toHaveBeenCalled();
+    expect(await record()).toMatchObject({ status: 'lifted', restore_notice: 'withheld' });
+    expect(noticeAlerts(io)).toEqual([]);
+  });
+
+  describe('a send still in flight while another tick works on the same account', () => {
+    const RESEND_CLAIM = /^UPDATE timed_suspensions SET restore_notice = \?, restore_notice_attempts = \?/;
+
+    it('a sent answer is recorded after the other tick settled the row, so there is no second message', async () => {
+      await seed(PK);
+      const first = heldSend<Outcome>();
+      const io = fakeIo({ notifyOutcome: first.send });
+      const later = fakeIo();
+
+      const tick = runTimedSuspensionTick(env(), io, NOW);
+      await first.started;
+      await runTimedSuspensionTick(env(), later, at(5));
+      expect(await record()).toMatchObject({ status: 'lifted', restore_notice: 'sending' });
+      first.answer('sent');
+      await tick;
+      await runTimedSuspensionTick(env(), later, at(20));
+
+      expect(await record()).toMatchObject({ status: 'lifted', restore_notice: 'sent', restore_notice_attempts: 1 });
+      expect(later.notifyOutcome).not.toHaveBeenCalled();
+    });
+
+    it('an answer for an earlier suspension is not recorded on a newer one\'s message', async () => {
+      await seed(PK);
+      const first = heldSend<Outcome>();
+      const tick = runTimedSuspensionTick(env(), fakeIo({ notifyOutcome: first.send }), NOW);
+      await first.started;
+      // Suspended again, and that suspension's own lift has now claimed its own first message.
+      await reSuspend();
+      await DB.prepare(`UPDATE timed_suspensions SET status = 'keycast_pending', restore_notice = 'sending',
+        restore_notice_attempts = 1, restore_notice_at = ? WHERE pubkey = ?`).bind(NOW.toISOString(), PK).run();
+      const before = await record();
+      first.answer('sent');
+      await tick;
+
+      expect(await record()).toEqual(before);
+    });
+
+    it('a late answer to the first send is not recorded on the resend', async () => {
+      await seed(PK);
+      const [first, second] = [heldSend<Outcome>(), heldSend<Outcome>()];
+      const tick = runTimedSuspensionTick(env(), fakeIo({ notifyOutcome: first.send }), NOW);
+      await first.started;
+      const resend = runTimedSuspensionTick(env(), fakeIo({ notifyOutcome: second.send }), at(20));
+      await second.started;
+      first.answer('not_sent');
+      await tick;
+      expect(await notice()).toMatchObject({ restore_notice: 'sending', restore_notice_attempts: 2 });
+      second.answer('sent');
+      await resend;
+
+      expect(await notice()).toMatchObject({ restore_notice: 'sent', restore_notice_attempts: 2 });
+    });
+
+    it('the first send\'s answer landing between the resend\'s re-check and its claim: no second message', async () => {
+      await seed(PK);
+      const first = heldSend<Outcome>();
+      const tick = runTimedSuspensionTick(env(), fakeIo({ notifyOutcome: first.send }), NOW);
+      await first.started;
+      await runTimedSuspensionTick(env(), fakeIo(), at(5));
+      const later = fakeIo();
+      const db = runningBefore(sql => RESEND_CLAIM.test(sql), async () => { first.answer('sent'); await tick; });
+
+      await runTimedSuspensionTick({ ...env(), DB: db }, later, at(20));
+
+      expect(later.notifyOutcome).not.toHaveBeenCalled();
+      expect(await notice()).toMatchObject({ restore_notice: 'sent', restore_notice_attempts: 1 });
+    });
+
+    it('two ticks reach the same resend: only the one that claims it sends', async () => {
+      await seed(PK, { status: 'lifted', restore_notice: 'unconfirmed', restore_notice_attempts: 1, restore_notice_at: at(-5).toISOString() });
+      const [io, overlapping] = [fakeIo(), fakeIo()];
+      const db = runningBefore(sql => RESEND_CLAIM.test(sql), () => runTimedSuspensionTick(env(), overlapping, NOW));
+
+      await runTimedSuspensionTick({ ...env(), DB: db }, io, NOW);
+
+      expect(overlapping.notifyOutcome).toHaveBeenCalledTimes(1);
+      expect(io.notifyOutcome).not.toHaveBeenCalled();
+      expect(await notice()).toMatchObject({ restore_notice: 'sent', restore_notice_attempts: 2 });
+    });
+
+    it('suspended again between the resend\'s re-check and its claim: no send', async () => {
+      await seed(PK, { status: 'lifted', restore_notice: 'unconfirmed', restore_notice_attempts: 1, restore_notice_at: at(-5).toISOString() });
+      const io = fakeIo();
+
+      await runTimedSuspensionTick({ ...env(), DB: runningBefore(sql => RESEND_CLAIM.test(sql), reSuspend) }, io, NOW);
+
+      expect(io.notifyOutcome).not.toHaveBeenCalled();
+      expect(await record()).toMatchObject({ status: 'active', restore_notice: null, restore_notice_attempts: 0 });
+    });
+  });
+
+  it('a sent answer is recorded even when the write that settles the lift fails', async () => {
+    await seed(PK);
+    const io = fakeIo();
+    const { db, failed } = failingOnce(sql => /^UPDATE timed_suspensions SET status = \?, end_told = \?, restore_notice = \?/.test(sql));
+
+    await runTimedSuspensionTick({ ...env(), DB: db }, io, NOW);
+    expect(failed()).toBe(true);
+    for (const minutes of [5, 20, 60]) await runTimedSuspensionTick(env(), io, at(minutes));
+
+    expect(io.notifyOutcome).toHaveBeenCalledTimes(1);
+    expect(await record()).toMatchObject({ status: 'lifted', restore_notice: 'sent', restore_notice_attempts: 1 });
+  });
+
+  // With the landed lift itself unrecorded there is no claim and no send. The row is still
+  // 'lifting', so Phase 0 finds it, finishes Keycast and tells a person.
+  it('when the landed lift cannot be recorded, nothing is sent and the recovery tells a person', async () => {
+    await seed(PK);
+    const io = fakeIo();
+    const { db, failed } = failingOnce(sql => /^UPDATE timed_suspensions SET status = \?, attempts = \?.*restore_notice = \?/.test(sql));
+
+    await runTimedSuspensionTick({ ...env(), DB: db }, io, NOW);
+    expect(failed()).toBe(true);
+    expect(await record()).toMatchObject({ status: 'lifting', restore_notice: null });
+    io.readSuspension.mockImplementation(async () => ({ suspended: false }));
+    await runTimedSuspensionTick(env(), io, at(20));
+
+    expect(io.notifyOutcome).not.toHaveBeenCalled();
+    expect(await record()).toMatchObject({ status: 'lifted' });
+    expect(io.alert.mock.calls.map(c => String(c[0])).join('\n')).toContain(
+      `• ${PK}: keycast step, stale lift claim recovered; the relay lift had landed, so the restored message may not have gone out`);
+  });
+
+  // A moderator's re-suspend landing after the re-check and before the send: their record stands.
+  it('re-suspended between the re-check and the send: nothing is sent and Keycast is left alone', async () => {
+    await seed(PK);
+    const reSuspendAtClear = runningBefore(sql => /SET end_told = 0 WHERE pubkey = \? AND set_at = \?/.test(sql), reSuspend);
     const io = fakeIo();
 
     await runTimedSuspensionTick({ ...env(), DB: reSuspendAtClear }, io, NOW);

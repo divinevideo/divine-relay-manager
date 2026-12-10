@@ -23,9 +23,9 @@ export interface SuspensionRecord {
   end_told: number;
   lift_suspended_at: string | null;
   lift_sent_at: string | null; last_prompted_at: string | null;
-  // The restored message for this lift (migration 0028): its state, the send requests made (the
-  // first plus at most one resend), when the latest send was claimed, and when a person was asked
-  // to send it by hand.
+  // The restored message for this lift (migration 0028): its state, the sends claimed (the first
+  // plus at most one resend), when the latest one was claimed, and when a person was asked to send
+  // it by hand.
   restore_notice: RestoreNoticeState | null; restore_notice_attempts: number;
   restore_notice_at: string | null; restore_notice_alerted_at: string | null;
   // Keycast's status_version when the tick whose relay lift this is read it (migration 0028). Null
@@ -326,11 +326,15 @@ export async function markEndTold(db: D1Database, key: EndToldKey, told: 0 | 1):
 // the record reaches 'lifted'. The writes that end a live record clear the flag themselves,
 // except the timer's closes that leave a newer suspension standing (a replaced suspension, a
 // held-back restore), which keep it; see clearEndedEndTold for clearing an ended record.
-export async function clearEndTold(db: D1Database, pubkey: string, setAt: string): Promise<void> {
+// False only when that record instance is gone (a re-suspend replaced it); a failed write is true,
+// because it shows nothing about the record.
+export async function clearEndTold(db: D1Database, pubkey: string, setAt: string): Promise<boolean> {
   try {
-    await db.prepare('UPDATE timed_suspensions SET end_told = 0 WHERE pubkey = ? AND set_at = ?').bind(pubkey, setAt).run();
+    const res = await db.prepare('UPDATE timed_suspensions SET end_told = 0 WHERE pubkey = ? AND set_at = ?').bind(pubkey, setAt).run();
+    return res.meta.changes > 0;
   } catch (error) {
     console.error('[clearEndTold] Failed to clear the told-end flag:', error);
+    return true;
   }
 }
 
@@ -367,6 +371,19 @@ export async function casSuspensionRecord(
   const res = await db.prepare(`UPDATE timed_suspensions SET ${assignments} WHERE pubkey = ? AND version = ?`)
     .bind(...values, pubkey, expectedVersion).run();
   return res.meta.changes > 0;
+}
+
+// Records what became of a restored message against the send's own claim, not the record version:
+// another tick can settle the lift while the send is in flight, and losing a 'sent' then would send
+// the message twice. Only the claim it answers is written: the same suspension (set_at) and the
+// same send, still 'sending'. Bumps the version, so a resend that read the claim as unanswered loses.
+async function recordNoticeOutcome(
+  db: D1Database, claim: { pubkey: string; setAt: string; attempt: number }, state: RestoreNoticeState,
+): Promise<void> {
+  await db.prepare(`
+    UPDATE timed_suspensions SET restore_notice = ?, version = version + 1
+    WHERE pubkey = ? AND set_at = ? AND restore_notice = 'sending' AND restore_notice_attempts = ?
+  `).bind(state, claim.pubkey, claim.setAt, claim.attempt).run();
 }
 
 type SuspensionDecision = { pubkey: string; action: string; reason: string; moderator: string | null; human: boolean };
@@ -1219,16 +1236,18 @@ export async function runTimedSuspensionTick(
   };
 
   // A failed attempt: the status is left as it is, so the row is retried next tick.
-  // `also` is written in the same CAS, for a failure that settles another column too.
-  const fail = async (cur: RowCursor, error: string, also: CasFields = {}): Promise<void> => {
+  // `also` is written in the same CAS, for a failure that settles another column too. Returns
+  // whether it was written.
+  const fail = async (cur: RowCursor, error: string, also: CasFields = {}): Promise<boolean> => {
     summary.failed += 1;
     console.error(`[timedSuspensionTick] attempt failed for ${cur.pubkey}: ${error}`);
     try {
-      await cas(cur, {
+      return await cas(cur, {
         ...also, attempts: cur.attempts + 1, last_error: error.slice(0, STORED_ERROR_CHARS), last_attempt_at: nowIso,
       });
     } catch (casError) {
       console.error(`[timedSuspensionTick] could not record the failed attempt for ${cur.pubkey}:`, errorText(casError));
+      return false;
     }
   };
 
@@ -1393,13 +1412,9 @@ export async function runTimedSuspensionTick(
   // read sits closest to the action. Fails closed: anything but "not banned, no open case, not
   // suspended, record unchanged" leaves the row for retry, except 'suspended_again', which the
   // caller settles without a restore (holdBackRestore).
-  // messageWithheld: Phase 1 calls this after the relay lift and before the one restored
-  // message. Phase 2 finishes Keycast later but never sends that message (decision 14), so an
-  // unreadable re-read there means the person would never be told: alert, for a hand send.
-  // (A ban needs no message; a moderator's change sends its own.)
-  // The reads behind clearToRestore, with no writes and no alert lines, so the resend of a
-  // restored message (Phase 2b) can make the same check. Same reads in the same order: ban, case,
-  // relay suspended list, then the record. `why` carries a thrown read's error text.
+  // restoreRead makes those reads, with no writes and no alert lines, so the resend of a restored
+  // message (Phase 2b, through restoreCheck) makes the same check as clearToRestore. `why` carries
+  // a thrown read's error text.
   type RestoreRead =
     | { kind: 'clear' } | { kind: 'banned' } | { kind: 'ban_unreadable'; why: string }
     | { kind: 'case_open' } | { kind: 'case_unreadable'; why: string }
@@ -1452,16 +1467,25 @@ export async function runTimedSuspensionTick(
     }
   };
 
+  // restoreRead for a restore about to go out: records the failed attempt, and the alert line when
+  // a person has to step in.
+  // messageWithheld: Phase 1 calls this after the relay lift and before the first restored message.
+  // Phase 2 finishes Keycast later but never sends that message (decision 14), and the resend in
+  // Phase 2b is only for a message that was clear to send. So a hold-back here stores 'withheld',
+  // and when the person may still need the message, an alert asks for a hand send. (A ban needs no
+  // message. A changed record is left as it is: a moderator's change sends its own message, and
+  // after an overlapping tick's write the claim stays 'sending', for Phase 2b once it is stale.)
   const clearToRestore = async (
     cur: RowCursor, a: { messageWithheld: boolean },
   ): Promise<'clear' | 'retry' | 'suspended_again'> => {
+    const also: CasFields = a.messageWithheld ? { restore_notice: 'withheld' } : {};
     const read = await restoreRead(cur);
     switch (read.kind) {
       case 'clear':
       case 'suspended_again':
         return read.kind;
       case 'banned':
-        await fail(cur, 'banned before the restore');
+        await fail(cur, 'banned before the restore', also);
         return 'retry';
       case 'ban_unreadable':
         if (a.messageWithheld) {
@@ -1469,7 +1493,7 @@ export async function runTimedSuspensionTick(
             `• ${cur.pubkey}: keycast step, the relay lift landed but the ban list could not be re-read, so the `
             + 'restored message was not sent. ' + MANUAL_RESTORE_NOTICE_CHECK);
         }
-        await fail(cur, `relay ban list unreadable before the restore${read.why}`);
+        await fail(cur, `relay ban list unreadable before the restore${read.why}`, also);
         return 'retry';
       case 'case_open':
       case 'case_unreadable': {
@@ -1483,7 +1507,7 @@ export async function runTimedSuspensionTick(
         }
         await fail(cur, read.kind === 'case_open'
           ? 'age-review case open before the restore'
-          : `age-review check failed before the restore${read.why}`);
+          : `age-review check failed before the restore${read.why}`, also);
         return 'retry';
       }
       case 'list_unreadable':
@@ -1492,10 +1516,10 @@ export async function runTimedSuspensionTick(
             `• ${cur.pubkey}: keycast step, the relay lift landed but the suspended list could not be re-read, so the `
             + 'restored message was not sent. ' + MANUAL_RESTORE_NOTICE_CHECK);
         }
-        await fail(cur, `relay suspended list unreadable before the restore${read.why}`);
+        await fail(cur, `relay suspended list unreadable before the restore${read.why}`, also);
         return 'retry';
       case 'changed':
-        // A moderator acted: their change stands, and nothing is written over it.
+        // A moderator or an overlapping tick acted: that change stands, and nothing is written over it.
         console.log(`[timedSuspensionTick] ${cur.pubkey} changed before the restore; skipped`);
         return 'retry';
     }
@@ -1508,7 +1532,9 @@ export async function runTimedSuspensionTick(
   // matches the newer one. Losing the compare-and-swap means a moderator changed the record
   // first: they win. Returns whether it settled the row.
   const holdBackRestore = async (cur: RowCursor, a: { messageWithheld: boolean }): Promise<boolean> => {
-    if (!(await cas(cur, { status: 'lifted', last_error: null }))) {
+    if (!(await cas(cur, {
+      status: 'lifted', last_error: null, ...(a.messageWithheld && { restore_notice: 'withheld' as const }),
+    }))) {
       console.log(`[timedSuspensionTick] ${cur.pubkey} changed before the timer could settle its held-back restore; skipped`);
       return false;
     }
@@ -1588,6 +1614,9 @@ export async function runTimedSuspensionTick(
   // that sent it, taken before the relay lift, so the activate is refused if any Keycast status
   // write landed since (null: a Keycast without the field, and the status-only check applies). It is
   // stored with keycast_pending, so Phase 2's retry stays conditional on the same version.
+  // The same write claims the restored message ('sending'): from there on, a message the tick never
+  // got to send, or whose outcome was never written, is on record and Phase 2b resends it at most
+  // once, when the claim is stale and the account still reads clear.
   const finishLift = async (cur: RowCursor, setAt: string, keycastVersion: number | null): Promise<void> => {
     const pubkey = cur.pubkey;
     // Losing this CAS means a manual Unsuspend ended the record during the relay call and
@@ -1596,6 +1625,7 @@ export async function runTimedSuspensionTick(
     // Unsuspend does not consult the timer record, only the ban list).
     if (!(await cas(cur, {
       status: 'keycast_pending', attempts: 0, last_error: null, claimed_at: null, lift_keycast_version: keycastVersion,
+      restore_notice: 'sending', restore_notice_attempts: 1, restore_notice_at: nowIso,
     }))) {
       console.log(`[timedSuspensionTick] ${pubkey} was ended by a moderator during the lift; no message sent`);
       return;
@@ -1619,39 +1649,32 @@ export async function runTimedSuspensionTick(
     // Clear here because a failed Keycast leg leaves the row keycast_pending (re-suspendable)
     // after the restored notice has been attempted. If this best-effort clear fails, the
     // Keycast failure write below clears it.
-    await clearEndTold(db, pubkey, setAt);
-    // Claim the restored message before sending it, so a crash after the send leaves 'sending'
-    // (resent at most once, once stale; see Phase 2b). Losing means a moderator changed the record
-    // after the re-check: their change stands, so no message and no Keycast call.
-    // A claim that throws sends nothing: with no record of the send, Phase 2b could not resend it
-    // and Phase 2 never sends it, so a person is asked to send it by hand.
-    let claimed: boolean;
-    try {
-      claimed = await cas(cur, { restore_notice: 'sending', restore_notice_attempts: 1, restore_notice_at: nowIso });
-    } catch (error) {
-      eventLines.set(pubkey,
-        `• ${pubkey}: keycast step, the relay lift landed but the restored message could not be recorded, so it was not sent. `
-        + MANUAL_RESTORE_NOTICE_CHECK);
-      return fail(cur, `restored message not sent: its record could not be written: ${errorText(error)}`);
-    }
-    if (!claimed) {
-      console.log(`[timedSuspensionTick] ${pubkey} changed before the restored message; no message sent`);
+    if (!(await clearEndTold(db, pubkey, setAt))) {
+      // A moderator suspended the account again after the re-check: their record stands.
+      console.log(`[timedSuspensionTick] ${pubkey} was suspended again before the restored message; no message sent`);
       return;
     }
     // Start the restored notice and Keycast activation together. Keycast activates only an
     // account it still reads as suspended, at the version it read.
     const { keycast: leg, notice } = await restoreAfterTimedLift(io, pubkey, { reason: TIMER_REASON, expectedVersion: keycastVersion });
-    // What became of the message rides in the same write that records the Keycast result.
+    // What became of the message rides in the same write that records the Keycast result. When that
+    // write loses (another tick settled the row) or throws, it is recorded against its own claim.
     const restore_notice = NOTICE_STATE[notice];
-    if (leg === 'failed') return fail(cur, 'Keycast activate failed', { end_told: 0, restore_notice });
-    if (leg === 'conflict') {
-      // Changed in Keycast since the tick's Keycast read. The restored message started alongside
-      // the activate.
-      await settleAfterConflict(cur, { restore_notice });
-      return;
+    let recorded = false;
+    try {
+      if (leg === 'failed') {
+        recorded = await fail(cur, 'Keycast activate failed', { end_told: 0, restore_notice });
+      } else if (leg === 'conflict') {
+        // Changed in Keycast since the tick's Keycast read. The restored message started alongside
+        // the activate.
+        recorded = await settleAfterConflict(cur, { restore_notice });
+      } else {
+        // The suspension ended even if delivery of the restored notice is unconfirmed.
+        recorded = await cas(cur, { status: 'lifted', end_told: 0, restore_notice });
+      }
+    } finally {
+      if (!recorded) await recordNoticeOutcome(db, { pubkey, setAt, attempt: 1 }, restore_notice);
     }
-    // The suspension ended even if delivery of the restored notice is unconfirmed.
-    await cas(cur, { status: 'lifted', end_told: 0, restore_notice });
   };
 
   // Phase 0: release 'lifting' claims a crashed or timed-out tick left behind. A claim whose
@@ -2105,7 +2128,7 @@ export async function runTimedSuspensionTick(
           outcome = 'unknown';
         }
         const state = NOTICE_STATE[outcome] ?? 'unconfirmed';
-        await cas(cur, { restore_notice: state });
+        await recordNoticeOutcome(db, { pubkey: row.pubkey, setAt: row.set_at, attempt: RESTORE_NOTICE_MAX_ATTEMPTS }, state);
         console.log(`[timedSuspensionTick] ${row.pubkey}: restored message resent (${state})`);
       } catch (error) {
         console.error(`[timedSuspensionTick] restored message resend failed for ${row.pubkey}:`, errorText(error));
