@@ -2138,6 +2138,9 @@ export async function runTimedSuspensionTick(
   // resend ('withheld', and no alert: there is nothing to tell the person). Unreadable or changed
   // writes nothing, so a later tick in the window tries again. Each row in its own try/catch, and
   // never counted as a lift attempt.
+  // For an open age-review case this is a decision, not a lost message (Matt, 2026-12-10): age
+  // review supersedes the suspension and runs to its own end, so the message is dropped for good
+  // and is not sent when the case closes.
   // Not with automatic lifting off: Keycast is then left as it is, so the person may have no login
   // to read it with. The alert at the end of the window hands those messages to a person.
   // A resend that times out ends the phase for this tick: the service is not answering, and a

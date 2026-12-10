@@ -157,7 +157,11 @@ export function moderatorLoginRequired(env: ModeratorLoginEnv): boolean {
 
 // POST routes that only read. Everything else that isn't GET or HEAD is a
 // write, so a new route needs a login unless it is added here on purpose.
-const READ_ONLY_POSTS = new Set(['/api/summarize-user', '/api/moderate-media/lift-check']);
+const READ_ONLY_POSTS = new Set([
+  '/api/summarize-user',
+  '/api/moderate-media/lift-check',
+  '/api/age-review/search',
+]);
 
 // POST routes that change state but are not moderation actions, so nothing
 // goes unattributed by leaving them alone. The ReportWatcher health workflow
@@ -179,8 +183,7 @@ const RELAY_READ_METHOD = /^(list[a-z]+|get[a-z]+|supportedmethods)$/;
  */
 export async function needsModeratorLogin(request: Request, path: string): Promise<boolean> {
   if (request.method === 'GET' || request.method === 'HEAD') return false;
-  if (READ_ONLY_POSTS.has(path)) return false;
-  if (request.method === 'POST' && OPERATIONAL_POSTS.has(path)) return false;
+  if (request.method === 'POST' && (READ_ONLY_POSTS.has(path) || OPERATIONAL_POSTS.has(path))) return false;
   if (path === '/api/relay-rpc') {
     try {
       const body = (await request.clone().json()) as { method?: unknown };

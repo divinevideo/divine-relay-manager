@@ -2727,6 +2727,26 @@ describe('the restored message', () => {
     expect(noticeAlerts(io)).toEqual([]);
   });
 
+  // Age review supersedes the suspension, so the message is dropped, not held until the case
+  // closes: the age-review process runs to its own end. Dropped on purpose, so nobody is alerted.
+  it('an age-review case open at the resend drops the message for good: no send and no alert, even after the case closes', async () => {
+    await seed(PK);
+    const io = fakeIo({ notifyOutcome: async () => 'unknown' });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    io.hasOpenAgeReviewCase.mockImplementation(async () => true);
+    await runTimedSuspensionTick(env(), io, at(5));
+    expect(await notice()).toMatchObject({ restore_notice: 'withheld', restore_notice_attempts: 1 });
+    io.hasOpenAgeReviewCase.mockImplementation(async () => false);
+    // Inside the 24-hour window, when a waiting message would be resent, and past it, when a
+    // person would be asked to send it.
+    for (const minutes of [10, 60, 60 * 25]) await runTimedSuspensionTick(env(), io, at(minutes));
+
+    expect(io.notifyOutcome).toHaveBeenCalledTimes(1);
+    expect(await notice()).toMatchObject({ restore_notice: 'withheld', restore_notice_attempts: 1, restore_notice_alerted_at: null });
+    expect(io.alert).not.toHaveBeenCalled();
+  });
+
   it('an unreadable re-check before the resend: no send, no write, retried next tick', async () => {
     await seed(PK);
     const io = fakeIo({ notifyOutcome: inTurn<Outcome>('unknown', 'sent') });
