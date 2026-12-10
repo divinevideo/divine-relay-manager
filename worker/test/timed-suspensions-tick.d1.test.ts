@@ -1507,7 +1507,7 @@ describe('repair on retry after a landed lift', () => {
       // Nothing is sent while off, so the line does not promise it, and the 24-hour alert hands
       // the message to a person.
       expect(await record()).toMatchObject({ restore_notice: 'failed', restore_notice_attempts: 1, restore_notice_at: NOW.toISOString() });
-      expect(String(io.alert.mock.calls[0][0])).toContain(`• ${PK}: keycast step, stale lift claim recovered; the relay lift had landed, `
+      expect(String(io.alert.mock.calls[0][0]).split('\n')[1]).toBe(`• ${PK}: keycast step, stale lift claim recovered; the relay lift had landed, `
         + 'but the restored message was not sent, and automatic lifting is off, so the timer will not send it. '
         + 'Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
       await runTimedSuspensionTick(envOff(), io, at(25 * 60));
@@ -3367,10 +3367,13 @@ describe('the restored message', () => {
 
     expect(io.notifyOutcome.mock.calls).toEqual([[PK, 'ACCOUNT_RESTORED', 'Timed suspension ended']]);
     expect(await record()).toMatchObject({ status: 'lifted', restore_notice: 'sent', restore_notice_attempts: 2 });
-    expect(io.alert.mock.calls.map(c => String(c[0])).join('\n')).toContain(
-      `• ${PK}: keycast step, stale lift claim recovered; the relay lift had landed, but the restored message was not sent. `
-      + 'The timer sends it once, when the account reads clear, and alerts again if that fails. '
-      + 'Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
+    // Sent in the same tick, before the alert goes out: the line must not say it was not sent, nor
+    // invite a second one by hand.
+    expect(io.alert).toHaveBeenCalledTimes(1);
+    expect(String(io.alert.mock.calls[0][0]).split('\n')[1]).toBe(
+      `• ${PK}: keycast step, stale lift claim recovered; the relay lift had landed. `
+      + 'The timer sends the restored message once, when the account reads clear. '
+      + 'Do not send it by hand unless a later alert asks for that.');
   });
 
   it('a recovered lift whose one send fails alerts a person', async () => {
@@ -3658,7 +3661,7 @@ describe('recovery and alerts', () => {
     expect(io.alert).toHaveBeenCalledTimes(1);
     const text = io.alert.mock.calls[0][0] as string;
     expect(text).toContain(PK);
-    expect(text).toContain('but the restored message was not sent. The timer sends it once');
+    expect(text).toContain('The timer sends the restored message once');
     expect(await decisions()).toEqual([{
       action: 'auto_unsuspend_user',
       reason: 'Timed suspension ended (recovered; restored message may not have gone out)',

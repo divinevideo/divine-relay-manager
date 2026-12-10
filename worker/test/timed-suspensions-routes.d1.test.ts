@@ -1568,6 +1568,76 @@ describe('unbanpubkey and a running suspension', () => {
     expect(await decisions()).toHaveLength(0);
   });
 
+  // The failed "end now" still suspends in Keycast, which moves its status_version, as the unbans
+  // that keep the suspension do. A version left from an earlier lift attempt would refuse the next
+  // lift's activate: the person is told they are restored while Keycast stays suspended.
+  const seedWithLiftVersion = async (status: string) => {
+    await seedRecord(status, FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
+  };
+  // Puts `around` in charge of the write that forgets the version.
+  const aroundForget = (around: (write: () => Promise<unknown>) => Promise<unknown>) => new Proxy(DB, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop);
+      if (prop !== 'prepare') return typeof v === 'function' ? v.bind(target) : v;
+      return (sql: string) => {
+        const statement = target.prepare(sql);
+        if (!/^\s*UPDATE timed_suspensions SET lift_keycast_version = NULL, version/.test(sql)) return statement;
+        return { bind: (...args: unknown[]) => ({ run: () => around(() => statement.bind(...args).run()) }) };
+      };
+    },
+  });
+
+  it.each(['active', 'cancelled_ban'])('end_now where the relay unsuspend fails forgets the Keycast version of a %s record, before Keycast is suspended', async (status) => {
+    const fake = suspendedSetup({ fail: { unsuspendpubkey: true } });
+    await seedWithLiftVersion(status);
+    const before = (await record())!;
+    const putsOnceForgotten: number[] = [];
+    const db = aroundForget(async (write) => {
+      const res = await write();
+      putsOnceForgotten.push(fake.keycastPuts.length);
+      return res;
+    });
+    const res = await call('POST', '/api/relay-rpc', { method: 'unbanpubkey', params: [PK], suspensionChoice: 'end_now' },
+      { ...(env() as object), DB: db });
+
+    expect(res.json.suspension).toMatchObject({ state: 'end_failed' });
+    // The version bump makes a tick that read the row before lose its claim.
+    expect(await record()).toEqual({ ...before, lift_keycast_version: null, version: before.version + 1 });
+    expect(putsOnceForgotten).toEqual([0]);
+    expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'suspended', actor: MOD }]);
+  });
+
+  it.each(['lifting', 'keycast_pending', 'lifted', 'already_lifted', 'cancelled_unsuspend'])(
+    'end_now where the relay unsuspend fails leaves a %s record untouched', async (status) => {
+      suspendedSetup({ fail: { unsuspendpubkey: true } });
+      await seedWithLiftVersion(status);
+      const before = await record();
+      const res = await unban('end_now');
+
+      expect(res.json.suspension).toMatchObject({ state: 'end_failed' });
+      expect(await record()).toEqual(before);
+    });
+
+  it('end_now where the relay unsuspend fails answers the same when the version cannot be forgotten', async () => {
+    suspendedSetup({ fail: { unsuspendpubkey: true } });
+    await seedWithLiftVersion('active');
+    const usual = await unban('end_now');
+
+    const fake = suspendedSetup({ fail: { unsuspendpubkey: true } });
+    await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let failed = 0;
+    const res = await call('POST', '/api/relay-rpc', { method: 'unbanpubkey', params: [PK], suspensionChoice: 'end_now' },
+      { ...(env() as object), DB: aroundForget(async () => { failed += 1; throw new Error('D1 down'); }) });
+
+    expect(failed).toBe(1);
+    expect(res.status).toBe(200);
+    expect(res).toEqual(usual);
+    expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'suspended', actor: MOD }]);
+    expect(logged.mock.calls.map(c => c.join(' ')).join('\n')).toContain(`forgetting the Keycast version failed for ${PK}`);
+  });
+
   it.each(['resume', 'open_ended'])('%s while the timer is lifting (F7): nothing changes, no message, state unknown', async (choice) => {
     const fake = suspendedSetup();
     await seedRecord('lifting', FUTURE_END);

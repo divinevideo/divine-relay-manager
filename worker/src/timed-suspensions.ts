@@ -775,6 +775,13 @@ export async function applyUnbanChoice(
 
   const resuspend = () => waitUntil.push(keycastLeg('suspend', pubkey, () => io.keycastSuspend(pubkey, a.moderator)));
 
+  // For a caller about to suspend in Keycast without another write to the record. False when no
+  // running or paused timer was there to write: a lift in progress and an ended record are left alone.
+  const forgetLiftVersion = async (d1: D1Database): Promise<boolean> => (await d1.prepare(`
+    UPDATE timed_suspensions SET lift_keycast_version = NULL, version = version + 1
+    WHERE pubkey = ? AND status IN ('active','cancelled_ban')
+  `).bind(pubkey).run()).meta.changes > 0;
+
   // The record moved during the relay unban, so no choice is applied and the timer and the
   // person's messages are left as they are. The relay suspension still stands (read above), so
   // Keycast follows it to suspended, as for end_failed. Left banned, the timer would not lift it
@@ -791,11 +798,7 @@ export async function applyUnbanChoice(
   // Keycast included: whatever ended it owns the restore.
   const changedSince = async (d1: D1Database): Promise<UnbanChoiceResult> => {
     try {
-      const held = await d1.prepare(`
-        UPDATE timed_suspensions SET lift_keycast_version = NULL, version = version + 1
-        WHERE pubkey = ? AND status IN ('active','cancelled_ban')
-      `).bind(pubkey).run();
-      if (held.meta.changes > 0) {
+      if (await forgetLiftVersion(d1)) {
         resuspend();
         return changed();
       }
@@ -823,6 +826,15 @@ export async function applyUnbanChoice(
     if (!lifted.success) {
       // The unban happened; the suspension did not end. Keycast follows the relay: suspended.
       console.error(`[applyUnbanChoice] relay unsuspend failed for ${pubkey}: ${lifted.error}`);
+      // Best effort, before the suspend as in changedSince: kept, the version would refuse the
+      // timer's next activate, with Keycast left suspended after the person is told otherwise.
+      if (db) {
+        try {
+          await forgetLiftVersion(db);
+        } catch (error) {
+          console.error(`[applyUnbanChoice] forgetting the Keycast version failed for ${pubkey}:`, error);
+        }
+      }
       resuspend();
       return { state: 'end_failed', waitUntil };
     }
@@ -1822,11 +1834,15 @@ export async function runTimedSuspensionTick(
           moderator: null, human: false,
         });
         eventLines.set(row.pubkey,
-          `• ${row.pubkey}: keycast step, stale lift claim recovered; the relay lift had landed, but the restored message `
+          `• ${row.pubkey}: keycast step, stale lift claim recovered; the relay lift had landed`
+          // On, Phase 2b may send the message later in this same tick, before this line goes out: so
+          // it neither says the message was not sent nor gives the hand-send advice. No alert is
+          // promised either, as a message dropped for a ban, a case or a newer suspension raises none.
           + (autoLift
-            ? 'was not sent. The timer sends it once, when the account reads clear, and alerts again if that fails. '
-            : 'was not sent, and automatic lifting is off, so the timer will not send it. ')
-          + MANUAL_RESTORE_NOTICE_CHECK);
+            ? '. The timer sends the restored message once, when the account reads clear. '
+              + 'Do not send it by hand unless a later alert asks for that.'
+            : ', but the restored message was not sent, and automatic lifting is off, so the timer will not send it. '
+              + MANUAL_RESTORE_NOTICE_CHECK));
       }
     });
   } catch (error) {
@@ -2161,10 +2177,10 @@ export async function runTimedSuspensionTick(
   // tick that made the first send. A lift Phase 0 recovered never had a first send: its record says
   // 'failed', and this is its one send, in the same tick if Keycast is already restored. A 'sending'
   // claim counts once it is STALE_CLAIM_MINUTES old (a tick that crashed after claiming); a fresher
-  // one may still be in flight. Re-checked first, like the first send: banned, under an open age-review case or suspended again means no
-  // resend ('withheld', and no alert: there is nothing to tell the person). Unreadable or changed
-  // writes nothing, so a later tick in the window tries again. Each row in its own try/catch, and
-  // never counted as a lift attempt.
+  // one may still be in flight. Re-checked first, like the first send: banned, under an open
+  // age-review case or suspended again means no resend ('withheld', and no alert: there is nothing
+  // to tell the person). Unreadable or changed writes nothing, so a later tick in the window tries
+  // again. Each row in its own try/catch, and never counted as a lift attempt.
   // For an open age-review case this is a decision, not a lost message (Matt, 2026-12-10): age
   // review supersedes the suspension and runs to its own end, so the message is dropped for good
   // and is not sent when the case closes.
