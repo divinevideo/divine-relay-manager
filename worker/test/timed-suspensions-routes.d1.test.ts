@@ -8,7 +8,7 @@ import { isHumanHandling } from '../../shared/handling';
 import { DURATION_ERROR, formatSuspensionEnd, suspensionEndsAt } from '../../shared/suspension';
 import { emptyManagementState, managementFake, suspension, type ManagementState } from '../src/test-helpers/management-fake';
 import { markEndTold, runTimedSuspensionTick } from '../src/timed-suspensions';
-import { liveSuspensionIo } from '../src/timed-suspensions-io';
+import { liveSuspensionIo, tickSuspensionIo } from '../src/timed-suspensions-io';
 
 const TEST_NSEC = 'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5';
 const PK = 'c3'.repeat(32);
@@ -2096,6 +2096,55 @@ describe('the timer\'s conditional Keycast activate', () => {
     // The restored message starts alongside the activate, so it still went out (a residual the
     // design accepts; the Keycast write no longer undoes the ban).
     expect(tickNotifies).toEqual(['ACCOUNT_RESTORED']);
+  });
+});
+
+describe('a late Keycast activate after a moderator re-suspend', () => {
+  it('a slow activate that lands after a moderator re-suspend leaves Keycast suspended', async () => {
+    const fake = setup({
+      suspended: new Map([[PK, suspension('policy')]]),
+      keycast: new Map([[PK, 'suspended']]),
+      keycastVersions: new Map([[PK, 5]]),
+    });
+    // Hold only the timer's activate; the moderator's own Keycast suspend goes straight through.
+    let release!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    let held: Promise<void> | undefined;
+    const heldBodies: unknown[] = [];
+    fake.state.holdKeycastPut = (body) => {
+      if (body.status !== 'active') return Promise.resolve();
+      heldBodies.push(body);
+      held = released;
+      return released;
+    };
+    await seedRecord('active', PAST_END);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const io = tickSuspensionIo(env() as never, async () => true, { noticeMs: 50, keycastWriteMs: 50 });
+
+    // Tick 1: the relay lift lands, the activate is still in flight when the tick stops waiting.
+    await runTimedSuspensionTick({ DB, ENVIRONMENT: 'test', TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'true' }, io);
+    expect(await record()).toMatchObject({ status: 'keycast_pending' });
+    expect(fake.state.suspended.has(PK)).toBe(false);
+    expect(heldBodies).toHaveLength(1);
+
+    // A moderator suspends the account again. Keycast already reads suspended, so only its
+    // status_version moves.
+    const res = await rpc({ method: 'suspendpubkey', params: [PK, 'policy'], suspension: { duration: { value: 3, unit: 'days' } } });
+    expect(res.status).toBe(200);
+    expect(fake.state.keycast.get(PK)).toBe('suspended');
+    expect(fake.state.keycastVersions!.get(PK)).toBe(6);
+
+    // The slow activate finally reaches Keycast.
+    release();
+    await held;
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    // The outcome first, so a dropped precondition fails on what the person would get.
+    expect(fake.state.keycast.get(PK)).toBe('suspended');
+    expect(fake.state.keycastVersions!.get(PK)).toBe(6);
+    expect(fake.state.suspended.has(PK)).toBe(true);
+    expect(heldBodies[0]).toEqual({ status: 'active', expected_status: 'suspended', expected_status_version: 5 });
   });
 });
 

@@ -26,6 +26,13 @@ export interface ManagementState {
   legacyRelay?: boolean;
   // An older Keycast that ignores `expected_status` on the status write.
   legacyKeycast?: boolean;
+  // Keycast's status_version by pubkey. When set, the status read returns it, every applied
+  // status write bumps it (a same-status write included), and a write whose
+  // `expected_status_version` differs answers 409. Unset: a Keycast build without the field.
+  keycastVersions?: Map<string, number>;
+  // Awaited after a status write is recorded and before its preconditions are checked, so a held
+  // write is judged against the state when it is released (a slow write landing late).
+  holdKeycastPut?: (body: { status: string; expected_status?: string; expected_status_version?: number }) => Promise<void>;
   // What moderation-service answers to a notify. Defaults to a sent DM.
   notifyAnswer?: { dm_sent: boolean };
   // A moderation-service that predates the suspension reason and note: it ignores `suspension`,
@@ -107,22 +114,30 @@ export function managementFake(state: ManagementState) {
         keycastGets.push(pubkey);
         if (state.fail?.keycast_get) return new Response('keycast down', { status: 500 });
         const current = state.keycast.get(pubkey);
-        return current === undefined ? json({ error: 'user not found' }, 404) : json({ pubkey, status: current });
+        if (current === undefined) return json({ error: 'user not found' }, 404);
+        const version = state.keycastVersions?.get(pubkey);
+        return json({ pubkey, status: current, ...(version !== undefined && { status_version: version }) });
       }
       const raw = await req.text();
       keycastBodies.push(raw);
-      const body = JSON.parse(raw) as { status: string; actor?: string; expected_status?: string };
+      const body = JSON.parse(raw) as { status: string; actor?: string; expected_status?: string; expected_status_version?: number };
       keycastPuts.push({
         pubkey, status: body.status,
         ...(body.actor && { actor: body.actor }),
         ...(body.expected_status && { expected_status: body.expected_status }),
       });
+      await state.holdKeycastPut?.(body);
       if (state.fail?.keycast_put) return new Response('keycast down', { status: 500 });
       if (!state.keycast.has(pubkey)) return json({ error: 'user not found' }, 404);
       if (body.expected_status && !state.legacyKeycast && state.keycast.get(pubkey) !== body.expected_status) {
         return json({ error: 'status_mismatch: account status is not the expected_status' }, 409);
       }
+      const versions = state.keycastVersions;
+      if (versions && body.expected_status_version !== undefined && versions.get(pubkey) !== body.expected_status_version) {
+        return json({ error: 'status_mismatch: account status changed since expected_status_version' }, 409);
+      }
       state.keycast.set(pubkey, body.status);
+      if (versions) versions.set(pubkey, (versions.get(pubkey) ?? 0) + 1);
       return new Response('', { status: 200 });
     }
 
