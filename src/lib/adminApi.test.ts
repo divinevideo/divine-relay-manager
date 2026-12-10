@@ -4,6 +4,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { unbanOutcomeToast } from './unbanOutcomeToast';
 import { SUSPENSION_END_UNAVAILABLE } from './suspensionEndText';
+import { subscribeModeratorLoginRequired } from './moderatorLoginRequired';
 import {
   fetchResolutionState,
   fetchResolutionLabelTargets,
@@ -2799,6 +2800,15 @@ describe('adminApi', () => {
     it('rejects with ApiError on a non-2xx', async () => {
       mockFetchOnce({ success: false, error: 'bad', code: 'invalid_pubkey' }, false, 400);
       await expect(previewSuspensionMessage(API_URL, PK, SUSPENSION)).rejects.toBeInstanceOf(ApiError);
+    });
+
+    it('raises no sign-in prompt when the login is refused', async () => {
+      const prompted = vi.fn();
+      const unsubscribe = subscribeModeratorLoginRequired(prompted);
+      mockFetchOnce({ success: false, error: 'login', code: 'moderator_login_required' }, false, 401);
+      await expect(previewSuspensionMessage(API_URL, PK, SUSPENSION)).rejects.toMatchObject({ code: 'moderator_login_required' });
+      unsubscribe();
+      expect(prompted).not.toHaveBeenCalled();
     });
   });
 });

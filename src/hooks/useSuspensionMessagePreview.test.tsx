@@ -254,4 +254,38 @@ describe('useSuspensionMessagePreview', () => {
       expect(previewSuspensionMessage).not.toHaveBeenCalled();
     });
   });
+
+  describe('closing the dialog', () => {
+    it('means opening it again with the same choices asks again', async () => {
+      const { container, open, close } = openAndClose('a');
+      await pass(PREVIEW_PAUSE_MS);
+      expect(container.textContent).toBe('{"text":"TEXT a"}');
+      close();
+      await pass(0);
+      open();
+      await pass(PREVIEW_PAUSE_MS);
+      expect(previewSuspensionMessage).toHaveBeenCalledTimes(2);
+    });
+
+    it('drops the message and its note from the cache', async () => {
+      const { client, close } = openAndClose('a');
+      await pass(PREVIEW_PAUSE_MS);
+      expect(client.getQueryCache().getAll()).toHaveLength(1);
+      close();
+      await pass(0);
+      expect(client.getQueryCache().getAll()).toEqual([]);
+    });
+
+    it('mid-request leaves no note in the cache once the request settles', async () => {
+      let finish!: (v: unknown) => void;
+      previewSuspensionMessage.mockImplementationOnce(() => new Promise(r => { finish = r; }));
+      const { client, close } = openAndClose('a');
+      await pass(PREVIEW_PAUSE_MS);
+      expect(previewSuspensionMessage).toHaveBeenCalledTimes(1);
+      close();
+      await act(async () => { finish({ text: 'TEXT a' }); });
+      await pass(0);
+      expect(client.getQueryCache().getAll()).toEqual([]);
+    });
+  });
 });
