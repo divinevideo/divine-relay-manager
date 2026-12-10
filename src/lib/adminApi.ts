@@ -20,7 +20,7 @@ import {
   extractMediaHashes as extractSharedMediaHashes,
   type MediaFiles,
 } from "../../shared/media-hashes";
-import type { AgeReviewCaseResponse } from "../../shared/age-review";
+import type { AgeReviewCaseResponse, AgeReviewSearchResponse } from "../../shared/age-review";
 import { REOPENED_ACTION, type HandlingRow } from "../../shared/handling";
 import type { SexualCase } from "../../shared/sexual-quarantine";
 import type {
@@ -260,13 +260,13 @@ async function apiRequest<T>(
   // `prompt`: whether a refused login raises the app's sign-in prompt. Defaults
   // to `mutates`, so writes do and reads do not. A POST that is a read (the
   // suspended-content viewer) passes false.
-  opts?: { timeoutMs?: number; prompt?: boolean } & LoginOpts
+  opts?: { timeoutMs?: number; prompt?: boolean; readOnly?: boolean } & LoginOpts
 ): Promise<T> {
   if (!apiUrl) {
     throw new ApiError('No relay selected. Go to Settings to choose an environment.');
   }
   const label = `Request to ${endpoint}`;
-  const mutates = method !== 'GET';
+  const mutates = method !== 'GET' && !opts?.readOnly;
   const prompt = opts?.prompt ?? mutates;
   const timeoutMs = opts?.timeoutMs ?? API_TIMEOUT_MS;
   const response = await fetchWithTimeout(`${apiUrl}${endpoint}`, {
@@ -1874,6 +1874,16 @@ export async function getAgeReviewCases(
   if (params?.age_band) query.set('age_band', params.age_band);
   const qs = query.toString();
   return apiRequest<AgeReviewCasesResponse>(apiUrl, `/api/age-review/cases${qs ? `?${qs}` : ''}`, 'GET');
+}
+
+/** Server-side search over every age-review case by pubkey, npub or stored
+ * name (#446). Server-side because the case list is capped (#254). */
+export async function searchAgeReviewCases(
+  apiUrl: string,
+  query: string,
+): Promise<AgeReviewSearchResponse> {
+  // Put the search term in the body so request URLs do not contain case names or pubkeys.
+  return apiRequest<AgeReviewSearchResponse>(apiUrl, '/api/age-review/search', 'POST', { q: query }, { readOnly: true });
 }
 
 /** Per-state case counts for the age-review queue, server-computed over the

@@ -1,10 +1,12 @@
-import { useState, useMemo, useEffect, useCallback } from "react";
+import { Fragment, useState, useMemo, useEffect, useCallback } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useAdminApi } from "@/hooks/useAdminApi";
+import { useAdminApi, useApiUrl } from "@/hooks/useAdminApi";
+import { ApiError } from "@/lib/adminApi";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -15,8 +17,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Clock, RefreshCw, Filter, AlertTriangle } from "lucide-react";
+import { Clock, RefreshCw, Filter, AlertTriangle, Search } from "lucide-react";
 import { AgeReviewDetail } from "@/components/AgeReviewDetail";
+import { ClaimedNip05 } from "@/components/ClaimedNip05";
 import { AgeReviewFunnel } from "@/components/AgeReviewFunnel";
 import { CreateMinorAccountDialog } from "@/components/CreateMinorAccountDialog";
 import { UserIdentifier } from "@/components/UserIdentifier";
@@ -30,8 +33,10 @@ import {
   listStateParam,
   type AgeReviewState,
   type AgeBand,
+  type AgeReviewCase,
 } from "../../shared/age-review";
 import { canonicalHex64 } from "../../shared/hex-id";
+import { displaySafe } from "@/lib/bidi";
 
 const BAND_LABELS: Record<AgeBand, string> = {
   under_13: "Under 13",
@@ -53,8 +58,92 @@ const STATE_SHORT: Record<AgeReviewState, string> = {
 
 type FilterMode = 'active' | 'closed' | 'all';
 
+// A search the worker read as a name although it looks like a pubkey: its
+// bech32 prefix check (npub1 or nprofile1, optionally as a nostr: link) passed
+// but decoding failed, or it is 40 or more hex digits but not exactly 64. No
+// plausible saved name looks like either, so it was cut short or mistyped.
+const PUBKEY_SHAPED = /^(?:nostr:)?(?:npub|nprofile)1|^[0-9a-f]{40,}$/i;
+
+// Search asks the worker, so it waits for typing to pause. The worker refuses a
+// one-character name search, which would match nearly every case.
+const SEARCH_DEBOUNCE_MS = 250;
+const SEARCH_MIN_CHARS = 2;
+
+// How a resolved username relates to its account. The name server answers with
+// the CURRENT holder, who need not be the account a case opened about if the
+// name changed hands. "Currently belongs to" is claimed only for an exact
+// username match; otherwise the worker could not tell which name matched, so
+// the wording says only that the query resolves to the account.
+function usernameHolder(username: { name: string; exact: boolean }): string {
+  return username.exact ? `Username ${username.name} currently belongs to` : `${username.name} resolves to`;
+}
+
+// Saved names are account-authored and stored verbatim up to 512 characters;
+// each render path cleans and caps its own (worker/src/report-note.ts). React
+// escapes markup, so this only drops control characters and bounds the length.
+const IDENTITY_MAX_LEN = 80;
+function cleanIdentity(value: string | null): string | null {
+  if (!value) return null;
+  const cleaned = Array.from(value, (ch) => {
+    const code = ch.charCodeAt(0);
+    return code < 0x20 || code === 0x7f ? ' ' : ch;
+  }).join('').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return null;
+  // Counted in code points, so the cut never leaves half of a surrogate pair.
+  // An emoji built from several code points (a flag, a family) can still be
+  // cut between them, which leaves well-formed text.
+  const chars = Array.from(cleaned);
+  return chars.length > IDENTITY_MAX_LEN ? `${chars.slice(0, IDENTITY_MAX_LEN).join('')}…` : cleaned;
+}
+
+// The identity stored on the case when it opened, every field search matches,
+// so the reason a result matched is on screen. Enforcement hides a banned
+// account's profile from the relay, so this can be the only name left to
+// recognise it by. A `_@` NIP-05 is the domain's root identifier, which
+// clients show as the bare domain. Each field is shown in its own isolate
+// (StoredIdentity below). The NIP-05 is normally the account's own kind-0
+// claim, which nothing here has checked, so it is `claimed`: shown marked
+// unverified, as the account surfaces show one through ClaimedNip05. A value
+// two fields share shows once, and stays marked if either was the NIP-05.
+type StoredField = { text: string; claimed: boolean };
+function storedIdentity(c: AgeReviewCase): StoredField[] {
+  const nip05 = c.account_nip05?.startsWith('_@') ? c.account_nip05.slice(2) : c.account_nip05;
+  const shown: StoredField[] = [];
+  for (const [value, claimed] of [[c.account_name, false], [nip05, true], [c.account_vine_username, false]] as const) {
+    const text = cleanIdentity(value);
+    if (!text) continue;
+    const same = shown.find(f => f.text === text);
+    if (same) same.claimed ||= claimed;
+    else shown.push({ text, claimed });
+  }
+  return shown;
+}
+
+// The fields are account-written and may carry direction controls, so each
+// gets its own <bdi>, as ClaimedNip05 does: one field cannot reorder the
+// others, including the one the search matched. The line wraps rather than
+// truncating, so a long name cannot push the others out of sight.
+function StoredIdentity({ fields }: { fields: StoredField[] }) {
+  return (
+    <div className="text-[11px] text-muted-foreground break-words mb-0.5">
+      {fields.map((field, i) => (
+        <Fragment key={field.text}>
+          {i > 0 && ' · '}
+          {field.claimed
+            // inline-flex keeps it in the line. One longer than the line ends in
+            // an ellipsis before its mark; the hover note holds the saved
+            // value, capped at 80 characters like every field.
+            ? <ClaimedNip05 nip05={field.text} className="inline-flex max-w-full" />
+            : <bdi>{displaySafe(field.text)}</bdi>}
+        </Fragment>
+      ))}
+    </div>
+  );
+}
+
 export function AgeReview() {
   const api = useAdminApi();
+  const apiUrl = useApiUrl();
   const isMobile = useIsMobile();
   const [searchParams, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
@@ -101,9 +190,103 @@ export function AgeReview() {
     refetchInterval: 30_000,
   });
 
-  const filteredCases = data?.cases ?? [];
+  // Search (#446) runs on the worker: the list above is capped at 500 rows
+  // (#254), so filtering it here would miss cases. It spans every state and
+  // band, so the tab, band and chip filters step aside while it is in use.
+  const [searchText, setSearchText] = useState('');
+  const [appliedSearch, setAppliedSearch] = useState('');
+  // An environment switch clears the cache but does not remount this screen,
+  // so a term typed against one API would be searched again on the next. It is
+  // cleared during render, before any query runs against the new API.
+  const [searchApiUrl, setSearchApiUrl] = useState(apiUrl);
+  if (searchApiUrl !== apiUrl) {
+    setSearchApiUrl(apiUrl);
+    setSearchText('');
+    setAppliedSearch('');
+  }
+  const searchTerm = searchText.trim();
+  const searching = searchTerm.length >= SEARCH_MIN_CHARS;
+  const waitingForSearch = searching && searchTerm !== appliedSearch;
+  useEffect(() => {
+    if (!searching) {
+      setAppliedSearch('');
+      return;
+    }
+    const timer = setTimeout(() => setAppliedSearch(searchTerm), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [searching, searchTerm]);
+  const tooShort = searchTerm !== '' && !searching;
+  // Keyed under 'age-review-cases' so a case action reconciles its row into the
+  // results and refetches them, as it does every list (AgeReviewDetail).
+  // Polls like the list: a case opened from the results renders their row.
+  const search = useQuery({
+    queryKey: ['age-review-cases', { q: appliedSearch }],
+    queryFn: () => api.searchAgeReviewCases(appliedSearch),
+    enabled: searching && !waitingForSearch,
+    staleTime: 30_000,
+    refetchInterval: 30_000,
+    // Each term is its own entry; drop them once unused instead of keeping
+    // every past search's rows for the session (the app default is Infinity).
+    gcTime: 5 * 60_000,
+  });
+
+  // Keep results hidden while the input and the debounced query differ.
+  const searchData = waitingForSearch ? undefined : search.data;
+  const searchLoading = waitingForSearch || search.isLoading;
+  const searchFailed = !waitingForSearch && search.isError;
+  const filteredCases = (searching ? searchData?.cases : data?.cases) ?? [];
+  const matched = searchData?.cases.length ?? 0;
+  const searchStatus = searchFailed
+    ? 'Search failed. Try again.'
+    : searchLoading || !searchData
+      ? 'Searching every status and age'
+      : matched === 0
+        // An exact pubkey miss is definitive. A saved-name search sees names saved
+        // when each case opened: a failed profile lookup, a later rename or a
+        // username that was never in the NIP-05 all leave a case unfindable by
+        // name, so an empty result must not read as "no history".
+        ? searchData.match === 'pubkey'
+          ? 'No age-review case for this account'
+          // The name server resolved the username, so the account is known and
+          // has no case: say that, not that the name went unmatched. That is
+          // today's holder: an earlier one's case can be unfindable by name,
+          // since saved names are cleared 30 days after a case closes.
+          : searchData.username
+            ? `${usernameHolder(searchData.username)} an account with no age-review case, and no case has that name saved. If the username changed hands, search by the earlier account's npub to be sure.`
+            // Shaped like a pubkey but not one the worker could read, so it
+            // was searched as text: advising "search by npub" would send the
+            // moderator back to what they just did.
+            : PUBKEY_SHAPED.test(appliedSearch)
+              ? "That isn't a valid npub or hex pubkey, so it was searched as a name, and no case has that name saved. Check it was copied in full."
+              : 'No case has that name saved. Names are the ones recorded when each case opened, so search by npub or hex pubkey to be sure.'
+        : searchData.truncated
+          ? searchData.match === 'pubkey'
+            ? `Showing the first ${matched} cases for this account.`
+            : `Showing the first ${matched} matches. Add more of the name or paste the npub to narrow it.`
+          : `${matched} ${matched === 1 ? 'case matches' : 'cases match'}, across every status and age`;
+  // The username resolved but no match is its holder's. The worker puts the
+  // holder's cases under the cap first, so the holder has none: say so, or a
+  // match on another saved name could pass for the username's account. (With
+  // no matches at all, the status above already says it.) Like that status, it
+  // points to an earlier holder, whose case can be unfindable by name.
+  const holderWithoutCase = !searchFailed && matched > 0 && searchData?.username
+    && !searchData.cases.some(c => c.pubkey === searchData.username?.pubkey)
+    ? searchData.username : null;
 
   const inFilteredList = filteredCases.find(c => c.id === selectedCaseId) ?? null;
+  // Keep the per-case entry the pane falls back to (below) in step with the
+  // row it shows. Typing a search hides the list until its results come back,
+  // and clearing one returns to a tab that may not hold the case; with that
+  // entry empty the pane showed "Select a case" until a read answered, so the
+  // detail unmounted, dropping an unsaved resolution note, and the mobile
+  // sheet closed. The entry is read again while it stands in (see the
+  // fallback read below, and Refresh). Marked stale (updatedAt 0) so that read
+  // starts at once: a poll drops the row when another moderator closes the
+  // case, and a copy that counted as fresh showed it open for up to 30s more.
+  useEffect(() => {
+    if (!inFilteredList) return;
+    queryClient.setQueryData(['age-review-case', inFilteredList.id], { success: true, case: inFilteredList }, { updatedAt: 0 });
+  }, [inFilteredList, queryClient]);
 
   const { data: activeData } = useQuery({
     queryKey: ['age-review-cases', { state: 'active' }],
@@ -125,11 +308,21 @@ export function AgeReview() {
   const chipStates = statesForTab(filterMode);
 
   // Fallback fetch so a deep-linked case outside the current filter still opens.
+  // It polls like the lists while it stands in for them, so a case another
+  // moderator or the cron closed does not stay open here with live actions.
   const { data: fetchedCaseData } = useQuery({
     queryKey: ['age-review-case', selectedCaseId],
-    queryFn: () => api.getAgeReviewCase(selectedCaseId!),
+    // A 404 is definitive (retention deleted the case), so it becomes the data
+    // rather than an error: a failed read keeps the row seeded above as its
+    // data, and the pane went on showing a deleted case. As data it also stays
+    // put through a later failed read.
+    queryFn: () => api.getAgeReviewCase(selectedCaseId!).catch((err: unknown) => {
+      if (err instanceof ApiError && err.statusCode === 404) return { success: true, case: null };
+      throw err;
+    }),
     enabled: !!selectedCaseId && !inFilteredList,
     staleTime: 30_000,
+    refetchInterval: 30_000,
   });
   const selectedCase = inFilteredList ?? fetchedCaseData?.case ?? null;
 
@@ -218,8 +411,17 @@ export function AgeReview() {
               variant="ghost"
               size="sm"
               // Refresh both, or the chip counts keep their old numbers beside a
-              // freshly refetched list until the 30s interval catches up.
-              onClick={() => { refetch(); refetchCounts(); }}
+              // freshly refetched list until the 30s interval catches up. While
+              // searching, the results are what is on screen, so reload them too.
+              // The open case's entry is marked stale as well: if the reload
+              // drops the case from the list, it is read again at once.
+              onClick={() => {
+                refetch();
+                refetchCounts();
+                if (searching && !waitingForSearch) search.refetch();
+                if (selectedCaseId) queryClient.invalidateQueries({ queryKey: ['age-review-case', selectedCaseId] });
+              }}
+              aria-label="Refresh cases"
               className="h-7"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -227,83 +429,130 @@ export function AgeReview() {
           </div>
         </div>
 
-        <div className="flex gap-2">
-          <Tabs value={filterMode} onValueChange={(v) => selectTab(v as FilterMode)} className="flex-1">
-            <TabsList className="h-7 w-full">
-              <TabsTrigger value="active" className="text-xs h-6 flex-1">Active</TabsTrigger>
-              <TabsTrigger value="closed" className="text-xs h-6 flex-1">Closed</TabsTrigger>
-              <TabsTrigger value="all" className="text-xs h-6 flex-1">All</TabsTrigger>
-            </TabsList>
-          </Tabs>
-
-          <Select value={bandFilter} onValueChange={setBandFilter}>
-            {/* w-auto (not a fixed w-24) so "All ages" shows in full instead of
-                clipping to "All…". */}
-            <SelectTrigger className="h-7 w-auto text-xs gap-1">
-              <Filter className="h-3 w-3" />
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all" className="text-xs">All ages</SelectItem>
-              {AGE_BANDS.map((band) => (
-                <SelectItem key={band} value={band} className="text-xs">
-                  {BAND_LABELS[band]}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+        <div className="relative">
+          <Search className="absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden />
+          <Input
+            type="search"
+            role="searchbox"
+            aria-label="Search age-review cases"
+            placeholder="Name, username, npub or hex pubkey"
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
+            className="h-7 pl-7 text-xs"
+          />
         </div>
 
-        {/* Drill-down chips: narrow the active view to one state. "All" clears
-            the drill-down; clicking the active chip again toggles it off. Every
-            view spans at least two states (Active 7, Closed 2, All 9), so the
-            row is unconditional. */}
-        <div className="flex flex-wrap gap-1" role="group" aria-label="Filter by case status">
-          <button
-            type="button"
-            onClick={() => setStateFilter(null)}
-            aria-pressed={stateFilter === null}
-            className={`text-[10px] h-5 px-1.5 rounded-full border transition-colors ${
-              stateFilter === null
-                ? 'bg-primary text-primary-foreground border-primary'
-                : 'border-input text-muted-foreground hover:bg-muted'
-            }`}
-          >
-            All
-          </button>
-          {chipStates.map((s) => {
-            const selected = stateFilter === s;
-            return (
+        {tooShort && (
+          <p role="status" className="text-xs text-muted-foreground">
+            Type at least 2 characters, or paste an npub or hex pubkey
+          </p>
+        )}
+        {searching ? (
+          <div role="status" className={`text-xs space-y-1 ${searchFailed ? 'text-red-600' : 'text-muted-foreground'}`}>
+            <p>{searchStatus}</p>
+            {holderWithoutCase && (
+              <p>
+                {usernameHolder(holderWithoutCase)} an account with no age-review case. If the username changed hands, search by the earlier account&apos;s npub to be sure.
+              </p>
+            )}
+            {!searchFailed && searchData?.username_lookup === 'unavailable' && (
+              // The name server did not answer, so cases findable only through
+              // the username are missing; say so rather than imply completeness.
+              // With no matches, the status above already says what to try next.
+              <p className="text-amber-700 dark:text-amber-400">
+                {matched > 0
+                  ? 'The username check could not run, so these are matches on saved names only. Search by npub to be sure.'
+                  : 'The username check could not run, so only saved names were searched.'}
+              </p>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="flex gap-2">
+              <Tabs value={filterMode} onValueChange={(v) => selectTab(v as FilterMode)} className="flex-1">
+                <TabsList className="h-7 w-full">
+                  <TabsTrigger value="active" className="text-xs h-6 flex-1">Active</TabsTrigger>
+                  <TabsTrigger value="closed" className="text-xs h-6 flex-1">Closed</TabsTrigger>
+                  <TabsTrigger value="all" className="text-xs h-6 flex-1">All</TabsTrigger>
+                </TabsList>
+              </Tabs>
+
+              <Select value={bandFilter} onValueChange={setBandFilter}>
+                {/* w-auto (not a fixed w-24) so "All ages" shows in full instead of
+                    clipping to "All…". */}
+                <SelectTrigger className="h-7 w-auto text-xs gap-1">
+                  <Filter className="h-3 w-3" />
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all" className="text-xs">All ages</SelectItem>
+                  {AGE_BANDS.map((band) => (
+                    <SelectItem key={band} value={band} className="text-xs">
+                      {BAND_LABELS[band]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            {/* Drill-down chips: narrow the active view to one state. "All" clears
+                the drill-down; clicking the active chip again toggles it off. Every
+                view spans at least two states (Active 7, Closed 2, All 9), so the
+                row is unconditional. */}
+            <div className="flex flex-wrap gap-1" role="group" aria-label="Filter by case status">
               <button
-                key={s}
                 type="button"
-                onClick={() => setStateFilter(selected ? null : s)}
-                aria-pressed={selected}
-                className={`inline-flex items-center gap-1 text-[10px] h-5 px-1.5 rounded-full border transition-colors ${
-                  selected
+                onClick={() => setStateFilter(null)}
+                aria-pressed={stateFilter === null}
+                className={`text-[10px] h-5 px-1.5 rounded-full border transition-colors ${
+                  stateFilter === null
                     ? 'bg-primary text-primary-foreground border-primary'
                     : 'border-input text-muted-foreground hover:bg-muted'
                 }`}
               >
-                <span>{STATE_SHORT[s]}</span>
-                {stateCounts && (
-                  <span className="tabular-nums opacity-70">{stateCounts[s] ?? 0}</span>
-                )}
+                All
               </button>
-            );
-          })}
-        </div>
+              {chipStates.map((s) => {
+                const selected = stateFilter === s;
+                return (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setStateFilter(selected ? null : s)}
+                    aria-pressed={selected}
+                    className={`inline-flex items-center gap-1 text-[10px] h-5 px-1.5 rounded-full border transition-colors ${
+                      selected
+                        ? 'bg-primary text-primary-foreground border-primary'
+                        : 'border-input text-muted-foreground hover:bg-muted'
+                    }`}
+                  >
+                    <span>{STATE_SHORT[s]}</span>
+                    {stateCounts && (
+                      <span className="tabular-nums opacity-70">{stateCounts[s] ?? 0}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
       </div>
 
-      {/* Case list */}
-      <ScrollArea className="flex-1">
-        {isLoading ? (
+      {/* Case list. Radix wraps the viewport's content in a display:table div,
+          which is never narrower than its widest row, so one wide row (a long
+          saved name on a search result, or a full npub) pushed every row's
+          dates off the card. Block it, as Reports does. */}
+      <ScrollArea className="flex-1 [&>[data-radix-scroll-area-viewport]>div]:!block">
+        {(searching ? searchLoading : isLoading) ? (
           <div className="p-3 space-y-2">
             {Array.from({ length: 5 }).map((_, i) => (
               <Skeleton key={i} className="h-16 w-full" />
             ))}
           </div>
-        ) : isError ? (
+        ) : searching && filteredCases.length === 0 ? (
+          // The status line above says why: no match, or the search failed.
+          null
+        ) : !searching && isError ? (
           <div className="p-3 text-sm text-red-600">Failed to load cases</div>
         ) : filteredCases.length === 0 ? (
           <div className="p-6 text-center text-sm text-muted-foreground">
@@ -329,8 +578,19 @@ export function AgeReview() {
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 mb-0.5">
-                        <UserIdentifier pubkey={c.pubkey} variant="compact" showAvatar={false} linkToProfile={false} className="text-xs" />
+                        {/* min-w-0, so a full npub (no profile, or one hidden by
+                            enforcement) truncates instead of running over the dates. */}
+                        <UserIdentifier pubkey={c.pubkey} variant="compact" showAvatar={false} linkToProfile={false} className="text-xs min-w-0" />
                       </div>
+                      {searching && storedIdentity(c).length > 0 && <StoredIdentity fields={storedIdentity(c)} />}
+                      {searching && searchData?.username && c.pubkey === searchData.username.pubkey && (
+                        // The current holder, who need not be the account the case
+                        // opened about if the username has changed hands. It wraps
+                        // like the line above, so the qualifier is never cut off.
+                        <div className="text-[11px] text-muted-foreground break-words mb-0.5">
+                          {usernameHolder(searchData.username)} this account{searchData.username.exact ? '' : ' on the name server'}
+                        </div>
+                      )}
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <Badge variant="outline" className="text-[10px] h-4 px-1">
                           {STATE_SHORT[c.state]}
