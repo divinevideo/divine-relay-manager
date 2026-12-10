@@ -684,7 +684,7 @@ export async function previewSuspensionMessage(
   suspension: { duration: SuspensionDuration | null; message: SuspensionMessage },
 ): Promise<SuspensionPreviewAnswer> {
   const data = await apiRequest<unknown>(
-    apiUrl, '/api/suspensions/message-preview', 'POST', { pubkey, suspension }, { prompt: false });
+    apiUrl, '/api/suspensions/message-preview', 'POST', { pubkey, suspension }, { readOnly: true });
   const { text, unavailable } = (typeof data === 'object' && data !== null ? data : {}) as { text?: unknown; unavailable?: unknown };
   return typeof text === 'string' ? { text } : { unavailable: readPreviewFailure(unavailable) };
 }

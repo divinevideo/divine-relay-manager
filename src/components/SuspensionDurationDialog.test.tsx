@@ -421,13 +421,16 @@ describe('SuspensionDurationDialog message preview', () => {
     setReason('harassment_dms');
     const live = (await screen.findByText('Something went wrong loading this message.', undefined, { timeout: 2000 })).closest('[aria-live]')!;
 
-    const observer = new MutationObserver(() => {});
+    // Collected as they are delivered: the waits below hand records over, so takeRecords() alone would miss them.
+    const changes: MutationRecord[] = [];
+    const observer = new MutationObserver(records => { changes.push(...records); });
     observer.observe(live, { childList: true, characterData: true, subtree: true, attributes: true });
     setLength('4');
     await waitFor(() => expect(previewSuspensionMessage).toHaveBeenCalledTimes(2), { timeout: 2000 });
     await act(async () => { await new Promise(r => setTimeout(r, 50)); });
-    expect(observer.takeRecords()).toEqual([]);
+    changes.push(...observer.takeRecords());
     observer.disconnect();
+    expect(changes).toEqual([]);
     expect(live).toBeInTheDocument();
     expect(live.textContent).toMatch(/^Something went wrong/);
   });
