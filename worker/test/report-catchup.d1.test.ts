@@ -426,6 +426,31 @@ describe('catch-up when the listener connects', () => {
     expect(await response.json()).toMatchObject({ ran: false });
   });
 
+  it('opens no second age-review case when catch-up re-runs a report whose case a moderator already closed', async () => {
+    // The live path handled this report and opened its case, but the arrival
+    // write failed and the in-memory claim was lost in a restart, so catch-up
+    // finds the report unseen in the overlap. A moderator closed the case in
+    // between.
+    const now = nowSec();
+    await seedHeartbeat(now - 120);
+    const pubkeyB = getPublicKey(generateSecretKey());
+    const b = underageReport(pubkeyB, now - 60);
+    relay.corpus = [b];
+    const closedCase = crypto.randomUUID();
+    await DB.prepare(`INSERT INTO age_review_cases (id, pubkey, reporter_pubkey, report_id, suspected_age_band, state,
+      allowed_resolution, created_via, closed_at)
+      VALUES (?, ?, ?, ?, 'age_13_15', 'cleared', 'parent_video_or_email', 'report', datetime('now'))`)
+      .bind(closedCase, pubkeyB, b.pubkey, b.id).run();
+
+    const w = await newWatcher();
+    await w.post('/start');
+    await settle(w.pending);
+
+    expect(await allRows(`SELECT id FROM age_review_cases WHERE pubkey = '${pubkeyB}'`)).toEqual([{ id: closedCase }]);
+    // Catch-up still records the report it found.
+    expect(await allRows(`SELECT report_id FROM report_arrivals WHERE report_id = '${b.id}'`)).toHaveLength(1);
+  });
+
   it('skips a report already in report_arrivals', async () => {
     const now = nowSec();
     await seedHeartbeat(now - 120);

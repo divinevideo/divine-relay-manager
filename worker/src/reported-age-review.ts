@@ -1,4 +1,4 @@
-// ABOUTME: Opens the age-review case an under-16 report asks for, one active case per pubkey.
+// ABOUTME: Opens the age-review case an under-16 report asks for: one active case per pubkey, one case per report.
 // ABOUTME: Shared by ReportWatcher (kind-1984 reports) and the private-report intake route.
 
 import {
@@ -45,7 +45,9 @@ export interface ReportedAgeReviewDecision {
 export type ReportedAgeReviewResult =
   | { outcome: 'opened'; caseId: string }
   | { outcome: 'auto_cleared'; caseId: string }
-  // caseId is null when a concurrent start won the insert.
+  // An active case exists, or this report already opened or was attached to
+  // a case, which may be closed. caseId is null when a concurrent start won
+  // the insert.
   | { outcome: 'exists'; caseId: string | null };
 
 function caseReportId(source: ReportedAgeReviewSource): string | null {
@@ -114,7 +116,8 @@ async function attachReportToFamilyApplication(
 
 /**
  * Open the age-review case an under-16 report asks for, unless the account
- * already has an active one. The caller has ensured the schema. Opening a case
+ * already has an active one, or this report already opened or was attached to
+ * a case in any state. The caller has ensured the schema. Opening a case
  * enforces nothing: a case starts `open_reported`, which the deadline cron
  * never auto-closes, and only a moderator moves it into a restricted state.
  *
@@ -129,6 +132,19 @@ export async function openReportedAgeReviewCase(
   logDecision: (decision: ReportedAgeReviewDecision) => Promise<boolean>,
   logPrefix: string,
 ): Promise<ReportedAgeReviewResult> {
+  // A restart can replay a report after its arrival write failed. Check its
+  // original case before attaching it to any active family application.
+  // Private reports use their own intake row for idempotency.
+  const sourceReportId = caseReportId(source);
+  if (sourceReportId !== null) {
+    const linked = await db.prepare(`SELECT id FROM age_review_cases WHERE pubkey = ? AND report_id = ? LIMIT 1`)
+      .bind(reportedPubkey, sourceReportId).first<{ id: string }>();
+    if (linked) {
+      console.log(`${logPrefix} This report already opened or was attached to an age review case; skipping`);
+      return { outcome: 'exists', caseId: linked.id };
+    }
+  }
+
   // Skip if an active case already exists for this pubkey
   const existing = await db.prepare(`
     SELECT id, state FROM age_review_cases
