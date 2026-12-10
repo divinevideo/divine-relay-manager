@@ -653,6 +653,28 @@ describe('AgeReview search', () => {
     expect(screen.queryByText('Detail for listed-case')).not.toBeInTheDocument();
   });
 
+  it("drops an unused search's results after five minutes, though the app keeps queries forever", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderPage();
+      // The app's client keeps unused queries for the session (src/lib/queryClient.ts);
+      // this file's client would expire them after five minutes on its own.
+      client.setDefaultOptions({ queries: { ...client.getDefaultOptions().queries, gcTime: Infinity } });
+      await user.type(box(), 'skater');
+      await waitFor(() => expect(searchAgeReviewCases).toHaveBeenCalledWith('skater'));
+      await user.clear(box());
+      const entry = () => client.getQueryCache().find({ queryKey: ['age-review-cases', { q: 'skater' }], exact: true });
+      expect(entry()).toBeDefined();
+
+      await vi.advanceTimersByTimeAsync(5 * 60_000 + 1_000);
+
+      expect(entry()).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not search the next environment with the term typed in the last one', async () => {
     // The switch clears the cache and swaps the API without remounting this
     // screen, so a kept term would be posted to the new environment's worker.
