@@ -3,7 +3,7 @@
 import { render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-type HookResult = { data?: unknown; isFetching: boolean; isPending: boolean; isError: boolean };
+type HookResult = { data?: unknown; outOfDate: boolean; isPending: boolean; isError: boolean };
 const hook = vi.hoisted(() => vi.fn<(pubkey: string, ready: unknown) => HookResult>());
 vi.mock('@/hooks/useSuspensionMessagePreview', () => ({ useSuspensionMessagePreview: hook }));
 
@@ -17,7 +17,7 @@ const NOT_SUPPORTED = "The message preview isn't available yet. They'll still ge
 const ERROR = "Can't show the message right now. You can still suspend; they'll get the message built from your choices.";
 
 function state(over: Partial<HookResult>): HookResult {
-  return { data: undefined, isFetching: false, isPending: false, isError: false, ...over };
+  return { data: undefined, outOfDate: false, isPending: false, isError: false, ...over };
 }
 
 const region = () => screen.queryByRole('region', { name: "Message they'll get" });
@@ -69,7 +69,7 @@ describe('SuspensionMessagePreview', () => {
   });
 
   it('keeps the last text, dimmed, with "updating..." beside the heading while the next loads', () => {
-    hook.mockReturnValue(state({ data: { text: TEXT }, isFetching: true }));
+    hook.mockReturnValue(state({ data: { text: TEXT }, outOfDate: true }));
     render(<SuspensionMessagePreview pubkey={PK} input={READY} />);
     expect(region()!.textContent).toBe(TEXT);
     expect(region()!.className).toContain('opacity-60');

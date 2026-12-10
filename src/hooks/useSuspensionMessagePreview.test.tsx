@@ -89,13 +89,55 @@ describe('useSuspensionMessagePreview', () => {
     previewSuspensionMessage.mockImplementationOnce(() => new Promise(r => { finish = r; }));
     rerender({ r: ready('b') });
     await pass(PREVIEW_PAUSE_MS);
-    expect(result.current.isFetching).toBe(true);
+    expect(result.current.outOfDate).toBe(true);
     expect(result.current.data).toEqual({ text: 'TEXT a' });
 
     await act(async () => { finish({ text: 'TEXT b' }); });
     await pass(0);
     expect(result.current.data).toEqual({ text: 'TEXT b' });
-    expect(result.current.isFetching).toBe(false);
+    expect(result.current.outOfDate).toBe(false);
+  });
+
+  describe('marks the kept text out of date', () => {
+    async function showing(note: string) {
+      const view = renderHook(({ r }) => useSuspensionMessagePreview(PK, r), { wrapper, initialProps: { r: ready(note) } });
+      await pass(PREVIEW_PAUSE_MS);
+      expect(view.result.current).toMatchObject({ data: { text: `TEXT ${note}` }, outOfDate: false });
+      return view;
+    }
+
+    it('from the edit itself, before the pause ends', async () => {
+      const { result, rerender } = await showing('a');
+      rerender({ r: ready('ab') });
+      expect(result.current).toMatchObject({ data: { text: 'TEXT a' }, outOfDate: true });
+      await pass(PREVIEW_PAUSE_MS);
+      expect(result.current).toMatchObject({ data: { text: 'TEXT ab' }, outOfDate: false });
+    });
+
+    it('for as long as typing goes on, though nothing is asked', async () => {
+      const { result, rerender } = await showing('a');
+      for (let i = 1; i <= 12; i++) {
+        rerender({ r: ready('a'.repeat(i + 1)) });
+        await pass(PREVIEW_PAUSE_MS / 4);
+        expect(result.current).toMatchObject({ data: { text: 'TEXT a' }, outOfDate: true });
+      }
+      expect(previewSuspensionMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('when the input stops being ready and then is ready with another value', async () => {
+      const { result, rerender } = await showing('a');
+      rerender({ r: null });
+      await pass(PREVIEW_PAUSE_MS * 2);
+      rerender({ r: ready('b') });
+      expect(result.current).toMatchObject({ data: { text: 'TEXT a' }, outOfDate: true });
+    });
+
+    it('but not once an edit is undone', async () => {
+      const { result, rerender } = await showing('a');
+      rerender({ r: ready('ab') });
+      rerender({ r: ready('a') });
+      expect(result.current).toMatchObject({ data: { text: 'TEXT a' }, outOfDate: false });
+    });
   });
 
   it('reports a rejected request as an error, without retrying', async () => {

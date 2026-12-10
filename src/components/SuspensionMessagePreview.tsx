@@ -24,7 +24,7 @@ export function SuspensionMessagePreview({ pubkey, input }: { pubkey: string; in
     : preview.isError ? ERROR
     : data && 'unavailable' in data ? (data.unavailable === 'not_supported' ? NOT_SUPPORTED : ERROR)
     : '';
-  const updating = text !== undefined && preview.isFetching;
+  const updating = text !== undefined && preview.outOfDate;
 
   return (
     // A plain div: a labelled section would be a second region with the message region's name.

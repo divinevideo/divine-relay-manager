@@ -416,6 +416,33 @@ describe('SuspensionDurationDialog message preview', () => {
     expect(previewSuspensionMessage).toHaveBeenCalledWith(PK, { duration: null, message: { reason: 'harassment_dms' } });
   });
 
+  it('marks the text as updating from the first edit, and after the length is cleared and typed again', async () => {
+    previewSuspensionMessage.mockReset();
+    previewSuspensionMessage.mockImplementation(async (_pk: string, s: { duration: { value: number } }) => ({ text: `For ${s.duration.value} days.` }));
+    renderWithPreview();
+    setLength('3');
+    setReason('harassment_dms');
+    const box = () => screen.getByRole('region', { name: "Message they'll get" });
+    await waitFor(() => expect(box().textContent).toBe('For 3 days.'), { timeout: 2000 });
+    expect(screen.queryByText('updating...')).not.toBeInTheDocument();
+
+    // Straight after each edit: no time passes, so the pause has not ended and nothing is being asked.
+    setLength('4');
+    expect(box().textContent).toBe('For 3 days.');
+    expect(box().className).toContain('opacity-60');
+    expect(screen.getByText('updating...')).toBeInTheDocument();
+
+    setLength('');
+    expect(screen.getByText('Fix the fields above to see the message.')).toBeInTheDocument();
+    setLength('5');
+    expect(box().textContent).toBe('For 3 days.');
+    expect(screen.getByText('updating...')).toBeInTheDocument();
+    expect(previewSuspensionMessage).toHaveBeenCalledTimes(1);
+
+    await waitFor(() => expect(box().textContent).toBe('For 5 days.'), { timeout: 2000 });
+    expect(screen.queryByText('updating...')).not.toBeInTheDocument();
+  });
+
   it('keeps the line about lifting being off', () => {
     previewSuspensionMessage.mockReset();
     previewSuspensionMessage.mockReturnValue(new Promise(() => {}));

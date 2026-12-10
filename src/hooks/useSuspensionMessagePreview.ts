@@ -18,7 +18,10 @@ export type PreviewInput = { duration: SuspensionDuration | null; message: Suspe
  * date fresh; within one opening an input already previewed is not asked for again (staleTime).
  */
 export function useSuspensionMessagePreview(pubkey: string, ready: PreviewInput | null): {
-  data?: SuspensionMessagePreview; isFetching: boolean; isPending: boolean; isError: boolean;
+  data?: SuspensionMessagePreview;
+  /** `data` does not answer the current input yet: it was edited since, or the answer is still loading. */
+  outOfDate: boolean;
+  isPending: boolean; isError: boolean;
 } {
   const api = useAdminApi();
   // Compared by value: the dialog builds a new object on every render.
@@ -45,5 +48,7 @@ export function useSuspensionMessagePreview(pubkey: string, ready: PreviewInput 
     gcTime: 0,
     retry: false,
   });
-  return { data: query.data, isFetching: query.isFetching, isPending: query.isPending, isError: query.isError };
+  // The key is compared as well because nothing is being fetched during the pause after an edit.
+  const outOfDate = query.isFetching || (settled?.key ?? null) !== key;
+  return { data: query.data, outOfDate, isPending: query.isPending, isError: query.isError };
 }
