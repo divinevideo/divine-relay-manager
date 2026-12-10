@@ -6,7 +6,7 @@ import { ensureSchema } from '../src/db';
 import { formatSuspensionEnd } from '../../shared/suspension';
 import {
   applyUnbanChoice, changeSuspensionEnd, endSuspensionRecord, handleChangeSuspensionEnd, replaceSuspensionRecord, runTimedSuspensionTick, TICK_BATCH,
-  type KeycastStatusRead, type SuspensionIo, type SuspensionRecord,
+  type AccountNoticeAction, type KeycastStatusRead, type SuspensionIo, type SuspensionRecord,
 } from '../src/timed-suspensions';
 import { liveSuspensionIo, tickSuspensionIo } from '../src/timed-suspensions-io';
 import { emptyManagementState, managementFake, suspension } from '../src/test-helpers/management-fake';
@@ -112,6 +112,8 @@ function fakeIo(over: Partial<SuspensionIo> = {}): FakeIo {
     keycastActivate: async () => ({ success: true }),
     keycastSuspend: async () => ({ success: true }),
     notify: async () => true,
+    // Replaced below unless a test sets it.
+    notifyOutcome: async () => 'sent',
     alert: async () => true,
   };
   // The versioned read follows readKeycastStatus (version null: a Keycast without status_version),
@@ -121,9 +123,16 @@ function fakeIo(over: Partial<SuspensionIo> = {}): FakeIo {
     readKeycastStatusVersioned: async (pk) => ({ status: await merged.readKeycastStatus(pk), version: null }),
     ...over,
   };
-  return Object.fromEntries(
+  const io = Object.fromEntries(
     Object.entries(merged).map(([k, fn]) => [k, vi.fn(fn as (...a: unknown[]) => unknown)]),
   ) as unknown as FakeIo;
+  // The restored message's outcome follows the (mocked) notify unless a test sets it, so io.notify
+  // still counts every send and a test that overrides only notify still steers the tick.
+  if (!over.notifyOutcome) {
+    io.notifyOutcome = vi.fn(async (pk: string, action: AccountNoticeAction, reason: string) =>
+      ((await io.notify(pk, action, reason)) ? 'sent' as const : 'unknown' as const)) as FakeIo['notifyOutcome'];
+  }
+  return io;
 }
 
 // Answers in order; the last one repeats. Each entry may be a function, run at that call.
@@ -2625,7 +2634,10 @@ describe('a hung outside call', () => {
       RELAY_URL: 'wss://relay.example', NOSTR_NSEC: 'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5',
       KEYCAST_URL: 'https://login.example', KEYCAST_SERVICE_TOKEN: 'keycast-token', DB,
     } as unknown as Parameters<typeof liveSuspensionIo>[0];
-    const io = tickSuspensionIo(live, (_signal, pk) => { notified.push(pk); return notify(); }, LIMITS);
+    const io = tickSuspensionIo(live, async (_signal, pk) => {
+      notified.push(pk);
+      return (await notify()) ? 'sent' : 'not_sent';
+    }, LIMITS);
     return { fake, io, notified, attemptedPuts };
   }
 

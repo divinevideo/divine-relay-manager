@@ -253,6 +253,7 @@ describe('timed_suspensions schema', () => {
         keycastActivate: async () => ({ success: true }),
         keycastSuspend: async () => ({ success: true }),
         notify: async () => true,
+        notifyOutcome: async () => 'sent',
         alert,
       };
       const summary = await runTimedSuspensionTick(

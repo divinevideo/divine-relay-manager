@@ -278,7 +278,7 @@ describe('liveSuspensionIo relay and Keycast calls', () => {
       const fake = managementFake({ ...emptyManagementState(), keycast: new Map([[PK, 'suspended']]) });
       const io = liveSuspensionIo(env(), noNotify);
       await io.keycastActivate(PK, undefined, { expectedStatus: 'suspended', expectedVersion: null });
-      await tickSuspensionIo(env(), async () => true).keycastActivate(PK, undefined, { expectedStatus: 'suspended', expectedVersion: 4 });
+      await tickSuspensionIo(env(), async () => 'sent' as const).keycastActivate(PK, undefined, { expectedStatus: 'suspended', expectedVersion: 4 });
       expect(fake.keycastBodies.map(b => JSON.parse(b))).toEqual([
         { status: 'active', expected_status: 'suspended' },
         { status: 'active', expected_status: 'suspended', expected_status_version: 4 },
@@ -349,7 +349,7 @@ describe('tickSuspensionIo time limits', () => {
   }
 
   async function expectKeycastTimeout(e: SuspensionIoEnv) {
-    const seen = watch(tickSuspensionIo(e, async () => true).keycastActivate(PK, undefined, { expectedStatus: 'suspended' }));
+    const seen = watch(tickSuspensionIo(e, async () => 'sent' as const).keycastActivate(PK, undefined, { expectedStatus: 'suspended' }));
     await vi.advanceTimersByTimeAsync(TICK_KEYCAST_WRITE_TIMEOUT_MS - 1);
     expect(seen.now).toBe('waiting');
     await vi.advanceTimersByTimeAsync(1);
@@ -384,31 +384,50 @@ describe('tickSuspensionIo time limits', () => {
 
   it('passes the Keycast write and its answer through, still conditional, and leaves no timer behind', async () => {
     const fake = managementFake({ ...emptyManagementState(), keycast: new Map([[PK, 'banned']]) });
-    const io = tickSuspensionIo(env(), async () => true);
+    const io = tickSuspensionIo(env(), async () => 'sent' as const);
     expect(await io.keycastActivate(PK, MOD, { expectedStatus: 'suspended' })).toMatchObject({ conflict: true });
     expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', actor: MOD, expected_status: 'suspended' }]);
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('a notice that never answers rejects at the limit and is told to stop', async () => {
+  it('a notice that never answers is unknown at the limit and is told to stop', async () => {
     let signal: AbortSignal | undefined;
     const io = tickSuspensionIo(env(), (s) => { signal = s; return never(); });
-    const seen = watch(io.notify(PK, 'ACCOUNT_RESTORED', 'r'));
+    const seen = watch(io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r'));
     await vi.advanceTimersByTimeAsync(TICK_NOTICE_TIMEOUT_MS - 1);
     expect(seen.now).toBe('waiting');
     expect(signal?.aborted).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
-    expect(seen.now).toMatchObject({ name: 'TimeoutError', message: expect.stringContaining('timed out after') });
+    expect(seen.now).toBe('unknown');
     expect(signal?.aborted).toBe(true);
   });
 
-  it.each([true, false])('passes the notice and its answer %s through, and leaves no timer behind', async (answer) => {
+  it('a notice sender that throws is unknown, never a rejection', async () => {
+    const io = tickSuspensionIo(env(), async () => { throw new Error('boom'); });
+    expect(await io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r')).toBe('unknown');
+  });
+
+  it.each(['sent', 'not_sent', 'unknown'] as const)('passes the outcome %s through, and leaves no timer behind', async (answer) => {
     const notify = vi.fn(async () => answer);
     const io = tickSuspensionIo(env(), notify);
-    expect(await io.notify(PK, 'ACCOUNT_SUSPENDED', 'r', '2030-01-01T00:00:00.000Z')).toBe(answer);
-    expect(notify).toHaveBeenCalledWith(expect.any(AbortSignal), PK, 'ACCOUNT_SUSPENDED', 'r', '2030-01-01T00:00:00.000Z');
+    expect(await io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r')).toBe(answer);
+    expect(notify).toHaveBeenCalledWith(expect.any(AbortSignal), PK, 'ACCOUNT_RESTORED', 'r');
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it.each([['sent', true], ['not_sent', false], ['unknown', false]] as const)(
+    'the boolean notify reads %s as %s', async (answer, expected) => {
+      const notify = vi.fn(async () => answer);
+      const io = tickSuspensionIo(env(), notify);
+      expect(await io.notify(PK, 'ACCOUNT_SUSPENDED', 'r', '2030-01-01T00:00:00.000Z')).toBe(expected);
+      expect(notify).toHaveBeenCalledWith(expect.any(AbortSignal), PK, 'ACCOUNT_SUSPENDED', 'r', '2030-01-01T00:00:00.000Z');
+    });
+
+  it.each([[true, 'sent'], [false, 'unknown']] as const)(
+    'liveSuspensionIo (moderator paths) reads a notify of %s as %s by default', async (answer, expected) => {
+      const io = liveSuspensionIo(env(), async () => answer);
+      expect(await io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r')).toBe(expected);
+    });
 
   // Moderator paths keep waiting for the answer: a notice that timed out but was delivered
   // would lose the "person was told a date" flag there.

@@ -498,6 +498,8 @@ export interface SuspensionIo {
   keycastSuspend(pubkey: string, actor?: string): Promise<KeycastResult>;
   // Resolves true only when moderation-service accepted the send (dm_sent true).
   notify(pubkey: string, action: AccountNoticeAction, reason: string, end?: NoticeEnd): Promise<boolean>;
+  // The timer's restored message: what became of it. Never rejects.
+  notifyOutcome(pubkey: string, action: AccountNoticeAction, reason: string): Promise<NoticeOutcome>;
   alert(text: string): Promise<boolean>;
 }
 
@@ -566,7 +568,7 @@ export async function restoreAfterTimedLift(
   a: { reason: string; expectedVersion: number | null },
 ): Promise<{ keycast: KeycastLeg; notice: NoticeOutcome }> {
   const [notice, keycast] = await Promise.allSettled([
-    started(() => io.notify(pubkey, 'ACCOUNT_RESTORED', a.reason)),
+    started(() => io.notifyOutcome(pubkey, 'ACCOUNT_RESTORED', a.reason)),
     started(() => io.keycastActivate(pubkey, undefined, { expectedStatus: 'suspended', expectedVersion: a.expectedVersion })),
   ]);
   if (notice.status === 'rejected') {
@@ -574,7 +576,7 @@ export async function restoreAfterTimedLift(
   }
   return {
     keycast: keycastLegOf('restoreAfterTimedLift', pubkey, keycast),
-    notice: notice.status === 'fulfilled' && notice.value === true ? 'sent' : 'unknown',
+    notice: notice.status === 'fulfilled' && (notice.value === 'sent' || notice.value === 'not_sent') ? notice.value : 'unknown',
   };
 }
 

@@ -7,7 +7,7 @@ import { errorNameOnly } from './error-name';
 import { getUserStatus, suspendUser, unsuspendUser } from './keycast-client';
 import { RELAY_NOT_SUSPENDED, RELAY_SUSPENSION_CHANGED, readPubkeyBan, unsuspendPubkey, unsuspendPubkeyIf } from './nip86';
 import { readSuspensionEntry } from './suspended-content';
-import type { ConditionalLift, KeycastStatusRead, KeycastStatusVersioned, SuspensionIo } from './timed-suspensions';
+import type { ConditionalLift, KeycastStatusRead, KeycastStatusVersioned, NoticeOutcome, SuspensionIo } from './timed-suspensions';
 
 // getUserStatus has no default timeout (see keycast-client.ts), and the scheduler reads
 // Keycast for every due row, so one hung call must not stall the whole tick. A timeout
@@ -30,7 +30,14 @@ export const TICK_KEYCAST_WRITE_TIMEOUT_MS = 10_000;
 
 export type SuspensionIoEnv = AgeReviewEnv & { ENVIRONMENT?: string };
 
-export function liveSuspensionIo(env: SuspensionIoEnv, notify: SuspensionIo['notify']): SuspensionIo {
+// notifyOutcome defaults to the boolean notify read as 'sent' or 'unknown' (a false answer is not
+// proof that nothing went out). Only the tick passes its own (tickSuspensionIo).
+export function liveSuspensionIo(
+  env: SuspensionIoEnv,
+  notify: SuspensionIo['notify'],
+  notifyOutcome: SuspensionIo['notifyOutcome'] = async (pubkey, action, reason) =>
+    ((await notify(pubkey, action, reason)) ? 'sent' : 'unknown'),
+): SuspensionIo {
   async function readKeycastStatusVersioned(pubkey: string): Promise<KeycastStatusVersioned> {
     try {
       const res = await getUserStatus(pubkey, env, { timeoutMs: KEYCAST_STATUS_TIMEOUT_MS });
@@ -90,6 +97,7 @@ export function liveSuspensionIo(env: SuspensionIoEnv, notify: SuspensionIo['not
     keycastActivate: (pubkey, actor, opts) => unsuspendUser(pubkey, env, actor, opts),
     keycastSuspend: (pubkey, actor) => suspendUser(pubkey, 'moderation', env, actor),
     notify,
+    notifyOutcome,
 
     async alert(text) {
       if (!env.SLACK_WEBHOOK_URL) return false;
@@ -139,19 +147,28 @@ async function withTimeLimit<T>(what: string, ms: number, work: (signal: AbortSi
  * Keycast write, so one that hangs does not hold up the other accounts. Moderator actions keep
  * liveSuspensionIo: there a message that timed out but was delivered would not be recorded as sent.
  *
- * A timed-out call may still have landed. The message: the tick sends it only after the write that
- * moves the record to keycast_pending, and nothing after that sends it, so it is never sent twice.
- * The Keycast write: a failed result, so the record stays keycast_pending; the next tick reads
- * Keycast first and settles if the write landed, or writes again only if still suspended.
+ * A timed-out call may still have landed. The message: notifyOutcome answers 'unknown', which the
+ * timer records as unconfirmed and resends at most once on a later tick (an accepted chance of a
+ * second message). The Keycast write: a failed result, so the record stays keycast_pending; the
+ * next tick reads Keycast first and settles if the write landed, or writes again only if still
+ * suspended at the version it reads.
  */
 export function tickSuspensionIo(
   env: SuspensionIoEnv,
-  notify: (signal: AbortSignal, ...args: Parameters<SuspensionIo['notify']>) => Promise<boolean>,
+  notify: (signal: AbortSignal, ...args: Parameters<SuspensionIo['notify']>) => Promise<NoticeOutcome>,
   limits = { noticeMs: TICK_NOTICE_TIMEOUT_MS, keycastWriteMs: TICK_KEYCAST_WRITE_TIMEOUT_MS },
 ): SuspensionIo {
+  // Never rejects: a timeout or a throw may have sent the message, so it is unknown.
+  const outcome = async (...args: Parameters<SuspensionIo['notify']>): Promise<NoticeOutcome> => {
+    try {
+      return await withTimeLimit('restored message', limits.noticeMs, signal => notify(signal, ...args));
+    } catch (error) {
+      console.error('[tickSuspensionIo] message outcome unknown:', errorNameOnly(error));
+      return 'unknown';
+    }
+  };
   return {
-    ...liveSuspensionIo(env, (...args) =>
-      withTimeLimit('restored message', limits.noticeMs, signal => notify(signal, ...args))),
+    ...liveSuspensionIo(env, async (...args) => (await outcome(...args)) === 'sent', outcome),
     async keycastActivate(pubkey, actor, opts) {
       try {
         return await withTimeLimit('Keycast write', limits.keycastWriteMs, signal =>

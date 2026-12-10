@@ -18,6 +18,10 @@ function fakeIo(keycast: () => Promise<KeycastResult>, notify: SuspensionIo['not
     relayUnsuspend: vi.fn(async () => ({ success: true })), keycastSuspend: vi.fn(), alert: vi.fn(),
     relayUnsuspendIf: vi.fn<SuspensionIo['relayUnsuspendIf']>(),
     notify: vi.fn(async (...args: Parameters<SuspensionIo['notify']>) => { order.push('notify'); return notify(...args); }),
+    notifyOutcome: vi.fn(async (...args: Parameters<SuspensionIo['notifyOutcome']>) => {
+      order.push('notify');
+      return (await notify(...args)) ? 'sent' as const : 'unknown' as const;
+    }),
     keycastActivate: vi.fn<SuspensionIo['keycastActivate']>(async () => { order.push('keycast'); return keycast(); }),
   } satisfies SuspensionIo;
   return { io, order };

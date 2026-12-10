@@ -2120,7 +2120,7 @@ describe('a late Keycast activate after a moderator re-suspend', () => {
     await seedRecord('active', PAST_END);
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    const io = tickSuspensionIo(env() as never, async () => true, { noticeMs: 50, keycastWriteMs: 50 });
+    const io = tickSuspensionIo(env() as never, async () => 'sent' as const, { noticeMs: 50, keycastWriteMs: 50 });
 
     // Tick 1: the relay lift lands, the activate is still in flight when the tick stops waiting.
     await runTimedSuspensionTick({ DB, ENVIRONMENT: 'test', TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'true' }, io);
