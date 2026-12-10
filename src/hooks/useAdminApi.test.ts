@@ -19,6 +19,7 @@ const deleteDecisions = vi.hoisted(() => vi.fn());
 const fetchResolutionState = vi.hoisted(() => vi.fn());
 const fetchResolutionLabelTargets = vi.hoisted(() => vi.fn());
 const listSuspendedPubkeys = vi.hoisted(() => vi.fn());
+const previewSuspensionMessage = vi.hoisted(() => vi.fn());
 const bulkModerate = vi.hoisted(() => vi.fn());
 const getBulkKindCounts = vi.hoisted(() => vi.fn());
 const getBulkJobNotes = vi.hoisted(() => vi.fn());
@@ -32,6 +33,7 @@ vi.mock('@/lib/adminApi', async (orig) => ({
   fetchResolutionState,
   fetchResolutionLabelTargets,
   listSuspendedPubkeys,
+  previewSuspensionMessage,
   bulkModerate,
   getBulkKindCounts,
   getBulkJobNotes,
@@ -42,6 +44,15 @@ vi.mock('@/lib/adminApi', async (orig) => ({
 }));
 
 describe('useAdminApi', () => {
+  it('forwards the account and the suspension to previewSuspensionMessage', () => {
+    const { result } = renderHook(() => useAdminApi());
+    const suspension = { duration: null, message: { reason: 'other' as const, note: 'Invented.' } };
+
+    result.current.previewSuspensionMessage('c'.repeat(64), suspension);
+
+    expect(previewSuspensionMessage).toHaveBeenCalledWith(API_URL, 'c'.repeat(64), suspension);
+  });
+
   // A dropped `from` turns a guarded restore into an unguarded one: the
   // worker only checks the file's current state when `from` arrives.
   it('forwards the expected current state to moderateMedia', () => {

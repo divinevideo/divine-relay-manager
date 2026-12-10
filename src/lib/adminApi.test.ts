@@ -58,6 +58,7 @@ import {
   decideSexualQuarantine,
   suspendPubkey,
   unsuspendPubkey,
+  previewSuspensionMessage,
   ApiError,
   BanNotConfirmedError,
   type UnsignedEvent,
@@ -2758,6 +2759,46 @@ describe('adminApi', () => {
       const result = await fetchResolutionLabelTargets(API_URL);
 
       expect(result.oldestCovered).toBeNull();
+    });
+  });
+  describe('previewSuspensionMessage', () => {
+    const PK = 'ab'.repeat(32);
+    const SUSPENSION = { duration: { value: 3, unit: 'days' as const }, message: { reason: 'harassment_dms' as const, note: 'Invented.\nTwo lines.' } };
+    function mockFetchOnce(body: unknown, ok = true, status = 200) {
+      mockFetch.mockResolvedValueOnce({ ok, status, statusText: '', json: async () => body });
+    }
+
+    it('posts the account and the suspension to the preview route', async () => {
+      mockFetchOnce({ text: 'Hi' });
+      await previewSuspensionMessage(API_URL, PK, SUSPENSION);
+      expect(mockFetch).toHaveBeenCalledWith(`${API_URL}/api/suspensions/message-preview`, expect.objectContaining({ method: 'POST' }));
+      const init = mockFetch.mock.calls[0][1] as RequestInit;
+      expect(JSON.parse(init.body as string)).toEqual({ pubkey: PK, suspension: SUSPENSION });
+    });
+
+    it('returns the text', async () => {
+      mockFetchOnce({ text: 'Hi\nthere' });
+      expect(await previewSuspensionMessage(API_URL, PK, SUSPENSION)).toEqual({ text: 'Hi\nthere' });
+    });
+
+    it.each(['not_supported', 'error'] as const)('returns unavailable %s', async (kind) => {
+      mockFetchOnce({ unavailable: kind });
+      expect(await previewSuspensionMessage(API_URL, PK, SUSPENSION)).toEqual({ unavailable: kind });
+    });
+
+    it.each([
+      ['an empty object', {}],
+      ['a non-string text', { text: 5 }],
+      ['an unknown unavailable', { unavailable: 'maybe' }],
+      ['null', null],
+    ])('reads %s as unavailable error', async (_name, body) => {
+      mockFetchOnce(body);
+      expect(await previewSuspensionMessage(API_URL, PK, SUSPENSION)).toEqual({ unavailable: 'error' });
+    });
+
+    it('rejects with ApiError on a non-2xx', async () => {
+      mockFetchOnce({ success: false, error: 'bad', code: 'invalid_pubkey' }, false, 400);
+      await expect(previewSuspensionMessage(API_URL, PK, SUSPENSION)).rejects.toBeInstanceOf(ApiError);
     });
   });
 });

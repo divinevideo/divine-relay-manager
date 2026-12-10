@@ -672,6 +672,28 @@ export async function changeSuspensionEnd(
   return { endsAt: data.endsAt, decisionRecorded: data.decisionRecorded === true };
 }
 
+/** The suspend dialog's preview: the message the person would get, or why it can't be shown. */
+export type SuspensionMessagePreview = { text: string } | { unavailable: 'not_supported' | 'error' };
+
+/**
+ * Asks the worker for the message a suspend with these choices would send. A read, so a login
+ * refusal raises no sign-in prompt. An answer that is neither shape reads as an error.
+ */
+export async function previewSuspensionMessage(
+  apiUrl: string,
+  pubkey: string,
+  suspension: { duration: SuspensionDuration | null; message: SuspensionMessage },
+): Promise<SuspensionMessagePreview> {
+  const data = await apiRequest<unknown>(
+    apiUrl, '/api/suspensions/message-preview', 'POST', { pubkey, suspension }, { prompt: false });
+  if (typeof data === 'object' && data !== null) {
+    const { text, unavailable } = data as { text?: unknown; unavailable?: unknown };
+    if (typeof text === 'string') return { text };
+    if (unavailable === 'not_supported' || unavailable === 'error') return { unavailable };
+  }
+  return { unavailable: 'error' };
+}
+
 export async function listTimedSuspensions(apiUrl: string): Promise<TimedSuspensionList> {
   const data = await apiRequest<{
     success: boolean; suspensions?: TimedSuspensionView[]; autoLift?: unknown; error?: string;
