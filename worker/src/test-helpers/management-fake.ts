@@ -146,7 +146,7 @@ export function managementFake(state: ManagementState) {
       }
       const versions = state.keycastVersions;
       if (versions && body.expected_status_version !== undefined && versions.get(pubkey) !== body.expected_status_version) {
-        return json({ error: 'status_mismatch: account status changed since expected_status_version' }, 409);
+        return json({ error: 'status_mismatch: expected_status or expected_status_version does not match the account' }, 409);
       }
       state.keycast.set(pubkey, body.status);
       if (versions) versions.set(pubkey, (versions.get(pubkey) ?? 0) + 1);

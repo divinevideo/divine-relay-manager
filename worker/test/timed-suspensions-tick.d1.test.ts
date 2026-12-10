@@ -2434,7 +2434,7 @@ describe('a Keycast refusal (409)', () => {
   type Read = Awaited<ReturnType<SuspensionIo['readSuspension']>>;
   const KEYCAST_CONFLICT = {
     success: false, status: 409, conflict: true,
-    error: '409: {"error":"status_mismatch: account status changed since expected_status_version"}',
+    error: '409: {"error":"status_mismatch: expected_status or expected_status_version does not match the account"}',
   };
   const alertText = (io: FakeIo) => io.alert.mock.calls.map(c => String(c[0])).join('\n');
 

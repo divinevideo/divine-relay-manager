@@ -247,7 +247,7 @@ describe('keycast-client', () => {
     });
 
     it('a 409 for a moved status version is a conflict', async () => {
-      const text = '{"error":"status_mismatch: account status changed since expected_status_version"}';
+      const text = '{"error":"status_mismatch: expected_status or expected_status_version does not match the account"}';
       fetchMock.mockResolvedValue({ ok: false, status: 409, text: () => Promise.resolve(text) });
       const result = await unsuspendUser(VALID_PUBKEY, makeEnv(), undefined, { expectedStatus: 'suspended', expectedVersion: 7 });
       expect(result).toEqual({ success: false, status: 409, conflict: true, error: `409: ${text}` });
