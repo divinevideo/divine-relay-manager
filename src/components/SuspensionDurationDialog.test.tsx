@@ -1,5 +1,11 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, expect, it, vi } from 'vitest';
+
+// Only the preview box (rendered when the dialog is given a pubkey) reads this.
+const previewSuspensionMessage = vi.hoisted(() => vi.fn());
+vi.mock('@/hooks/useAdminApi', () => ({ useAdminApi: () => ({ previewSuspensionMessage }) }));
+
 import { SuspensionDurationDialog } from './SuspensionDurationDialog';
 import { SUSPENSION_NOTE_MAX } from '../../shared/suspension-message';
 import { DURATION_ERROR, formatSuspensionEnd, suspensionEndsAt } from '../../shared/suspension';
@@ -338,5 +344,83 @@ describe('SuspensionDurationDialog', () => {
       renderDialog({ mode: 'change', isPending: true });
       expect(screen.getByRole('button', { name: 'Saving...' })).toBeDisabled();
     });
+  });
+});
+
+describe('SuspensionDurationDialog message preview', () => {
+  const PK = 'ab'.repeat(32);
+
+  function renderWithPreview(over: Partial<Props> = {}) {
+    const props: Props = { open: true, onOpenChange: vi.fn(), mode: 'suspend', isPending: false, onConfirm: vi.fn(), pubkey: PK, ...over };
+    const client = new QueryClient();
+    render(<QueryClientProvider client={client}><SuspensionDurationDialog {...props} /></QueryClientProvider>);
+    return props;
+  }
+
+  it('shows no box without a pubkey', () => {
+    renderDialog();
+    expect(screen.queryByRole('heading', { name: "Message they'll get" })).not.toBeInTheDocument();
+  });
+
+  it('asks for a reason before one is picked', () => {
+    previewSuspensionMessage.mockReset();
+    renderWithPreview();
+    expect(screen.getByRole('heading', { name: "Message they'll get" })).toBeInTheDocument();
+    expect(screen.getByText('Choose a reason to see the message.')).toBeInTheDocument();
+  });
+
+  it('asks for the fields to be fixed when the length is wrong', () => {
+    previewSuspensionMessage.mockReset();
+    renderWithPreview();
+    setReason('harassment_dms');
+    setLength('0');
+    expect(screen.getByText('Fix the fields above to see the message.')).toBeInTheDocument();
+  });
+
+  it('asks for the fields to be fixed when "Other" has no note', () => {
+    previewSuspensionMessage.mockReset();
+    renderWithPreview();
+    setLength('3');
+    setReason('other');
+    expect(screen.getByText('Fix the fields above to see the message.')).toBeInTheDocument();
+  });
+
+  it('keeps Suspend enabled while the preview is loading', () => {
+    previewSuspensionMessage.mockReset();
+    previewSuspensionMessage.mockReturnValue(new Promise(() => {}));
+    renderWithPreview();
+    setLength('3');
+    setReason('harassment_dms');
+    expect(screen.getByText('Loading the message...')).toBeInTheDocument();
+    expect(suspend()).toBeEnabled();
+  });
+
+  it('keeps Suspend enabled after the preview fails', async () => {
+    previewSuspensionMessage.mockReset();
+    previewSuspensionMessage.mockRejectedValue(new Error('HTTP 404'));
+    renderWithPreview();
+    setLength('3');
+    setReason('harassment_dms');
+    expect(await screen.findByText(/^Can't show the message right now/, undefined, { timeout: 2000 })).toBeInTheDocument();
+    expect(suspend()).toBeEnabled();
+  });
+
+  it('previews with no duration when "No end date" is ticked, and shows the text', async () => {
+    previewSuspensionMessage.mockReset();
+    previewSuspensionMessage.mockResolvedValue({ text: 'Hi,\nsuspended.' });
+    renderWithPreview();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'No end date' }));
+    setReason('harassment_dms');
+    const r = await screen.findByRole('region', { name: "Message they'll get" }, { timeout: 2000 });
+    expect(r.textContent).toBe('Hi,\nsuspended.');
+    expect(previewSuspensionMessage).toHaveBeenCalledWith(PK, { duration: null, message: { reason: 'harassment_dms' } });
+  });
+
+  it('keeps the line about lifting being off', () => {
+    previewSuspensionMessage.mockReset();
+    previewSuspensionMessage.mockReturnValue(new Promise(() => {}));
+    renderWithPreview({ endNotTold: true });
+    setLength('3');
+    expect(screen.getByText("They won't be told a length or end date while automatic lifting is off.")).toBeInTheDocument();
   });
 });

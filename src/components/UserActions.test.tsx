@@ -26,6 +26,7 @@ const api = vi.hoisted(() => ({
   unsuspendPubkey: vi.fn(),
   changeSuspensionEnd: vi.fn(),
   listTimedSuspensions: vi.fn(),
+  previewSuspensionMessage: vi.fn(),
   getActiveAgeReviewCase: vi.fn(),
   logDecision: vi.fn(),
 }));
@@ -99,6 +100,7 @@ beforeEach(() => {
   api.changeSuspensionEnd.mockResolvedValue({ endsAt: threeDaysOut(), decisionRecorded: true });
   api.listTimedSuspensions.mockResolvedValue({ suspensions: [], autoLift: true });
   api.getActiveAgeReviewCase.mockResolvedValue({ success: true, case: null });
+  api.previewSuspensionMessage.mockReturnValue(new Promise(() => {}));
   api.logDecision.mockResolvedValue(undefined);
 });
 
@@ -1339,6 +1341,27 @@ describe('UserActions timed suspensions', () => {
   const client = () => new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 }, mutations: { retry: false } } });
   const timer = (endsAt: string | null) => ({
     pubkey: PUBKEY, endsAt, status: 'active' as const, setBy: null, setAt: '2026-11-20T00:00:00.000Z', changedAt: null,
+  });
+
+  describe('message preview', () => {
+    it('previews the message for this account in the suspend dialog', async () => {
+      renderWithProvider(<UserActions pubkey={PUBKEY} />, client());
+      fireEvent.click(screen.getByRole('button', { name: /^Suspend User/i }));
+      const dialog = screen.getByRole('dialog');
+      expect(within(dialog).getByRole('heading', { name: "Message they'll get" })).toBeInTheDocument();
+      fireEvent.change(within(dialog).getByLabelText('Length'), { target: { value: '3' } });
+      fireEvent.change(within(dialog).getByRole('combobox', { name: 'Reason' }), { target: { value: 'harassment_dms' } });
+      await waitFor(() => expect(api.previewSuspensionMessage).toHaveBeenCalledWith(
+        PUBKEY, { duration: { value: 3, unit: 'days' }, message: { reason: 'harassment_dms' } }), { timeout: 2000 });
+    });
+
+    it('shows no preview in the change end date dialog', async () => {
+      api.listTimedSuspensions.mockResolvedValue({ suspensions: [timer(threeDaysOut())], autoLift: true });
+      renderWithProvider(<UserActions pubkey={PUBKEY} isSuspended />, client());
+      fireEvent.click(await screen.findByRole('button', { name: 'Change end date' }));
+      const dialog = screen.getByRole('dialog');
+      expect(within(dialog).queryByRole('heading', { name: "Message they'll get" })).not.toBeInTheDocument();
+    });
   });
 
   describe('Suspend', () => {
