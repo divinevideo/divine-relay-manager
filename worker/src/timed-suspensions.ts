@@ -453,6 +453,12 @@ export const WITHDRAWN_REASON = 'Suspension end date withdrawn';
 // Matched structurally, so any `{ withdrawn: true }` is honoured, not only this constant.
 export type NoticeEnd = string | { withdrawn: true };
 export type KeycastStatusRead = 'active' | 'suspended' | 'banned' | 'none' | 'unknown';
+// The timer's Keycast read: the status plus Keycast's status_version, or null when Keycast does
+// not return one (a build without it) or the status was not readable.
+export type KeycastStatusVersioned = { status: KeycastStatusRead; version: number | null };
+// What became of a restored message: delivered (dm_sent true), certainly not delivered, or not
+// known (a timeout, a network error, an unexpected answer: it may have gone out).
+export type NoticeOutcome = 'sent' | 'not_sent' | 'unknown';
 
 export type ConditionalLift =
   | { outcome: 'lifted' }
@@ -464,11 +470,15 @@ export interface SuspensionIo {
   readBan(pubkey: string): Promise<boolean | 'unknown'>;
   readSuspension(pubkey: string): Promise<SuspensionEntry | 'unknown'>;
   readKeycastStatus(pubkey: string): Promise<KeycastStatusRead>;
+  // The timer only: the same read, with Keycast's status_version for a conditional activate.
+  readKeycastStatusVersioned(pubkey: string): Promise<KeycastStatusVersioned>;
   hasOpenAgeReviewCase(pubkey: string): Promise<boolean>; // throws when it cannot tell
   relayUnsuspend(pubkey: string): Promise<{ success: boolean; error?: string }>;
   // Lifts only if the relay's current suspension is still `expectedSuspendedAt`. Never throws.
   relayUnsuspendIf(pubkey: string, expectedSuspendedAt: string): Promise<ConditionalLift>;
-  keycastActivate(pubkey: string, actor?: string, opts?: { expectedStatus?: 'suspended' }): Promise<KeycastResult>;
+  keycastActivate(
+    pubkey: string, actor?: string, opts?: { expectedStatus?: 'suspended'; expectedVersion?: number | null },
+  ): Promise<KeycastResult>;
   keycastSuspend(pubkey: string, actor?: string): Promise<KeycastResult>;
   // Resolves true only when moderation-service accepted the send (dm_sent true).
   notify(pubkey: string, action: AccountNoticeAction, reason: string, end?: NoticeEnd): Promise<boolean>;
@@ -486,46 +496,70 @@ function started<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-// What follows a relay unsuspend, for both the manual Unsuspend and the timer: the one
-// "restored" notice and Keycast back to active, started together. Never throws. On moderator
-// paths the notice has no timeout and waitUntil work is cut off about 30s after the response (the
-// timer limits both legs, see tickSuspensionIo), so a slow
-// moderation-service must not hold the Keycast step back, and neither leg's failure stops
-// the other. Send-once does not depend on the ordering: Phase 2 never notifies. The Keycast
-// result is returned because the timer retries a failed leg without sending the notice again.
-// expectedStatus is for the timer only: Keycast then activates only an account still suspended
-// and answers 'conflict' for one a moderator has since changed. Moderator paths leave it unset.
-export async function restoreAfterLift(
-  io: SuspensionIo,
-  pubkey: string,
-  a: { reason: string; moderator?: string; expectedStatus?: 'suspended' },
-): Promise<KeycastLeg> {
-  const [notice, keycast] = await Promise.allSettled([
-    started(() => io.notify(pubkey, 'ACCOUNT_RESTORED', a.reason)),
-    started(() => a.expectedStatus
-      ? io.keycastActivate(pubkey, a.moderator, { expectedStatus: a.expectedStatus })
-      : io.keycastActivate(pubkey, a.moderator)),
-  ]);
-  if (notice.status === 'rejected') {
-    console.error(`[restoreAfterLift] restored notice failed for ${pubkey}:`, notice.reason);
-  }
+// Maps a settled Keycast activate to the leg. Never throws.
+function keycastLegOf(fn: string, pubkey: string, keycast: PromiseSettledResult<KeycastResult>): KeycastLeg {
   if (keycast.status === 'rejected') {
-    console.error(`[restoreAfterLift] Keycast activate threw for ${pubkey}:`, keycast.reason);
+    console.error(`[${fn}] Keycast activate threw for ${pubkey}:`, keycast.reason);
     return 'failed';
   }
   const res = keycast.value;
   if (res.success) return 'ok';
-  // Only with expectedStatus (the timer). A handled outcome, not an error: the timer logs it
-  // once, at log level, where it settles the lift. No alert: the change Keycast already holds
-  // came from a moderator or a ban, which stands, and there is nothing for a person to do.
+  // Only with a precondition (the timer). A handled outcome, not an error: the timer decides what
+  // it means after a re-read, where it settles the lift.
   if (res.conflict) return 'conflict';
   if (res.notFound) {
     // Self-custody: no Keycast account, and the relay lift is the whole restore (#269).
-    console.log(`[restoreAfterLift] Keycast activate not applicable for ${pubkey}: no keycast account`);
+    console.log(`[${fn}] Keycast activate not applicable for ${pubkey}: no keycast account`);
     return 'not_applicable';
   }
-  console.error(`[restoreAfterLift] Keycast activate failed for ${pubkey}: ${res.error}`);
+  console.error(`[${fn}] Keycast activate failed for ${pubkey}: ${res.error}`);
   return 'failed';
+}
+
+// What follows a relay unsuspend on the moderator paths (manual Unsuspend, unban, End now): the
+// one "restored" notice and Keycast back to active, started together. Never throws. The notice
+// has no timeout and waitUntil work is cut off about 30s after the response, so a slow
+// moderation-service must not hold the Keycast step back, and neither leg's failure stops the
+// other. Keycast is activated unconditionally: a moderator's restore stands over whatever Keycast
+// holds. The timer uses restoreAfterTimedLift.
+export async function restoreAfterLift(
+  io: SuspensionIo,
+  pubkey: string,
+  a: { reason: string; moderator?: string },
+): Promise<KeycastLeg> {
+  const [notice, keycast] = await Promise.allSettled([
+    started(() => io.notify(pubkey, 'ACCOUNT_RESTORED', a.reason)),
+    started(() => io.keycastActivate(pubkey, a.moderator)),
+  ]);
+  if (notice.status === 'rejected') {
+    console.error(`[restoreAfterLift] restored notice failed for ${pubkey}:`, notice.reason);
+  }
+  return keycastLegOf('restoreAfterLift', pubkey, keycast);
+}
+
+// The timer's restore after its relay lift: the restored notice and a conditional Keycast
+// activate, started together as in restoreAfterLift. Keycast activates only an account still
+// suspended and, when the timer's read returned a status_version, still at that version: a
+// re-suspend landing between the read and a slow activate moves the version, so the activate is
+// refused ('conflict') instead of undoing it. expectedVersion null (a Keycast without the field)
+// leaves the status-only check. Returns what became of the notice so the timer can record it.
+// Never throws.
+export async function restoreAfterTimedLift(
+  io: SuspensionIo,
+  pubkey: string,
+  a: { reason: string; expectedVersion: number | null },
+): Promise<{ keycast: KeycastLeg; notice: NoticeOutcome }> {
+  const [notice, keycast] = await Promise.allSettled([
+    started(() => io.notify(pubkey, 'ACCOUNT_RESTORED', a.reason)),
+    started(() => io.keycastActivate(pubkey, undefined, { expectedStatus: 'suspended', expectedVersion: a.expectedVersion })),
+  ]);
+  if (notice.status === 'rejected') {
+    console.error(`[restoreAfterTimedLift] restored notice failed for ${pubkey}:`, notice.reason);
+  }
+  return {
+    keycast: keycastLegOf('restoreAfterTimedLift', pubkey, keycast),
+    notice: notice.status === 'fulfilled' && notice.value === true ? 'sent' : 'unknown',
+  };
 }
 
 // After a manual Unsuspend. The relay suspension is gone, but a ban may still stand: the
@@ -1441,7 +1475,10 @@ export async function runTimedSuspensionTick(
   // a fresh read (the next tick finds it again), or 'keycast_pending'
   // (Phase 2 retries Keycast). Never back to 'active' once recorded: the relay lift has landed.
   // `setAt` is the record's set_at as read, naming the period whose told end date the restore clears.
-  const finishLift = async (cur: RowCursor, setAt: string): Promise<void> => {
+  // `keycastVersion` is the status_version from Phase 1's Keycast read, taken before the relay
+  // lift, so the activate is refused if any Keycast status write landed since (null: a Keycast
+  // without the field, and the status-only check applies).
+  const finishLift = async (cur: RowCursor, setAt: string, keycastVersion: number | null): Promise<void> => {
     const pubkey = cur.pubkey;
     // Losing this CAS means a manual Unsuspend ended the record during the relay call and
     // sent its own restored message, so stop with none. The opposite ordering, a manual
@@ -1473,7 +1510,7 @@ export async function runTimedSuspensionTick(
     await clearEndTold(db, pubkey, setAt);
     // Start the restored notice and Keycast activation together. Keycast activates only an
     // account it still reads as suspended.
-    const leg = await restoreAfterLift(io, pubkey, { reason: TIMER_REASON, expectedStatus: 'suspended' });
+    const { keycast: leg } = await restoreAfterTimedLift(io, pubkey, { reason: TIMER_REASON, expectedVersion: keycastVersion });
     if (leg === 'failed') return fail(cur, 'Keycast activate failed', { end_told: 0 });
     if (leg === 'conflict') {
       // Changed in Keycast since the tick's Keycast read (banned, say): that change stands, so
@@ -1591,9 +1628,14 @@ export async function runTimedSuspensionTick(
       handledInPhase1.add(pubkey);
       // allSettled, so a read that throws never leaves the other running unawaited. A throw
       // reads as unknown.
-      const [banRead, keycastRead] = await Promise.allSettled([io.readBan(pubkey), io.readKeycastStatus(pubkey)]);
+      const [banRead, keycastRead] = await Promise.allSettled([io.readBan(pubkey), io.readKeycastStatusVersioned(pubkey)]);
       const ban = banRead.status === 'fulfilled' ? banRead.value : 'unknown';
-      const keycast = keycastRead.status === 'fulfilled' ? keycastRead.value : 'unknown';
+      const keycast = keycastRead.status === 'fulfilled' ? keycastRead.value?.status : 'unknown';
+      // Kept for the activate after the relay lift (finishLift): this read comes first, so a
+      // re-suspend in between moves Keycast's version and the activate is refused.
+      const keycastVersion = keycastRead.status === 'fulfilled' && Number.isSafeInteger(keycastRead.value?.version)
+        ? keycastRead.value.version
+        : null;
       const why = (read: PromiseSettledResult<unknown>) =>
         (read.status === 'rejected' ? `: ${errorText(read.reason)}` : '');
       // A relay ban cancels the timer, whatever Keycast answers: every ban goes to the relay. A ban
@@ -1647,7 +1689,7 @@ export async function runTimedSuspensionTick(
           const repair = await repairLandedLift(cur, row.lift_suspended_at);
           if (repair === 'changed') return closeReplaced(cur, row.lift_suspended_at);
           if (repair === 'failed') return;
-          return finishLift(cur, row.set_at);
+          return finishLift(cur, row.set_at, keycastVersion);
         }
         // Lifted some other way (age review cleared it, say): done, with no message and no
         // Keycast change (spec decision 12).
@@ -1740,7 +1782,7 @@ export async function runTimedSuspensionTick(
         if (earlierLiftOnRecord(row)) {
           console.log(`[timedSuspensionTick] ${pubkey}: an earlier lift of suspended_at ${row.lift_suspended_at} `
             + 'landed before this call; finishing the lift');
-          return finishLift(cur, row.set_at);
+          return finishLift(cur, row.set_at, keycastVersion);
         }
         return closeNotSuspended(cur, row);
       }
@@ -1790,7 +1832,7 @@ export async function runTimedSuspensionTick(
           return fail(cur, `relay unsuspend failed: ${liftError} (read-back ${seen})`, { status: 'active', claimed_at: null });
         }
       }
-      return finishLift(cur, row.set_at);
+      return finishLift(cur, row.set_at, keycastVersion);
     });
   } catch (error) {
     console.error('[timedSuspensionTick] due-lift phase failed:', errorText(error));
@@ -1818,7 +1860,8 @@ export async function runTimedSuspensionTick(
       const hold = await ageReviewHold(cur);
       if (hold !== 'clear') return;
 
-      const keycast = await io.readKeycastStatus(pubkey);
+      const read = await io.readKeycastStatusVersioned(pubkey);
+      const keycast = read?.status;
       // Unknown first: 'unknown' or any value outside the four known ones.
       if (keycast !== 'active' && keycast !== 'banned' && keycast !== 'none' && keycast !== 'suspended') {
         return fail(cur, `Keycast status unreadable (${String(keycast)})`);
@@ -1857,8 +1900,10 @@ export async function runTimedSuspensionTick(
         return;
       }
       if (check !== 'clear') return;
-      // Conditional, like Phase 1: Keycast activates only an account it still reads as suspended.
-      const res = await io.keycastActivate(pubkey, undefined, { expectedStatus: 'suspended' });
+      // Conditional, like Phase 1: Keycast activates only an account still suspended and still at
+      // the status_version read above (when Keycast returned one).
+      const expectedVersion = Number.isSafeInteger(read.version) ? read.version : null;
+      const res = await io.keycastActivate(pubkey, undefined, { expectedStatus: 'suspended', expectedVersion });
       if (res.success || res.notFound) return settle();
       if (res.conflict) {
         // Changed in Keycast since the status read above: that change stands, like the

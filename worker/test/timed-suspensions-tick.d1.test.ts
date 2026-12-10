@@ -105,6 +105,7 @@ function fakeIo(over: Partial<SuspensionIo> = {}): FakeIo {
     readBan: async () => false,
     readSuspension: relayFollowsRecord,
     readKeycastStatus: async () => 'suspended',
+    readKeycastStatusVersioned: async () => ({ status: 'suspended', version: null }),
     hasOpenAgeReviewCase: async () => false,
     relayUnsuspend: async () => ({ success: true }),
     relayUnsuspendIf: async () => ({ outcome: 'lifted' }),
@@ -113,7 +114,13 @@ function fakeIo(over: Partial<SuspensionIo> = {}): FakeIo {
     notify: async () => true,
     alert: async () => true,
   };
-  const merged = { ...base, ...over };
+  // The versioned read follows readKeycastStatus (version null: a Keycast without status_version),
+  // so a test that overrides only readKeycastStatus still steers the tick.
+  const merged: SuspensionIo = {
+    ...base,
+    readKeycastStatusVersioned: async (pk) => ({ status: await merged.readKeycastStatus(pk), version: null }),
+    ...over,
+  };
   return Object.fromEntries(
     Object.entries(merged).map(([k, fn]) => [k, vi.fn(fn as (...a: unknown[]) => unknown)]),
   ) as unknown as FakeIo;
@@ -164,7 +171,7 @@ describe('scheduler batch fairness', () => {
     expect(io.keycastActivate).not.toHaveBeenCalled();
     await runTimedSuspensionTick(env(), io, at(5));
 
-    expect(io.keycastActivate.mock.calls).toEqual([[PK2, undefined, { expectedStatus: 'suspended' }]]);
+    expect(io.keycastActivate.mock.calls).toEqual([[PK2, undefined, { expectedStatus: 'suspended', expectedVersion: null }]]);
     expect(await record(PK2)).toMatchObject({ status: 'lifted' });
   });
 
@@ -1187,7 +1194,7 @@ describe('repair on retry after a landed lift', () => {
   async function expectFinished(io: FakeIo) {
     expect(io.notify).toHaveBeenCalledTimes(1);
     expect(io.notify.mock.calls[0].slice(0, 2)).toEqual([PK, 'ACCOUNT_RESTORED']);
-    expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended' }]]);
+    expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: null }]]);
     expect(await record()).toMatchObject({ status: 'lifted', attempts: 0, last_error: null, claimed_at: null });
     expect(await decisions()).toEqual([LIFTED]);
   }
@@ -1375,7 +1382,7 @@ describe('repair on retry after a landed lift', () => {
       expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK, SA2], [PK, SA2]]);
       expect(io.notify).toHaveBeenCalledTimes(1);
       expect(io.notify.mock.calls[0].slice(0, 2)).toEqual([PK, 'ACCOUNT_RESTORED']);
-      expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended' }]]);
+      expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: null }]]);
       expect(await record()).toMatchObject({ status: 'lifted', attempts: 0, claimed_at: null });
       expect(await decisions()).toEqual([LIFTED]);
     });
@@ -1458,6 +1465,70 @@ describe('repair on retry after a landed lift', () => {
         expect(io.alert).not.toHaveBeenCalled();
       }
     });
+  });
+});
+
+describe('the Keycast status version the timer read', () => {
+  type Read = Awaited<ReturnType<SuspensionIo['readSuspension']>>;
+  const at1: Read = { suspended: true, reason: 'policy', suspendedAt: SA1 };
+  const notSuspended: Read = { suspended: false };
+  const versioned = (version: number | null) => async () => ({ status: 'suspended' as const, version });
+
+  it('Phase 1 activates against the version it read before the lift', async () => {
+    await seed(PK);
+    const io = fakeIo({ readKeycastStatusVersioned: versioned(41) });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+
+    expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: 41 }]]);
+    // Read before the relay lift, so a re-suspend between the two moves the version.
+    expect(io.readKeycastStatusVersioned.mock.invocationCallOrder[0])
+      .toBeLessThan(io.relayUnsuspendIf.mock.invocationCallOrder[0]);
+    expect(await record()).toMatchObject({ status: 'lifted' });
+  });
+
+  it('a late-landed lift repaired from a fresh read carries the Phase 1 read\'s version', async () => {
+    await seed(PK, { attempts: 1, lift_suspended_at: SA1, lift_sent_at: SENT_EARLIER });
+    const io = fakeIo({
+      readSuspension: async () => notSuspended, relayUnsuspendIf: async () => ({ outcome: 'not_suspended' as const }),
+      readKeycastStatusVersioned: versioned(17),
+    });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+
+    expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: 17 }]]);
+  });
+
+  it('the relay\'s not-suspended answer for the timer\'s earlier lift carries the Phase 1 read\'s version', async () => {
+    await seed(PK, { attempts: 1, lift_suspended_at: SA1, lift_sent_at: SENT_EARLIER });
+    const io = fakeIo({
+      readSuspension: inTurn<Read>(at1, notSuspended),
+      relayUnsuspendIf: async () => ({ outcome: 'not_suspended' as const }),
+      readKeycastStatusVersioned: versioned(23),
+    });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+
+    expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: 23 }]]);
+  });
+
+  it('Phase 2 activates against its own read', async () => {
+    await seed(PK, { status: 'keycast_pending', attempts: 1 });
+    const io = fakeIo({ readKeycastStatusVersioned: versioned(9) });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+
+    expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: 9 }]]);
+    expect(await record()).toMatchObject({ status: 'lifted' });
+  });
+
+  it('a Keycast without status_version gets the status-only precondition', async () => {
+    await seed(PK);
+    const io = fakeIo({ readKeycastStatusVersioned: versioned(null) });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+
+    expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: null }]]);
   });
 });
 
@@ -1955,7 +2026,7 @@ describe('re-check immediately before restoring', () => {
 
       const summary = await runTimedSuspensionTick(env(), io, NOW);
 
-      expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended' }]]);
+      expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: null }]]);
       expect(await record()).toMatchObject({ status: 'lifted', attempts: 0, last_error: null });
       expect(await decisions()).toEqual([LIFTED]);
       expect(summary).toMatchObject({ lifted: 1, failed: 0 });
@@ -2062,7 +2133,7 @@ describe('re-check immediately before restoring', () => {
 
       const summary = await runTimedSuspensionTick(env(), io, NOW);
 
-      expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended' }]]);
+      expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: null }]]);
       expect(await record()).toMatchObject({ status: 'lifted', last_error: null });
       expect(await decisions()).toEqual([]);
       expect(summary).toMatchObject({ keycastSettled: 1, failed: 0 });

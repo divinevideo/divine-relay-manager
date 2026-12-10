@@ -491,6 +491,8 @@ describe('unsuspendpubkey and the timer', () => {
     expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_RESTORED', recipientPubkey: PK });
     expect('endsAt' in fake.notifies[0]).toBe(false);
     expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', actor: MOD }]);
+    // Unconditional: neither precondition rides on a moderator's restore.
+    expect(fake.keycastBodies.map(b => JSON.parse(b))).toEqual([{ status: 'active', actor: MOD }]);
     expect(fake.state.keycast.get(PK)).toBe('active');
   });
 
@@ -2087,6 +2089,8 @@ describe('the timer\'s conditional Keycast activate', () => {
     expect(summary).toMatchObject({ lifted: 1, failed: 0 });
     expect(fake.state.suspended.has(PK)).toBe(false);
     expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', expected_status: 'suspended' }]);
+    // This fake Keycast reads without status_version (today's build): the status-only body.
+    expect(fake.keycastBodies).toEqual(['{"status":"active","expected_status":"suspended"}']);
     expect(fake.state.keycast.get(PK)).toBe('banned');
     expect(await record()).toMatchObject({ status: 'lifted' });
     // The restored message starts alongside the activate, so it still went out (a residual the

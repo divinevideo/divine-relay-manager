@@ -36,6 +36,36 @@ const noNotify = vi.fn(async () => true);
 
 afterEach(() => { vi.restoreAllMocks(); });
 
+describe('liveSuspensionIo.readKeycastStatusVersioned', () => {
+  it.each(['active', 'suspended', 'banned'] as const)('maps %s and carries status_version', async (status) => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ pubkey: PK, status, status_version: 12 })));
+    expect(await liveSuspensionIo(env(), noNotify).readKeycastStatusVersioned(PK)).toEqual({ status, version: 12 });
+  });
+
+  it('a Keycast without status_version answers version null', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ pubkey: PK, status: 'suspended' })));
+    expect(await liveSuspensionIo(env(), noNotify).readKeycastStatusVersioned(PK)).toEqual({ status: 'suspended', version: null });
+  });
+
+  it('a malformed status_version answers version null', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ pubkey: PK, status: 'suspended', status_version: '12' })));
+    expect(await liveSuspensionIo(env(), noNotify).readKeycastStatusVersioned(PK)).toEqual({ status: 'suspended', version: null });
+  });
+
+  it('not found, unreadable, unknown status and a throwing token map as readKeycastStatus does, with version null', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"error":"user not found"}', { status: 404 }));
+    expect(await liveSuspensionIo(env(), noNotify).readKeycastStatusVersioned(PK)).toEqual({ status: 'none', version: null });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('down', { status: 500 }));
+    expect(await liveSuspensionIo(env(), noNotify).readKeycastStatusVersioned(PK)).toEqual({ status: 'unknown', version: null });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ pubkey: PK, status: 'deleted', status_version: 3 })));
+    expect(await liveSuspensionIo(env(), noNotify).readKeycastStatusVersioned(PK)).toEqual({ status: 'unknown', version: null });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const token = { get: async () => { throw new Error('secrets store down'); } } as never;
+    expect(await liveSuspensionIo(env({ KEYCAST_SERVICE_TOKEN: token }), noNotify).readKeycastStatusVersioned(PK))
+      .toEqual({ status: 'unknown', version: null });
+  });
+});
+
 describe('liveSuspensionIo.readKeycastStatus', () => {
   it.each(['active', 'suspended', 'banned'] as const)('answers %s when Keycast says so', async (status) => {
     managementFake({ ...emptyManagementState(), keycast: new Map([[PK, status]]) });
@@ -242,6 +272,17 @@ describe('liveSuspensionIo relay and Keycast calls', () => {
       fake.keycastPuts.length = 0;
       expect((await io.keycastActivate(PK, MOD)).success).toBe(true);
       expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', actor: MOD }]);
+    });
+
+    it('sends expected_status_version only when given a number', async () => {
+      const fake = managementFake({ ...emptyManagementState(), keycast: new Map([[PK, 'suspended']]) });
+      const io = liveSuspensionIo(env(), noNotify);
+      await io.keycastActivate(PK, undefined, { expectedStatus: 'suspended', expectedVersion: null });
+      await tickSuspensionIo(env(), async () => true).keycastActivate(PK, undefined, { expectedStatus: 'suspended', expectedVersion: 4 });
+      expect(fake.keycastBodies.map(b => JSON.parse(b))).toEqual([
+        { status: 'active', expected_status: 'suspended' },
+        { status: 'active', expected_status: 'suspended', expected_status_version: 4 },
+      ]);
     });
 
     it('an old Keycast ignores the field and writes', async () => {

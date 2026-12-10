@@ -246,6 +246,7 @@ describe('timed_suspensions schema', () => {
         readBan: async () => false,
         readSuspension: async () => ({ suspended: true, reason: 'policy', suspendedAt: '2026-11-01T00:00:00.000Z' }),
         readKeycastStatus: async () => 'suspended',
+        readKeycastStatusVersioned: async () => ({ status: 'suspended', version: null }),
         hasOpenAgeReviewCase: async () => false,
         relayUnsuspend: async () => ({ success: true }),
         relayUnsuspendIf: async () => ({ outcome: 'lifted' }),

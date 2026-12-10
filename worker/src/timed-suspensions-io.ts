@@ -7,7 +7,7 @@ import { errorNameOnly } from './error-name';
 import { getUserStatus, suspendUser, unsuspendUser } from './keycast-client';
 import { RELAY_NOT_SUSPENDED, RELAY_SUSPENSION_CHANGED, readPubkeyBan, unsuspendPubkey, unsuspendPubkeyIf } from './nip86';
 import { readSuspensionEntry } from './suspended-content';
-import type { ConditionalLift, KeycastStatusRead, SuspensionIo } from './timed-suspensions';
+import type { ConditionalLift, KeycastStatusRead, KeycastStatusVersioned, SuspensionIo } from './timed-suspensions';
 
 // getUserStatus has no default timeout (see keycast-client.ts), and the scheduler reads
 // Keycast for every due row, so one hung call must not stall the whole tick. A timeout
@@ -31,26 +31,32 @@ export const TICK_KEYCAST_WRITE_TIMEOUT_MS = 10_000;
 export type SuspensionIoEnv = AgeReviewEnv & { ENVIRONMENT?: string };
 
 export function liveSuspensionIo(env: SuspensionIoEnv, notify: SuspensionIo['notify']): SuspensionIo {
+  async function readKeycastStatusVersioned(pubkey: string): Promise<KeycastStatusVersioned> {
+    try {
+      const res = await getUserStatus(pubkey, env, { timeoutMs: KEYCAST_STATUS_TIMEOUT_MS });
+      if (res.success) {
+        return res.status === 'active' || res.status === 'suspended' || res.status === 'banned'
+          ? { status: res.status, version: res.status_version ?? null }
+          : { status: 'unknown', version: null };
+      }
+      // Anything but Keycast's own "no such user", "not configured" included, is unknown.
+      return { status: res.notFound ? 'none' : 'unknown', version: null };
+    } catch (error) {
+      // Token resolution (a Secrets Store get) sits outside getUserStatus's own catch.
+      console.error('[liveSuspensionIo] Keycast status read threw:', errorNameOnly(error));
+      return { status: 'unknown', version: null };
+    }
+  }
+
   return {
     readBan: (pubkey) => readPubkeyBan(pubkey, env),
     readSuspension: (pubkey) => readSuspensionEntry(pubkey, env),
 
     async readKeycastStatus(pubkey): Promise<KeycastStatusRead> {
-      try {
-        const res = await getUserStatus(pubkey, env, { timeoutMs: KEYCAST_STATUS_TIMEOUT_MS });
-        if (res.success) {
-          return res.status === 'active' || res.status === 'suspended' || res.status === 'banned'
-            ? res.status
-            : 'unknown';
-        }
-        // Anything but Keycast's own "no such user", "not configured" included, is unknown.
-        return res.notFound ? 'none' : 'unknown';
-      } catch (error) {
-        // Token resolution (a Secrets Store get) sits outside getUserStatus's own catch.
-        console.error('[liveSuspensionIo] Keycast status read threw:', errorNameOnly(error));
-        return 'unknown';
-      }
+      return (await readKeycastStatusVersioned(pubkey)).status;
     },
+
+    readKeycastStatusVersioned,
 
     async hasOpenAgeReviewCase(pubkey) {
       // getActiveAgeReviewCase answers null without a DB, which would read as "no case"
