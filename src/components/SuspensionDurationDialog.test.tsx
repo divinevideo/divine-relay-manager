@@ -1,5 +1,12 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { QueryClient, QueryClientProvider, focusManager } from '@tanstack/react-query';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+// Only the preview box (rendered when the dialog is given a pubkey) reads this.
+const previewSuspensionMessage = vi.hoisted(() => vi.fn());
+vi.mock('@/hooks/useAdminApi', () => ({ useAdminApi: () => ({ previewSuspensionMessage }) }));
+
+import { ApiError } from '@/lib/adminApi';
 import { SuspensionDurationDialog } from './SuspensionDurationDialog';
 import { SUSPENSION_NOTE_MAX } from '../../shared/suspension-message';
 import { DURATION_ERROR, formatSuspensionEnd, suspensionEndsAt } from '../../shared/suspension';
@@ -338,5 +345,256 @@ describe('SuspensionDurationDialog', () => {
       renderDialog({ mode: 'change', isPending: true });
       expect(screen.getByRole('button', { name: 'Saving...' })).toBeDisabled();
     });
+  });
+});
+
+describe('SuspensionDurationDialog message preview', () => {
+  const PK = 'ab'.repeat(32);
+
+  function renderWithPreview(over: Partial<Props> = {}) {
+    const props: Props = { open: true, onOpenChange: vi.fn(), mode: 'suspend', isPending: false, onConfirm: vi.fn(), pubkey: PK, ...over };
+    const client = new QueryClient();
+    render(<QueryClientProvider client={client}><SuspensionDurationDialog {...props} /></QueryClientProvider>);
+    return props;
+  }
+
+  it('shows no box without a pubkey', () => {
+    renderDialog();
+    expect(screen.queryByRole('heading', { name: "Message they'll get" })).not.toBeInTheDocument();
+  });
+
+  it('asks for a reason before one is picked', () => {
+    previewSuspensionMessage.mockReset();
+    renderWithPreview();
+    expect(screen.getByRole('heading', { name: "Message they'll get" })).toBeInTheDocument();
+    expect(screen.getByText('Choose a reason to see the message.')).toBeInTheDocument();
+  });
+
+  it('asks for the fields to be fixed when the length is wrong', () => {
+    previewSuspensionMessage.mockReset();
+    renderWithPreview();
+    setReason('harassment_dms');
+    setLength('0');
+    expect(screen.getByText('Fix the fields above to see the message.')).toBeInTheDocument();
+  });
+
+  it('asks for the fields to be fixed when "Other" has no note', () => {
+    previewSuspensionMessage.mockReset();
+    renderWithPreview();
+    setLength('3');
+    setReason('other');
+    expect(screen.getByText('Fix the fields above to see the message.')).toBeInTheDocument();
+  });
+
+  it('keeps Suspend enabled while the preview is loading', () => {
+    previewSuspensionMessage.mockReset();
+    previewSuspensionMessage.mockReturnValue(new Promise(() => {}));
+    renderWithPreview();
+    setLength('3');
+    setReason('harassment_dms');
+    expect(screen.getByText('Loading the message...')).toBeInTheDocument();
+    expect(suspend()).toBeEnabled();
+  });
+
+  it.each([
+    ['the worker says why', () => Promise.resolve({ unavailable: { cause: 'timeout', seconds: 3 } }), 'moderation-service timed out after 3s'],
+    ['the worker refuses', () => Promise.reject(new ApiError('HTTP 404: ', 404)), 'relay-manager answered 404'],
+    ['the worker is out of reach', () => Promise.reject(new TypeError('Failed to fetch')), 'no answer from relay-manager'],
+  ])('keeps Suspend enabled when the preview fails and %s', async (_name, answer, words) => {
+    previewSuspensionMessage.mockReset();
+    previewSuspensionMessage.mockImplementation(answer);
+    const { onConfirm } = renderWithPreview();
+    setLength('3');
+    setReason('harassment_dms');
+    expect(await screen.findByText('Something went wrong loading this message.', undefined, { timeout: 2000 })).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(`^suspend-preview: ${words}, \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d UTC$`))).toBeInTheDocument();
+    expect(suspend()).toBeEnabled();
+    await act(async () => { fireEvent.click(suspend()); });
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves the status area untouched while one failure follows another, so it is announced once', async () => {
+    previewSuspensionMessage.mockReset();
+    previewSuspensionMessage.mockRejectedValue(new TypeError('Failed to fetch'));
+    renderWithPreview();
+    setLength('3');
+    setReason('harassment_dms');
+    const live = (await screen.findByText('Something went wrong loading this message.', undefined, { timeout: 2000 })).closest('[aria-live]')!;
+
+    // Collected as they are delivered: the waits below hand records over, so takeRecords() alone would miss them.
+    const changes: MutationRecord[] = [];
+    const observer = new MutationObserver(records => { changes.push(...records); });
+    observer.observe(live, { childList: true, characterData: true, subtree: true, attributes: true });
+    setLength('4');
+    await waitFor(() => expect(previewSuspensionMessage).toHaveBeenCalledTimes(2), { timeout: 2000 });
+    await act(async () => { await new Promise(r => setTimeout(r, 50)); });
+    changes.push(...observer.takeRecords());
+    observer.disconnect();
+    expect(changes).toEqual([]);
+    expect(live).toBeInTheDocument();
+    expect(live.textContent).toMatch(/^Something went wrong/);
+  });
+
+  it('replaces the failure with the message when asking again on return to the window succeeds', async () => {
+    previewSuspensionMessage.mockReset();
+    previewSuspensionMessage.mockResolvedValueOnce({ unavailable: { cause: 'timeout', seconds: 3 } });
+    previewSuspensionMessage.mockResolvedValue({ text: 'Hi,\nsuspended.' });
+    renderWithPreview();
+    setLength('3');
+    setReason('harassment_dms');
+    await screen.findByText(/^suspend-preview: /, undefined, { timeout: 2000 });
+    try {
+      act(() => { focusManager.setFocused(false); });
+      act(() => { focusManager.setFocused(true); });
+      const r = await screen.findByRole('region', { name: "Message they'll get" }, { timeout: 2000 });
+      expect(r.textContent).toBe('Hi,\nsuspended.');
+      expect(screen.queryByText(/^suspend-preview: /)).not.toBeInTheDocument();
+      expect(screen.queryByText('Something went wrong loading this message.')).not.toBeInTheDocument();
+    } finally {
+      focusManager.setFocused(undefined);
+    }
+  });
+
+  it('previews with no duration when "No end date" is ticked, and shows the text', async () => {
+    previewSuspensionMessage.mockReset();
+    previewSuspensionMessage.mockResolvedValue({ text: 'Hi,\nsuspended.' });
+    renderWithPreview();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'No end date' }));
+    setReason('harassment_dms');
+    const r = await screen.findByRole('region', { name: "Message they'll get" }, { timeout: 2000 });
+    expect(r.textContent).toBe('Hi,\nsuspended.');
+    expect(previewSuspensionMessage).toHaveBeenCalledWith(PK, { duration: null, message: { reason: 'harassment_dms' } });
+  });
+
+  it('marks the text as updating from the first edit, and after the length is cleared and typed again', async () => {
+    previewSuspensionMessage.mockReset();
+    previewSuspensionMessage.mockImplementation(async (_pk: string, s: { duration: { value: number } }) => ({ text: `For ${s.duration.value} days.` }));
+    renderWithPreview();
+    setLength('3');
+    setReason('harassment_dms');
+    const box = () => screen.getByRole('region', { name: "Message they'll get" });
+    await waitFor(() => expect(box().textContent).toBe('For 3 days.'), { timeout: 2000 });
+    expect(screen.queryByText('updating...')).not.toBeInTheDocument();
+
+    // Straight after each edit: no time passes, so the pause has not ended and nothing is being asked.
+    setLength('4');
+    expect(box().textContent).toBe('For 3 days.');
+    expect(box().className).toContain('opacity-60');
+    expect(screen.getByText('updating...')).toBeInTheDocument();
+
+    setLength('');
+    expect(screen.getByText('Fix the fields above to see the message.')).toBeInTheDocument();
+    setLength('5');
+    expect(box().textContent).toBe('For 3 days.');
+    expect(screen.getByText('updating...')).toBeInTheDocument();
+    expect(previewSuspensionMessage).toHaveBeenCalledTimes(1);
+
+    await waitFor(() => expect(box().textContent).toBe('For 5 days.'), { timeout: 2000 });
+    expect(screen.queryByText('updating...')).not.toBeInTheDocument();
+  });
+
+  describe('while the dialog fades out', () => {
+    // jsdom runs no animations, so Radix would unmount the dialog at once. Give it an exit animation
+    // that never ends, so the form stays mounted as it does for the length of the real one.
+    function stayMounted() {
+      const real = window.getComputedStyle.bind(window);
+      vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+        const style = real(el, pseudo);
+        return new Proxy(style, {
+          get(target, key) {
+            if (key === 'animationName') return el.getAttribute('data-state') === 'closed' ? 'exit' : 'enter';
+            const value = Reflect.get(target, key, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      });
+    }
+    function renderClosable() {
+      const client = new QueryClient();
+      const ui = (open: boolean) => (
+        <QueryClientProvider client={client}>
+          <SuspensionDurationDialog open={open} onOpenChange={vi.fn()} mode="suspend" isPending={false} onConfirm={vi.fn()} pubkey={PK} />
+        </QueryClientProvider>
+      );
+      const { rerender } = render(ui(true));
+      return { close: () => rerender(ui(false)) };
+    }
+    const box = () => screen.getByRole('region', { name: "Message they'll get", hidden: true });
+    const afterThePause = () => act(async () => { await new Promise(r => setTimeout(r, 600)); });
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('does not send choices that were still waiting for the pause', async () => {
+      stayMounted();
+      previewSuspensionMessage.mockReset();
+      previewSuspensionMessage.mockResolvedValue({ text: 'Hi' });
+      const { close } = renderClosable();
+      setLength('3');
+      setReason('harassment_dms');
+      close();
+      await afterThePause();
+      expect(screen.getByText('Loading the message...')).toBeInTheDocument();
+      expect(previewSuspensionMessage).not.toHaveBeenCalled();
+    });
+
+    it('keeps what the box shows, and asks nothing more', async () => {
+      stayMounted();
+      previewSuspensionMessage.mockReset();
+      previewSuspensionMessage.mockResolvedValue({ text: 'Hi,\nsuspended.' });
+      const { close } = renderClosable();
+      setLength('3');
+      setReason('harassment_dms');
+      await waitFor(() => expect(box().textContent).toBe('Hi,\nsuspended.'), { timeout: 2000 });
+      const before = box().outerHTML;
+      close();
+      expect(box().outerHTML).toBe(before);
+      await afterThePause();
+      expect(box().outerHTML).toBe(before);
+      expect(previewSuspensionMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves a message marked as updating that way', async () => {
+      stayMounted();
+      previewSuspensionMessage.mockReset();
+      previewSuspensionMessage.mockResolvedValue({ text: 'Hi,\nsuspended.' });
+      const { close } = renderClosable();
+      setLength('3');
+      setReason('harassment_dms');
+      await waitFor(() => expect(box().textContent).toBe('Hi,\nsuspended.'), { timeout: 2000 });
+      setLength('4');
+      expect(screen.getByText('updating...')).toBeInTheDocument();
+      close();
+      await afterThePause();
+      expect(screen.getByText('updating...')).toBeInTheDocument();
+      expect(box().textContent).toBe('Hi,\nsuspended.');
+      expect(previewSuspensionMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not ask again after a failure, on return to the window', async () => {
+      stayMounted();
+      previewSuspensionMessage.mockReset();
+      previewSuspensionMessage.mockRejectedValue(new TypeError('Failed to fetch'));
+      const { close } = renderClosable();
+      setLength('3');
+      setReason('harassment_dms');
+      const line = await screen.findByText(/^suspend-preview: /, undefined, { timeout: 2000 });
+      close();
+      try {
+        act(() => { focusManager.setFocused(false); });
+        act(() => { focusManager.setFocused(true); });
+        await afterThePause();
+      } finally {
+        focusManager.setFocused(undefined);
+      }
+      expect(line).toBeInTheDocument();
+      expect(previewSuspensionMessage).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('keeps the line about lifting being off', () => {
+    previewSuspensionMessage.mockReset();
+    previewSuspensionMessage.mockReturnValue(new Promise(() => {}));
+    renderWithPreview({ endNotTold: true });
+    setLength('3');
+    expect(screen.getByText("They won't be told a length or end date while automatic lifting is off.")).toBeInTheDocument();
   });
 });

@@ -81,7 +81,7 @@ import { isResolutionLabel as isResolutionLabelEvent, recordResolutionLabel } fr
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
 import {
   applyUnbanChoice,
-  autoLiftEnabled, END_WITHDRAWN, markEndTold, type NoticeEnd, type NoticeOutcome, WITHDRAWN_REASON,
+  autoLiftEnabled, markEndTold, type NoticeEnd, type NoticeOutcome, WITHDRAWN_REASON,
   endSuspensionRecord,
   clearEndedEndTold,
   getSuspensionRecord,
@@ -105,10 +105,8 @@ import {
   type SuspensionDuration, type UnbanSuspensionChoice, type UnbanSuspensionState,
 } from '../../shared/suspension';
 import { checkSuspensionMessage, describeSuspensionMessage, type SuspensionMessage } from '../../shared/suspension-message';
-
-// The message as sent to moderation-service, which refuses a `length` without an end date (endsAt)
-// and an end date without one.
-type SuspensionNotice = SuspensionMessage & { length?: SuspensionDuration };
+import { suspendNotice, type SuspensionNotice } from './suspend-notice';
+import { handleSuspensionMessagePreview, previewUnavailable } from './suspension-preview';
 
 const COORDINATED_AUTO_HIDE_ACTIONS = new Set<string>(AUTO_HIDE_STATE_ACTIONS);
 
@@ -235,6 +233,34 @@ async function resolveSecret(binding: string | SecretStoreSecret | undefined): P
   return value ?? null;
 }
 
+// Thrown when SERVICE_API_TOKEN is bound but resolves empty: a misconfigured secret, not a missing one.
+class ServiceTokenEmptyError extends Error {
+  constructor() {
+    super('SERVICE_API_TOKEN binding exists but resolved to empty — secret misconfigured');
+    this.name = 'ServiceTokenEmptyError';
+  }
+}
+
+/**
+ * The one builder of headers for calls to moderation-service: Bearer auth when SERVICE_API_TOKEN
+ * is configured (throws ServiceTokenEmptyError when it resolves empty), else the CF Access client
+ * pair, else null (no credentials).
+ */
+export async function buildModerationServiceHeaders(env: Env): Promise<Record<string, string> | null> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (env.SERVICE_API_TOKEN) {
+    const token = await resolveSecret(env.SERVICE_API_TOKEN);
+    if (!token) throw new ServiceTokenEmptyError();
+    headers['Authorization'] = `Bearer ${token}`;
+    return headers;
+  }
+  const cfAccess = await getCfAccessCredentials(env);
+  if (!cfAccess) return null;
+  headers['CF-Access-Client-Id'] = cfAccess.clientId;
+  headers['CF-Access-Client-Secret'] = cfAccess.clientSecret;
+  return headers;
+}
+
 /**
  * Resolve CF Access credentials from env (supports both plain strings and SecretStoreSecret bindings).
  */
@@ -259,24 +285,10 @@ async function buildNotifyRequest(
   reason: string,
   o: { sha256?: string; eventId?: string; end?: NoticeEnd; signal?: AbortSignal; suspension?: SuspensionNotice },
 ): Promise<Request | null> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-
-  if (env.SERVICE_API_TOKEN) {
-    const token = await resolveSecret(env.SERVICE_API_TOKEN);
-    if (!token) {
-      throw new Error('SERVICE_API_TOKEN binding exists but resolved to empty — secret misconfigured');
-    }
-    headers['Authorization'] = `Bearer ${token}`;
-  } else {
-    const cfAccess = await getCfAccessCredentials(env);
-    if (!cfAccess) {
-      console.warn('[notifyModerationService] No auth credentials configured, skipping DM');
-      return null;
-    }
-    headers['CF-Access-Client-Id'] = cfAccess.clientId;
-    headers['CF-Access-Client-Secret'] = cfAccess.clientSecret;
+  const headers = await buildModerationServiceHeaders(env);
+  if (!headers) {
+    console.warn('[notifyModerationService] No auth credentials configured, skipping DM');
+    return null;
   }
 
   // The caller may have given up during the secret lookup: send nothing late.
@@ -917,6 +929,27 @@ export default {
             notifyModerationService(env, pk, action, text, undefined, undefined, end));
           return handleChangeSuspensionEnd(request, env, corsHeaders, ctx, moderator, io);
         }
+      }
+
+      // The suspend dialog's message preview. It writes nothing, so it needs no moderator login
+      // (READ_ONLY_POSTS), and MOD_RELAY_ADMIN_KEY does not open it. Past its own refusals it always
+      // answers 200, with the message or why it is unavailable.
+      if (path === '/api/suspensions/message-preview' && request.method === 'POST') {
+        if (env.DB) {
+          try {
+            await ensureSchemaOnce(env.DB);
+          } catch (err) {
+            return previewUnavailable({ cause: 'database' }, corsHeaders, err);
+          }
+        }
+        return handleSuspensionMessagePreview(request, env, corsHeaders, {
+          // A token that resolves empty is no credential either.
+          headers: () => buildModerationServiceHeaders(env).catch((err) => {
+            if (err instanceof ServiceTokenEmptyError) return null;
+            throw err;
+          }),
+          baseUrl: () => getModerationAdminUrl(env),
+        });
       }
 
       // The audited suspended-content viewer. The two reads need a moderator
@@ -2389,30 +2422,19 @@ async function runRelayRpc(
           }
         }
         enforceKeycastState('suspend', pubkey, () => suspendUser(pubkey, 'moderation', env, moderator), ctx);
-        // Which message follows what the person was last told. A recorded end is stated only
-        // while automatic lifting is on (an end nothing will act on would be untrue), and the
-        // flag is set only after moderation-service confirms the DM was sent. If the person was
-        // told an end date, that date is withdrawn when this suspend has no end, or when lifting
-        // is off (nothing lifts automatically, so the told date no longer applies); this is
-        // gated by the flag, not the switch. Otherwise today's plain notice, no flag write.
-        // A message goes with whichever it is. Its length is stated only beside the end date, and
-        // a withdrawal becomes part of it, so the person gets one notice with the reason in it.
+        // Which message follows what the person was last told: see suspendNotice, which the
+        // message preview also calls. The end_told write follows only a confirmed send.
         const db = env.DB;
-        const noticeReason = reason || 'Account suspended by moderator';
-        if (db && replaced.recorded && endsAt && autoLiftEnabled(env)) {
-          const key = { pubkey, setAt: replaced.setAt, endsAt };
-          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', noticeReason, ctx, endsAt, () => markEndTold(db, key, 1),
-            suspensionMessage && { ...suspensionMessage, ...(suspensionDuration && { length: suspensionDuration }) });
-        } else if (db && replaced.recorded && replaced.endToldBefore && (endsAt === null || !autoLiftEnabled(env))) {
-          // The last clause restates what the branch order already implies, to keep the rule readable.
-          const key = { pubkey, setAt: replaced.setAt, endsAt };
-          const [action, text] = suspensionMessage
-            ? ['ACCOUNT_SUSPENDED', noticeReason] as const
-            : ['ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON] as const;
-          notifyAccountState(env, pubkey, action, text, ctx, END_WITHDRAWN, () => markEndTold(db, key, 0), suspensionMessage);
-        } else {
-          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', noticeReason, ctx, undefined, undefined, suspensionMessage);
-        }
+        const notice = suspendNotice({
+          endsAt, recorded: Boolean(db) && replaced.recorded, endToldBefore: replaced.recorded && replaced.endToldBefore,
+          autoLift: autoLiftEnabled(env), reason: reason || 'Account suspended by moderator',
+          message: suspensionMessage, duration: suspensionDuration,
+        });
+        const told = notice.markTold;
+        const markTold = db && replaced.recorded && told !== undefined
+          ? () => markEndTold(db, { pubkey, setAt: replaced.setAt, endsAt }, told)
+          : undefined;
+        notifyAccountState(env, pubkey, notice.action, notice.reason, ctx, notice.end, markTold, notice.suspension);
         if (suspensionField !== undefined) {
           suspensionResponse = {
             endsAt: recorded ? endsAt : null, recorded, decisionRecorded, ...(suspensionMessage && { messageRecorded }),
@@ -3128,30 +3150,22 @@ async function readRecordedAction(sha256: string, env: Env, headers: Record<stri
   return state.status.toUpperCase();
 }
 
-// Auth headers for calls to moderation-service: Bearer when SERVICE_API_TOKEN
-// is configured, CF Access otherwise. A misconfiguration is answered as the
-// 500 to return.
+// buildModerationServiceHeaders, with a misconfiguration answered as the 500 to return.
 async function moderationServiceHeaders(
   env: Env,
   corsHeaders: Record<string, string>
 ): Promise<Record<string, string> | Response> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-
-  if (env.SERVICE_API_TOKEN) {
-    const token = await resolveSecret(env.SERVICE_API_TOKEN);
-    if (!token) {
+  let headers: Record<string, string> | null;
+  try {
+    headers = await buildModerationServiceHeaders(env);
+  } catch (err) {
+    if (err instanceof ServiceTokenEmptyError) {
       return jsonResponse({ success: false, error: 'SERVICE_API_TOKEN binding exists but resolved to empty' }, 500, corsHeaders);
     }
-    headers['Authorization'] = `Bearer ${token}`;
-  } else {
-    const cfAccess = await getCfAccessCredentials(env);
-    if (!cfAccess) {
-      return jsonResponse({ success: false, error: 'CF_ACCESS credentials not configured' }, 500, corsHeaders);
-    }
-    headers['CF-Access-Client-Id'] = cfAccess.clientId;
-    headers['CF-Access-Client-Secret'] = cfAccess.clientSecret;
+    throw err;
+  }
+  if (!headers) {
+    return jsonResponse({ success: false, error: 'CF_ACCESS credentials not configured' }, 500, corsHeaders);
   }
   return headers;
 }

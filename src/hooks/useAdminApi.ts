@@ -203,6 +203,10 @@ function buildReadApi(apiUrl: string, relayUrl: string) {
     // Timed (auto-expiring) suspensions still in force.
     listTimedSuspensions: () => adminApi.listTimedSuspensions(apiUrl),
 
+    // The suspend dialog's message preview. A POST, but it writes nothing.
+    previewSuspensionMessage: (pubkey: string, suspension: Parameters<typeof adminApi.previewSuspensionMessage>[2]) =>
+      adminApi.previewSuspensionMessage(apiUrl, pubkey, suspension),
+
     // Server-side relay queries (replaces browser WebSocket for freshness)
     fetchReportsByTarget: (target: { event: string } | { pubkey: string }) =>
       adminApi.fetchReportsByTarget(apiUrl, target),

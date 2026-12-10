@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
-import worker, { moderationNoticeOutcome, notifyAccountState, notifyModerationService } from './index';
+import worker, { buildModerationServiceHeaders, moderationNoticeOutcome, notifyAccountState, notifyModerationService } from './index';
 import { LABEL_PAGE_SIZE } from './resolution-labels';
 import { RELAY_WALK_PAGE_TIMEOUT_MS } from './relay-profile';
 import * as ageReview from './age-review';
@@ -278,7 +278,37 @@ describe('SERVICE_API_TOKEN secrets store resolution', () => {
     expect(response.status).toBe(500);
     const body = await response.json() as { success: boolean; error: string };
     expect(body.success).toBe(false);
-    expect(body.error).toContain('SERVICE_API_TOKEN');
+    // The route's own answer, not the top-level catch's.
+    expect(body.error).toBe('SERVICE_API_TOKEN binding exists but resolved to empty');
+  });
+});
+
+describe('buildModerationServiceHeaders', () => {
+  it('uses the bearer token when SERVICE_API_TOKEN is a string', async () => {
+    expect(await buildModerationServiceHeaders({ SERVICE_API_TOKEN: 'tok' } as never)).toEqual({
+      'Content-Type': 'application/json', Authorization: 'Bearer tok',
+    });
+  });
+
+  it('uses the bearer token when SERVICE_API_TOKEN is a Secrets Store binding', async () => {
+    const binding = { get: vi.fn(async () => 'bound-tok') };
+    expect(await buildModerationServiceHeaders({ SERVICE_API_TOKEN: binding, CF_ACCESS_CLIENT_ID: 'id', CF_ACCESS_CLIENT_SECRET: 's' } as never))
+      .toEqual({ 'Content-Type': 'application/json', Authorization: 'Bearer bound-tok' });
+  });
+
+  it('throws naming SERVICE_API_TOKEN when the binding resolves empty', async () => {
+    const binding = { get: vi.fn(async () => null) };
+    await expect(buildModerationServiceHeaders({ SERVICE_API_TOKEN: binding } as never)).rejects.toThrow('SERVICE_API_TOKEN');
+  });
+
+  it('falls back to the CF Access pair', async () => {
+    expect(await buildModerationServiceHeaders({ CF_ACCESS_CLIENT_ID: 'id', CF_ACCESS_CLIENT_SECRET: 'secret' } as never)).toEqual({
+      'Content-Type': 'application/json', 'CF-Access-Client-Id': 'id', 'CF-Access-Client-Secret': 'secret',
+    });
+  });
+
+  it('answers null with no credentials', async () => {
+    expect(await buildModerationServiceHeaders({} as never)).toBeNull();
   });
 });
 
