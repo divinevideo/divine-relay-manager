@@ -408,7 +408,16 @@ describe('moderationNoticeOutcome', () => {
 
   it.each([
     ['dm_sent true', 'sent', () => json({ success: true, dm_sent: true })],
-    ['dm_sent false', 'not_sent', () => json({ success: true, dm_sent: false, reason: 'no relays' })],
+    // Returned by moderation-service before anything is published: certainly not sent.
+    ['dm_sent false, not configured', 'not_sent', () => json({ success: true, dm_sent: false, reason: 'DM sending not configured' })],
+    ['dm_sent false, invalid recipient', 'not_sent', () => json({ success: true, dm_sent: false, reason: 'Invalid recipient pubkey' })],
+    ['dm_sent false, rate limited', 'not_sent', () => json({ success: true, dm_sent: false, reason: 'Rate limited' })],
+    // A relay that stored the message but whose OK was lost counts as a failed publish there, so
+    // this may have arrived.
+    ['dm_sent false, all relay publishes failed', 'unknown',
+      () => json({ success: true, dm_sent: false, reason: 'All relay publishes failed' })],
+    ['dm_sent false, an unrecognised reason', 'unknown', () => json({ success: true, dm_sent: false, reason: 'socket hang up' })],
+    ['dm_sent false, no reason', 'unknown', () => json({ success: true, dm_sent: false, reason: null })],
     ['a 400', 'not_sent', () => json({ error: 'bad' }, 400)],
     ['a 500', 'unknown', () => json({ error: 'down' }, 500)],
     ['a 502', 'unknown', () => new Response('bad gateway', { status: 502 })],

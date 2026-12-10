@@ -296,16 +296,25 @@ async function buildNotifyRequest(
   });
 }
 
+// moderation-service's dm_sent false reasons that it returns before anything is published (its
+// notify route and sendModerationDM, read at moderation-service dfbeeee). Every other dm_sent
+// false can follow a real publish: 'All relay publishes failed' counts a relay that stored the
+// message but whose OK was lost (a timeout or a closed socket) as failed, and an unexpected
+// error's message is passed through as the reason. Other pre-publish reasons ('Invalid sha256',
+// no template, a moderator-key error) are left out on purpose: reading one as unknown costs at
+// most the one resend.
+const DEFINITE_NOT_SENT_REASONS = new Set(['DM sending not configured', 'Invalid recipient pubkey', 'Rate limited']);
+
 /**
  * The timer's restored message, reporting what became of it so the timer can record it and
  * decide on a resend. Never throws.
  * - 'not_sent': nothing was dispatched (no credentials, an empty or unreadable token, no
- *   MODERATION_ADMIN_URL, the caller gave up first), a 400, or a 2xx with dm_sent false.
+ *   MODERATION_ADMIN_URL, the caller gave up first), a 400, or a 2xx with dm_sent false for one
+ *   of DEFINITE_NOT_SENT_REASONS.
  * - 'sent': a 2xx with dm_sent true.
- * - 'unknown': the request may have gone out: the fetch or binding threw after dispatch, any
- *   other non-2xx answer, or a 2xx body that is unreadable or has no boolean dm_sent.
- * moderation-service's dm_sent false also covers a failure after a publish (its outer catch),
- * so 'not_sent' is its word, not proof.
+ * - 'unknown': the message may have arrived: the fetch or binding threw after dispatch, any
+ *   other non-2xx answer, a 2xx body that is unreadable or has no boolean dm_sent, or any other
+ *   dm_sent false.
  */
 export async function moderationNoticeOutcome(
   env: Env,
@@ -341,13 +350,15 @@ export async function moderationNoticeOutcome(
     console.error('[moderationNoticeOutcome] may have been sent, unreadable response body');
     return 'unknown';
   }
-  const dmSent = body !== null && typeof body === 'object' ? (body as { dm_sent?: unknown }).dm_sent : undefined;
-  if (typeof dmSent !== 'boolean') {
+  const answer = body !== null && typeof body === 'object' ? body as { dm_sent?: unknown; reason?: unknown } : {};
+  if (typeof answer.dm_sent !== 'boolean') {
     console.error('[moderationNoticeOutcome] may have been sent, the answer has no dm_sent');
     return 'unknown';
   }
-  console.log(`[moderationNoticeOutcome] DM sent=${dmSent}`);
-  return dmSent ? 'sent' : 'not_sent';
+  const why = typeof answer.reason === 'string' ? answer.reason : null;
+  console.log(`[moderationNoticeOutcome] DM sent=${answer.dm_sent}${why ? ` (${why})` : ''}`);
+  if (answer.dm_sent) return 'sent';
+  return why !== null && DEFINITE_NOT_SENT_REASONS.has(why) ? 'not_sent' : 'unknown';
 }
 
 /**
