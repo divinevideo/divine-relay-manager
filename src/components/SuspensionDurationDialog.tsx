@@ -189,7 +189,7 @@ function DurationForm({ open, onOpenChange, mode, currentEndsAt, endNotTold, pub
 
       {mode === 'suspend' && <SuspensionMessageFields draft={draft} onChange={setDraft} disabled={isPending} />}
 
-      {mode === 'suspend' && pubkey && <SuspensionMessagePreview pubkey={pubkey} input={previewInput} />}
+      {mode === 'suspend' && pubkey && <SuspensionMessagePreview pubkey={pubkey} input={previewInput} open={open} />}
 
       <DialogFooter>
         <Button variant="outline" onClick={() => onOpenChange(false)} disabled={isPending}>Cancel</Button>

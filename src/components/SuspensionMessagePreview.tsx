@@ -15,9 +15,14 @@ export type SuspensionMessagePreviewInput =
 
 const HEADING = "Message they'll get";
 
-export function SuspensionMessagePreview({ pubkey, input }: { pubkey: string; input: SuspensionMessagePreviewInput }) {
+export function SuspensionMessagePreview({ pubkey, input, open }: {
+  pubkey: string;
+  input: SuspensionMessagePreviewInput;
+  /** False while the dialog fades out: the box stays as it is and asks nothing more. */
+  open: boolean;
+}) {
   const ready = input.kind === 'ready' ? { duration: input.duration, message: input.message } : null;
-  const preview = useSuspensionMessagePreview(pubkey, ready);
+  const preview = useSuspensionMessagePreview(pubkey, ready, open);
 
   const data = input.kind === 'ready' ? preview.data : undefined;
   const text = data && 'text' in data ? data.text : undefined;

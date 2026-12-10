@@ -21,8 +21,11 @@ export type PreviewInput = { duration: SuspensionDuration | null; message: Suspe
  * then). An answer is dropped as soon as the input moves on or the dialog closes (gcTime 0): the
  * key holds the moderator's note, and what the person was last told may change between openings.
  * So going back to earlier choices asks again.
+ *
+ * `open` is false while the dialog fades out, still mounted: nothing is asked from then on, not even
+ * for choices waiting out the pause, and what was shown stays.
  */
-export function useSuspensionMessagePreview(pubkey: string, ready: PreviewInput | null): {
+export function useSuspensionMessagePreview(pubkey: string, ready: PreviewInput | null, open: boolean): {
   data?: PreviewResult;
   /** `data` does not answer the current input yet: it was edited since, or the answer is still loading. */
   outOfDate: boolean;
@@ -32,6 +35,7 @@ export function useSuspensionMessagePreview(pubkey: string, ready: PreviewInput 
   const key = ready === null ? null : JSON.stringify(ready);
   const [settled, setSettled] = useState<{ key: string; input: PreviewInput } | null>(null);
   useEffect(() => {
+    if (!open) return;
     if (key === null) {
       setSettled(null);
       return;
@@ -39,7 +43,7 @@ export function useSuspensionMessagePreview(pubkey: string, ready: PreviewInput 
     // Rebuilt from the key, so the effect depends on the value alone.
     const timer = setTimeout(() => setSettled({ key, input: JSON.parse(key) as PreviewInput }), PREVIEW_PAUSE_MS);
     return () => clearTimeout(timer);
-  }, [key]);
+  }, [key, open]);
 
   // Keyed by the settled input: while typing, the key stays on the last settled input, whose
   // answer is already cached, so nothing is asked until the pause ends.
@@ -57,7 +61,7 @@ export function useSuspensionMessagePreview(pubkey: string, ready: PreviewInput 
         return { receipt: previewReceipt(previewFailureFrom(error), new Date()) };
       }
     },
-    enabled: settled !== null,
+    enabled: open && settled !== null,
     placeholderData: keepPreviousData,
     // Returning to the window, or reconnecting, asks again unless a message is already shown.
     staleTime: q => (q.state.data && 'text' in q.state.data ? Infinity : 0),

@@ -31,7 +31,7 @@ function Wrapper({ children }: { children: ReactNode }) {
 function openAndClose(note: string) {
   const client = new QueryClient();
   function Dialog() {
-    const { data } = useSuspensionMessagePreview(PK, ready(note));
+    const { data } = useSuspensionMessagePreview(PK, ready(note), true);
     return <>{data && JSON.stringify(data)}</>;
   }
   const app = (open: boolean) => <QueryClientProvider client={client}>{open && <Dialog />}</QueryClientProvider>;
@@ -59,14 +59,14 @@ describe('useSuspensionMessagePreview', () => {
   });
 
   it('asks nothing while the input is not ready', async () => {
-    renderHook(() => useSuspensionMessagePreview(PK, null), { wrapper: Wrapper });
+    renderHook(() => useSuspensionMessagePreview(PK, null, true), { wrapper: Wrapper });
     await pass(5000);
     expect(previewSuspensionMessage).not.toHaveBeenCalled();
   });
 
   it('asks once, after the pause, with the account and the input', async () => {
     const input = ready('a');
-    const { result } = renderHook(() => useSuspensionMessagePreview(PK, input), { wrapper: Wrapper });
+    const { result } = renderHook(() => useSuspensionMessagePreview(PK, input, true), { wrapper: Wrapper });
     await pass(PREVIEW_PAUSE_MS - 1);
     expect(previewSuspensionMessage).not.toHaveBeenCalled();
     await pass(1);
@@ -75,7 +75,7 @@ describe('useSuspensionMessagePreview', () => {
   });
 
   it('sends one request for changes 100 ms apart, with the last value', async () => {
-    const { rerender } = renderHook(({ r }) => useSuspensionMessagePreview(PK, r), { wrapper: Wrapper, initialProps: { r: ready('a') } });
+    const { rerender } = renderHook(({ r }) => useSuspensionMessagePreview(PK, r, true), { wrapper: Wrapper, initialProps: { r: ready('a') } });
     await pass(100);
     rerender({ r: ready('ab') });
     await pass(100);
@@ -87,7 +87,7 @@ describe('useSuspensionMessagePreview', () => {
   });
 
   it('treats an equal input on a new render as no change', async () => {
-    const { rerender } = renderHook(({ r }) => useSuspensionMessagePreview(PK, r), { wrapper: Wrapper, initialProps: { r: ready('a') } });
+    const { rerender } = renderHook(({ r }) => useSuspensionMessagePreview(PK, r, true), { wrapper: Wrapper, initialProps: { r: ready('a') } });
     await pass(300);
     rerender({ r: ready('a') });
     await pass(100);
@@ -95,7 +95,7 @@ describe('useSuspensionMessagePreview', () => {
   });
 
   it('keeps the last text while the next is fetching', async () => {
-    const { result, rerender } = renderHook(({ r }) => useSuspensionMessagePreview(PK, r), { wrapper: Wrapper, initialProps: { r: ready('a') } });
+    const { result, rerender } = renderHook(({ r }) => useSuspensionMessagePreview(PK, r, true), { wrapper: Wrapper, initialProps: { r: ready('a') } });
     await pass(PREVIEW_PAUSE_MS);
     expect(result.current.data).toEqual({ text: 'TEXT a' });
 
@@ -114,7 +114,7 @@ describe('useSuspensionMessagePreview', () => {
 
   describe('marks the kept text out of date', () => {
     async function showing(note: string) {
-      const view = renderHook(({ r }) => useSuspensionMessagePreview(PK, r), { wrapper: Wrapper, initialProps: { r: ready(note) } });
+      const view = renderHook(({ r }) => useSuspensionMessagePreview(PK, r, true), { wrapper: Wrapper, initialProps: { r: ready(note) } });
       await pass(PREVIEW_PAUSE_MS);
       expect(view.result.current).toMatchObject({ data: { text: `TEXT ${note}` }, outOfDate: false });
       return view;
@@ -164,7 +164,7 @@ describe('useSuspensionMessagePreview', () => {
       ['the network is down', () => Promise.reject(new TypeError('Failed to fetch')), 'no answer from relay-manager'],
     ])('%s, without retrying', async (_name, answer, words) => {
       previewSuspensionMessage.mockImplementation(answer);
-      const { result } = renderHook(() => useSuspensionMessagePreview(PK, ready('a')), { wrapper: Wrapper });
+      const { result } = renderHook(() => useSuspensionMessagePreview(PK, ready('a'), true), { wrapper: Wrapper });
       await pass(PREVIEW_PAUSE_MS);
       await pass(5000);
       expect(result.current).toEqual({ data: { receipt: `suspend-preview: ${words}, 2026-12-10 20:34 UTC` }, outOfDate: false });
@@ -174,7 +174,7 @@ describe('useSuspensionMessagePreview', () => {
     it('with the time that failure arrived, not the time it was asked for or is read', async () => {
       let fail!: (e: unknown) => void;
       previewSuspensionMessage.mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
-      const { result, rerender } = renderHook(({ r }) => useSuspensionMessagePreview(PK, r), { wrapper: Wrapper, initialProps: { r: ready('a') } });
+      const { result, rerender } = renderHook(({ r }) => useSuspensionMessagePreview(PK, r, true), { wrapper: Wrapper, initialProps: { r: ready('a') } });
       await pass(PREVIEW_PAUSE_MS);
       vi.setSystemTime(new Date('2026-12-10T20:36:00Z'));
       await act(async () => { fail(new TypeError('Failed to fetch')); });
@@ -189,7 +189,7 @@ describe('useSuspensionMessagePreview', () => {
     it('with nothing of the note, the account or the error in it', async () => {
       const note = 'ZEBRA-7731';
       previewSuspensionMessage.mockRejectedValue(Object.assign(new Error(`boom ${note} ${PK} https://x.test`), { name: `Err ${note}`, code: note }));
-      const { result } = renderHook(() => useSuspensionMessagePreview(PK, ready(note)), { wrapper: Wrapper });
+      const { result } = renderHook(() => useSuspensionMessagePreview(PK, ready(note), true), { wrapper: Wrapper });
       await pass(PREVIEW_PAUSE_MS);
       expect(result.current.data).toEqual({ receipt: 'suspend-preview: no answer from relay-manager, 2026-12-10 20:34 UTC' });
     });
@@ -198,7 +198,7 @@ describe('useSuspensionMessagePreview', () => {
   it('never brings an earlier text back between failures', async () => {
     const seen: unknown[] = [];
     const { rerender } = renderHook(({ r }) => {
-      const preview = useSuspensionMessagePreview(PK, r);
+      const preview = useSuspensionMessagePreview(PK, r, true);
       seen.push(preview.data);
       return preview;
     }, { wrapper: Wrapper, initialProps: { r: ready('a') } });
@@ -226,7 +226,7 @@ describe('useSuspensionMessagePreview', () => {
 
     it('asks again after a failure', async () => {
       previewSuspensionMessage.mockRejectedValueOnce(new TypeError('Failed to fetch'));
-      const { result } = renderHook(() => useSuspensionMessagePreview(PK, ready('a')), { wrapper: Wrapper });
+      const { result } = renderHook(() => useSuspensionMessagePreview(PK, ready('a'), true), { wrapper: Wrapper });
       await pass(PREVIEW_PAUSE_MS);
       expect(result.current.data).toEqual(FAILED);
       await comeBack();
@@ -234,7 +234,7 @@ describe('useSuspensionMessagePreview', () => {
     });
 
     it('does not ask again for a message already shown', async () => {
-      const { result } = renderHook(() => useSuspensionMessagePreview(PK, ready('a')), { wrapper: Wrapper });
+      const { result } = renderHook(() => useSuspensionMessagePreview(PK, ready('a'), true), { wrapper: Wrapper });
       await pass(PREVIEW_PAUSE_MS);
       expect(result.current.data).toEqual({ text: 'TEXT a' });
       await comeBack();
@@ -248,7 +248,7 @@ describe('useSuspensionMessagePreview', () => {
     afterEach(() => { onlineManager.setOnline(true); });
 
     it('says the message cannot be shown instead of keeping the old text', async () => {
-      const { result, rerender } = renderHook(({ r }) => useSuspensionMessagePreview(PK, r), { wrapper: Wrapper, initialProps: { r: ready('a') } });
+      const { result, rerender } = renderHook(({ r }) => useSuspensionMessagePreview(PK, r, true), { wrapper: Wrapper, initialProps: { r: ready('a') } });
       await pass(PREVIEW_PAUSE_MS);
       expect(result.current.data).toEqual({ text: 'TEXT a' });
       act(() => { onlineManager.setOnline(false); });
@@ -259,7 +259,7 @@ describe('useSuspensionMessagePreview', () => {
     });
 
     it('asks again on reconnecting, while the dialog is open', async () => {
-      const { result } = renderHook(() => useSuspensionMessagePreview(PK, ready('a')), { wrapper: Wrapper });
+      const { result } = renderHook(() => useSuspensionMessagePreview(PK, ready('a'), true), { wrapper: Wrapper });
       act(() => { onlineManager.setOnline(false); });
       previewSuspensionMessage.mockRejectedValueOnce(new TypeError('Failed to fetch'));
       await pass(PREVIEW_PAUSE_MS);

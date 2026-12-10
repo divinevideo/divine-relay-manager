@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider, focusManager } from '@tanstack/react-query';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // Only the preview box (rendered when the dialog is given a pubkey) reads this.
 const previewSuspensionMessage = vi.hoisted(() => vi.fn());
@@ -488,6 +488,103 @@ describe('SuspensionDurationDialog message preview', () => {
 
     await waitFor(() => expect(box().textContent).toBe('For 5 days.'), { timeout: 2000 });
     expect(screen.queryByText('updating...')).not.toBeInTheDocument();
+  });
+
+  describe('while the dialog fades out', () => {
+    // jsdom runs no animations, so Radix would unmount the dialog at once. Give it an exit animation
+    // that never ends, so the form stays mounted as it does for the length of the real one.
+    function stayMounted() {
+      const real = window.getComputedStyle.bind(window);
+      vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+        const style = real(el, pseudo);
+        return new Proxy(style, {
+          get(target, key) {
+            if (key === 'animationName') return el.getAttribute('data-state') === 'closed' ? 'exit' : 'enter';
+            const value = Reflect.get(target, key, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      });
+    }
+    function renderClosable() {
+      const client = new QueryClient();
+      const ui = (open: boolean) => (
+        <QueryClientProvider client={client}>
+          <SuspensionDurationDialog open={open} onOpenChange={vi.fn()} mode="suspend" isPending={false} onConfirm={vi.fn()} pubkey={PK} />
+        </QueryClientProvider>
+      );
+      const { rerender } = render(ui(true));
+      return { close: () => rerender(ui(false)) };
+    }
+    const box = () => screen.getByRole('region', { name: "Message they'll get", hidden: true });
+    const afterThePause = () => act(async () => { await new Promise(r => setTimeout(r, 600)); });
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('does not send choices that were still waiting for the pause', async () => {
+      stayMounted();
+      previewSuspensionMessage.mockReset();
+      previewSuspensionMessage.mockResolvedValue({ text: 'Hi' });
+      const { close } = renderClosable();
+      setLength('3');
+      setReason('harassment_dms');
+      close();
+      await afterThePause();
+      expect(screen.getByText('Loading the message...')).toBeInTheDocument();
+      expect(previewSuspensionMessage).not.toHaveBeenCalled();
+    });
+
+    it('keeps what the box shows, and asks nothing more', async () => {
+      stayMounted();
+      previewSuspensionMessage.mockReset();
+      previewSuspensionMessage.mockResolvedValue({ text: 'Hi,\nsuspended.' });
+      const { close } = renderClosable();
+      setLength('3');
+      setReason('harassment_dms');
+      await waitFor(() => expect(box().textContent).toBe('Hi,\nsuspended.'), { timeout: 2000 });
+      const before = box().outerHTML;
+      close();
+      expect(box().outerHTML).toBe(before);
+      await afterThePause();
+      expect(box().outerHTML).toBe(before);
+      expect(previewSuspensionMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves a message marked as updating that way', async () => {
+      stayMounted();
+      previewSuspensionMessage.mockReset();
+      previewSuspensionMessage.mockResolvedValue({ text: 'Hi,\nsuspended.' });
+      const { close } = renderClosable();
+      setLength('3');
+      setReason('harassment_dms');
+      await waitFor(() => expect(box().textContent).toBe('Hi,\nsuspended.'), { timeout: 2000 });
+      setLength('4');
+      expect(screen.getByText('updating...')).toBeInTheDocument();
+      close();
+      await afterThePause();
+      expect(screen.getByText('updating...')).toBeInTheDocument();
+      expect(box().textContent).toBe('Hi,\nsuspended.');
+      expect(previewSuspensionMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not ask again after a failure, on return to the window', async () => {
+      stayMounted();
+      previewSuspensionMessage.mockReset();
+      previewSuspensionMessage.mockRejectedValue(new TypeError('Failed to fetch'));
+      const { close } = renderClosable();
+      setLength('3');
+      setReason('harassment_dms');
+      const line = await screen.findByText(/^suspend-preview: /, undefined, { timeout: 2000 });
+      close();
+      try {
+        act(() => { focusManager.setFocused(false); });
+        act(() => { focusManager.setFocused(true); });
+        await afterThePause();
+      } finally {
+        focusManager.setFocused(undefined);
+      }
+      expect(line).toBeInTheDocument();
+      expect(previewSuspensionMessage).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('keeps the line about lifting being off', () => {
