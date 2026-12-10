@@ -14,6 +14,7 @@ import { AgeReview } from './AgeReview';
 // resolution note in its own state, so a remount loses it.
 const detail = vi.hoisted(() => ({ mounts: 0 }));
 const viewport = vi.hoisted(() => ({ mobile: false }));
+const env = vi.hoisted(() => ({ apiUrl: 'https://api.test.divine.video' }));
 
 const getAgeReviewCases = vi.fn();
 const getActiveAgeReviewCase = vi.fn();
@@ -22,7 +23,7 @@ const getAgeReviewCaseCounts = vi.fn();
 const searchAgeReviewCases = vi.fn();
 
 vi.mock('@/hooks/useAdminApi', () => ({
-  useApiUrl: () => 'https://api.test.divine.video',
+  useApiUrl: () => env.apiUrl,
   useAdminApi: () => ({
     getAgeReviewCases,
     getActiveAgeReviewCase,
@@ -79,6 +80,7 @@ function renderPage() {
 beforeEach(() => {
   detail.mounts = 0;
   viewport.mobile = false;
+  env.apiUrl = 'https://api.test.divine.video';
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
   for (const fn of [getAgeReviewCases, getActiveAgeReviewCase, getAgeReviewCase, getAgeReviewCaseCounts, searchAgeReviewCases]) {
     fn.mockReset();
@@ -624,6 +626,30 @@ describe('AgeReview search', () => {
 
     await waitFor(() => expect(screen.queryByText('Detail for listed-case')).not.toBeInTheDocument());
     expect(screen.getByText('Select a case to view details')).toBeInTheDocument();
+  });
+
+  it('does not search the next environment with the term typed in the last one', async () => {
+    // The switch clears the cache and swaps the API without remounting this
+    // screen, so a kept term would be posted to the new environment's worker.
+    const user = userEvent.setup();
+    const view = renderPage();
+    await user.type(box(), 'skater');
+    await waitFor(() => expect(searchAgeReviewCases).toHaveBeenCalledWith('skater'));
+    const callsBefore = searchAgeReviewCases.mock.calls.length;
+
+    env.apiUrl = 'https://api.other.divine.video';
+    act(() => client.clear());
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/age-review']}>
+          <AgeReview />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    await waitFor(() => expect(box()).toHaveValue(''));
+    await screen.findByText('ffffffff');
+    expect(searchAgeReviewCases.mock.calls.length).toBe(callsBefore);
   });
 
   it('keeps the mobile case sheet open when a refresh drops the case from the results, and still closes it', async () => {

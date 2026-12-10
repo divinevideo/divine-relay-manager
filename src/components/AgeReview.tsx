@@ -1,7 +1,7 @@
 import { Fragment, useState, useMemo, useEffect, useCallback } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useAdminApi } from "@/hooks/useAdminApi";
+import { useAdminApi, useApiUrl } from "@/hooks/useAdminApi";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -142,6 +142,7 @@ function StoredIdentity({ fields }: { fields: StoredField[] }) {
 
 export function AgeReview() {
   const api = useAdminApi();
+  const apiUrl = useApiUrl();
   const isMobile = useIsMobile();
   const [searchParams, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
@@ -193,6 +194,15 @@ export function AgeReview() {
   // band, so the tab, band and chip filters step aside while it is in use.
   const [searchText, setSearchText] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
+  // An environment switch clears the cache but does not remount this screen,
+  // so a term typed against one API would be searched again on the next. It is
+  // cleared during render, before any query runs against the new API.
+  const [searchApiUrl, setSearchApiUrl] = useState(apiUrl);
+  if (searchApiUrl !== apiUrl) {
+    setSearchApiUrl(apiUrl);
+    setSearchText('');
+    setAppliedSearch('');
+  }
   const searchTerm = searchText.trim();
   const searching = searchTerm.length >= SEARCH_MIN_CHARS;
   const waitingForSearch = searching && searchTerm !== appliedSearch;
