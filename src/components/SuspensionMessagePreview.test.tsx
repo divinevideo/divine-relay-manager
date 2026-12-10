@@ -3,7 +3,7 @@
 import { render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-type HookResult = { data?: unknown; outOfDate: boolean; isPending: boolean; isError: boolean };
+type HookResult = { data?: unknown; outOfDate: boolean };
 const hook = vi.hoisted(() => vi.fn<(pubkey: string, ready: unknown) => HookResult>());
 vi.mock('@/hooks/useSuspensionMessagePreview', () => ({ useSuspensionMessagePreview: hook }));
 
@@ -17,13 +17,13 @@ const NOT_SUPPORTED = "The message preview isn't available yet. They'll still ge
 const ERROR = "Can't show the message right now. You can still suspend; they'll get the message built from your choices.";
 
 function state(over: Partial<HookResult>): HookResult {
-  return { data: undefined, outOfDate: false, isPending: false, isError: false, ...over };
+  return { data: undefined, outOfDate: false, ...over };
 }
 
 const region = () => screen.queryByRole('region', { name: "Message they'll get" });
 
 describe('SuspensionMessagePreview', () => {
-  beforeEach(() => { hook.mockReset(); hook.mockReturnValue(state({ isPending: true })); });
+  beforeEach(() => { hook.mockReset(); hook.mockReturnValue(state({ outOfDate: true })); });
 
   it('heads the box "Message they\'ll get"', () => {
     render(<SuspensionMessagePreview pubkey={PK} input={{ kind: 'no_reason' }} />);
@@ -79,7 +79,6 @@ describe('SuspensionMessagePreview', () => {
   it.each([
     ['not_supported', { data: { unavailable: 'not_supported' } }, NOT_SUPPORTED],
     ['error', { data: { unavailable: 'error' } }, ERROR],
-    ['a rejected request', { isError: true }, ERROR],
   ] as const)('says why for %s, in the polite status line', (_name, over, copy) => {
     hook.mockReturnValue(state(over));
     render(<SuspensionMessagePreview pubkey={PK} input={READY} />);
@@ -87,13 +86,6 @@ describe('SuspensionMessagePreview', () => {
     expect(line).toHaveAttribute('aria-live', 'polite');
     expect(region()).not.toBeInTheDocument();
     expect(screen.queryByText('Loading the message...')).not.toBeInTheDocument();
-  });
-
-  it('says why, and hides any earlier text, once a request has failed', () => {
-    hook.mockReturnValue(state({ data: { text: TEXT }, isError: true }));
-    render(<SuspensionMessagePreview pubkey={PK} input={READY} />);
-    expect(screen.getByText(ERROR)).toBeInTheDocument();
-    expect(region()).not.toBeInTheDocument();
   });
 
   it('has exactly one live region: the status line', () => {

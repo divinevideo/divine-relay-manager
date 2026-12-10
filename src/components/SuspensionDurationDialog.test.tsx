@@ -405,6 +405,25 @@ describe('SuspensionDurationDialog message preview', () => {
     expect(suspend()).toBeEnabled();
   });
 
+  it('leaves the status line untouched while one failure follows another, so it is announced once', async () => {
+    previewSuspensionMessage.mockReset();
+    previewSuspensionMessage.mockRejectedValue(new Error('HTTP 404'));
+    renderWithPreview();
+    setLength('3');
+    setReason('harassment_dms');
+    const line = await screen.findByText(/^Can't show the message right now/, undefined, { timeout: 2000 });
+
+    const changes: string[] = [];
+    const observer = new MutationObserver(() => { changes.push(line.textContent ?? ''); });
+    observer.observe(line, { childList: true, characterData: true, subtree: true });
+    setLength('4');
+    await waitFor(() => expect(previewSuspensionMessage).toHaveBeenCalledTimes(2), { timeout: 2000 });
+    await act(async () => { await new Promise(r => setTimeout(r, 50)); });
+    observer.disconnect();
+    expect(changes).toEqual([]);
+    expect(line.textContent).toMatch(/^Can't show the message right now/);
+  });
+
   it('previews with no duration when "No end date" is ticked, and shows the text', async () => {
     previewSuspensionMessage.mockReset();
     previewSuspensionMessage.mockResolvedValue({ text: 'Hi,\nsuspended.' });

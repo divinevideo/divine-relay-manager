@@ -19,9 +19,8 @@ export function SuspensionMessagePreview({ pubkey, input }: { pubkey: string; in
   const preview = useSuspensionMessagePreview(pubkey, ready);
 
   const data = input.kind === 'ready' ? preview.data : undefined;
-  const text = data && 'text' in data && !preview.isError ? data.text : undefined;
+  const text = data && 'text' in data ? data.text : undefined;
   const status = input.kind !== 'ready' ? ''
-    : preview.isError ? ERROR
     : data && 'unavailable' in data ? (data.unavailable === 'not_supported' ? NOT_SUPPORTED : ERROR)
     : '';
   const updating = text !== undefined && preview.outOfDate;

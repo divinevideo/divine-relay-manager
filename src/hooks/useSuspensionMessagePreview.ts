@@ -14,14 +14,14 @@ export type PreviewInput = { duration: SuspensionDuration | null; message: Suspe
 
 /**
  * `ready` is the dialog's checked input, or null while a field fails its check (nothing is asked
- * then). The cache dies with the dialog (gcTime 0), so each opening reads the account's told end
- * date fresh; within one opening an input already previewed is not asked for again (staleTime).
+ * then). An answer is dropped as soon as the input moves on or the dialog closes (gcTime 0): the
+ * key holds the moderator's note, and what the person was last told may change between openings.
+ * So going back to earlier choices asks again.
  */
 export function useSuspensionMessagePreview(pubkey: string, ready: PreviewInput | null): {
   data?: SuspensionMessagePreview;
   /** `data` does not answer the current input yet: it was edited since, or the answer is still loading. */
   outOfDate: boolean;
-  isPending: boolean; isError: boolean;
 } {
   const api = useAdminApi();
   // Compared by value: the dialog builds a new object on every render.
@@ -41,14 +41,28 @@ export function useSuspensionMessagePreview(pubkey: string, ready: PreviewInput 
   // answer is already cached, so nothing is asked until the pause ends.
   const query = useQuery({
     queryKey: ['suspension-message-preview', pubkey, settled?.key ?? null],
-    queryFn: () => api.previewSuspensionMessage(pubkey, settled!.input),
+    // A request that fails outright (an older worker's 404, no network, a refused login) gets the
+    // worker's own "can't say" answer. As an error it would drop the kept answer on the next edit,
+    // so the status line would empty, refill and be announced again after every pause.
+    queryFn: async (): Promise<SuspensionMessagePreview> => {
+      try {
+        return await api.previewSuspensionMessage(pubkey, settled!.input);
+      } catch {
+        return { unavailable: 'error' };
+      }
+    },
     enabled: settled !== null,
     placeholderData: keepPreviousData,
-    staleTime: Infinity,
+    // Returning to the window, or reconnecting, asks again unless a message is already shown.
+    staleTime: q => (q.state.data && 'text' in q.state.data ? Infinity : 0),
     gcTime: 0,
-    retry: false,
+    // Offline, ask anyway and fail at once. The default would pause instead: the old text would stay,
+    // and the paused request would outlive the dialog, holding the note, and be sent on reconnecting.
+    networkMode: 'always',
+    // 'always' turns this off by default.
+    refetchOnReconnect: true,
   });
   // The key is compared as well because nothing is being fetched during the pause after an edit.
   const outOfDate = query.isFetching || (settled?.key ?? null) !== key;
-  return { data: query.data, outOfDate, isPending: query.isPending, isError: query.isError };
+  return { data: query.data, outOfDate };
 }
