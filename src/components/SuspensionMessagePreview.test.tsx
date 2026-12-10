@@ -53,19 +53,32 @@ describe('SuspensionMessagePreview', () => {
     expect(region()).not.toBeInTheDocument();
   });
 
-  it('shows the text in a labelled, focusable region that keeps line breaks and is not live', () => {
+  it('shows the text in a labelled region that keeps line breaks and is not live', () => {
     hook.mockReturnValue(state({ data: { text: TEXT } }));
     render(<SuspensionMessagePreview pubkey={PK} input={READY} />);
     const r = region()!;
     expect(r).toBeInTheDocument();
     expect(r.textContent).toBe(TEXT);
-    expect(r).toHaveAttribute('tabindex', '0');
     expect(r).not.toHaveAttribute('aria-live');
     expect(r.className).toContain('whitespace-pre-wrap');
-    expect(r.className).toMatch(/max-h-/);
-    expect(r.className).toContain('overflow-y-auto');
     expect(r.closest('[aria-live]')).toBeNull();
     expect(screen.queryByText('updating...')).not.toBeInTheDocument();
+  });
+
+  it('shows the whole message, leaving the scrolling to the dialog', () => {
+    hook.mockReturnValue(state({ data: { text: TEXT } }));
+    render(<SuspensionMessagePreview pubkey={PK} input={READY} />);
+    expect(region()!.className).not.toMatch(/(^|\s)(max-h-|h-|overflow-|line-clamp-)/);
+    // Nothing to scroll or press, so no stop for the Tab key between the note and the buttons.
+    expect(region()!).not.toHaveAttribute('tabindex');
+  });
+
+  it('can shrink to the dialog, so a long unbroken note wraps instead of widening it', () => {
+    hook.mockReturnValue(state({ data: { text: 'x'.repeat(500) } }));
+    const { container } = render(<SuspensionMessagePreview pubkey={PK} input={READY} />);
+    // jsdom has no layout: the box is a grid item of the dialog, which needs min-w-0 to go below its longest word.
+    expect(container.firstElementChild).toHaveClass('min-w-0');
+    expect(region()!).toHaveClass('break-words');
   });
 
   it('keeps the last text, dimmed, with "updating..." beside the heading while the next loads', () => {
