@@ -1265,6 +1265,18 @@ describe('unbanpubkey and a running suspension', () => {
       .toEqual(expected);
   });
 
+  // This unban suspends in Keycast, which moves its status_version. A version kept from a lift
+  // attempted before would refuse the next one for nothing.
+  it.each([['cancelled_ban', 'resume'], ['active', 'resume'], ['active', undefined]] as const)(
+    'an unban that keeps the suspension of a %s record (choice %s) forgets the Keycast version of an earlier lift attempt', async (status, choice) => {
+      suspendedSetup();
+      await seedRecord(status, FUTURE_END);
+      await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
+      await unban(choice);
+      expect(await DB.prepare('SELECT status, lift_keycast_version FROM timed_suspensions WHERE pubkey = ?').bind(PK).first())
+        .toEqual({ status: 'active', lift_keycast_version: null });
+    });
+
   // A stored target that is not a valid time can never be lifted conditionally (the tick fails it
   // closed), so an explicit Resume clears it, as Change end date does, with its sent lift. The end
   // is then told and reported as for any resumed suspension. A choice-less unban never chose that
@@ -1899,6 +1911,7 @@ describe('unbanpubkey with the timer version the dialog showed', () => {
   it.each(['resume', 'end_now', 'open_ended'])('%s racing the tick\'s ban cancel no longer strands the timer', async (choice) => {
     const fake = suspendedSetup();
     await seedRecord('active', PAST_END);
+    await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
     const tickCancels = () => DB.prepare(
       `UPDATE timed_suspensions SET status = 'cancelled_ban', version = version + 1 WHERE pubkey = ?`,
     ).bind(PK).run();
@@ -1906,7 +1919,8 @@ describe('unbanpubkey with the timer version the dialog showed', () => {
 
     expect(res.json.suspension).toMatchObject({ state: 'changed' });
     expect(fake.relayWrites().map(c => c.method)).toEqual(['unbanpubkey']);
-    expect(await record()).toMatchObject({ status: 'cancelled_ban', ends_at: PAST_END });
+    // This unban's Keycast suspend moves the version, so an earlier lift attempt's is forgotten.
+    expect(await record()).toMatchObject({ status: 'cancelled_ban', ends_at: PAST_END, lift_keycast_version: null });
     expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'suspended', actor: MOD }]);
     expect(fake.state.keycast.get(PK)).toBe('suspended');
 
@@ -1936,7 +1950,7 @@ describe('unbanpubkey with the timer version the dialog showed', () => {
     const failingCheck = new Proxy(moved, {
       get(target, prop) {
         if (prop !== 'prepare') return Reflect.get(target, prop);
-        return (sql: string) => (sql.includes('SET version = version + 1 WHERE pubkey = ? AND status IN')
+        return (sql: string) => (/^\s*UPDATE timed_suspensions SET lift_keycast_version = NULL, version/.test(sql)
           ? { bind: () => ({ run: async () => { throw new Error('D1 down'); } }) }
           : target.prepare(sql));
       },

@@ -7,7 +7,7 @@
 -- restore_notice_attempts: sends claimed for this lift (the first, plus at most one resend).
 -- restore_notice_at: when the latest 'sending' claim was made. restore_notice_alerted_at: when a
 -- person was told the message needs a hand send.
--- lift_keycast_version: Keycast's status_version as read by the tick whose relay lift this is, so a
+-- lift_keycast_version: Keycast's status_version as read before the first lift attempted for this end, so a
 -- later retry of the Keycast step is refused if anything else changed the account there since. NULL
 -- when Keycast returned none, and on rows from before this column.
 -- All five reset with the other lift columns when a moderator re-suspends or starts a new period.

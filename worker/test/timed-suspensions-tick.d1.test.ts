@@ -1701,8 +1701,8 @@ describe('the Keycast status version the timer read', () => {
     expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: 11 }]]);
   });
 
-  // Phase 2 then retries from the record, so the version used has to be the one left there: the
-  // claim of this tick has overwritten the earlier one, and the fresh-read path makes no claim.
+  // Phase 2 then retries from the record, so the version used has to be the one left there. The
+  // fresh-read path makes no claim, so only the write that records the lift can leave it.
   it.each([
     ['a fresh read, with none stored', null, 12, inTurn<Read>(notSuspended)],
     ['the relay\'s not-suspended answer', 11, 11, inTurn<Read>(at1, notSuspended)],
@@ -1721,14 +1721,54 @@ describe('the Keycast status version the timer read', () => {
     expect(io.keycastActivate.mock.calls.map(c => c[2]?.expectedVersion)).toEqual([used, used]);
   });
 
-  it('a retried lift replaces the version an earlier attempt stored, with null when this read has none', async () => {
+  // An earlier attempt's lift may be the one that landed, so a retry keeps that attempt's version:
+  // a newer read can already hold a suspension made only in Keycast since.
+  it('a retried lift keeps the version the period\'s first attempt read, through a crash too', async () => {
+    await seed(PK);
+    const keycast = keycastAt(5);
+    const io = fakeIo({
+      ...keycast.reads, keycastActivate: keycast.activate,
+      relayUnsuspendIf: async () => ({ outcome: 'failed' as const, error: 'timed out' }),
+    });
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(await record()).toMatchObject({ status: 'active', lift_keycast_version: 5 });
+
+    // Suspended only in Keycast, then the retry's tick stops right after its relay call.
+    keycast.suspendInKeycastOnly();
+    let stopped = false;
+    io.relayUnsuspendIf.mockImplementation(async () => { stopped = true; return { outcome: 'lifted' as const }; });
+    const crashed = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            if (stopped && !sql.trimStart().startsWith('SELECT')) throw new Error('gone');
+            return target.prepare(sql);
+          };
+        }
+        const v = Reflect.get(target, prop, target);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    await runTimedSuspensionTick({ ...env(), DB: crashed }, io, at(5));
+    expect(await record()).toMatchObject({ status: 'lifting', lift_keycast_version: 5 });
+    io.readSuspension.mockImplementation(async () => ({ suspended: false }));
+    await runTimedSuspensionTick(env(), io, at(25));
+
+    expect(io.keycastActivate.mock.calls.map(c => c[2]?.expectedVersion)).toEqual([5]);
+    expect(keycast.kc).toEqual({ status: 'suspended', version: 6 });
+  });
+
+  it('a retried lift that lands sends the first attempt\'s version, so a Keycast change in between reaches a person', async () => {
     await seed(PK, { attempts: 1, lift_suspended_at: SA1, lift_sent_at: SENT_EARLIER, lift_keycast_version: 11 });
-    const io = fakeIo({ readKeycastStatusVersioned: versioned(null), keycastActivate: async () => ({ success: false, error: '502' }) });
+    const keycast = keycastAt(12);
+    const io = fakeIo({ ...keycast.reads, keycastActivate: keycast.activate });
 
     await runTimedSuspensionTick(env(), io, NOW);
 
-    expect(io.keycastActivate.mock.calls[0][2]).toEqual({ expectedStatus: 'suspended', expectedVersion: null });
-    expect(await record()).toMatchObject({ status: 'keycast_pending', lift_keycast_version: null });
+    expect(io.keycastActivate.mock.calls.map(c => c[2]?.expectedVersion)).toEqual([11]);
+    expect(keycast.kc).toEqual({ status: 'suspended', version: 12 });
+    expect(await record()).toMatchObject({ status: 'lifted' });
+    expect(io.alert.mock.calls.map(c => String(c[0])).join('\n')).toContain(`${PK}: keycast step, the relay lift landed but Keycast shows`);
   });
 
   it('Phase 2 with no stored version and none read sends the status-only precondition', async () => {
