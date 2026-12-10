@@ -104,12 +104,18 @@ async function relayFollowsRecord(pubkey: string): Promise<Awaited<ReturnType<Su
     : { suspended: true, reason: 'policy', suspendedAt: SA1 };
 }
 
+// Keycast too: suspended until the record shows the whole lift done.
+async function keycastFollowsRecord(pubkey: string): Promise<KeycastStatusRead> {
+  const row = await DB.prepare('SELECT status FROM timed_suspensions WHERE pubkey = ?').bind(pubkey).first<{ status: string }>();
+  return row?.status === 'lifted' ? 'active' : 'suspended';
+}
+
 type FakeIo = { [K in keyof SuspensionIo]: ReturnType<typeof vi.fn> & SuspensionIo[K] };
 function fakeIo(over: Partial<SuspensionIo> = {}): FakeIo {
   const base: SuspensionIo = {
     readBan: async () => false,
     readSuspension: relayFollowsRecord,
-    readKeycastStatus: async () => 'suspended',
+    readKeycastStatus: keycastFollowsRecord,
     readKeycastStatusVersioned: async () => ({ status: 'suspended', version: null }),
     hasOpenAgeReviewCase: async () => false,
     relayUnsuspend: async () => ({ success: true }),
@@ -2890,6 +2896,81 @@ describe('the restored message', () => {
     expect(io.notifyOutcome).toHaveBeenCalledTimes(1);
     expect(await notice()).toMatchObject({ restore_notice: 'withheld', restore_notice_attempts: 1, restore_notice_alerted_at: null });
     expect(io.alert).not.toHaveBeenCalled();
+  });
+
+  // The relay reads clear, but a change made only in Keycast holds the account: telling the person
+  // it is restored would be untrue. Dropped for good, like the re-check's other answers.
+  it.each([['suspended'], ['banned']] as const)('%s in Keycast alone before the resend: withheld, no send, no alert', async (status) => {
+    await seed(PK);
+    const io = fakeIo({ notifyOutcome: async () => 'unknown' });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(await record()).toMatchObject({ status: 'lifted', restore_notice: 'unconfirmed' });
+    io.readKeycastStatus.mockImplementation(async () => status);
+    await runTimedSuspensionTick(env(), io, at(5));
+    expect(await notice()).toMatchObject({ restore_notice: 'withheld', restore_notice_attempts: 1 });
+    io.readKeycastStatus.mockImplementation(async () => 'active');
+    for (const minutes of [10, 60 * 30]) await runTimedSuspensionTick(env(), io, at(minutes));
+
+    expect(io.notifyOutcome).toHaveBeenCalledTimes(1);
+    expect(io.alert).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['unreadable', async () => 'unknown' as const],
+    ['a throw', async () => { throw new Error('keycast socket'); }],
+    ['an answer it does not know', async () => 'paused' as unknown as KeycastStatusRead],
+  ])('Keycast %s before the resend: no send and no write; resent once it reads active', async (_label, answer) => {
+    await seed(PK);
+    const io = fakeIo({ notifyOutcome: inTurn<Outcome>('unknown', 'sent') });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    const before = (await record())!;
+    io.readKeycastStatus.mockImplementation(answer);
+    await runTimedSuspensionTick(env(), io, at(5));
+    expect(io.notifyOutcome).toHaveBeenCalledTimes(1);
+    expect(await record()).toEqual(before);
+
+    io.readKeycastStatus.mockImplementation(async () => 'active');
+    await runTimedSuspensionTick(env(), io, at(10));
+    expect(await notice()).toMatchObject({ restore_notice: 'sent', restore_notice_attempts: 2 });
+  });
+
+  it('Keycast unreadable for the whole window: never resent, one alert', async () => {
+    await seed(PK, { status: 'lifted', restore_notice: 'unconfirmed', restore_notice_attempts: 1, restore_notice_at: at(-5).toISOString() });
+    const io = fakeIo({ readKeycastStatus: async () => 'unknown' });
+
+    for (const minutes of [0, 60, 60 * 25, 60 * 26]) await runTimedSuspensionTick(env(), io, at(minutes));
+
+    expect(io.notifyOutcome).not.toHaveBeenCalled();
+    expect(noticeAlerts(io)).toHaveLength(1);
+  });
+
+  // A self-custodied account has no Keycast login to hold back.
+  it('no Keycast account: resent', async () => {
+    await seed(PK, { status: 'lifted', restore_notice: 'unconfirmed', restore_notice_attempts: 1, restore_notice_at: at(-5).toISOString() });
+    const io = fakeIo({ readKeycastStatus: async () => 'none' });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+
+    expect(await notice()).toMatchObject({ restore_notice: 'sent', restore_notice_attempts: 2 });
+  });
+
+  // Keycast still reads suspended because the timer's own activate has not gone through, so the
+  // message waits for it rather than being dropped.
+  it('while the Keycast step is still failing the resend waits, and goes out once Keycast is restored', async () => {
+    await seed(PK);
+    const io = fakeIo({ notifyOutcome: inTurn<Outcome>('unknown', 'sent'), keycastActivate: async () => ({ success: false, error: '502' }) });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    await runTimedSuspensionTick(env(), io, at(5));
+    expect(io.notifyOutcome).toHaveBeenCalledTimes(1);
+    expect(await record()).toMatchObject({ status: 'keycast_pending', restore_notice: 'unconfirmed', restore_notice_attempts: 1 });
+
+    io.keycastActivate.mockImplementation(async () => ({ success: true }));
+    await runTimedSuspensionTick(env(), io, at(10));
+    expect(await record()).toMatchObject({ status: 'lifted', restore_notice: 'sent', restore_notice_attempts: 2 });
+    expect(io.notifyOutcome).toHaveBeenCalledTimes(2);
   });
 
   it('an unreadable re-check before the resend: no send, no write, retried next tick', async () => {

@@ -2157,6 +2157,9 @@ export async function runTimedSuspensionTick(
   // For an open age-review case this is a decision, not a lost message (Matt, 2026-12-10): age
   // review supersedes the suspension and runs to its own end, so the message is dropped for good
   // and is not sent when the case closes.
+  // Keycast is read too, because a suspension or ban made only there shows in none of those reads:
+  // suspended or banned means no resend, as above. Unreadable waits, and so does a suspended account
+  // whose row is still keycast_pending: that is the timer's own activate not yet done.
   // Not with automatic lifting off: Keycast is then left as it is, so the person may have no login
   // to read it with. The alert at the end of the window hands those messages to a person.
   // A resend that times out ends the phase for this tick: the service is not answering, and a
@@ -2185,6 +2188,17 @@ export async function runTimedSuspensionTick(
         }
         if (check !== 'clear') {
           console.log(`[timedSuspensionTick] ${row.pubkey}: restored message resend waits (${check})`);
+          continue;
+        }
+        // A throw is caught below and writes nothing, so it waits like an unreadable answer.
+        const keycast = await io.readKeycastStatus(row.pubkey);
+        if (keycast === 'banned' || (keycast === 'suspended' && row.status === 'lifted')) {
+          await cas(cur, { restore_notice: 'withheld' });
+          console.log(`[timedSuspensionTick] ${row.pubkey}: restored message not resent (${keycast} in Keycast)`);
+          continue;
+        }
+        if (keycast !== 'active' && keycast !== 'none') {
+          console.log(`[timedSuspensionTick] ${row.pubkey}: restored message resend waits (Keycast ${String(keycast)})`);
           continue;
         }
         if (!(await cas(cur, {
