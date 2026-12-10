@@ -1,11 +1,12 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, focusManager } from '@tanstack/react-query';
 import { describe, expect, it, vi } from 'vitest';
 
 // Only the preview box (rendered when the dialog is given a pubkey) reads this.
 const previewSuspensionMessage = vi.hoisted(() => vi.fn());
 vi.mock('@/hooks/useAdminApi', () => ({ useAdminApi: () => ({ previewSuspensionMessage }) }));
 
+import { ApiError } from '@/lib/adminApi';
 import { SuspensionDurationDialog } from './SuspensionDurationDialog';
 import { SUSPENSION_NOTE_MAX } from '../../shared/suspension-message';
 import { DURATION_ERROR, formatSuspensionEnd, suspensionEndsAt } from '../../shared/suspension';
@@ -395,33 +396,60 @@ describe('SuspensionDurationDialog message preview', () => {
     expect(suspend()).toBeEnabled();
   });
 
-  it('keeps Suspend enabled after the preview fails', async () => {
+  it.each([
+    ['the worker says why', () => Promise.resolve({ unavailable: { cause: 'timeout', seconds: 3 } }), 'moderation-service timed out after 3s'],
+    ['the worker refuses', () => Promise.reject(new ApiError('HTTP 404: ', 404)), 'relay-manager answered 404'],
+    ['the worker is out of reach', () => Promise.reject(new TypeError('Failed to fetch')), 'no answer from relay-manager'],
+  ])('keeps Suspend enabled when the preview fails and %s', async (_name, answer, words) => {
     previewSuspensionMessage.mockReset();
-    previewSuspensionMessage.mockRejectedValue(new Error('HTTP 404'));
-    renderWithPreview();
+    previewSuspensionMessage.mockImplementation(answer);
+    const { onConfirm } = renderWithPreview();
     setLength('3');
     setReason('harassment_dms');
-    expect(await screen.findByText(/^Can't show the message right now/, undefined, { timeout: 2000 })).toBeInTheDocument();
+    expect(await screen.findByText('Something went wrong loading this message.', undefined, { timeout: 2000 })).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(`^suspend-preview: ${words}, \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d UTC$`))).toBeInTheDocument();
     expect(suspend()).toBeEnabled();
+    await act(async () => { fireEvent.click(suspend()); });
+    expect(onConfirm).toHaveBeenCalledTimes(1);
   });
 
-  it('leaves the status line untouched while one failure follows another, so it is announced once', async () => {
+  it('leaves the status area untouched while one failure follows another, so it is announced once', async () => {
     previewSuspensionMessage.mockReset();
-    previewSuspensionMessage.mockRejectedValue(new Error('HTTP 404'));
+    previewSuspensionMessage.mockRejectedValue(new TypeError('Failed to fetch'));
     renderWithPreview();
     setLength('3');
     setReason('harassment_dms');
-    const line = await screen.findByText(/^Can't show the message right now/, undefined, { timeout: 2000 });
+    const live = (await screen.findByText('Something went wrong loading this message.', undefined, { timeout: 2000 })).closest('[aria-live]')!;
 
-    const changes: string[] = [];
-    const observer = new MutationObserver(() => { changes.push(line.textContent ?? ''); });
-    observer.observe(line, { childList: true, characterData: true, subtree: true });
+    const observer = new MutationObserver(() => {});
+    observer.observe(live, { childList: true, characterData: true, subtree: true, attributes: true });
     setLength('4');
     await waitFor(() => expect(previewSuspensionMessage).toHaveBeenCalledTimes(2), { timeout: 2000 });
     await act(async () => { await new Promise(r => setTimeout(r, 50)); });
+    expect(observer.takeRecords()).toEqual([]);
     observer.disconnect();
-    expect(changes).toEqual([]);
-    expect(line.textContent).toMatch(/^Can't show the message right now/);
+    expect(live).toBeInTheDocument();
+    expect(live.textContent).toMatch(/^Something went wrong/);
+  });
+
+  it('replaces the failure with the message when asking again on return to the window succeeds', async () => {
+    previewSuspensionMessage.mockReset();
+    previewSuspensionMessage.mockResolvedValueOnce({ unavailable: { cause: 'timeout', seconds: 3 } });
+    previewSuspensionMessage.mockResolvedValue({ text: 'Hi,\nsuspended.' });
+    renderWithPreview();
+    setLength('3');
+    setReason('harassment_dms');
+    await screen.findByText(/^suspend-preview: /, undefined, { timeout: 2000 });
+    try {
+      act(() => { focusManager.setFocused(false); });
+      act(() => { focusManager.setFocused(true); });
+      const r = await screen.findByRole('region', { name: "Message they'll get" }, { timeout: 2000 });
+      expect(r.textContent).toBe('Hi,\nsuspended.');
+      expect(screen.queryByText(/^suspend-preview: /)).not.toBeInTheDocument();
+      expect(screen.queryByText('Something went wrong loading this message.')).not.toBeInTheDocument();
+    } finally {
+      focusManager.setFocused(undefined);
+    }
   });
 
   it('previews with no duration when "No end date" is ticked, and shows the text', async () => {

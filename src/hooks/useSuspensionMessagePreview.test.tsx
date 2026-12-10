@@ -17,6 +17,7 @@ import { ApiError } from '@/lib/adminApi';
 import { PREVIEW_PAUSE_MS, useSuspensionMessagePreview } from './useSuspensionMessagePreview';
 
 const PK = 'ab'.repeat(32);
+const FAILED = { receipt: expect.stringMatching(/^suspend-preview: /) };
 type Ready = { duration: SuspensionDuration | null; message: SuspensionMessage } | null;
 const ready = (note: string): Ready => ({ duration: { value: 3, unit: 'days' }, message: { reason: 'other', note } });
 
@@ -153,17 +154,45 @@ describe('useSuspensionMessagePreview', () => {
     });
   });
 
-  it.each([
-    ['a worker without the route', new ApiError('HTTP 404: ', 404)],
-    ['a network failure', new TypeError('Failed to fetch')],
-    ['a refused login', new ApiError('You need to be signed in with Divine to do this.', 401, '', 'moderator_login_required')],
-  ])('reads %s as the unavailable answer, without retrying', async (_name, error) => {
-    previewSuspensionMessage.mockRejectedValue(error);
-    const { result } = renderHook(() => useSuspensionMessagePreview(PK, ready('a')), { wrapper: Wrapper });
-    await pass(PREVIEW_PAUSE_MS);
-    await pass(5000);
-    expect(result.current).toMatchObject({ data: { unavailable: 'error' }, outOfDate: false });
-    expect(previewSuspensionMessage).toHaveBeenCalledTimes(1);
+  describe('gives the line to send when there is no message', () => {
+    beforeEach(() => { vi.setSystemTime(new Date('2026-12-10T20:34:10Z')); });
+
+    it.each([
+      ['the worker says why', () => Promise.resolve({ unavailable: { cause: 'status', status: 503 } }), 'moderation-service answered 503'],
+      ['the worker has no route', () => Promise.reject(new ApiError('HTTP 404: ', 404)), 'relay-manager answered 404'],
+      ['the login is refused', () => Promise.reject(new ApiError('You need to be signed in with Divine to do this.', 401, '', 'moderator_login_required')), 'relay-manager answered 401'],
+      ['the network is down', () => Promise.reject(new TypeError('Failed to fetch')), 'no answer from relay-manager'],
+    ])('%s, without retrying', async (_name, answer, words) => {
+      previewSuspensionMessage.mockImplementation(answer);
+      const { result } = renderHook(() => useSuspensionMessagePreview(PK, ready('a')), { wrapper: Wrapper });
+      await pass(PREVIEW_PAUSE_MS);
+      await pass(5000);
+      expect(result.current).toEqual({ data: { receipt: `suspend-preview: ${words}, 2026-12-10 20:34 UTC` }, outOfDate: false });
+      expect(previewSuspensionMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('with the time that failure arrived, not the time it was asked for or is read', async () => {
+      let fail!: (e: unknown) => void;
+      previewSuspensionMessage.mockImplementation(() => new Promise((_, reject) => { fail = reject; }));
+      const { result, rerender } = renderHook(({ r }) => useSuspensionMessagePreview(PK, r), { wrapper: Wrapper, initialProps: { r: ready('a') } });
+      await pass(PREVIEW_PAUSE_MS);
+      vi.setSystemTime(new Date('2026-12-10T20:36:00Z'));
+      await act(async () => { fail(new TypeError('Failed to fetch')); });
+      await pass(0);
+      const line = 'suspend-preview: no answer from relay-manager, 2026-12-10 20:36 UTC';
+      expect(result.current.data).toEqual({ receipt: line });
+      vi.setSystemTime(new Date('2026-12-10T20:50:00Z'));
+      rerender({ r: ready('a') });
+      expect(result.current.data).toEqual({ receipt: line });
+    });
+
+    it('with nothing of the note, the account or the error in it', async () => {
+      const note = 'ZEBRA-7731';
+      previewSuspensionMessage.mockRejectedValue(Object.assign(new Error(`boom ${note} ${PK} https://x.test`), { name: `Err ${note}`, code: note }));
+      const { result } = renderHook(() => useSuspensionMessagePreview(PK, ready(note)), { wrapper: Wrapper });
+      await pass(PREVIEW_PAUSE_MS);
+      expect(result.current.data).toEqual({ receipt: 'suspend-preview: no answer from relay-manager, 2026-12-10 20:34 UTC' });
+    });
   });
 
   it('never brings an earlier text back between failures', async () => {
@@ -177,14 +206,14 @@ describe('useSuspensionMessagePreview', () => {
     previewSuspensionMessage.mockRejectedValue(new ApiError('HTTP 404: ', 404));
     rerender({ r: ready('b') });
     await pass(PREVIEW_PAUSE_MS);
-    expect(seen.at(-1)).toEqual({ unavailable: 'error' });
+    expect(seen.at(-1)).toEqual(FAILED);
 
     seen.length = 0;
     rerender({ r: ready('c') });
     await pass(PREVIEW_PAUSE_MS);
     expect(previewSuspensionMessage).toHaveBeenCalledTimes(3);
     expect(seen.length).toBeGreaterThan(0);
-    for (const data of seen) expect(data).toEqual({ unavailable: 'error' });
+    for (const data of seen) expect(data).toEqual(FAILED);
   });
 
   describe('coming back to the window', () => {
@@ -199,7 +228,7 @@ describe('useSuspensionMessagePreview', () => {
       previewSuspensionMessage.mockRejectedValueOnce(new TypeError('Failed to fetch'));
       const { result } = renderHook(() => useSuspensionMessagePreview(PK, ready('a')), { wrapper: Wrapper });
       await pass(PREVIEW_PAUSE_MS);
-      expect(result.current.data).toEqual({ unavailable: 'error' });
+      expect(result.current.data).toEqual(FAILED);
       await comeBack();
       expect(result.current.data).toEqual({ text: 'TEXT a' });
     });
@@ -226,7 +255,7 @@ describe('useSuspensionMessagePreview', () => {
       noNetwork();
       rerender({ r: ready('b') });
       await pass(PREVIEW_PAUSE_MS);
-      expect(result.current).toEqual({ data: { unavailable: 'error' }, outOfDate: false });
+      expect(result.current).toEqual({ data: FAILED, outOfDate: false });
     });
 
     it('asks again on reconnecting, while the dialog is open', async () => {
@@ -234,7 +263,7 @@ describe('useSuspensionMessagePreview', () => {
       act(() => { onlineManager.setOnline(false); });
       previewSuspensionMessage.mockRejectedValueOnce(new TypeError('Failed to fetch'));
       await pass(PREVIEW_PAUSE_MS);
-      expect(result.current.data).toEqual({ unavailable: 'error' });
+      expect(result.current.data).toEqual(FAILED);
       act(() => { onlineManager.setOnline(true); });
       await pass(0);
       expect(result.current.data).toEqual({ text: 'TEXT a' });

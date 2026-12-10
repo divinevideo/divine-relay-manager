@@ -84,8 +84,8 @@ async function rpc(body: Record<string, unknown>, e: unknown = env()) {
   return { status: res.status, json };
 }
 
-async function preview(body: Record<string, unknown>, e: unknown = env()) {
-  const res = await worker.fetch(new Request('https://api.example/api/suspensions/message-preview', {
+async function preview(body: Record<string, unknown>, e: unknown = env(), w: typeof worker = worker) {
+  const res = await w.fetch(new Request('https://api.example/api/suspensions/message-preview', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'k', Origin: 'https://app.example' },
     body: JSON.stringify(body),
@@ -165,9 +165,35 @@ describe('suspension message preview: the same body as the real suspend', () => 
     expect((await DB.prepare('SELECT COUNT(*) AS n FROM moderation_decisions').first<{ n: number }>())?.n).toBe(0);
   });
 
-  it('answers not_supported against a moderation-service that predates the route', async () => {
+  it('says the route is missing against a moderation-service that predates it', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     setup({ legacyPreview: true });
     const p = await preview({ pubkey: PK, suspension: { duration: null, message: MESSAGE } });
-    expect(p).toEqual({ status: 200, json: { unavailable: 'not_supported' } });
+    expect(p).toEqual({ status: 200, json: { unavailable: { cause: 'no_route' } } });
+    expect(error.mock.calls.flat()).toContain('[suspensionPreview] moderation-service has no preview route');
+  });
+
+  it.each([
+    ['there are none', { SERVICE_API_TOKEN: undefined }],
+    ['the bound token resolves empty', { SERVICE_API_TOKEN: { get: async () => '' } }],
+  ])('says the credentials are missing when %s', async (_name, over) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fake = setup();
+    const p = await preview({ pubkey: PK, suspension: { duration: null, message: MESSAGE } }, { ...(env() as object), ...over });
+    expect(p).toEqual({ status: 200, json: { unavailable: { cause: 'no_credentials' } } });
+    expect(fake.previews).toHaveLength(0);
+  });
+
+  it('says it is the database when the schema cannot be prepared', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fake = setup();
+    const broken = { prepare: () => { throw new Error('D1 down'); }, batch: async () => { throw new Error('D1 down'); }, exec: async () => { throw new Error('D1 down'); } };
+    // A worker prepares its schema once and remembers, so this needs one that has just started.
+    vi.resetModules();
+    const { default: cold } = await import('../src/index');
+    const p = await preview({ pubkey: PK, suspension: { duration: null, message: MESSAGE } }, { ...(env() as object), DB: broken }, cold);
+    expect(p).toEqual({ status: 200, json: { unavailable: { cause: 'database' } } });
+    expect(error.mock.calls.flat()).toContain('[suspensionPreview] relay-manager database error (Error)');
+    expect(fake.previews).toHaveLength(0);
   });
 });

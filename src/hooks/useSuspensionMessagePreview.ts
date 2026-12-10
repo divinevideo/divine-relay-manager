@@ -3,12 +3,16 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { useAdminApi } from '@/hooks/useAdminApi';
-import type { SuspensionMessagePreview } from '@/lib/adminApi';
+import { previewFailureFrom } from '@/lib/adminApi';
 import type { SuspensionDuration } from '../../shared/suspension';
 import type { SuspensionMessage } from '../../shared/suspension-message';
+import { previewReceipt } from '../../shared/suspension-preview';
 
 /** How long typing must pause before the preview is asked for. */
 export const PREVIEW_PAUSE_MS = 400;
+
+/** The message, or the line to send to the Relay Manager team when there is none. */
+export type PreviewResult = { text: string } | { receipt: string };
 
 export type PreviewInput = { duration: SuspensionDuration | null; message: SuspensionMessage };
 
@@ -19,7 +23,7 @@ export type PreviewInput = { duration: SuspensionDuration | null; message: Suspe
  * So going back to earlier choices asks again.
  */
 export function useSuspensionMessagePreview(pubkey: string, ready: PreviewInput | null): {
-  data?: SuspensionMessagePreview;
+  data?: PreviewResult;
   /** `data` does not answer the current input yet: it was edited since, or the answer is still loading. */
   outOfDate: boolean;
 } {
@@ -41,14 +45,16 @@ export function useSuspensionMessagePreview(pubkey: string, ready: PreviewInput 
   // answer is already cached, so nothing is asked until the pause ends.
   const query = useQuery({
     queryKey: ['suspension-message-preview', pubkey, settled?.key ?? null],
-    // A request that fails outright (an older worker's 404, no network, a refused login) gets the
-    // worker's own "can't say" answer. As an error it would drop the kept answer on the next edit,
-    // so the status line would empty, refill and be announced again after every pause.
-    queryFn: async (): Promise<SuspensionMessagePreview> => {
+    // Every failure is an answer, a request that fails outright (an older worker's 404, no network, a
+    // refused login) included. As an error it would drop the kept answer on the next edit, so the
+    // dialog's notice would empty, refill and be announced again after every pause. The line is
+    // written here, once, so its time stays the time the failure arrived.
+    queryFn: async (): Promise<PreviewResult> => {
       try {
-        return await api.previewSuspensionMessage(pubkey, settled!.input);
-      } catch {
-        return { unavailable: 'error' };
+        const answer = await api.previewSuspensionMessage(pubkey, settled!.input);
+        return 'text' in answer ? answer : { receipt: previewReceipt(answer.unavailable, new Date()) };
+      } catch (error) {
+        return { receipt: previewReceipt(previewFailureFrom(error), new Date()) };
       }
     },
     enabled: settled !== null,

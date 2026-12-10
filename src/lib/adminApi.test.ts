@@ -60,6 +60,7 @@ import {
   suspendPubkey,
   unsuspendPubkey,
   previewSuspensionMessage,
+  previewFailureFrom,
   ApiError,
   BanNotConfirmedError,
   type UnsignedEvent,
@@ -2782,19 +2783,45 @@ describe('adminApi', () => {
       expect(await previewSuspensionMessage(API_URL, PK, SUSPENSION)).toEqual({ text: 'Hi\nthere' });
     });
 
-    it.each(['not_supported', 'error'] as const)('returns unavailable %s', async (kind) => {
-      mockFetchOnce({ unavailable: kind });
-      expect(await previewSuspensionMessage(API_URL, PK, SUSPENSION)).toEqual({ unavailable: kind });
+    it.each([
+      { cause: 'timeout', seconds: 3 }, { cause: 'status', status: 503 }, { cause: 'no_route' }, { cause: 'database' },
+    ])('returns the cause %j', async (unavailable) => {
+      mockFetchOnce({ unavailable });
+      expect(await previewSuspensionMessage(API_URL, PK, SUSPENSION)).toEqual({ unavailable });
     });
 
     it.each([
       ['an empty object', {}],
       ['a non-string text', { text: 5 }],
-      ['an unknown unavailable', { unavailable: 'maybe' }],
+      ['an unknown cause', { unavailable: { cause: 'maybe' } }],
+      ['a cause that is only text', { unavailable: 'error' }],
       ['null', null],
-    ])('reads %s as unavailable error', async (_name, body) => {
+    ])('reads %s as a relay-manager error', async (_name, body) => {
       mockFetchOnce(body);
-      expect(await previewSuspensionMessage(API_URL, PK, SUSPENSION)).toEqual({ unavailable: 'error' });
+      expect(await previewSuspensionMessage(API_URL, PK, SUSPENSION)).toEqual({ unavailable: { cause: 'internal' } });
+    });
+
+    // Each one as the real client throws it.
+    const rejection = () => previewSuspensionMessage(API_URL, PK, SUSPENSION).then(() => { throw new Error('answered'); }, previewFailureFrom);
+
+    it.each([404, 401, 500])('names the status when the worker refuses with %i', async (status) => {
+      mockFetchOnce({ success: false, error: 'private words' }, false, status);
+      expect(await rejection()).toEqual({ cause: 'worker_status', status });
+    });
+
+    it('says the worker never answered when the request fails, as it does offline', async () => {
+      mockFetch.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      expect(await rejection()).toEqual({ cause: 'worker_no_answer' });
+    });
+
+    it('says the worker never answered when the request times out', async () => {
+      mockFetch.mockRejectedValueOnce(new DOMException('timed out', 'TimeoutError'));
+      expect(await rejection()).toEqual({ cause: 'worker_no_answer' });
+    });
+
+    it('calls an answer that is not JSON a relay-manager error', async () => {
+      mockFetch.mockResolvedValueOnce(new Response('<html>Sign in</html>', { status: 200 }));
+      expect(await rejection()).toEqual({ cause: 'internal' });
     });
 
     it('rejects with ApiError on a non-2xx', async () => {

@@ -855,12 +855,15 @@ export default {
           try {
             await ensureSchemaOnce(env.DB);
           } catch (err) {
-            console.error('[suspensionPreview] schema bootstrap failed:', errorNameOnly(err));
-            return previewUnavailable('error', corsHeaders);
+            return previewUnavailable({ cause: 'database' }, corsHeaders, err);
           }
         }
         return handleSuspensionMessagePreview(request, env, corsHeaders, {
-          headers: () => buildModerationServiceHeaders(env),
+          // A token that resolves empty is no credential either.
+          headers: () => buildModerationServiceHeaders(env).catch((err) => {
+            if (err instanceof ServiceTokenEmptyError) return null;
+            throw err;
+          }),
           baseUrl: () => getModerationAdminUrl(env),
         });
       }

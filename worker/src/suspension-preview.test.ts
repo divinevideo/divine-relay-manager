@@ -142,124 +142,110 @@ describe('handleSuspensionMessagePreview upstream call', () => {
   });
 });
 
-describe('handleSuspensionMessagePreview answers', () => {
-  it.each([
-    ['an older moderation-service: 200 plain-text banner', () => new Response('Divine moderation service', { status: 200, headers: { 'Content-Type': 'text/plain' } }), 'not_supported'],
-    ['200 JSON without text', () => json({ ok: true }), 'not_supported'],
-    ['200 JSON with a non-string text', () => json({ text: 5 }), 'not_supported'],
-    ['200 JSON null', () => json(null), 'not_supported'],
-    ['404', () => new Response('not found', { status: 404 }), 'not_supported'],
-    ['405', () => new Response('method not allowed', { status: 405 }), 'not_supported'],
-    ['400', () => json({ error: 'drifted' }, 400), 'error'],
-    ['401', () => json({ error: 'unauthorized' }, 401), 'error'],
-    ['403', () => json({ error: 'forbidden' }, 403), 'error'],
-    ['500', () => json({ error: 'preview failed' }, 500), 'error'],
-    ['503', () => new Response('unavailable', { status: 503 }), 'error'],
-    ['a thrown fetch', () => { throw new TypeError('network down'); }, 'error'],
-  ])('answers %s as %s, with 200', async (_name, answer, unavailable) => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    vi.spyOn(console, 'log').mockImplementation(() => {});
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const b = binding(answer as () => Response);
-    const { status, body } = await call(VALID, env({ MODERATION_API: b.fetcher }));
-    expect(status).toBe(200);
-    expect(body).toEqual({ unavailable });
-  });
-
-  it('answers error when moderation-service never answers, within the limit', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    const b = binding(() => new Promise<Response>(() => {}));
-    const started = Date.now();
-    const { body } = await call(VALID, env({ MODERATION_API: b.fetcher }), upstream(), 50);
-    expect(body).toEqual({ unavailable: 'error' });
-    expect(Date.now() - started).toBeLessThan(2000);
-  });
-
-  it('answers error within the limit when the credential lookup never resolves', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    const b = binding(() => json({ text: 'Hi' }));
-    const up = { headers: () => new Promise<Record<string, string> | null>(() => {}), baseUrl: () => BASE };
-    const { body } = await call(VALID, env({ MODERATION_API: b.fetcher }), up, 50);
-    expect(body).toEqual({ unavailable: 'error' });
-  });
-
-  it('answers error when the D1 read fails', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    const b = binding(() => json({ text: 'Hi' }));
-    const { body } = await call(VALID, env({ DB: fakeDb('throw').db, MODERATION_API: b.fetcher }));
-    expect(body).toEqual({ unavailable: 'error' });
-    expect(b.fetcher.fetch).not.toHaveBeenCalled();
-  });
-
-  it('answers error with no database', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    const b = binding(() => json({ text: 'Hi' }));
-    const { body } = await call(VALID, env({ DB: undefined, MODERATION_API: b.fetcher }));
-    expect(body).toEqual({ unavailable: 'error' });
-  });
-
-  it('answers error with no credentials', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    const b = binding(() => json({ text: 'Hi' }));
-    const { body } = await call(VALID, env({ MODERATION_API: b.fetcher }), upstream(null));
-    expect(body).toEqual({ unavailable: 'error' });
-    expect(b.fetcher.fetch).not.toHaveBeenCalled();
-  });
-
-  it('answers error when the header lookup throws', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    const b = binding(() => json({ text: 'Hi' }));
-    const up = { headers: async () => { throw new Error('SERVICE_API_TOKEN binding exists but resolved to empty'); }, baseUrl: () => BASE };
-    const { body } = await call(VALID, env({ MODERATION_API: b.fetcher }), up);
-    expect(body).toEqual({ unavailable: 'error' });
-  });
-
-  it('keeps the answer out of caches', async () => {
-    const b = binding(() => json({ text: 'Hi' }));
-    const { res } = await call(VALID, env({ MODERATION_API: b.fetcher }));
-    expect(res.headers.get('Cache-Control')).toBe('no-store');
-  });
-});
-
-describe('handleSuspensionMessagePreview logging', () => {
-  function spies() {
-    return [
-      vi.spyOn(console, 'log').mockImplementation(() => {}),
-      vi.spyOn(console, 'error').mockImplementation(() => {}),
-      vi.spyOn(console, 'warn').mockImplementation(() => {}),
-      vi.spyOn(console, 'info').mockImplementation(() => {}),
-      vi.spyOn(console, 'debug').mockImplementation(() => {}),
-    ];
-  }
-  const logged = (all: ReturnType<typeof spies>) => all.flatMap(s => s.mock.calls).map(args => args.map(a => {
+// Every console call, with each error spelled out in full, as one text.
+function captureLogs() {
+  const spies = (['log', 'error', 'warn', 'info', 'debug'] as const).map(m => vi.spyOn(console, m).mockImplementation(() => {}));
+  return () => spies.flatMap(s => s.mock.calls).map(args => args.map(a => {
     if (a instanceof Error) return `${a.name} ${a.message} ${a.stack ?? ''}`;
     return typeof a === 'string' ? a : JSON.stringify(a);
   }).join(' ')).join('\n');
+}
+const never = () => new Promise<never>(() => {});
 
-  it.each([
-    ['success', () => json({ text: `Hi\n${NOTE}` })],
-    ['an upstream 400', () => json({ error: `bad ${NOTE}` }, 400)],
-    ['an upstream throw', () => { throw new Error(`boom ${NOTE}`); }],
-  ])('never logs the note on %s', async (_name, answer) => {
-    const all = spies();
-    const b = binding(answer as () => Response);
-    await call(VALID, env({ MODERATION_API: b.fetcher }));
-    expect(logged(all)).not.toContain('ZEBRA-7731');
+describe('handleSuspensionMessagePreview when there is no message to show', () => {
+  // Each cause's answer and its words in the log, which are the words the moderator is given to send.
+  type Case = [name: string, answer: () => Response | Promise<Response>, unavailable: unknown, logged: string];
+  it.each<Case>([
+    ['an older moderation-service: 200 plain-text banner', () => new Response('Divine moderation service', { status: 200, headers: { 'Content-Type': 'text/plain' } }), { cause: 'no_route' }, 'moderation-service has no preview route'],
+    ['200 JSON without text', () => json({ ok: true }), { cause: 'no_route' }, 'moderation-service has no preview route'],
+    ['200 JSON with a non-string text', () => json({ text: 5 }), { cause: 'no_route' }, 'moderation-service has no preview route'],
+    ['200 JSON null', () => json(null), { cause: 'no_route' }, 'moderation-service has no preview route'],
+    ['201, though it carries a text', () => json({ text: 'Hi' }, 201), { cause: 'status', status: 201 }, 'moderation-service answered 201'],
+    ['404', () => new Response('not found', { status: 404 }), { cause: 'status', status: 404 }, 'moderation-service answered 404'],
+    ['400', () => json({ error: 'drifted' }, 400), { cause: 'status', status: 400 }, 'moderation-service answered 400'],
+    ['401', () => json({ error: 'unauthorized' }, 401), { cause: 'status', status: 401 }, 'moderation-service answered 401'],
+    ['503', () => new Response('unavailable', { status: 503 }), { cause: 'status', status: 503 }, 'moderation-service answered 503'],
+    ['503 with a body that never ends', () => new Response(new ReadableStream({ start() {} }), { status: 503 }), { cause: 'status', status: 503 }, 'moderation-service answered 503'],
+    ['a failed call', () => { throw new TypeError('network down'); }, { cause: 'no_answer' }, 'no answer from moderation-service'],
+    ['a failed call that names itself a timeout', () => { throw new DOMException('x', 'TimeoutError'); }, { cause: 'no_answer' }, 'no answer from moderation-service'],
+    ['a 200 cut off part way', () => new Response(new ReadableStream({ start(c) { c.error(new TypeError('cut off')); } })), { cause: 'no_answer' }, 'no answer from moderation-service'],
+    ['no answer in time', never, { cause: 'timeout', seconds: 0.05 }, 'moderation-service timed out after 0.05s'],
+    ['a 200 that never ends', () => new Response(new ReadableStream({ start() {} })), { cause: 'timeout', seconds: 0.05 }, 'moderation-service timed out after 0.05s'],
+  ])('%s', async (_name, answer, unavailable, words) => {
+    const logs = captureLogs();
+    const b = binding(answer);
+    const { status, body } = await call(VALID, env({ MODERATION_API: b.fetcher }), upstream(), 50);
+    expect(status).toBe(200);
+    expect(body).toEqual({ unavailable });
+    expect(logs()).toContain(words);
   });
 
-  it('never logs the note on a timeout', async () => {
-    const all = spies();
-    const b = binding(() => new Promise<Response>(() => {}));
-    await call(VALID, env({ MODERATION_API: b.fetcher }), upstream(), 20);
-    expect(logged(all)).not.toContain('ZEBRA-7731');
+  it('gives moderation-service 3 seconds, and says so', async () => {
+    const logs = captureLogs();
+    vi.useFakeTimers();
+    const b = binding(never);
+    const answered = call(VALID, env({ MODERATION_API: b.fetcher }));
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(logs()).toBe('');
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await answered).body).toEqual({ unavailable: { cause: 'timeout', seconds: 3 } });
+    expect(logs()).toContain('moderation-service timed out after 3s');
+  });
+
+  type OwnCase = [name: string, over: Record<string, unknown>, up: PreviewUpstream, unavailable: unknown, logged: string];
+  it.each<OwnCase>([
+    ['no database', { DB: undefined }, upstream(), { cause: 'database' }, 'relay-manager database error'],
+    ['a failed record read', { DB: fakeDb('throw').db }, upstream(), { cause: 'database' }, 'relay-manager database error'],
+    ['no credentials', {}, upstream(null), { cause: 'no_credentials' }, 'relay-manager has no moderation-service credentials'],
+    ['a credential lookup that fails', {}, { headers: async () => { throw new Error('store down'); }, baseUrl: () => BASE }, { cause: 'internal' }, 'relay-manager error'],
+    // moderation-service was never asked, so it is not what timed out.
+    ['a credential lookup that never ends', {}, { headers: never, baseUrl: () => BASE }, { cause: 'internal' }, 'relay-manager error'],
+    ['no moderation-service address', {}, { ...upstream(), baseUrl: () => { throw new Error('MODERATION_ADMIN_URL not configured'); } }, { cause: 'internal' }, 'relay-manager error'],
+  ])('%s, without asking moderation-service', async (_name, over, up, unavailable, words) => {
+    const logs = captureLogs();
+    const b = binding(() => json({ text: 'Hi' }));
+    const { status, body } = await call(VALID, env({ MODERATION_API: b.fetcher, ...over }), up, 50);
+    expect(status).toBe(200);
+    expect(body).toEqual({ unavailable });
+    expect(logs()).toContain(words);
+    expect(b.fetcher.fetch).not.toHaveBeenCalled();
+  });
+
+  it('logs nothing when there is a message, and keeps it out of caches', async () => {
+    const logs = captureLogs();
+    const b = binding(() => json({ text: `Hi\n${NOTE}` }));
+    const { res } = await call(VALID, env({ MODERATION_API: b.fetcher }));
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    expect(logs()).toBe('');
   });
 });
 
-describe('handleSuspensionMessagePreview status logging', () => {
-  it('logs the upstream status of a refusal', async () => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const b = binding(() => json({ error: 'drifted' }, 400));
-    await call(VALID, env({ MODERATION_API: b.fetcher }));
-    expect(error.mock.calls.flat().join(' ')).toContain('400');
+describe('handleSuspensionMessagePreview keeps the note to itself', () => {
+  // The worst an error can do: carry the note in its name and its message.
+  const noteError = () => Object.assign(new Error(`boom ${NOTE}`), { name: `Err ${NOTE}` });
+  const noteDb = { prepare: () => { throw noteError(); } };
+  it.each([
+    ['an upstream refusal that quotes it', () => json({ error: `bad ${NOTE}` }, 400), {}, upstream()],
+    ['a 200 that quotes it without a text', () => json({ echo: NOTE }), {}, upstream()],
+    ['a failed call', () => { throw noteError(); }, {}, upstream()],
+    ['a timeout', never, {}, upstream()],
+    ['a failed record read', () => json({ text: 'Hi' }), { DB: noteDb }, upstream()],
+    ['a failed credential lookup', () => json({ text: 'Hi' }), {}, { headers: async () => { throw noteError(); }, baseUrl: () => BASE }],
+  ])('in %s', async (_name, answer, over, up) => {
+    const logs = captureLogs();
+    const b = binding(answer as () => Response);
+    const { body } = await call(VALID, env({ MODERATION_API: b.fetcher, ...over }), up, 20);
+    expect(body).toHaveProperty('unavailable');
+    expect(JSON.stringify(body)).not.toContain('ZEBRA-7731');
+    expect(logs()).not.toBe('');
+    expect(logs()).not.toContain('ZEBRA-7731');
+    expect(logs()).not.toContain(PK);
+  });
+
+  it('logs the name of an ordinary error, to tell one relay-manager error from another', async () => {
+    const logs = captureLogs();
+    const up = { headers: async () => { throw new TypeError('x'); }, baseUrl: () => BASE };
+    await call(VALID, env(), up);
+    expect(logs()).toBe('[suspensionPreview] relay-manager error (TypeError)');
   });
 });

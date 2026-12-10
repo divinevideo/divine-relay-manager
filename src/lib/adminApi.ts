@@ -27,6 +27,7 @@ import type {
   SuspensionDuration, TimedSuspensionList, TimedSuspensionView, UnbanSuspensionChoice, UnbanSuspensionState,
 } from "../../shared/suspension";
 import type { SuspensionMessage } from "../../shared/suspension-message";
+import { readPreviewFailure, type PreviewFailure, type SuspensionPreviewAnswer } from '../../shared/suspension-preview';
 import { handleLoginRefusal, isModeratorLoginRequired } from "./moderatorLoginRequired";
 import type {
   SuspendedAccountRequest,
@@ -672,26 +673,31 @@ export async function changeSuspensionEnd(
   return { endsAt: data.endsAt, decisionRecorded: data.decisionRecorded === true };
 }
 
-/** The suspend dialog's preview: the message the person would get, or why it can't be shown. */
-export type SuspensionMessagePreview = { text: string } | { unavailable: 'not_supported' | 'error' };
-
 /**
  * Asks the worker for the message a suspend with these choices would send. A read, so a login
- * refusal raises no sign-in prompt. An answer that is neither shape reads as an error.
+ * refusal raises no sign-in prompt. An answer that can't be read is a relay-manager error.
+ * A rejection is for previewFailureFrom to name.
  */
 export async function previewSuspensionMessage(
   apiUrl: string,
   pubkey: string,
   suspension: { duration: SuspensionDuration | null; message: SuspensionMessage },
-): Promise<SuspensionMessagePreview> {
+): Promise<SuspensionPreviewAnswer> {
   const data = await apiRequest<unknown>(
     apiUrl, '/api/suspensions/message-preview', 'POST', { pubkey, suspension }, { prompt: false });
-  if (typeof data === 'object' && data !== null) {
-    const { text, unavailable } = data as { text?: unknown; unavailable?: unknown };
-    if (typeof text === 'string') return { text };
-    if (unavailable === 'not_supported' || unavailable === 'error') return { unavailable };
-  }
-  return { unavailable: 'error' };
+  const { text, unavailable } = (typeof data === 'object' && data !== null ? data : {}) as { text?: unknown; unavailable?: unknown };
+  return typeof text === 'string' ? { text } : { unavailable: readPreviewFailure(unavailable) };
+}
+
+/**
+ * Names what went wrong when previewSuspensionMessage rejects. Takes only the status from the
+ * error, never its text: the moderator sends the result on.
+ */
+export function previewFailureFrom(error: unknown): PreviewFailure {
+  if (error instanceof ApiError && error.statusCode !== undefined) return { cause: 'worker_status', status: error.statusCode };
+  // An answer came, but it was not JSON, e.g. a sign-in page.
+  if (error instanceof SyntaxError) return { cause: 'internal' };
+  return { cause: 'worker_no_answer' };
 }
 
 export async function listTimedSuspensions(apiUrl: string): Promise<TimedSuspensionList> {

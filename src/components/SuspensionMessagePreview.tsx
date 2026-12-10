@@ -1,5 +1,8 @@
 // ABOUTME: The suspend dialog's "Message they'll get" box: the message as moderation-service words it,
-// ABOUTME: or why it can't be shown. It never blocks Suspend.
+// ABOUTME: or that it can't be shown, with a line to send to the Relay Manager team. It never blocks Suspend.
+import { useEffect, useState } from 'react';
+import { Check, Copy } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { useSuspensionMessagePreview } from '@/hooks/useSuspensionMessagePreview';
 import { cn } from '@/lib/utils';
 import type { SuspensionDuration } from '../../shared/suspension';
@@ -11,8 +14,6 @@ export type SuspensionMessagePreviewInput =
   | { kind: 'ready'; duration: SuspensionDuration | null; message: SuspensionMessage };
 
 const HEADING = "Message they'll get";
-const NOT_SUPPORTED = "The message preview isn't available yet. They'll still get the message.";
-const ERROR = "Can't show the message right now. You can still suspend; they'll get the message built from your choices.";
 
 export function SuspensionMessagePreview({ pubkey, input }: { pubkey: string; input: SuspensionMessagePreviewInput }) {
   const ready = input.kind === 'ready' ? { duration: input.duration, message: input.message } : null;
@@ -20,9 +21,7 @@ export function SuspensionMessagePreview({ pubkey, input }: { pubkey: string; in
 
   const data = input.kind === 'ready' ? preview.data : undefined;
   const text = data && 'text' in data ? data.text : undefined;
-  const status = input.kind !== 'ready' ? ''
-    : data && 'unavailable' in data ? (data.unavailable === 'not_supported' ? NOT_SUPPORTED : ERROR)
-    : '';
+  const receipt = data && 'receipt' in data ? data.receipt : undefined;
   const updating = text !== undefined && preview.outOfDate;
 
   return (
@@ -35,7 +34,7 @@ export function SuspensionMessagePreview({ pubkey, input }: { pubkey: string; in
       </div>
       {input.kind === 'no_reason' && <p className="text-sm text-muted-foreground">Choose a reason to see the message.</p>}
       {input.kind === 'invalid' && <p className="text-sm text-muted-foreground">Fix the fields above to see the message.</p>}
-      {input.kind === 'ready' && text === undefined && !status && (
+      {input.kind === 'ready' && data === undefined && (
         <p className="text-sm text-muted-foreground">Loading the message...</p>
       )}
       {text !== undefined && (
@@ -53,8 +52,55 @@ export function SuspensionMessagePreview({ pubkey, input }: { pubkey: string; in
           {text}
         </div>
       )}
-      {/* Always present, so a change to it is announced; empty unless the preview is unavailable. */}
-      <p aria-live="polite" className={cn('text-sm text-muted-foreground', !status && 'sr-only')}>{status}</p>
+      {/* Always present, so a change to it is announced; empty unless the message can't be shown. The
+          line to send stays outside: its cause and time change with every failure, and would be read out. */}
+      <div aria-live="polite" className={cn('space-y-1 text-sm text-muted-foreground', receipt === undefined && 'sr-only')}>
+        {receipt !== undefined && (
+          <>
+            <p><strong className="font-medium text-foreground">Something went wrong loading this message.</strong></p>
+            <p>You can still suspend, and we'll still try to send it, but we can't confirm it will arrive.</p>
+            <p>If this keeps happening, send the Relay Manager team this line:</p>
+          </>
+        )}
+      </div>
+      {receipt !== undefined && <Receipt line={receipt} />}
+    </div>
+  );
+}
+
+function Receipt({ line }: { line: string }) {
+  // The line that was copied, not a yes or no: a newer line has not been.
+  const [copied, setCopied] = useState<string>();
+  useEffect(() => {
+    if (copied === undefined) return;
+    const timer = setTimeout(() => setCopied(undefined), 2000);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const done = copied === line;
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(line);
+      setCopied(line);
+    } catch (err) {
+      // The line stays on screen to select by hand.
+      console.error('Failed to copy:', err);
+    }
+  };
+
+  return (
+    <div className="flex items-start gap-2">
+      <code className="min-w-0 flex-1 select-all break-words rounded-md border bg-muted/40 px-2 py-1.5 text-xs">{line}</code>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        onClick={() => void copy()}
+        aria-label={done ? 'Copied the line' : 'Copy the line for the Relay Manager team'}
+      >
+        {done ? <Check className="mr-1.5 h-3.5 w-3.5" /> : <Copy className="mr-1.5 h-3.5 w-3.5" />}
+        {done ? 'Copied' : 'Copy'}
+      </Button>
     </div>
   );
 }

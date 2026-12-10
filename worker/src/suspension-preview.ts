@@ -4,22 +4,23 @@
 import { autoLiftEnabled, type AutoLiftEnv } from './timed-suspensions';
 import { withTimeLimit } from './timed-suspensions-io';
 import { noticeRequestBody, suspendNotice } from './suspend-notice';
-import { errorNameOnly } from './error-name';
 import { checkSuspensionDuration, DURATION_ERROR, suspensionEndsAt, type SuspensionDuration } from '../../shared/suspension';
 import { checkSuspensionMessage } from '../../shared/suspension-message';
+import { previewFailureText, type SuspensionPreviewAnswer, type WorkerPreviewFailure } from '../../shared/suspension-preview';
 
 export interface PreviewEnv extends AutoLiftEnv {
   DB?: D1Database;
   MODERATION_API?: Fetcher;
 }
 
-/** How to reach moderation-service: index.ts passes its header builder and admin URL. */
+/**
+ * How to reach moderation-service: index.ts passes its header builder and admin URL. Null headers
+ * mean there are no credentials to send.
+ */
 export interface PreviewUpstream {
   headers(): Promise<Record<string, string> | null>;
   baseUrl(): string;
 }
-
-export type PreviewAnswer = { text: string } | { unavailable: 'not_supported' | 'error' };
 
 /** How long moderation-service gets to answer, the whole exchange included. */
 export const PREVIEW_TIME_LIMIT_MS = 3000;
@@ -30,16 +31,25 @@ const PREVIEW_REASON = 'Account suspended by moderator';
 
 const LOG = '[suspensionPreview]';
 
-function respond(body: unknown, status: number, corsHeaders: Record<string, string>): Response {
+// Logged beside a cause to tell one failure from another. Only these: code can set an error's name
+// to anything, the note included.
+const LOGGED_ERROR_NAMES = new Set(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError']);
+
+function respond(body: SuspensionPreviewAnswer | { success: false; error: string; code: string }, status: number, corsHeaders: Record<string, string>): Response {
   // The answer holds the note: keep it out of caches.
   return new Response(JSON.stringify(body), {
     status, headers: { ...corsHeaders, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
   });
 }
 
-/** The answer when the preview cannot be had: still 200, so the dialog shows why. */
-export function previewUnavailable(kind: 'not_supported' | 'error', corsHeaders: Record<string, string>): Response {
-  return respond({ unavailable: kind }, 200, corsHeaders);
+/**
+ * The answer when there is no message to show: still 200, with the cause, which is also logged in
+ * the words the moderator is given to send. Of `error`, only a known name is logged.
+ */
+export function previewUnavailable(failure: WorkerPreviewFailure, corsHeaders: Record<string, string>, error?: unknown): Response {
+  const name = error instanceof Error && LOGGED_ERROR_NAMES.has(error.name) ? ` (${error.name})` : '';
+  console.error(`${LOG} ${previewFailureText(failure)}${name}`);
+  return respond({ unavailable: failure }, 200, corsHeaders);
 }
 
 function refuse(error: string, code: string, corsHeaders: Record<string, string>): Response {
@@ -48,11 +58,12 @@ function refuse(error: string, code: string, corsHeaders: Record<string, string>
 
 /**
  * Refusals use the suspend path's codes. Past them the answer is always 200: { text } when
- * moderation-service rendered the message, else { unavailable }. 'not_supported' is an answer that
- * is not the preview route's (an older moderation-service answers unknown paths with 200 and a
- * plain-text banner, which must never be shown as the message). 'error' is everything that says
- * the route exists but could not answer: a refusal (rules drifted, or a credential problem), a
- * 5xx, a timeout, a throw, and no database, record read or credentials here.
+ * moderation-service rendered the message, else { unavailable } with the cause:
+ * - 'status': it answered anything but 200. Its body is not read.
+ * - 'no_route': it answered 200 without a message. An older one answers unknown paths with 200 and
+ *   a plain-text banner, which must never be shown as the message.
+ * - 'timeout' / 'no_answer': it was asked, and did not finish answering in time / the call failed.
+ * - 'no_credentials', 'database', 'internal': it was never asked, for a reason on this side.
  * Never logs the request body or the answer: both hold the moderator's note.
  */
 export async function handleSuspensionMessagePreview(
@@ -87,21 +98,28 @@ export async function handleSuspensionMessagePreview(
   const checkedMessage = checkSuspensionMessage(field.message);
   if (!checkedMessage.ok) return refuse(checkedMessage.error, 'invalid_suspension_message', corsHeaders);
 
-  const unavailable = (kind: 'not_supported' | 'error') => previewUnavailable(kind, corsHeaders);
+  const unavailable = (failure: WorkerPreviewFailure, error?: unknown) => previewUnavailable(failure, corsHeaders, error);
+
+  if (!env.DB) return unavailable({ cause: 'database' });
+  let endToldBefore: boolean;
   try {
-    if (!env.DB) {
-      console.error(`${LOG} no database`);
-      return unavailable('error');
-    }
     // Read-only: the flag the real suspend reads back from its record write.
     const row = await env.DB.prepare('SELECT end_told FROM timed_suspensions WHERE pubkey = ?')
       .bind(pubkey).first<{ end_told: number }>();
+    endToldBefore = row?.end_told === 1;
+  } catch (err) {
+    return unavailable({ cause: 'database' }, err);
+  }
+
+  let asked = false;
+  let limit: AbortSignal | undefined;
+  try {
     // The preview assumes the record write succeeds (recorded), and its end is computed now; the
     // real one when Suspend is pressed.
     const notice = suspendNotice({
       endsAt: duration ? suspensionEndsAt(duration, new Date()) : null,
       recorded: true,
-      endToldBefore: row?.end_told === 1,
+      endToldBefore,
       autoLift: autoLiftEnabled(env),
       reason: PREVIEW_REASON,
       message: checkedMessage.message,
@@ -109,43 +127,35 @@ export async function handleSuspensionMessagePreview(
     });
     // The credential lookup, the call and reading the answer all count against the limit.
     const outcome = await withTimeLimit('message preview', limitMs, async (signal) => {
+      limit = signal;
       const headers = await upstream.headers();
       if (!headers) return null;
       const previewRequest = new Request(`${upstream.baseUrl()}/api/v1/notify/preview`, {
         method: 'POST', headers, signal, body: JSON.stringify(noticeRequestBody(notice)),
       });
+      asked = true;
       const response = env.MODERATION_API
         ? await env.MODERATION_API.fetch(previewRequest)
         : await fetch(previewRequest);
+      if (response.status !== 200) return { status: response.status };
       // Read inside the limit: a body that never ends is a timeout too.
-      const text = await response.text();
-      return { status: response.status, text };
+      return { status: 200, text: await response.text() };
     });
-    if (!outcome) {
-      console.error(`${LOG} no moderation-service credentials`);
-      return unavailable('error');
+    if (!outcome) return unavailable({ cause: 'no_credentials' });
+    if (outcome.text === undefined) return unavailable({ cause: 'status', status: outcome.status });
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(outcome.text);
+    } catch {
+      parsed = undefined;
     }
-    if (outcome.status === 200) {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(outcome.text);
-      } catch {
-        parsed = undefined;
-      }
-      const rendered = typeof parsed === 'object' && parsed !== null ? (parsed as { text?: unknown }).text : undefined;
-      if (typeof rendered === 'string') return respond({ text: rendered }, 200, corsHeaders);
-      console.warn(`${LOG} moderation-service answered 200 without a preview: it may predate the route`);
-      return unavailable('not_supported');
-    }
-    if (outcome.status === 400 || outcome.status === 401 || outcome.status === 403 || outcome.status >= 500) {
-      console.error(`${LOG} moderation-service answered ${outcome.status}`);
-      return unavailable('error');
-    }
-    console.warn(`${LOG} moderation-service answered ${outcome.status}: it may predate the route`);
-    return unavailable('not_supported');
+    const rendered = typeof parsed === 'object' && parsed !== null ? (parsed as { text?: unknown }).text : undefined;
+    if (typeof rendered !== 'string') return unavailable({ cause: 'no_route' });
+    return respond({ text: rendered }, 200, corsHeaders);
   } catch (err) {
-    // The name only: a message could quote the note.
-    console.error(`${LOG} failed:`, errorNameOnly(err));
-    return unavailable('error');
+    if (!asked) return unavailable({ cause: 'internal' }, err);
+    // The limit's own signal, not the error's name: a failed call can call itself a timeout.
+    if (limit?.aborted) return unavailable({ cause: 'timeout', seconds: limitMs / 1000 });
+    return unavailable({ cause: 'no_answer' }, err);
   }
 }

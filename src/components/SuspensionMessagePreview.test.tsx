@@ -1,6 +1,7 @@
 // ABOUTME: Pins what the suspend dialog's "Message they'll get" box shows in each state, and that
 // ABOUTME: the message is a readable region that is not announced on every change.
-import { render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 type HookResult = { data?: unknown; outOfDate: boolean };
@@ -13,8 +14,10 @@ const PK = 'ab'.repeat(32);
 const READY = { kind: 'ready' as const, duration: { value: 3, unit: 'days' as const }, message: { reason: 'other' as const, note: 'Invented.' } };
 const TEXT = 'Hi,\n\nYour Divine account has been suspended.\nA note from our moderation team:\nInvented.';
 
-const NOT_SUPPORTED = "The message preview isn't available yet. They'll still get the message.";
-const ERROR = "Can't show the message right now. You can still suspend; they'll get the message built from your choices.";
+const LINE = 'suspend-preview: moderation-service answered 503, 2026-12-10 20:34 UTC';
+const SENTENCES = 'Something went wrong loading this message.'
+  + "You can still suspend, and we'll still try to send it, but we can't confirm it will arrive."
+  + "If this keeps happening, send the Relay Manager team this line:";
 
 function state(over: Partial<HookResult>): HookResult {
   return { data: undefined, outOfDate: false, ...over };
@@ -89,16 +92,79 @@ describe('SuspensionMessagePreview', () => {
     expect(screen.getByText('updating...')).toBeInTheDocument();
   });
 
-  it.each([
-    ['not_supported', { data: { unavailable: 'not_supported' } }, NOT_SUPPORTED],
-    ['error', { data: { unavailable: 'error' } }, ERROR],
-  ] as const)('says why for %s, in the polite status line', (_name, over, copy) => {
-    hook.mockReturnValue(state(over));
-    render(<SuspensionMessagePreview pubkey={PK} input={READY} />);
-    const line = screen.getByText(copy);
-    expect(line).toHaveAttribute('aria-live', 'polite');
+  it('says what went wrong in the polite status area, and only the sentences are in it', () => {
+    hook.mockReturnValue(state({ data: { receipt: LINE } }));
+    const { container } = render(<SuspensionMessagePreview pubkey={PK} input={READY} />);
+    const live = container.querySelectorAll('[aria-live]');
+    expect(live).toHaveLength(1);
+    expect(live[0]).toHaveAttribute('aria-live', 'polite');
+    expect(live[0].textContent).toBe(SENTENCES);
     expect(region()).not.toBeInTheDocument();
     expect(screen.queryByText('Loading the message...')).not.toBeInTheDocument();
+    expect(screen.getByText(LINE).closest('[aria-live]')).toBeNull();
+  });
+
+  it('leaves the status area untouched when another failure brings a new line', () => {
+    hook.mockReturnValue(state({ data: { receipt: LINE } }));
+    const { container, rerender } = render(<SuspensionMessagePreview pubkey={PK} input={READY} />);
+    const live = container.querySelector('[aria-live]')!;
+    const observer = new MutationObserver(() => {});
+    observer.observe(live, { childList: true, characterData: true, subtree: true, attributes: true });
+    const later = 'suspend-preview: no answer from relay-manager, 2026-12-10 20:41 UTC';
+    hook.mockReturnValue(state({ data: { receipt: later } }));
+    rerender(<SuspensionMessagePreview pubkey={PK} input={READY} />);
+    expect(screen.getByText(later)).toBeInTheDocument();
+    expect(observer.takeRecords()).toEqual([]);
+    // Still that same element: a replaced one would be announced, and leave nothing to observe.
+    expect(container.querySelector('[aria-live]')).toBe(live);
+    observer.disconnect();
+  });
+
+  describe('Copy', () => {
+    const writeText = vi.fn();
+    beforeEach(() => {
+      writeText.mockReset();
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+      hook.mockReturnValue(state({ data: { receipt: LINE } }));
+    });
+    const copyButton = () => screen.getByRole('button', { name: /^Cop/ });
+
+    it('copies the line, from the keyboard too, and says so', async () => {
+      writeText.mockResolvedValue(undefined);
+      const user = userEvent.setup({ writeToClipboard: false });
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+      render(<SuspensionMessagePreview pubkey={PK} input={READY} />);
+      expect(copyButton()).toHaveAccessibleName('Copy the line for the Relay Manager team');
+      await user.tab();
+      expect(copyButton()).toHaveFocus();
+      await user.keyboard('{Enter}');
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(LINE);
+      expect(copyButton()).toHaveTextContent('Copied');
+    });
+
+    it('does not call a new line copied', async () => {
+      writeText.mockResolvedValue(undefined);
+      const { rerender } = render(<SuspensionMessagePreview pubkey={PK} input={READY} />);
+      await act(async () => { fireEvent.click(copyButton()); });
+      expect(copyButton()).toHaveTextContent('Copied');
+      hook.mockReturnValue(state({ data: { receipt: `${LINE} later` } }));
+      rerender(<SuspensionMessagePreview pubkey={PK} input={READY} />);
+      expect(copyButton()).toHaveTextContent(/^Copy$/);
+    });
+
+    it.each([
+      ['refuses', () => { writeText.mockRejectedValue(new Error('denied')); }],
+      ['is missing', () => { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined }); }],
+    ])('keeps the line on screen when the clipboard %s', async (_name, arrange) => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      arrange();
+      render(<SuspensionMessagePreview pubkey={PK} input={READY} />);
+      await act(async () => { fireEvent.click(copyButton()); });
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(copyButton()).toHaveTextContent(/^Copy$/);
+      expect(screen.getByText(LINE)).toBeInTheDocument();
+      error.mockRestore();
+    });
   });
 
   it('has exactly one live region: the status line', () => {
