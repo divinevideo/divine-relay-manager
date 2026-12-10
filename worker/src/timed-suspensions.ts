@@ -1195,8 +1195,8 @@ const REPLACED_REASON = 'Suspension was replaced by a newer one; the timer did n
 const SUSPENDED_AGAIN_REASON = 'Suspended again before the restore; restored message not sent and Keycast left as it is';
 // Decision rows for a lift whose Keycast step was refused because Keycast was suspended again
 // (settleAfterConflict), by what the relay then said: it lists a newer suspension too, it lists
-// none, or neither could be confirmed. None says whether a restored message went out: the first one starts
-// alongside the Keycast step.
+// none, or neither could be confirmed. None says whether a restored message went out: the first
+// one starts alongside the Keycast step.
 const REFUSED_BOTH_SUSPENDED_REASON = 'Suspended again before Keycast was restored. The newer suspension still applies.';
 const REFUSED_KEYCAST_ONLY_REASON = 'Keycast was suspended again by a change the timer did not make. '
   + 'The relay no longer lists the account suspended, and Keycast was left suspended.';
@@ -1484,10 +1484,11 @@ export async function runTimedSuspensionTick(
   // a person has to step in.
   // messageWithheld: Phase 1 calls this after the relay lift and before the first restored message.
   // Phase 2 finishes Keycast later but never sends that message (decision 14), and the resend in
-  // Phase 2b is only for a message that was clear to send. So a hold-back here stores 'withheld',
-  // and when the person may still need the message, an alert asks for a hand send. (A ban needs no
-  // message. A changed record is left as it is: a moderator's change sends its own message, and
-  // after an overlapping tick's write the claim stays 'sending', for Phase 2b once it is stale.)
+  // Phase 2b is only for a message that was clear to send, or that a crash kept from being tried at
+  // all (Phase 0's recovery). So a hold-back here stores 'withheld', and when the person may still
+  // need the message, an alert asks for a hand send. (A ban needs no message. A changed record is
+  // left as it is: a moderator's change sends its own message, and after an overlapping tick's
+  // write the claim stays 'sending', for Phase 2b once it is stale.)
   const clearToRestore = async (
     cur: RowCursor, a: { messageWithheld: boolean },
   ): Promise<'clear' | 'retry' | 'suspended_again'> => {
@@ -1790,12 +1791,13 @@ export async function runTimedSuspensionTick(
         }
         return;
       }
-      // The relay lift landed but the tick stopped before recording it, so the restored
-      // message and the decision row may be missing. Finish only the Keycast step, after the
-      // relay's repair call (repairLandedLift). Not when switched off: the timer then makes no
-      // relay writes, and the manual Unsuspend a person makes repairs the relay the same way. Not
-      // for an older build's claim with no target: there is nothing to condition the call on, and
-      // an unconditional unsuspend could lift a newer suspension.
+      // The relay lift landed but the tick stopped before recording it, so the decision row is
+      // missing and the restored message certainly never went out: it is sent only after that
+      // record is written. Finish the Keycast step, after the relay's repair call
+      // (repairLandedLift). Not when switched off: the timer then makes no relay writes, and the
+      // manual Unsuspend a person makes repairs the relay the same way. Not for an older build's
+      // claim with no target: there is nothing to condition the call on, and an unconditional
+      // unsuspend could lift a newer suspension.
       if (autoLift && target !== null) {
         const repair = await repairLandedLift(cur, target);
         if (repair === 'failed') return;
@@ -1808,15 +1810,23 @@ export async function runTimedSuspensionTick(
           return;
         }
       }
-      if (await cas(cur, { status: 'keycast_pending', attempts: 0, last_error: null, claimed_at: null })) {
+      // The message is recorded as a first send that failed, so Phase 2b makes its one send after
+      // its own re-checks (relay, age review, Keycast), or Phase 3 asks a person to.
+      if (await cas(cur, {
+        status: 'keycast_pending', attempts: 0, last_error: null, claimed_at: null,
+        restore_notice: 'failed', restore_notice_attempts: 1, restore_notice_at: nowIso,
+      })) {
         summary.recovered += 1;
         await recordSuspensionDecision(db, {
           pubkey: row.pubkey, action: SUSPENSION_ACTIONS.autoUnsuspend, reason: RECOVERED_REASON,
           moderator: null, human: false,
         });
         eventLines.set(row.pubkey,
-          `• ${row.pubkey}: keycast step, stale lift claim recovered; the relay lift had landed, `
-          + 'so the restored message may not have gone out');
+          `• ${row.pubkey}: keycast step, stale lift claim recovered; the relay lift had landed, but the restored message `
+          + (autoLift
+            ? 'was not sent. The timer sends it once, when the account reads clear, and alerts again if that fails. '
+            : 'was not sent, and automatic lifting is off, so the timer will not send it. ')
+          + MANUAL_RESTORE_NOTICE_CHECK);
       }
     });
   } catch (error) {
@@ -2148,9 +2158,10 @@ export async function runTimedSuspensionTick(
 
   // Phase 2b: resend a restored message that did not certainly go out, once. Only rows whose
   // relay lift landed, within RESTORE_NOTICE_WINDOW_HOURS of the first send, and never in the
-  // tick that made the first send. A 'sending' claim counts once it is STALE_CLAIM_MINUTES old (a
-  // tick that crashed after claiming); a fresher one may still be in flight. Re-checked first,
-  // like the first send: banned, under an open age-review case or suspended again means no
+  // tick that made the first send. A lift Phase 0 recovered never had a first send: its record says
+  // 'failed', and this is its one send, in the same tick if Keycast is already restored. A 'sending'
+  // claim counts once it is STALE_CLAIM_MINUTES old (a tick that crashed after claiming); a fresher
+  // one may still be in flight. Re-checked first, like the first send: banned, under an open age-review case or suspended again means no
   // resend ('withheld', and no alert: there is nothing to tell the person). Unreadable or changed
   // writes nothing, so a later tick in the window tries again. Each row in its own try/catch, and
   // never counted as a lift attempt.

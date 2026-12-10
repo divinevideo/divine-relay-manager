@@ -1407,16 +1407,17 @@ describe('repair on retry after a landed lift', () => {
     const stale = { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: SA2 } as const;
 
     it.each([['not_suspended'], ['lifted']] as const)(
-      'calls unsuspendpubkeyif with the stored target; %s goes on to the Keycast step with no message', async (outcome) => {
+      'calls unsuspendpubkeyif with the stored target; %s goes on to the Keycast step, then the one restored message', async (outcome) => {
         await seed(PK, stale);
         const io = fakeIo({ readSuspension: async () => notSuspended, relayUnsuspendIf: async () => ({ outcome }) });
 
         const summary = await runTimedSuspensionTick(env(), io, NOW);
 
         expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK, SA2]]);
-        expect(io.notify).not.toHaveBeenCalled();
-        // Phase 2 finishes Keycast in the same tick.
+        // Phase 2 finishes Keycast in the same tick, and the message follows it.
         expect(io.keycastActivate).toHaveBeenCalledTimes(1);
+        expect(io.notify.mock.calls).toEqual([[PK, 'ACCOUNT_RESTORED', 'Timed suspension ended']]);
+        expect(io.notify.mock.invocationCallOrder[0]).toBeGreaterThan(io.keycastActivate.mock.invocationCallOrder[0]);
         expect((await record())!.status).toBe('lifted');
         expect(summary.recovered).toBe(1);
         expect(await decisions()).toEqual([{
@@ -1503,6 +1504,16 @@ describe('repair on retry after a landed lift', () => {
       expect(io.keycastActivate).not.toHaveBeenCalled();
       expect((await record())!.status).toBe('keycast_pending');
       expect(summary.recovered).toBe(1);
+      // Nothing is sent while off, so the line does not promise it, and the 24-hour alert hands
+      // the message to a person.
+      expect(await record()).toMatchObject({ restore_notice: 'failed', restore_notice_attempts: 1, restore_notice_at: NOW.toISOString() });
+      expect(String(io.alert.mock.calls[0][0])).toContain(`• ${PK}: keycast step, stale lift claim recovered; the relay lift had landed, `
+        + 'but the restored message was not sent, and automatic lifting is off, so the timer will not send it. '
+        + 'Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
+      await runTimedSuspensionTick(envOff(), io, at(25 * 60));
+      expect(io.notify).not.toHaveBeenCalled();
+      expect(io.alert.mock.calls.map(c => String(c[0])).join('\n')).toContain(
+        `• ${PK}: the restored message could not be sent, and no automatic resend went out within 24 hours. Confirm`);
     });
   });
 
@@ -1915,15 +1926,15 @@ describe('failures and retries', () => {
     expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK, SA1]]);
 
     // Once stale, Phase 0 reads the relay: the lift had landed, so Keycast is finished, the
-    // decision row written, and an alert says the message may not have gone out.
+    // decision row written, the one message sent, and an alert says what happened.
     await runTimedSuspensionTick(env(), io, at(16));
     expect(io.relayUnsuspendIf.mock.calls).toEqual([[PK, SA1], [PK, SA1]]);
-    expect(io.notify).not.toHaveBeenCalled();
+    expect(io.notify).toHaveBeenCalledTimes(1);
     expect(io.keycastActivate).toHaveBeenCalledTimes(1);
     expect((await record())!.status).toBe('lifted');
     expect(await decisions()).toHaveLength(1);
     expect(io.alert).toHaveBeenCalledTimes(1);
-    expect(io.alert.mock.calls[0][0]).toContain('restored message may not have gone out');
+    expect(io.alert.mock.calls[0][0]).toContain('stale lift claim recovered; the relay lift had landed');
   });
 
   it('checks a newly due row before a row that failed more recently', async () => {
@@ -3338,8 +3349,11 @@ describe('the restored message', () => {
   });
 
   // With the landed lift itself unrecorded there is no claim and no send. The row is still
-  // 'lifting', so Phase 0 finds it, finishes Keycast and tells a person.
-  it('when the landed lift cannot be recorded, nothing is sent and the recovery tells a person', async () => {
+  // 'lifting', so its message certainly never went out: Phase 0 records that, and the message gets
+  // its one automatic send once Keycast is restored.
+  const lost = () => seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString(), lift_suspended_at: SA1 });
+  const landed = async (): Promise<Read> => ({ suspended: false });
+  it('when the landed lift cannot be recorded, the recovery sends the message, once', async () => {
     await seed(PK);
     const io = fakeIo();
     const { db, failed } = failingOnce(sql => /^UPDATE timed_suspensions SET status = \?, attempts = \?.*restore_notice = \?/.test(sql));
@@ -3347,13 +3361,70 @@ describe('the restored message', () => {
     await runTimedSuspensionTick({ ...env(), DB: db }, io, NOW);
     expect(failed()).toBe(true);
     expect(await record()).toMatchObject({ status: 'lifting', restore_notice: null });
-    io.readSuspension.mockImplementation(async () => ({ suspended: false }));
-    await runTimedSuspensionTick(env(), io, at(20));
+    expect(io.notifyOutcome).not.toHaveBeenCalled();
+    io.readSuspension.mockImplementation(landed);
+    for (const minutes of [20, 25, 60 * 30]) await runTimedSuspensionTick(env(), io, at(minutes));
+
+    expect(io.notifyOutcome.mock.calls).toEqual([[PK, 'ACCOUNT_RESTORED', 'Timed suspension ended']]);
+    expect(await record()).toMatchObject({ status: 'lifted', restore_notice: 'sent', restore_notice_attempts: 2 });
+    expect(io.alert.mock.calls.map(c => String(c[0])).join('\n')).toContain(
+      `• ${PK}: keycast step, stale lift claim recovered; the relay lift had landed, but the restored message was not sent. `
+      + 'The timer sends it once, when the account reads clear, and alerts again if that fails. '
+      + 'Confirm the account has no ban, suspension, or open age-review case before sending it by hand.');
+  });
+
+  it('a recovered lift whose one send fails alerts a person', async () => {
+    await lost();
+    const io = fakeIo({ readSuspension: landed, notifyOutcome: async () => 'not_sent' });
+
+    for (const minutes of [0, 5, 60 * 30]) await runTimedSuspensionTick(env(), io, at(minutes));
+
+    expect(io.notifyOutcome).toHaveBeenCalledTimes(1);
+    expect(noticeAlerts(io)).toHaveLength(1);
+  });
+
+  it('a recovered lift whose Keycast step fails sends nothing until Keycast is restored', async () => {
+    await lost();
+    const io = fakeIo({ readSuspension: landed, keycastActivate: async () => ({ success: false, error: '502' }) });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(io.notifyOutcome).not.toHaveBeenCalled();
+    expect(await record()).toMatchObject({ status: 'keycast_pending', restore_notice: 'failed', restore_notice_attempts: 1 });
+    io.keycastActivate.mockImplementation(async () => ({ success: true }));
+    await runTimedSuspensionTick(env(), io, at(5));
+    expect(io.notifyOutcome).toHaveBeenCalledTimes(1);
+  });
+
+  // Still suspended when Phase 0 looks: the lift never landed, so there is no message to record.
+  it('a stale claim found still suspended records and sends no message', async () => {
+    await lost();
+    // The open case holds Phase 1, so this shows only the recovery.
+    const io = fakeIo({ readSuspension: async () => at1, hasOpenAgeReviewCase: async () => true });
+
+    for (const minutes of [0, 5, 60 * 30]) await runTimedSuspensionTick(env(), io, at(minutes));
+
+    expect(await notice()).toEqual({
+      restore_notice: null, restore_notice_attempts: 0, restore_notice_at: null, restore_notice_alerted_at: null,
+    });
+    expect(io.notifyOutcome).not.toHaveBeenCalled();
+    expect(noticeAlerts(io)).toEqual([]);
+  });
+
+  it.each([
+    ['suspended again on the relay', { readSuspension: inTurn<Read>({ suspended: false }, { suspended: true, reason: 'policy', suspendedAt: SA2 }) }],
+    ['banned', { readSuspension: landed, readBan: async () => true }],
+    ['suspended again in Keycast', {
+      readSuspension: landed, keycastActivate: async () => ({ success: false, status: 409, conflict: true, error: '409: status_mismatch: x' }),
+    }],
+  ] as Array<[string, Partial<SuspensionIo>]>)('a recovered lift on an account %s since sends no message', async (_label, change) => {
+    await lost();
+    const io = fakeIo(change);
+
+    for (const minutes of [0, 5, 60 * 30]) await runTimedSuspensionTick(env(), io, at(minutes));
 
     expect(io.notifyOutcome).not.toHaveBeenCalled();
-    expect(await record()).toMatchObject({ status: 'lifted' });
-    expect(io.alert.mock.calls.map(c => String(c[0])).join('\n')).toContain(
-      `• ${PK}: keycast step, stale lift claim recovered; the relay lift had landed, so the restored message may not have gone out`);
+    expect(await record()).toMatchObject({ status: 'lifted', restore_notice: 'withheld' });
+    expect(noticeAlerts(io)).toEqual([]);
   });
 
   // A moderator's re-suspend landing after the re-check and before the send: their record stands.
@@ -3572,22 +3643,22 @@ describe('recovery and alerts', () => {
     expect(await decisions()).toEqual([]);
   });
 
-  it('recovers a stale lifting claim whose lift landed to the Keycast step, and says the message may be missing', async () => {
+  it('recovers a stale lifting claim whose lift landed to the Keycast step, sends the message and says so', async () => {
     await seed(PK, { status: 'lifting', claimed_at: at(-16).toISOString() });
     const io = fakeIo({ readSuspension: async () => ({ suspended: false }) });
 
     const summary = await runTimedSuspensionTick(env(), io, NOW);
 
     expect(io.relayUnsuspendIf).not.toHaveBeenCalled();
-    expect(io.notify).not.toHaveBeenCalled();
-    // Phase 2 then finishes the Keycast step in the same tick.
+    expect(io.notify).toHaveBeenCalledTimes(1);
+    // Phase 2 finishes the Keycast step in the same tick.
     expect(io.keycastActivate).toHaveBeenCalledTimes(1);
     expect((await record())!.status).toBe('lifted');
     expect(summary.recovered).toBe(1);
     expect(io.alert).toHaveBeenCalledTimes(1);
     const text = io.alert.mock.calls[0][0] as string;
     expect(text).toContain(PK);
-    expect(text).toContain('restored message may not have gone out');
+    expect(text).toContain('but the restored message was not sent. The timer sends it once');
     expect(await decisions()).toEqual([{
       action: 'auto_unsuspend_user',
       reason: 'Timed suspension ended (recovered; restored message may not have gone out)',
@@ -4154,7 +4225,6 @@ describe('the told-end flag on the tick\'s paths', () => {
     const summary = await runTimedSuspensionTick(env(), io, NOW);
     expect(summary).toMatchObject({ recovered: 1, keycastSettled: 1 });
     expect(io.keycastActivate).toHaveBeenCalledTimes(1);
-    expect(io.notify).not.toHaveBeenCalled();
     expect(await record()).toMatchObject({ status: 'lifted', end_told: 0 });
   });
 
