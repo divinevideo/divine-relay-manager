@@ -1,5 +1,5 @@
 // ABOUTME: Test-only fake for the services an account-state change talks to: the relay's
-// ABOUTME: NIP-86 management API, Keycast's user-status route, and moderation-service notify.
+// ABOUTME: NIP-86 management API, Keycast's user-status route, and moderation-service notify and preview.
 import { vi } from 'vitest';
 import { RELAY_NOT_SUSPENDED, RELAY_SUSPENSION_CHANGED } from '../nip86';
 import { parseRelayTime } from '../timed-suspensions';
@@ -31,6 +31,11 @@ export interface ManagementState {
   // A moderation-service that predates the suspension reason and note: it ignores `suspension`,
   // so it refuses a withdrawn end on ACCOUNT_SUSPENDED.
   legacyNotify?: boolean;
+  // What moderation-service answers to a message preview. Defaults to { text: 'PREVIEW' }.
+  previewAnswer?: unknown;
+  // A moderation-service that predates the preview route: like any unknown path there, it
+  // answers 200 with a plain-text banner.
+  legacyPreview?: boolean;
 }
 
 export interface SuspendedRow { reason: string | null; suspendedAt: string }
@@ -68,11 +73,18 @@ export function managementFake(state: ManagementState) {
   const keycastBodies: string[] = [];
   const keycastGets: string[] = [];
   const notifies: NotifyBody[] = [];
+  const previews: Record<string, unknown>[] = [];
   const alerts: string[] = [];
 
   const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(String(input), init);
     const url = new URL(req.url);
+
+    if (url.pathname === '/api/v1/notify/preview') {
+      previews.push(await req.json() as Record<string, unknown>);
+      if (state.legacyPreview) return new Response('Divine moderation service', { status: 200, headers: { 'Content-Type': 'text/plain' } });
+      return json(state.previewAnswer ?? { text: 'PREVIEW' });
+    }
 
     if (url.pathname === '/api/v1/notify') {
       const body = await req.json() as NotifyBody;
@@ -188,5 +200,5 @@ export function managementFake(state: ManagementState) {
   // Calls that change account state on the relay (reads excluded).
   const relayWrites = () => rpcCalls.filter(c => !c.method.startsWith('list'));
 
-  return { spy, state, rpcCalls, relayWrites, keycastPuts, keycastBodies, keycastGets, notifies, alerts };
+  return { spy, state, rpcCalls, relayWrites, keycastPuts, keycastBodies, keycastGets, notifies, previews, alerts };
 }

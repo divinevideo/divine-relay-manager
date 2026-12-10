@@ -279,8 +279,30 @@ describe('private-report intake: open to MOD_RELAY_ADMIN_KEY on POST, and no fur
     '/api/internal/private-reports/extra',
     // Changing a suspension's end date is a moderator decision, not moderation-service's.
     '/api/suspensions/end',
+    // The message preview is for the admin UI only.
+    '/api/suspensions/message-preview',
   ])('still refuses moderation-service\'s key on POST %s', async (path) => {
     expect((await send(`https://api.test${path}`, 'POST', { 'X-Admin-Key': 'mod-relay-key' })).status).toBe(401);
+  });
+});
+
+describe('suspension message preview: behind the admin gate', () => {
+  const PREVIEW = 'https://api.test/api/suspensions/message-preview';
+  const modEnv = { ...baseEnv, MOD_RELAY_ADMIN_KEY: { get: async () => 'mod-relay-key' } };
+  const send = (headers: Record<string, string>) => worker.fetch(new Request(PREVIEW, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: 'not json',
+  }), modEnv as never, ctx);
+
+  it('refuses moderation-service\'s key and calls nothing upstream', async () => {
+    const fetchSpy = vi.fn(async () => new Response('{}'));
+    vi.stubGlobal('fetch', fetchSpy);
+    expect((await send({ 'X-Admin-Key': 'mod-relay-key' })).status).toBe(401);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  // Reaching the handler, which refuses the malformed body with 400.
+  it('accepts ADMIN_API_KEY', async () => {
+    expect((await send({ 'X-Admin-Key': 'admin-key' })).status).toBe(400);
   });
 });
 

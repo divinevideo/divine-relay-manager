@@ -157,7 +157,7 @@ export function moderatorLoginRequired(env: ModeratorLoginEnv): boolean {
 
 // POST routes that only read. Everything else that isn't GET or HEAD is a
 // write, so a new route needs a login unless it is added here on purpose.
-const READ_ONLY_POSTS = new Set(['/api/summarize-user', '/api/moderate-media/lift-check']);
+const READ_ONLY_POSTS = new Set(['/api/summarize-user', '/api/moderate-media/lift-check', '/api/suspensions/message-preview']);
 
 // POST routes that change state but are not moderation actions, so nothing
 // goes unattributed by leaving them alone. The ReportWatcher health workflow

@@ -105,6 +105,7 @@ import {
 } from '../../shared/suspension';
 import { checkSuspensionMessage, describeSuspensionMessage, type SuspensionMessage } from '../../shared/suspension-message';
 import { suspendNotice, type SuspensionNotice } from './suspend-notice';
+import { handleSuspensionMessagePreview, previewUnavailable } from './suspension-preview';
 
 const COORDINATED_AUTO_HIDE_ACTIONS = new Set<string>(AUTO_HIDE_STATE_ACTIONS);
 
@@ -844,6 +845,24 @@ export default {
             notifyModerationService(env, pk, action, text, undefined, undefined, end));
           return handleChangeSuspensionEnd(request, env, corsHeaders, ctx, moderator, io);
         }
+      }
+
+      // The suspend dialog's message preview. It writes nothing, so it needs no moderator login
+      // (READ_ONLY_POSTS), and MOD_RELAY_ADMIN_KEY does not open it. Past its own refusals it always
+      // answers 200, with the message or why it is unavailable.
+      if (path === '/api/suspensions/message-preview' && request.method === 'POST') {
+        if (env.DB) {
+          try {
+            await ensureSchemaOnce(env.DB);
+          } catch (err) {
+            console.error('[suspensionPreview] schema bootstrap failed:', errorNameOnly(err));
+            return previewUnavailable('error', corsHeaders);
+          }
+        }
+        return handleSuspensionMessagePreview(request, env, corsHeaders, {
+          headers: () => buildModerationServiceHeaders(env),
+          baseUrl: () => getModerationAdminUrl(env),
+        });
       }
 
       // The audited suspended-content viewer. The two reads need a moderator
