@@ -74,38 +74,47 @@ export function SuspensionMessagePreview({ pubkey, input, open }: {
 }
 
 function Receipt({ line }: { line: string }) {
-  // The line that was copied, not a yes or no: a newer line has not been.
+  // The lines these happened to, not a yes or no: neither is true of a newer line.
   const [copied, setCopied] = useState<string>();
+  const [refused, setRefused] = useState<string>();
   useEffect(() => {
     if (copied === undefined) return;
     const timer = setTimeout(() => setCopied(undefined), 2000);
     return () => clearTimeout(timer);
   }, [copied]);
   const done = copied === line;
+  const selectByHand = refused === line;
 
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(line);
       setCopied(line);
+      setRefused(undefined);
     } catch (err) {
-      // The line stays on screen to select by hand.
       console.error('Failed to copy:', err);
+      setRefused(line);
     }
   };
 
   return (
-    <div className="flex items-start gap-2">
-      <code className="min-w-0 flex-1 select-all break-words rounded-md border bg-muted/40 px-2 py-1.5 text-xs">{line}</code>
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        onClick={() => void copy()}
-        aria-label={done ? 'Copied the line' : 'Copy the line for the Relay Manager team'}
-      >
-        {done ? <Check className="mr-1.5 h-3.5 w-3.5" /> : <Copy className="mr-1.5 h-3.5 w-3.5" />}
-        {done ? 'Copied' : 'Copy'}
-      </Button>
-    </div>
+    <>
+      <div className="flex items-start gap-2">
+        <code className="min-w-0 flex-1 select-all break-words rounded-md border bg-muted/40 px-2 py-1.5 text-xs">{line}</code>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => void copy()}
+          aria-label={done ? 'Copied the line' : 'Copy the line for the Relay Manager team'}
+        >
+          {done ? <Check className="mr-1.5 h-3.5 w-3.5" /> : <Copy className="mr-1.5 h-3.5 w-3.5" />}
+          {done ? 'Copied' : 'Copy'}
+        </Button>
+      </div>
+      {/* Always present, like the one above, so the hint is announced when it appears. */}
+      <p aria-live="polite" className={cn('text-xs text-muted-foreground', !selectByHand && 'sr-only')}>
+        {selectByHand && 'Select the line to copy it'}
+      </p>
+    </>
   );
 }

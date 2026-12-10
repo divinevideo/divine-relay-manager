@@ -95,10 +95,9 @@ describe('SuspensionMessagePreview', () => {
   it('says what went wrong in the polite status area, and only the sentences are in it', () => {
     hook.mockReturnValue(state({ data: { receipt: LINE } }));
     const { container } = render(<SuspensionMessagePreview pubkey={PK} input={READY} open />);
-    const live = container.querySelectorAll('[aria-live]');
-    expect(live).toHaveLength(1);
-    expect(live[0]).toHaveAttribute('aria-live', 'polite');
-    expect(live[0].textContent).toBe(SENTENCES);
+    const live = container.querySelector('[aria-live]')!;
+    expect(live).toHaveAttribute('aria-live', 'polite');
+    expect(live.textContent).toBe(SENTENCES);
     expect(region()).not.toBeInTheDocument();
     expect(screen.queryByText('Loading the message...')).not.toBeInTheDocument();
     expect(screen.getByText(LINE).closest('[aria-live]')).toBeNull();
@@ -142,6 +141,19 @@ describe('SuspensionMessagePreview', () => {
       expect(copyButton()).toHaveTextContent('Copied');
     });
 
+    it('drops the hint once the line does copy', async () => {
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      writeText.mockRejectedValueOnce(new Error('denied'));
+      writeText.mockResolvedValue(undefined);
+      render(<SuspensionMessagePreview pubkey={PK} input={READY} open />);
+      await act(async () => { fireEvent.click(copyButton()); });
+      expect(screen.getByText('Select the line to copy it')).toBeInTheDocument();
+      await act(async () => { fireEvent.click(copyButton()); });
+      expect(screen.queryByText('Select the line to copy it')).not.toBeInTheDocument();
+      expect(copyButton()).toHaveTextContent('Copied');
+      error.mockRestore();
+    });
+
     it('does not call a new line copied', async () => {
       writeText.mockResolvedValue(undefined);
       const { rerender } = render(<SuspensionMessagePreview pubkey={PK} input={READY} open />);
@@ -155,14 +167,23 @@ describe('SuspensionMessagePreview', () => {
     it.each([
       ['refuses', () => { writeText.mockRejectedValue(new Error('denied')); }],
       ['is missing', () => { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined }); }],
-    ])('keeps the line on screen when the clipboard %s', async (_name, arrange) => {
+    ])('says to select the line by hand when the clipboard %s, and is heard saying it', async (_name, arrange) => {
       const error = vi.spyOn(console, 'error').mockImplementation(() => {});
       arrange();
-      render(<SuspensionMessagePreview pubkey={PK} input={READY} open />);
+      const { container, rerender } = render(<SuspensionMessagePreview pubkey={PK} input={READY} open />);
+      // Its live area is there, empty, before the hint: one that arrives with its text may go unread.
+      const hintArea = container.querySelectorAll('[aria-live="polite"]')[1];
+      expect(hintArea.textContent).toBe('');
       await act(async () => { fireEvent.click(copyButton()); });
+      expect(hintArea.textContent).toBe('Select the line to copy it');
+      expect(hintArea).not.toHaveClass('sr-only');
       expect(error).toHaveBeenCalledTimes(1);
       expect(copyButton()).toHaveTextContent(/^Copy$/);
       expect(screen.getByText(LINE)).toBeInTheDocument();
+      // The hint was about that line.
+      hook.mockReturnValue(state({ data: { receipt: `${LINE} later` } }));
+      rerender(<SuspensionMessagePreview pubkey={PK} input={READY} open />);
+      expect(hintArea.textContent).toBe('');
       error.mockRestore();
     });
   });
