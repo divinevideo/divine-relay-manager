@@ -186,6 +186,16 @@ service = "divine-ai-detector"
 binding = "MODERATION_API"
 service = "divine-moderation-service"
 
+# Service binding to divine-name-server, for the age-review search's username
+# lookup (#446). Required, not a nicety: the name server is a Worker routed on
+# this zone (divine.video/.well-known/*), and a plain fetch to our own zone goes
+# to the zone origin instead. Production only: staging and local must not
+# resolve usernames against the production name server
+# (test/name-server-lookup-config.test.ts).
+[[services]]
+binding = "NAME_SERVER"
+service = "divine-name-server"
+
 # Durable Objects for persistent state
 [durable_objects]
 bindings = [

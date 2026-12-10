@@ -260,6 +260,8 @@ function buildReadApi(apiUrl: string, relayUrl: string) {
       adminApi.getAgeReviewFunnel(apiUrl, ageBand),
     getAgeReviewCaseCounts: (params?: { age_band?: string }) =>
       adminApi.getAgeReviewCaseCounts(apiUrl, params),
+    searchAgeReviewCases: (query: string) =>
+      adminApi.searchAgeReviewCases(apiUrl, query),
     getAgeReviewCase: (caseId: string) =>
       adminApi.getAgeReviewCase(apiUrl, caseId),
     getActiveAgeReviewCase: (pubkey: string) =>

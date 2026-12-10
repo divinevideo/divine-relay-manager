@@ -56,6 +56,33 @@ describe('account-status route', () => {
   });
 });
 
+describe('age-review search route', () => {
+  afterEach(() => vi.restoreAllMocks());
+  const adminEnv = { ALLOWED_ORIGINS: 'https://app.divine.video', ADMIN_API_KEY: 'test-admin-key' } as never;
+
+  const searchRequest = (headers?: HeadersInit) => new Request('https://worker.test/api/age-review/search', {
+    method: 'POST',
+    body: JSON.stringify({ q: 'skater' }),
+    headers,
+  });
+
+  it('dispatches POST /api/age-review/search to the search handler', async () => {
+    const handler = vi.spyOn(ageReview, 'handleSearchAgeReviewCases')
+      .mockResolvedValue(new Response('{}', { status: 200 }));
+    const res = await worker.fetch(searchRequest({ 'X-Admin-Key': 'test-admin-key' }), adminEnv, ctx);
+    expect(res.status).toBe(200);
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(await handler.mock.calls[0][0].json()).toEqual({ q: 'skater' });
+  });
+
+  it('sits behind the admin gate', async () => {
+    const handler = vi.spyOn(ageReview, 'handleSearchAgeReviewCases');
+    const res = await worker.fetch(searchRequest(), adminEnv, ctx);
+    expect(res.status).toBe(401);
+    expect(handler).not.toHaveBeenCalled();
+  });
+});
+
 describe('age-review update lifetime', () => {
   afterEach(() => vi.restoreAllMocks());
 

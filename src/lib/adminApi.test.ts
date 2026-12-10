@@ -50,6 +50,7 @@ import {
   isBlockedMediaAction,
   updateAgeReviewCase,
   getAgeReviewCaseCounts,
+  searchAgeReviewCases,
   bulkModerate,
   getBulkJobStatus,
   getBulkKindCounts,
@@ -98,6 +99,20 @@ class FakeWebSocket {
 describe('adminApi', () => {
   beforeEach(() => {
     mockFetch.mockReset();
+  });
+
+  describe('searchAgeReviewCases', () => {
+    it('POSTs the query in the body without putting it in the URL', async () => {
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ success: true, cases: [], truncated: false }) });
+
+      const result = await searchAgeReviewCases(API_URL, 'a b&c');
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${API_URL}/api/age-review/search`,
+        expect.objectContaining({ method: 'POST', body: JSON.stringify({ q: 'a b&c' }) }),
+      );
+      expect(result).toMatchObject({ success: true, truncated: false });
+    });
   });
 
   describe('getAgeReviewCaseCounts', () => {
