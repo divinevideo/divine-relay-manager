@@ -6,7 +6,7 @@ import { ensureSchema } from '../src/db';
 import { formatSuspensionEnd } from '../../shared/suspension';
 import {
   applyUnbanChoice, changeSuspensionEnd, endSuspensionRecord, handleChangeSuspensionEnd, replaceSuspensionRecord, runTimedSuspensionTick, TICK_BATCH,
-  type AccountNoticeAction, type KeycastStatusRead, type SuspensionIo, type SuspensionRecord,
+  type AccountNoticeAction, type KeycastStatusRead, type KeycastStatusVersioned, type SuspensionIo, type SuspensionRecord,
 } from '../src/timed-suspensions';
 import { liveSuspensionIo, tickSuspensionIo } from '../src/timed-suspensions-io';
 import { emptyManagementState, managementFake, suspension } from '../src/test-helpers/management-fake';
@@ -1699,6 +1699,26 @@ describe('the Keycast status version the timer read', () => {
     await runTimedSuspensionTick(env(), io, NOW);
 
     expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: 11 }]]);
+  });
+
+  // Phase 2 then retries from the record, so the version used has to be the one left there: the
+  // claim of this tick has overwritten the earlier one, and the fresh-read path makes no claim.
+  it.each([
+    ['a fresh read, with none stored', null, 12, inTurn<Read>(notSuspended)],
+    ['the relay\'s not-suspended answer', 11, 11, inTurn<Read>(at1, notSuspended)],
+  ])('a late-landed lift found by %s leaves the version it used for the Keycast retry', async (_label, stored, used, readSuspension) => {
+    await seed(PK, { attempts: 1, lift_suspended_at: SA1, lift_sent_at: SENT_EARLIER, lift_keycast_version: stored });
+    const io = fakeIo({
+      readSuspension, relayUnsuspendIf: async () => ({ outcome: 'not_suspended' as const }),
+      readKeycastStatusVersioned: inTurn<KeycastStatusVersioned>({ status: 'suspended', version: 12 }, { status: 'suspended', version: 13 }),
+      keycastActivate: async () => ({ success: false, error: 'timed out' }),
+    });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(await record()).toMatchObject({ status: 'keycast_pending', lift_keycast_version: used });
+    await runTimedSuspensionTick(env(), io, at(5));
+
+    expect(io.keycastActivate.mock.calls.map(c => c[2]?.expectedVersion)).toEqual([used, used]);
   });
 
   it('a retried lift replaces the version an earlier attempt stored, with null when this read has none', async () => {

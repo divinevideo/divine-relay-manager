@@ -2120,7 +2120,7 @@ export async function runTimedSuspensionTick(
       const res = await io.keycastActivate(pubkey, undefined, { expectedStatus: 'suspended', expectedVersion });
       if (res.success || res.notFound) return settle();
       if (res.conflict) {
-        // Changed in Keycast since the status read above.
+        // Changed in Keycast since the lift.
         if (await settleAfterConflict(cur, row.restore_notice)) summary.keycastSettled += 1;
         return;
       }
