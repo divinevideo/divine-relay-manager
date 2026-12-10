@@ -1,0 +1,56 @@
+{
+  "stack": "node",
+  "instance": "standard-4",
+  "setup": [
+    "npm ci --ignore-scripts",
+    "npm --prefix worker ci --legacy-peer-deps --ignore-scripts"
+  ],
+  "checks": [
+    {
+      "name": "root-test",
+      "command": "npm run test",
+      "kind": "unit",
+      "timeoutMs": 300000
+    },
+    {
+      "name": "worker-typecheck",
+      "command": "npm --prefix worker run typecheck",
+      "paths": [
+        "worker/**",
+        "shared/**"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "worker-test",
+      "command": "npm --prefix worker run test:run",
+      "paths": [
+        "worker/**",
+        "shared/**"
+      ],
+      "kind": "unit",
+      "timeoutMs": 300000
+    }
+  ],
+  "rules": [
+    {
+      "path": ".coding-box/rules.md",
+      "paths": [
+        "src/**",
+        "worker/**",
+        "shared/**"
+      ],
+      "description": "Root frontend and Cloudflare Worker Vitest/D1 setup, offline checks, and protected configs for divine-relay-manager."
+    }
+  ],
+  "protectedTestPaths": [
+    "package.json",
+    "package-lock.json",
+    "eslint.config.js",
+    "tsconfig.json",
+    "tsconfig.app.json",
+    "worker/package.json",
+    "worker/package-lock.json",
+    "worker/tsconfig.json"
+  ]
+}
