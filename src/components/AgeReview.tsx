@@ -224,6 +224,9 @@ export function AgeReview() {
     enabled: searching && !waitingForSearch,
     staleTime: 30_000,
     refetchInterval: 30_000,
+    // Each term is its own entry; drop them once unused instead of keeping
+    // every past search's rows for the session (the app default is Infinity).
+    gcTime: 5 * 60_000,
   });
 
   // Keep results hidden while the input and the debounced query differ.
