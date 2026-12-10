@@ -80,7 +80,7 @@ import { isResolutionLabel as isResolutionLabelEvent, recordResolutionLabel } fr
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
 import {
   applyUnbanChoice,
-  autoLiftEnabled, END_WITHDRAWN, markEndTold, type NoticeEnd, WITHDRAWN_REASON,
+  autoLiftEnabled, markEndTold, type NoticeEnd, WITHDRAWN_REASON,
   endSuspensionRecord,
   clearEndedEndTold,
   getSuspensionRecord,
@@ -104,10 +104,7 @@ import {
   type SuspensionDuration, type UnbanSuspensionChoice, type UnbanSuspensionState,
 } from '../../shared/suspension';
 import { checkSuspensionMessage, describeSuspensionMessage, type SuspensionMessage } from '../../shared/suspension-message';
-
-// The message as sent to moderation-service, which refuses a `length` without an end date (endsAt)
-// and an end date without one.
-type SuspensionNotice = SuspensionMessage & { length?: SuspensionDuration };
+import { suspendNotice, type SuspensionNotice } from './suspend-notice';
 
 const COORDINATED_AUTO_HIDE_ACTIONS = new Set<string>(AUTO_HIDE_STATE_ACTIONS);
 
@@ -2315,30 +2312,19 @@ async function runRelayRpc(
           }
         }
         enforceKeycastState('suspend', pubkey, () => suspendUser(pubkey, 'moderation', env, moderator), ctx);
-        // Which message follows what the person was last told. A recorded end is stated only
-        // while automatic lifting is on (an end nothing will act on would be untrue), and the
-        // flag is set only after moderation-service confirms the DM was sent. If the person was
-        // told an end date, that date is withdrawn when this suspend has no end, or when lifting
-        // is off (nothing lifts automatically, so the told date no longer applies); this is
-        // gated by the flag, not the switch. Otherwise today's plain notice, no flag write.
-        // A message goes with whichever it is. Its length is stated only beside the end date, and
-        // a withdrawal becomes part of it, so the person gets one notice with the reason in it.
+        // Which message follows what the person was last told: see suspendNotice, which the
+        // message preview also calls. The end_told write follows only a confirmed send.
         const db = env.DB;
-        const noticeReason = reason || 'Account suspended by moderator';
-        if (db && replaced.recorded && endsAt && autoLiftEnabled(env)) {
-          const key = { pubkey, setAt: replaced.setAt, endsAt };
-          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', noticeReason, ctx, endsAt, () => markEndTold(db, key, 1),
-            suspensionMessage && { ...suspensionMessage, ...(suspensionDuration && { length: suspensionDuration }) });
-        } else if (db && replaced.recorded && replaced.endToldBefore && (endsAt === null || !autoLiftEnabled(env))) {
-          // The last clause restates what the branch order already implies, to keep the rule readable.
-          const key = { pubkey, setAt: replaced.setAt, endsAt };
-          const [action, text] = suspensionMessage
-            ? ['ACCOUNT_SUSPENDED', noticeReason] as const
-            : ['ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON] as const;
-          notifyAccountState(env, pubkey, action, text, ctx, END_WITHDRAWN, () => markEndTold(db, key, 0), suspensionMessage);
-        } else {
-          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', noticeReason, ctx, undefined, undefined, suspensionMessage);
-        }
+        const notice = suspendNotice({
+          endsAt, recorded: Boolean(db) && replaced.recorded, endToldBefore: replaced.recorded && replaced.endToldBefore,
+          autoLift: autoLiftEnabled(env), reason: reason || 'Account suspended by moderator',
+          message: suspensionMessage, duration: suspensionDuration,
+        });
+        const told = notice.markTold;
+        const markTold = db && replaced.recorded && told !== undefined
+          ? () => markEndTold(db, { pubkey, setAt: replaced.setAt, endsAt }, told)
+          : undefined;
+        notifyAccountState(env, pubkey, notice.action, notice.reason, ctx, notice.end, markTold, notice.suspension);
         if (suspensionField !== undefined) {
           suspensionResponse = {
             endsAt: recorded ? endsAt : null, recorded, decisionRecorded, ...(suspensionMessage && { messageRecorded }),
