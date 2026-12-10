@@ -490,19 +490,20 @@ describe('lift_sent_at and last_prompted_at', () => {
   });
 });
 
-describe('restored-message columns', () => {
+describe('the columns a lift fills in for its restore', () => {
   const stamp = '2026-11-20T00:00:00.000Z';
   const setNotice = (status: string) => DB.prepare(`UPDATE timed_suspensions SET status = ?, restore_notice = 'failed',
-    restore_notice_attempts = 1, restore_notice_at = ?, restore_notice_alerted_at = ? WHERE pubkey = ?`)
+    restore_notice_attempts = 1, restore_notice_at = ?, restore_notice_alerted_at = ?, lift_keycast_version = 7 WHERE pubkey = ?`)
     .bind(status, stamp, stamp, PK).run();
   const notice = async () => {
     const row = (await getSuspensionRecord(DB, PK))!;
     return {
       restore_notice: row.restore_notice, restore_notice_attempts: row.restore_notice_attempts,
       restore_notice_at: row.restore_notice_at, restore_notice_alerted_at: row.restore_notice_alerted_at,
+      lift_keycast_version: row.lift_keycast_version,
     };
   };
-  const cleared = { restore_notice: null, restore_notice_attempts: 0, restore_notice_at: null, restore_notice_alerted_at: null };
+  const cleared = { restore_notice: null, restore_notice_attempts: 0, restore_notice_at: null, restore_notice_alerted_at: null, lift_keycast_version: null };
 
   it('a moderator re-suspend of a lifted row resets them, so no resend follows', async () => {
     await force(PK, 'active');
@@ -525,13 +526,23 @@ describe('restored-message columns', () => {
     expect(await notice()).toEqual(cleared);
   });
 
+  // The same suspension with a new end: the version belongs with the lift attempt that is forgotten.
+  it('Change end date on an active row forgets the Keycast version of an earlier lift attempt', async () => {
+    await force(PK, 'active');
+    await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
+    expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD })).toMatchObject({ created: false });
+    expect((await getSuspensionRecord(DB, PK))!.lift_keycast_version).toBeNull();
+  });
+
   it('casSuspensionRecord writes them', async () => {
     await force(PK, 'active');
     expect(await casSuspensionRecord(DB, PK, 3, {
       restore_notice: 'sending', restore_notice_attempts: 1, restore_notice_at: stamp, restore_notice_alerted_at: stamp,
+      lift_keycast_version: 9,
     })).toBe(true);
     expect(await notice()).toEqual({
       restore_notice: 'sending', restore_notice_attempts: 1, restore_notice_at: stamp, restore_notice_alerted_at: stamp,
+      lift_keycast_version: 9,
     });
   });
 });

@@ -66,21 +66,23 @@ const envOff = (...value: [] | [string | undefined]) =>
 type Seed = Partial<Pick<SuspensionRecord,
   'status' | 'ends_at' | 'attempts' | 'last_error' | 'last_attempt_at' | 'last_alerted_at' | 'claimed_at' | 'version'
   | 'end_told' | 'lift_suspended_at' | 'lift_sent_at' | 'last_prompted_at' | 'set_at' | 'changed_at'
-  | 'restore_notice' | 'restore_notice_attempts' | 'restore_notice_at' | 'restore_notice_alerted_at'>>;
+  | 'restore_notice' | 'restore_notice_attempts' | 'restore_notice_at' | 'restore_notice_alerted_at'
+  | 'lift_keycast_version'>>;
 // set_at defaults to SA1: the record is for the relay suspension at SA1, so SA2 is one it does not know.
 async function seed(pubkey: string, s: Seed = {}) {
   await DB.prepare(`
     INSERT INTO timed_suspensions
       (pubkey, ends_at, status, set_by, set_at, version, attempts, last_error, last_attempt_at, last_alerted_at, claimed_at,
        end_told, lift_suspended_at, lift_sent_at, last_prompted_at, changed_at,
-       restore_notice, restore_notice_attempts, restore_notice_at, restore_notice_alerted_at)
-    VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       restore_notice, restore_notice_attempts, restore_notice_at, restore_notice_alerted_at, lift_keycast_version)
+    VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).bind(
     pubkey, s.ends_at === undefined ? ONE_MIN_AGO : s.ends_at, s.status ?? 'active', s.set_at ?? SA1, s.version ?? 1,
     s.attempts ?? 0, s.last_error ?? null, s.last_attempt_at ?? null, s.last_alerted_at ?? null, s.claimed_at ?? null,
     s.end_told ?? 0, s.lift_suspended_at ?? null, s.lift_sent_at ?? null, s.last_prompted_at ?? null,
     s.changed_at ?? null,
     s.restore_notice ?? null, s.restore_notice_attempts ?? 0, s.restore_notice_at ?? null, s.restore_notice_alerted_at ?? null,
+    s.lift_keycast_version ?? null,
   ).run();
 }
 const record = (pubkey = PK) =>
@@ -144,6 +146,46 @@ function inTurn<T>(...answers: Array<T | (() => Promise<T>)>): () => Promise<T> 
   return async () => {
     const a = answers[Math.min(i++, answers.length - 1)];
     return typeof a === 'function' ? (a as () => Promise<T>)() : a;
+  };
+}
+
+// D1 with the first statement that `matches` picks out replaced by a failed call.
+function failingOnce(matches: (sql: string) => boolean): { db: D1Database; failed: () => boolean } {
+  let failed = false;
+  const db = new Proxy(DB, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql: string) => {
+          if (!failed && matches(sql)) { failed = true; throw new Error('D1 blip'); }
+          return target.prepare(sql);
+        };
+      }
+      const v = Reflect.get(target, prop, target);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+  return { db, failed: () => failed };
+}
+
+// A Keycast with status_version: every status write moves it, and a conditional activate is
+// refused unless the account is suspended at the version named.
+function keycastAt(version: number, status: KeycastStatusRead = 'suspended') {
+  const kc = { status, version };
+  const activate: SuspensionIo['keycastActivate'] = async (_pk, _actor, opts) => {
+    if (kc.status !== 'suspended' || (typeof opts?.expectedVersion === 'number' && opts.expectedVersion !== kc.version)) {
+      return { success: false, status: 409, conflict: true, error: '409: {"error":"status_mismatch: x"}' };
+    }
+    kc.status = 'active';
+    kc.version += 1;
+    return { success: true };
+  };
+  return {
+    kc, activate,
+    suspendInKeycastOnly: () => { kc.status = 'suspended'; kc.version += 1; },
+    reads: {
+      readKeycastStatus: async () => kc.status,
+      readKeycastStatusVersioned: async () => ({ status: kc.status, version: kc.version }),
+    },
   };
 }
 
@@ -1524,7 +1566,7 @@ describe('the Keycast status version the timer read', () => {
     expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: 23 }]]);
   });
 
-  it('Phase 2 activates against its own read', async () => {
+  it('Phase 2 with no stored version (a row already pending at upgrade) activates against its own read', async () => {
     await seed(PK, { status: 'keycast_pending', attempts: 1 });
     const io = fakeIo({ readKeycastStatusVersioned: versioned(9) });
 
@@ -1532,6 +1574,122 @@ describe('the Keycast status version the timer read', () => {
 
     expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: 9 }]]);
     expect(await record()).toMatchObject({ status: 'lifted' });
+  });
+
+  // Phase 2 reads Keycast afresh, and adopting that read's version would undo a suspension made
+  // only in Keycast since the lift. It sends the version the lift was based on instead.
+  it('a Keycast-only suspension between ticks is not undone by Phase 2, and a person is told', async () => {
+    await seed(PK);
+    const keycast = keycastAt(5);
+    let timedOut = false;
+    const io = fakeIo({
+      ...keycast.reads,
+      keycastActivate: async (...args) => {
+        if (timedOut) return keycast.activate(...args);
+        timedOut = true;
+        return { success: false, error: 'timed out' };
+      },
+    });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+    expect(await record()).toMatchObject({ status: 'keycast_pending', lift_keycast_version: 5 });
+    keycast.suspendInKeycastOnly();
+    await runTimedSuspensionTick(env(), io, at(5));
+    await runTimedSuspensionTick(env(), io, at(10));
+
+    expect(keycast.kc).toEqual({ status: 'suspended', version: 6 });
+    expect(io.keycastActivate.mock.calls.map(c => c[2]?.expectedVersion)).toEqual([5, 5]);
+    expect(await record()).toMatchObject({ status: 'lifted' });
+    expect(io.alert.mock.calls.map(c => String(c[0])).join('\n')).toContain(`${PK}: keycast step, the relay lift landed but Keycast shows`);
+  });
+
+  it('a D1 failure while settling a refused activate does not lead to a later activate', async () => {
+    await seed(PK);
+    const keycast = keycastAt(5);
+    let suspended = false;
+    const io = fakeIo({
+      ...keycast.reads,
+      keycastActivate: async (...args) => {
+        if (!suspended) { suspended = true; keycast.suspendInKeycastOnly(); }
+        return keycast.activate(...args);
+      },
+    });
+    const { db, failed } = failingOnce(sql => suspended && /^UPDATE timed_suspensions SET status = \?/.test(sql));
+
+    await runTimedSuspensionTick({ ...env(), DB: db }, io, NOW);
+    expect(failed()).toBe(true);
+    expect(await record()).toMatchObject({ status: 'keycast_pending' });
+    await runTimedSuspensionTick(env(), io, at(5));
+    await runTimedSuspensionTick(env(), io, at(10));
+
+    expect(keycast.kc).toEqual({ status: 'suspended', version: 6 });
+    expect(await record()).toMatchObject({ status: 'lifted' });
+  });
+
+  it('a lift recovered from a crashed tick activates against the version that tick read', async () => {
+    await seed(PK);
+    const keycast = keycastAt(5);
+    const io = fakeIo({ ...keycast.reads, keycastActivate: keycast.activate });
+    // The claim and the relay lift land; every later write of that tick fails, as in a crash.
+    let lifted = false;
+    io.relayUnsuspendIf.mockImplementation(async () => { lifted = true; return { outcome: 'lifted' as const }; });
+    const crashed = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            if (lifted && !sql.trimStart().startsWith('SELECT')) throw new Error('gone');
+            return target.prepare(sql);
+          };
+        }
+        const v = Reflect.get(target, prop, target);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+
+    await runTimedSuspensionTick({ ...env(), DB: crashed }, io, NOW);
+    expect(await record()).toMatchObject({ status: 'lifting', lift_keycast_version: 5 });
+    keycast.suspendInKeycastOnly();
+    io.readSuspension.mockImplementation(async () => ({ suspended: false }));
+    await runTimedSuspensionTick(env(), io, at(20));
+
+    expect(io.keycastActivate.mock.calls.map(c => c[2]?.expectedVersion)).toEqual([5]);
+    expect(keycast.kc).toEqual({ status: 'suspended', version: 6 });
+  });
+
+  // The lift that landed was an earlier tick's, so the version that tick read is the one it was
+  // based on; this tick's read may already show a Keycast-only suspension made since.
+  it.each([
+    ['a fresh read', inTurn<Read>(notSuspended)],
+    ['the relay\'s not-suspended answer', inTurn<Read>(at1, notSuspended)],
+  ])('a late-landed lift found by %s activates against the version its own tick read', async (_label, readSuspension) => {
+    await seed(PK, { attempts: 1, lift_suspended_at: SA1, lift_sent_at: SENT_EARLIER, lift_keycast_version: 11 });
+    const io = fakeIo({
+      readSuspension, relayUnsuspendIf: async () => ({ outcome: 'not_suspended' as const }),
+      readKeycastStatusVersioned: versioned(12),
+    });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+
+    expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: 11 }]]);
+  });
+
+  it('a retried lift replaces the version an earlier attempt stored, with null when this read has none', async () => {
+    await seed(PK, { attempts: 1, lift_suspended_at: SA1, lift_sent_at: SENT_EARLIER, lift_keycast_version: 11 });
+    const io = fakeIo({ readKeycastStatusVersioned: versioned(null), keycastActivate: async () => ({ success: false, error: '502' }) });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+
+    expect(io.keycastActivate.mock.calls[0][2]).toEqual({ expectedStatus: 'suspended', expectedVersion: null });
+    expect(await record()).toMatchObject({ status: 'keycast_pending', lift_keycast_version: null });
+  });
+
+  it('Phase 2 with no stored version and none read sends the status-only precondition', async () => {
+    await seed(PK, { status: 'keycast_pending', attempts: 1 });
+    const io = fakeIo({ readKeycastStatusVersioned: versioned(null) });
+
+    await runTimedSuspensionTick(env(), io, NOW);
+
+    expect(io.keycastActivate.mock.calls).toEqual([[PK, undefined, { expectedStatus: 'suspended', expectedVersion: null }]]);
   });
 
   it('a Keycast without status_version gets the status-only precondition', async () => {

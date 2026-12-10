@@ -28,6 +28,9 @@ export interface SuspensionRecord {
   // to send it by hand.
   restore_notice: RestoreNoticeState | null; restore_notice_attempts: number;
   restore_notice_at: string | null; restore_notice_alerted_at: string | null;
+  // Keycast's status_version when the tick whose relay lift this is read it (migration 0028). Null
+  // when Keycast returned none.
+  lift_keycast_version: number | null;
 }
 
 export type RestoreNoticeState = 'sending' | 'sent' | 'failed' | 'unconfirmed' | 'withheld';
@@ -149,7 +152,7 @@ export async function replaceSuspensionRecord(
       changed_by = NULL, changed_at = NULL, attempts = 0, last_error = NULL, last_attempt_at = NULL,
       last_alerted_at = NULL, claimed_at = NULL, lift_suspended_at = NULL, lift_sent_at = NULL, last_prompted_at = NULL,
       restore_notice = NULL, restore_notice_attempts = 0, restore_notice_at = NULL, restore_notice_alerted_at = NULL,
-      version = timed_suspensions.version + 1
+      lift_keycast_version = NULL, version = timed_suspensions.version + 1
     WHERE timed_suspensions.status <> 'lifting'
     RETURNING end_told, set_at
   `).bind(a.pubkey, a.endsAt, a.moderator, now).first<{ end_told: number; set_at: string }>();
@@ -220,9 +223,9 @@ export async function changeSuspensionEnd(
   // A stored target that is not a valid time is cleared too: no lift can be conditional on it, and
   // the tick's failure for it says to set the end date again.
   // The new end resets the attempts, and with them the evidence of a lift sent before it
-  // (lift_sent_at): a later "not suspended" is then not taken for the timer's own late lift, and
-  // a person is asked to check (closeNotSuspended). The manual-lift prompt stamp resets with the
-  // alert stamp, so the new end is prompted afresh.
+  // (lift_sent_at, and the Keycast version read for it): a later "not suspended" is then not taken
+  // for the timer's own late lift, and a person is asked to check (closeNotSuspended). The
+  // manual-lift prompt stamp resets with the alert stamp, so the new end is prompted afresh.
   if (row && (row.status === 'active' || row.status === 'cancelled_ban')) {
     const stored = row.lift_suspended_at;
     const target = stored !== null && (parseRelayTime(stored) === null
@@ -231,7 +234,7 @@ export async function changeSuspensionEnd(
       UPDATE timed_suspensions
       SET ends_at = ?, changed_by = ?, changed_at = ?, status = 'active', attempts = 0, last_error = NULL,
           last_attempt_at = NULL, last_alerted_at = NULL, lift_suspended_at = ?, lift_sent_at = NULL,
-          last_prompted_at = NULL, version = version + 1
+          last_prompted_at = NULL, lift_keycast_version = NULL, version = version + 1
       WHERE pubkey = ? AND version = ?
       RETURNING end_told, set_at
     `).bind(a.endsAt, a.moderator, now, target, a.pubkey, row.version).first<{ end_told: number; set_at: string }>();
@@ -250,7 +253,7 @@ export async function changeSuspensionEnd(
           attempts = 0, last_error = NULL, last_attempt_at = NULL, last_alerted_at = NULL, claimed_at = NULL,
           lift_suspended_at = NULL, lift_sent_at = NULL, last_prompted_at = NULL,
           restore_notice = NULL, restore_notice_attempts = 0, restore_notice_at = NULL, restore_notice_alerted_at = NULL,
-          version = version + 1
+          lift_keycast_version = NULL, version = version + 1
       WHERE pubkey = ? AND version = ?
       RETURNING end_told, set_at
     `).bind(a.endsAt, a.moderator, now, a.pubkey, row.version).first<{ end_told: number; set_at: string }>();
@@ -273,11 +276,13 @@ export async function changeSuspensionEnd(
 type CasFields = Partial<Pick<SuspensionRecord,
   'status' | 'attempts' | 'last_error' | 'last_attempt_at' | 'last_alerted_at' | 'claimed_at' | 'end_told'
   | 'lift_suspended_at' | 'lift_sent_at' | 'last_prompted_at' | 'changed_by' | 'changed_at'
-  | 'restore_notice' | 'restore_notice_attempts' | 'restore_notice_at' | 'restore_notice_alerted_at'>>;
+  | 'restore_notice' | 'restore_notice_attempts' | 'restore_notice_at' | 'restore_notice_alerted_at'
+  | 'lift_keycast_version'>>;
 const CAS_COLUMNS = [
   'status', 'attempts', 'last_error', 'last_attempt_at', 'last_alerted_at', 'claimed_at', 'end_told',
   'lift_suspended_at', 'lift_sent_at', 'last_prompted_at', 'changed_by', 'changed_at',
   'restore_notice', 'restore_notice_attempts', 'restore_notice_at', 'restore_notice_alerted_at',
+  'lift_keycast_version',
 ] as const;
 
 // Which notice the told-end flag describes: the period (`set_at`) and the end date (`ends_at`)
@@ -1579,16 +1584,19 @@ export async function runTimedSuspensionTick(
   // a fresh read (the next tick finds it again), or 'keycast_pending'
   // (Phase 2 retries Keycast). Never back to 'active' once recorded: the relay lift has landed.
   // `setAt` is the record's set_at as read, naming the period whose told end date the restore clears.
-  // `keycastVersion` is the status_version from Phase 1's Keycast read, taken before the relay
-  // lift, so the activate is refused if any Keycast status write landed since (null: a Keycast
-  // without the field, and the status-only check applies).
+  // `keycastVersion` is the status_version the lift was based on: from the Keycast read of the tick
+  // that sent it, taken before the relay lift, so the activate is refused if any Keycast status
+  // write landed since (null: a Keycast without the field, and the status-only check applies). It is
+  // stored with keycast_pending, so Phase 2's retry stays conditional on the same version.
   const finishLift = async (cur: RowCursor, setAt: string, keycastVersion: number | null): Promise<void> => {
     const pubkey = cur.pubkey;
     // Losing this CAS means a manual Unsuspend ended the record during the relay call and
     // sent its own restored message, so stop with none. The opposite ordering, a manual
     // Unsuspend just after this CAS, sends a second restored message: accepted (F13; manual
     // Unsuspend does not consult the timer record, only the ban list).
-    if (!(await cas(cur, { status: 'keycast_pending', attempts: 0, last_error: null, claimed_at: null }))) {
+    if (!(await cas(cur, {
+      status: 'keycast_pending', attempts: 0, last_error: null, claimed_at: null, lift_keycast_version: keycastVersion,
+    }))) {
       console.log(`[timedSuspensionTick] ${pubkey} was ended by a moderator during the lift; no message sent`);
       return;
     }
@@ -1756,10 +1764,13 @@ export async function runTimedSuspensionTick(
       const ban = banRead.status === 'fulfilled' ? banRead.value : 'unknown';
       const keycast = keycastRead.status === 'fulfilled' ? keycastRead.value?.status : 'unknown';
       // Kept for the activate after the relay lift (finishLift): this read comes first, so a
-      // re-suspend in between moves Keycast's version and the activate is refused.
+      // re-suspend in between moves Keycast's version and the activate is refused. When the lift
+      // that landed was an earlier tick's, that tick's version (on the row as read) is used
+      // instead: this read may already show a suspension made only in Keycast since then.
       const keycastVersion = keycastRead.status === 'fulfilled' && Number.isSafeInteger(keycastRead.value?.version)
         ? keycastRead.value.version
         : null;
+      const earlierLiftVersion = row.lift_keycast_version ?? keycastVersion;
       const why = (read: PromiseSettledResult<unknown>) =>
         (read.status === 'rejected' ? `: ${errorText(read.reason)}` : '');
       // A relay ban cancels the timer, whatever Keycast answers: every ban goes to the relay. A ban
@@ -1813,7 +1824,7 @@ export async function runTimedSuspensionTick(
           const repair = await repairLandedLift(cur, row.lift_suspended_at);
           if (repair === 'changed') return closeReplaced(cur, row.lift_suspended_at);
           if (repair === 'failed') return;
-          return finishLift(cur, row.set_at, keycastVersion);
+          return finishLift(cur, row.set_at, earlierLiftVersion);
         }
         // Lifted some other way (age review cleared it, say): done, with no message and no
         // Keycast change (spec decision 12).
@@ -1882,8 +1893,12 @@ export async function runTimedSuspensionTick(
       // stands between it and the call below, and a crash after the call must still leave the
       // record that a lift of this target was attempted (earlierLiftOnRecord). It means attempted,
       // not delivered: the io reports a request that never left the worker as a failure too, and
-      // that is treated the same, as the attempts-based rule before it was.
-      if (!(await cas(cur, { status: 'lifting', claimed_at: nowIso, lift_suspended_at: target, lift_sent_at: nowIso }))) {
+      // that is treated the same, as the attempts-based rule before it was. The Keycast version goes
+      // with it, so a lift Phase 0 recovers after a crash is still based on this tick's read.
+      if (!(await cas(cur, {
+        status: 'lifting', claimed_at: nowIso, lift_suspended_at: target, lift_sent_at: nowIso,
+        lift_keycast_version: keycastVersion,
+      }))) {
         console.log(`[timedSuspensionTick] ${pubkey} changed before the claim; skipped`);
         return;
       }
@@ -1906,7 +1921,7 @@ export async function runTimedSuspensionTick(
         if (earlierLiftOnRecord(row)) {
           console.log(`[timedSuspensionTick] ${pubkey}: an earlier lift of suspended_at ${row.lift_suspended_at} `
             + 'landed before this call; finishing the lift');
-          return finishLift(cur, row.set_at, keycastVersion);
+          return finishLift(cur, row.set_at, earlierLiftVersion);
         }
         return closeNotSuspended(cur, row);
       }
@@ -2025,8 +2040,11 @@ export async function runTimedSuspensionTick(
       }
       if (check !== 'clear') return;
       // Conditional, like Phase 1: Keycast activates only an account still suspended and still at
-      // the status_version read above (when Keycast returned one).
-      const expectedVersion = Number.isSafeInteger(read.version) ? read.version : null;
+      // the status_version the lift was based on. Not the one read above: a suspension made only in
+      // Keycast since the lift has moved that one, and adopting it would undo the suspension. With
+      // none stored (a Keycast without the field then, or a row from before the column), the read
+      // above is all there is, and without one there either the status-only check applies.
+      const expectedVersion = row.lift_keycast_version ?? (Number.isSafeInteger(read.version) ? read.version : null);
       const res = await io.keycastActivate(pubkey, undefined, { expectedStatus: 'suspended', expectedVersion });
       if (res.success || res.notFound) return settle();
       if (res.conflict) {

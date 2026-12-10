@@ -287,7 +287,7 @@ describe('timed_suspensions schema', () => {
     } finally { await fresh.dispose(); }
   });
 
-  it('ensureSchema adds the restore_notice columns to a table created by 0021 and is idempotent', async () => {
+  it('ensureSchema adds the restore_notice columns and lift_keycast_version to a table created by 0021 and is idempotent', async () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
       const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
@@ -295,9 +295,10 @@ describe('timed_suspensions schema', () => {
       await insertRow(db2);
       await ensureSchema(db2);
       await ensureSchema(db2);
-      const row = await db2.prepare(`SELECT restore_notice, restore_notice_attempts, restore_notice_at, restore_notice_alerted_at
-        FROM timed_suspensions WHERE pubkey = ?`).bind(PK).first();
-      expect(row).toEqual({ restore_notice: null, restore_notice_attempts: 0, restore_notice_at: null, restore_notice_alerted_at: null });
+      const row = await db2.prepare(`SELECT restore_notice, restore_notice_attempts, restore_notice_at, restore_notice_alerted_at,
+        lift_keycast_version FROM timed_suspensions WHERE pubkey = ?`).bind(PK).first();
+      expect(row).toEqual({ restore_notice: null, restore_notice_attempts: 0, restore_notice_at: null, restore_notice_alerted_at: null,
+        lift_keycast_version: null });
     } finally { await fresh.dispose(); }
   });
 
