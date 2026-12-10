@@ -2,6 +2,7 @@ import { Fragment, useState, useMemo, useEffect, useCallback } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAdminApi, useApiUrl } from "@/hooks/useAdminApi";
+import { ApiError } from "@/lib/adminApi";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -311,7 +312,14 @@ export function AgeReview() {
   // moderator or the cron closed does not stay open here with live actions.
   const { data: fetchedCaseData } = useQuery({
     queryKey: ['age-review-case', selectedCaseId],
-    queryFn: () => api.getAgeReviewCase(selectedCaseId!),
+    // A 404 is definitive (retention deleted the case), so it becomes the data
+    // rather than an error: a failed read keeps the row seeded above as its
+    // data, and the pane went on showing a deleted case. As data it also stays
+    // put through a later failed read.
+    queryFn: () => api.getAgeReviewCase(selectedCaseId!).catch((err: unknown) => {
+      if (err instanceof ApiError && err.statusCode === 404) return { success: true, case: null };
+      throw err;
+    }),
     enabled: !!selectedCaseId && !inFilteredList,
     staleTime: 30_000,
     refetchInterval: 30_000,

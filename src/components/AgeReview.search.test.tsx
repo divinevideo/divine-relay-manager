@@ -9,6 +9,7 @@ import { useEffect } from 'react';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import type { AgeReviewCase } from '../../shared/age-review';
 import { AgeReview } from './AgeReview';
+import { ApiError } from '@/lib/adminApi';
 
 // How many times the detail pane mounted. The real one keeps an unsaved
 // resolution note in its own state, so a remount loses it.
@@ -626,6 +627,30 @@ describe('AgeReview search', () => {
 
     await waitFor(() => expect(screen.queryByText('Detail for listed-case')).not.toBeInTheDocument());
     expect(screen.getByText('Select a case to view details')).toBeInTheDocument();
+  });
+
+  it('closes the open case once the list drops it and its read says it no longer exists', async () => {
+    // The pane's per-case entry is seeded with the list row, and a failed read
+    // keeps that data, so a case retention deleted stayed on screen.
+    getAgeReviewCase.mockRejectedValue(new ApiError('Case not found', 404));
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole('button', { name: /ffffffff/ }));
+    await screen.findByText('Detail for listed-case');
+
+    getAgeReviewCases.mockResolvedValue({ success: true, cases: [] });
+    await act(() => client.invalidateQueries({ queryKey: ['age-review-cases'] }));
+
+    await waitFor(() => expect(screen.queryByText('Detail for listed-case')).not.toBeInTheDocument());
+    expect(getAgeReviewCase).toHaveBeenCalledWith('listed-case');
+
+    // A later failed read must not bring the deleted case back.
+    getAgeReviewCase.mockRejectedValue(new ApiError('Service unavailable', 503));
+    const readsBefore = getAgeReviewCase.mock.calls.length;
+    await act(() => client.invalidateQueries({ queryKey: ['age-review-case', 'listed-case'] }));
+    await waitFor(() => expect(getAgeReviewCase.mock.calls.length).toBeGreaterThan(readsBefore));
+    await waitFor(() => expect(client.getQueryState(['age-review-case', 'listed-case'])?.status).toBe('error'));
+    expect(screen.queryByText('Detail for listed-case')).not.toBeInTheDocument();
   });
 
   it('does not search the next environment with the term typed in the last one', async () => {
