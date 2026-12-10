@@ -14,6 +14,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { SuspensionMessageFields, type SuspensionMessageDraft } from './SuspensionMessageFields';
+import { SuspensionMessagePreview, type SuspensionMessagePreviewInput } from './SuspensionMessagePreview';
 import { cn } from '@/lib/utils';
 import { SUSPENSION_END_UNAVAILABLE } from '@/lib/suspensionEndText';
 import {
@@ -34,6 +35,8 @@ interface SuspensionDurationDialogProps {
   currentEndsAt?: string | null;
   /** Suspend mode: the server is known not to tell people the length or end (automatic lifting is off). */
   endNotTold?: boolean;
+  /** Suspend mode: the account, for the "Message they'll get" preview. Without it no preview shows. */
+  pubkey?: string;
   isPending: boolean;
   /** null: no end date (suspend mode only). `message` is what to tell the person, always given in suspend mode and never in change mode. The dialog closes once this resolves, and stays open if it throws. */
   onConfirm(duration: SuspensionDuration | null, message?: SuspensionMessage): void | Promise<void>;
@@ -71,7 +74,7 @@ export function SuspensionDurationDialog(p: SuspensionDurationDialogProps) {
   );
 }
 
-function DurationForm({ open, onOpenChange, mode, currentEndsAt, endNotTold, isPending, onConfirm }: SuspensionDurationDialogProps) {
+function DurationForm({ open, onOpenChange, mode, currentEndsAt, endNotTold, pubkey, isPending, onConfirm }: SuspensionDurationDialogProps) {
   const ids = useId();
   const [length, setLength] = useState('');
   const [unit, setUnit] = useState<SuspensionUnit>('days');
@@ -86,6 +89,14 @@ function DurationForm({ open, onOpenChange, mode, currentEndsAt, endNotTold, isP
     : checkSuspensionDuration({ value: Number(length), unit });
   const message = mode === 'suspend' ? checkSuspensionMessage(draft) : undefined;
   const valid = (openEnded || checked.ok) && message?.ok !== false;
+
+  // What the preview box can show: nothing to ask for until a reason is picked and every field
+  // passes the checks above. The preview never decides whether Suspend is enabled.
+  const previewInput: SuspensionMessagePreviewInput = !draft.reason
+    ? { kind: 'no_reason' }
+    : (openEnded || checked.ok) && message?.ok
+      ? { kind: 'ready', duration: openEnded ? null : (checked as { ok: true; duration: SuspensionDuration }).duration, message: message.message }
+      : { kind: 'invalid' };
 
   // isPending arrives a render late, so a second click straight after the first still reads false.
   const inFlight = useRef(false);
@@ -177,6 +188,8 @@ function DurationForm({ open, onOpenChange, mode, currentEndsAt, endNotTold, isP
       </div>
 
       {mode === 'suspend' && <SuspensionMessageFields draft={draft} onChange={setDraft} disabled={isPending} />}
+
+      {mode === 'suspend' && pubkey && <SuspensionMessagePreview pubkey={pubkey} input={previewInput} open={open} />}
 
       <DialogFooter>
         <Button variant="outline" onClick={() => onOpenChange(false)} disabled={isPending}>Cancel</Button>

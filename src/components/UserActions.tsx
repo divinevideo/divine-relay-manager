@@ -633,6 +633,8 @@ export function UserActions({
             currentEndsAt={timer.record === undefined ? undefined : timer.record?.endsAt ?? null}
             // autoLift is also false while the list is unread; a record or null means it has answered.
             endNotTold={timer.record !== undefined && !timer.autoLift}
+            // The account the message preview is for (suspend mode only; the dialog decides).
+            pubkey={pubkey}
             isPending={dialogMode === 'change' ? changeEnd.isPending : suspendUserMutation.isPending}
             onConfirm={async (duration, message) => {
               // The account and report are taken at the click, like every action here.

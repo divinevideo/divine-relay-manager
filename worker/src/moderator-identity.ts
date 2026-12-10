@@ -161,6 +161,7 @@ const READ_ONLY_POSTS = new Set([
   '/api/summarize-user',
   '/api/moderate-media/lift-check',
   '/api/age-review/search',
+  '/api/suspensions/message-preview',
 ]);
 
 // POST routes that change state but are not moderation actions, so nothing

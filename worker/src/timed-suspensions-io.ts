@@ -111,7 +111,7 @@ export function liveSuspensionIo(env: SuspensionIoEnv, notify: SuspensionIo['not
 // Stops waiting for `work` after `ms` and rejects with a TimeoutError. A race as well as an abort,
 // so it holds for every part of the work: a secret lookup, a service binding that ignores the
 // signal, a response body that never ends.
-async function withTimeLimit<T>(what: string, ms: number, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+export async function withTimeLimit<T>(what: string, ms: number, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController();
   let timer!: ReturnType<typeof setTimeout>;
   const expired = new Promise<never>((_, reject) => {

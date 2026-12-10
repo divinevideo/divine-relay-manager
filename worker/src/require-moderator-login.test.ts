@@ -141,7 +141,7 @@ describe('REQUIRE_MODERATOR_LOGIN on', () => {
     },
   );
 
-  it.each(['/api/summarize-user', '/api/moderate-media/lift-check', '/api/age-review/search'])('leaves the read-only POST %s alone', async (path) => {
+  it.each(['/api/summarize-user', '/api/moderate-media/lift-check', '/api/age-review/search', '/api/suspensions/message-preview'])('leaves the read-only POST %s alone', async (path) => {
     const res = await call({ url: `https://api.test${path}`, body: {}, headers: await browser() });
     expect(res.code).not.toBe('moderator_login_required');
   });
@@ -200,13 +200,13 @@ describe('needsModeratorLogin: which requests are writes', () => {
     expect(await r.json()).toEqual({ method: 'listbannedpubkeys', params: [] });
   });
 
-  it.each(['/api/summarize-user', '/api/moderate-media/lift-check'])('POST %s is a read', async (path) => {
+  it.each(['/api/summarize-user', '/api/moderate-media/lift-check', '/api/suspensions/message-preview'])('POST %s is a read', async (path) => {
     expect(await needsModeratorLogin(req('POST', path, '{}'), path)).toBe(false);
   });
 
   // Only the POST reads: the exemption must not cover a write added later on
   // the same path.
-  it.each(['/api/summarize-user', '/api/moderate-media/lift-check', '/api/age-review/search'].flatMap(
+  it.each(['/api/summarize-user', '/api/moderate-media/lift-check', '/api/age-review/search', '/api/suspensions/message-preview'].flatMap(
     path => ['PUT', 'PATCH', 'DELETE'].map(method => [method, path]),
   ))('%s %s still needs a login', async (method, path) => {
     expect(await needsModeratorLogin(req(method, path, '{}'), path)).toBe(true);

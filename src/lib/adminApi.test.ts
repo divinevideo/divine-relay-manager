@@ -4,6 +4,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { unbanOutcomeToast } from './unbanOutcomeToast';
 import { SUSPENSION_END_UNAVAILABLE } from './suspensionEndText';
+import { subscribeModeratorLoginRequired } from './moderatorLoginRequired';
 import {
   fetchResolutionState,
   fetchResolutionLabelTargets,
@@ -59,6 +60,8 @@ import {
   decideSexualQuarantine,
   suspendPubkey,
   unsuspendPubkey,
+  previewSuspensionMessage,
+  previewFailureFrom,
   ApiError,
   BanNotConfirmedError,
   type UnsignedEvent,
@@ -2773,6 +2776,81 @@ describe('adminApi', () => {
       const result = await fetchResolutionLabelTargets(API_URL);
 
       expect(result.oldestCovered).toBeNull();
+    });
+  });
+  describe('previewSuspensionMessage', () => {
+    const PK = 'ab'.repeat(32);
+    const SUSPENSION = { duration: { value: 3, unit: 'days' as const }, message: { reason: 'harassment_dms' as const, note: 'Invented.\nTwo lines.' } };
+    function mockFetchOnce(body: unknown, ok = true, status = 200) {
+      mockFetch.mockResolvedValueOnce({ ok, status, statusText: '', json: async () => body });
+    }
+
+    it('posts the account and the suspension to the preview route', async () => {
+      mockFetchOnce({ text: 'Hi' });
+      await previewSuspensionMessage(API_URL, PK, SUSPENSION);
+      expect(mockFetch).toHaveBeenCalledWith(`${API_URL}/api/suspensions/message-preview`, expect.objectContaining({ method: 'POST' }));
+      const init = mockFetch.mock.calls[0][1] as RequestInit;
+      expect(JSON.parse(init.body as string)).toEqual({ pubkey: PK, suspension: SUSPENSION });
+    });
+
+    it('returns the text', async () => {
+      mockFetchOnce({ text: 'Hi\nthere' });
+      expect(await previewSuspensionMessage(API_URL, PK, SUSPENSION)).toEqual({ text: 'Hi\nthere' });
+    });
+
+    it.each([
+      { cause: 'timeout', seconds: 3 }, { cause: 'status', status: 503 }, { cause: 'no_route' }, { cause: 'database' },
+    ])('returns the cause %j', async (unavailable) => {
+      mockFetchOnce({ unavailable });
+      expect(await previewSuspensionMessage(API_URL, PK, SUSPENSION)).toEqual({ unavailable });
+    });
+
+    it.each([
+      ['an empty object', {}],
+      ['a non-string text', { text: 5 }],
+      ['an unknown cause', { unavailable: { cause: 'maybe' } }],
+      ['a cause that is only text', { unavailable: 'error' }],
+      ['null', null],
+    ])('reads %s as a relay-manager error', async (_name, body) => {
+      mockFetchOnce(body);
+      expect(await previewSuspensionMessage(API_URL, PK, SUSPENSION)).toEqual({ unavailable: { cause: 'internal' } });
+    });
+
+    // Each one as the real client throws it.
+    const rejection = () => previewSuspensionMessage(API_URL, PK, SUSPENSION).then(() => { throw new Error('answered'); }, previewFailureFrom);
+
+    it.each([404, 401, 500])('names the status when the worker refuses with %i', async (status) => {
+      mockFetchOnce({ success: false, error: 'private words' }, false, status);
+      expect(await rejection()).toEqual({ cause: 'worker_status', status });
+    });
+
+    it('says the worker never answered when the request fails, as it does offline', async () => {
+      mockFetch.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      expect(await rejection()).toEqual({ cause: 'worker_no_answer' });
+    });
+
+    it('says the worker never answered when the request times out', async () => {
+      mockFetch.mockRejectedValueOnce(new DOMException('timed out', 'TimeoutError'));
+      expect(await rejection()).toEqual({ cause: 'worker_no_answer' });
+    });
+
+    it('calls an answer that is not JSON a relay-manager error', async () => {
+      mockFetch.mockResolvedValueOnce(new Response('<html>Sign in</html>', { status: 200 }));
+      expect(await rejection()).toEqual({ cause: 'internal' });
+    });
+
+    it('rejects with ApiError on a non-2xx', async () => {
+      mockFetchOnce({ success: false, error: 'bad', code: 'invalid_pubkey' }, false, 400);
+      await expect(previewSuspensionMessage(API_URL, PK, SUSPENSION)).rejects.toBeInstanceOf(ApiError);
+    });
+
+    it('raises no sign-in prompt when the login is refused', async () => {
+      const prompted = vi.fn();
+      const unsubscribe = subscribeModeratorLoginRequired(prompted);
+      mockFetchOnce({ success: false, error: 'login', code: 'moderator_login_required' }, false, 401);
+      await expect(previewSuspensionMessage(API_URL, PK, SUSPENSION)).rejects.toMatchObject({ code: 'moderator_login_required' });
+      unsubscribe();
+      expect(prompted).not.toHaveBeenCalled();
     });
   });
 });
