@@ -229,6 +229,30 @@ describe('keycast-client', () => {
       expect(unclaimed.success).toBe(false);
     });
 
+    it('sends expected_status_version with expected_status when it has one', async () => {
+      await unsuspendUser(VALID_PUBKEY, makeEnv(), undefined, { expectedStatus: 'suspended', expectedVersion: 7 });
+      expect(fetchMock.mock.calls[0][1].body).toBe('{"status":"active","expected_status":"suspended","expected_status_version":7}');
+    });
+
+    it('sends expected_status_version 0 (a never-written account starts at 0)', async () => {
+      await unsuspendUser(VALID_PUBKEY, makeEnv(), undefined, { expectedStatus: 'suspended', expectedVersion: 0 });
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body).expected_status_version).toBe(0);
+    });
+
+    it('sends no expected_status_version for a null version or no opts (old Keycast, moderator lifts)', async () => {
+      await unsuspendUser(VALID_PUBKEY, makeEnv(), undefined, { expectedStatus: 'suspended', expectedVersion: null });
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ status: 'active', expected_status: 'suspended' });
+      await unsuspendUser(VALID_PUBKEY, makeEnv(), ACTOR);
+      expect('expected_status_version' in JSON.parse(fetchMock.mock.calls[1][1].body)).toBe(false);
+    });
+
+    it('a 409 for a moved status version is a conflict', async () => {
+      const text = '{"error":"status_mismatch: account status changed since expected_status_version"}';
+      fetchMock.mockResolvedValue({ ok: false, status: 409, text: () => Promise.resolve(text) });
+      const result = await unsuspendUser(VALID_PUBKEY, makeEnv(), undefined, { expectedStatus: 'suspended', expectedVersion: 7 });
+      expect(result).toEqual({ success: false, status: 409, conflict: true, error: `409: ${text}` });
+    });
+
     it('a status_mismatch body on a non-409 answer is not a conflict', async () => {
       fetchMock.mockResolvedValue({ ok: false, status: 500, text: () => Promise.resolve('{"error":"status_mismatch: x"}') });
       const result = await unsuspendUser(VALID_PUBKEY, makeEnv(), undefined, { expectedStatus: 'suspended' });
@@ -487,6 +511,34 @@ describe('keycast-client', () => {
       });
       const result = await getUserStatus(VALID_PUBKEY, makeEnv());
       expect(result.email_unconfirmed).toBe(false);
+    });
+
+    // Keycast's status_version may not be deployed yet: only a safe integer is
+    // carried; anything else reads as absent so the timer falls back to the
+    // status-only precondition.
+    it('carries an integer status_version', async () => {
+      fetchMock.mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve({ pubkey: VALID_PUBKEY, status: 'suspended', status_version: 7 }),
+      });
+      const result = await getUserStatus(VALID_PUBKEY, makeEnv());
+      expect(result.status_version).toBe(7);
+    });
+
+    it.each([
+      ['absent', undefined],
+      ['a string', '7'],
+      ['a float', 7.5],
+      ['beyond a safe integer', 2 ** 53],
+      ['null', null],
+    ])('treats a status_version that is %s as absent', async (_label, value) => {
+      fetchMock.mockResolvedValue({
+        ok: true,
+        json: () => Promise.resolve({ pubkey: VALID_PUBKEY, status: 'suspended', ...(value !== undefined ? { status_version: value } : {}) }),
+      });
+      const result = await getUserStatus(VALID_PUBKEY, makeEnv());
+      expect(result.success).toBe(true);
+      expect('status_version' in result).toBe(false);
     });
 
     it('leaves email_unconfirmed undefined when Keycast does not send it', async () => {
