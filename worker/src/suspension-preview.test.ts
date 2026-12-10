@@ -60,7 +60,8 @@ function env(over: Record<string, unknown> = {}) {
 }
 
 async function call(body: unknown, e: unknown, up: PreviewUpstream = upstream(), limitMs?: number) {
-  const res = await handleSuspensionMessagePreview(req(body), e as never, CORS, up, limitMs);
+  const limits = limitMs === undefined ? undefined : { credentialsMs: limitMs, answerMs: limitMs };
+  const res = await handleSuspensionMessagePreview(req(body), e as never, CORS, up, limits);
   return { status: res.status, body: await res.json() as Record<string, unknown>, res };
 }
 
@@ -190,6 +191,52 @@ describe('handleSuspensionMessagePreview when there is no message to show', () =
     await vi.advanceTimersByTimeAsync(1);
     expect((await answered).body).toEqual({ unavailable: { cause: 'timeout', seconds: 3 } });
     expect(logs()).toContain('moderation-service timed out after 3s');
+  });
+
+  it('hangs up on moderation-service once its time is up', async () => {
+    captureLogs();
+    const b = binding(never);
+    await call(VALID, env({ MODERATION_API: b.fetcher }), upstream(), 20);
+    expect(b.requests[0].signal.aborted).toBe(true);
+  });
+
+  describe('with a slow credential lookup', () => {
+    const after = <T>(ms: number, value: T) => new Promise<T>(r => { setTimeout(() => r(value), ms); });
+    const slow = (ms: number): PreviewUpstream => ({ headers: () => after(ms, { 'Content-Type': 'application/json' }), baseUrl: () => BASE });
+
+    it('still gives moderation-service its whole 3 seconds', async () => {
+      captureLogs();
+      vi.useFakeTimers();
+      const b = binding(() => after(2900, json({ text: 'Hi' })));
+      const answered = call(VALID, env({ MODERATION_API: b.fetcher }), slow(1900));
+      await vi.advanceTimersByTimeAsync(4800);
+      expect((await answered).body).toEqual({ text: 'Hi' });
+    });
+
+    it('blames moderation-service only for its own 3 seconds', async () => {
+      const logs = captureLogs();
+      vi.useFakeTimers();
+      const b = binding(never);
+      const answered = call(VALID, env({ MODERATION_API: b.fetcher }), slow(1900));
+      await vi.advanceTimersByTimeAsync(4899);
+      expect(logs()).toBe('');
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await answered).body).toEqual({ unavailable: { cause: 'timeout', seconds: 3 } });
+    });
+
+    it('gives up on the lookup after 2 seconds, as a relay-manager error, and sends nothing when it comes late', async () => {
+      const logs = captureLogs();
+      vi.useFakeTimers();
+      const b = binding(() => json({ text: 'Hi' }));
+      const answered = call(VALID, env({ MODERATION_API: b.fetcher }), slow(2500));
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(logs()).toBe('');
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await answered).body).toEqual({ unavailable: { cause: 'internal' } });
+      expect(logs()).toBe('[suspensionPreview] relay-manager error (TimeoutError)');
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(b.fetcher.fetch).not.toHaveBeenCalled();
+    });
   });
 
   type OwnCase = [name: string, over: Record<string, unknown>, up: PreviewUpstream, unavailable: unknown, logged: string];

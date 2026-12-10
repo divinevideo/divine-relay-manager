@@ -22,8 +22,11 @@ export interface PreviewUpstream {
   baseUrl(): string;
 }
 
-/** How long moderation-service gets to answer, the whole exchange included. */
+/** How long moderation-service gets to answer, from being asked to the end of its answer. */
 export const PREVIEW_TIME_LIMIT_MS = 3000;
+// The credential lookup before it has a limit of its own, so a slow one is never reported as a slow
+// moderation-service. Together they stay well inside the admin UI's own request timeout.
+const CREDENTIALS_TIME_LIMIT_MS = 2000;
 
 // The suspend path's own fallback reason. moderation-service ignores reason on every ACCOUNT_*
 // action, so the moderator's relay reason, which the real send carries, changes nothing here.
@@ -63,7 +66,8 @@ function refuse(error: string, code: string, corsHeaders: Record<string, string>
  * - 'no_route': it answered 200 without a message. An older one answers unknown paths with 200 and
  *   a plain-text banner, which must never be shown as the message.
  * - 'timeout' / 'no_answer': it was asked, and did not finish answering in time / the call failed.
- * - 'no_credentials', 'database', 'internal': it was never asked, for a reason on this side.
+ * - 'no_credentials', 'database', 'internal': it was never asked, for a reason on this side, a
+ *   credential lookup that took too long included.
  * Never logs the request body or the answer: both hold the moderator's note.
  */
 export async function handleSuspensionMessagePreview(
@@ -71,7 +75,7 @@ export async function handleSuspensionMessagePreview(
   env: PreviewEnv,
   corsHeaders: Record<string, string>,
   upstream: PreviewUpstream,
-  limitMs: number = PREVIEW_TIME_LIMIT_MS,
+  limits = { credentialsMs: CREDENTIALS_TIME_LIMIT_MS, answerMs: PREVIEW_TIME_LIMIT_MS },
 ): Promise<Response> {
   let body: unknown;
   try {
@@ -111,8 +115,7 @@ export async function handleSuspensionMessagePreview(
     return unavailable({ cause: 'database' }, err);
   }
 
-  let asked = false;
-  let limit: AbortSignal | undefined;
+  let previewRequest: Request;
   try {
     // The preview assumes the record write succeeds (recorded), and its end is computed now; the
     // real one when Suspend is pressed.
@@ -125,37 +128,39 @@ export async function handleSuspensionMessagePreview(
       message: checkedMessage.message,
       duration,
     });
-    // The credential lookup, the call and reading the answer all count against the limit.
-    const outcome = await withTimeLimit('message preview', limitMs, async (signal) => {
+    const headers = await withTimeLimit('credential lookup', limits.credentialsMs, () => upstream.headers());
+    if (!headers) return unavailable({ cause: 'no_credentials' });
+    previewRequest = new Request(`${upstream.baseUrl()}/api/v1/notify/preview`, {
+      method: 'POST', headers, body: JSON.stringify(noticeRequestBody(notice)),
+    });
+  } catch (err) {
+    return unavailable({ cause: 'internal' }, err);
+  }
+
+  let limit: AbortSignal | undefined;
+  let outcome: { status: number; text?: string };
+  try {
+    outcome = await withTimeLimit('message preview', limits.answerMs, async (signal) => {
       limit = signal;
-      const headers = await upstream.headers();
-      if (!headers) return null;
-      const previewRequest = new Request(`${upstream.baseUrl()}/api/v1/notify/preview`, {
-        method: 'POST', headers, signal, body: JSON.stringify(noticeRequestBody(notice)),
-      });
-      asked = true;
-      const response = env.MODERATION_API
-        ? await env.MODERATION_API.fetch(previewRequest)
-        : await fetch(previewRequest);
+      const limited = new Request(previewRequest, { signal });
+      const response = env.MODERATION_API ? await env.MODERATION_API.fetch(limited) : await fetch(limited);
       if (response.status !== 200) return { status: response.status };
       // Read inside the limit: a body that never ends is a timeout too.
       return { status: 200, text: await response.text() };
     });
-    if (!outcome) return unavailable({ cause: 'no_credentials' });
-    if (outcome.text === undefined) return unavailable({ cause: 'status', status: outcome.status });
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(outcome.text);
-    } catch {
-      parsed = undefined;
-    }
-    const rendered = typeof parsed === 'object' && parsed !== null ? (parsed as { text?: unknown }).text : undefined;
-    if (typeof rendered !== 'string') return unavailable({ cause: 'no_route' });
-    return respond({ text: rendered }, 200, corsHeaders);
   } catch (err) {
-    if (!asked) return unavailable({ cause: 'internal' }, err);
     // The limit's own signal, not the error's name: a failed call can call itself a timeout.
-    if (limit?.aborted) return unavailable({ cause: 'timeout', seconds: limitMs / 1000 });
+    if (limit?.aborted) return unavailable({ cause: 'timeout', seconds: limits.answerMs / 1000 });
     return unavailable({ cause: 'no_answer' }, err);
   }
+  if (outcome.text === undefined) return unavailable({ cause: 'status', status: outcome.status });
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(outcome.text);
+  } catch {
+    parsed = undefined;
+  }
+  const rendered = typeof parsed === 'object' && parsed !== null ? (parsed as { text?: unknown }).text : undefined;
+  if (typeof rendered !== 'string') return unavailable({ cause: 'no_route' });
+  return respond({ text: rendered }, 200, corsHeaders);
 }
