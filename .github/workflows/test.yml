@@ -1,12 +1,17 @@
 name: Test
 
 on:
-  push:
-    branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+  # Lets deploy.yml run these same checks before it deploys.
+  workflow_call:
+
+# Cancel superseded PR checks. Calls from Deploy and manual runs have their own groups.
+concurrency:
+  group: test-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:

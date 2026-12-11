@@ -15,25 +15,35 @@ This application consists of two deployable components:
 
 ## Frontend Deployment (Cloudflare Pages)
 
-### Environment Variables
+### Automatic deploys
 
-Configure these in: **Cloudflare Dashboard → Pages → [project] → Settings → Environment variables**
+The [Deploy workflow](.github/workflows/deploy.yml) runs the PR test suite on
+pushes to `main`, then deploys the staging Worker, the production Worker, and
+Pages in that order. Run attempts share a queue. If a failed run is stale, use
+the run for the current `main` commit.
 
-| Variable | Description | Example |
-|----------|-------------|---------|
-| `VITE_RELAY_URL` | WebSocket URL of the Nostr relay | `wss://relay.divine.video` |
+Before enabling the workflow, Platform must confirm the following.
 
-You can set different values per environment:
-- **Production** (main branch): Your production relay
-- **Preview** (other branches): Your staging/dev relay
+- The Cloudflare Pages production branch is `main`. Direct Upload is enabled
+  and no Git integration automatically deploys pushes or PRs.
+- Cloudflare Access protects the frontend's custom hostname, the Pages
+  production hostname, and per-deployment hostnames.
+- GitHub Actions has `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` for
+  the Worker and Pages deployments. Confirm the token can manage both
+  Workers and their bound resources, and read and deploy the Pages project.
+- Set `RELAY_ADMIN_UI_ACCESS_CLIENT_ID` and `RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET`
+  to the dedicated frontend service token accepted by both Worker APIs. The
+  frontend build maps these to `VITE_CF_ACCESS_CLIENT_ID` and
+  `VITE_CF_ACCESS_CLIENT_SECRET`.
 
-### Deploy
+### Manual Pages deploy
 
-Pages auto-deploys on push to connected repository. Manual deploy:
+Set the dedicated frontend build variables in `.env.local`. Frontend endpoint
+defaults are in the tracked `.env.production`.
 
 ```bash
 npm run build
-npx wrangler pages deploy dist --project-name=divine-relay-admin
+npx wrangler pages deploy dist --project-name divine-relay-admin --branch main
 ```
 
 ### Frontend artifact path

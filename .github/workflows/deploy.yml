@@ -1,0 +1,296 @@
+# ABOUTME: Runs the test suite, then on push to main deploys the staging Worker,
+# ABOUTME: the production Worker, and the Cloudflare Pages frontend, in that order.
+
+name: Deploy
+
+on:
+  push:
+    branches: [ "main" ]
+
+# Checkout and the main head check need read-only repository access.
+permissions:
+  contents: read
+
+env:
+  PAGES_PROJECT: divine-relay-admin
+
+# Pushes and reruns share a queue so their deploys cannot overlap. Multiple
+# pending runs let a stale rerun wait without replacing a pending push.
+concurrency:
+  group: deploy-main
+  queue: max
+
+jobs:
+  # Reuse the pull request suite before deploying a main push.
+  checks:
+    uses: ./.github/workflows/test.yml
+
+  # Fails the run before anything deploys if a secret the deploy needs is not
+  # set or the production frontend build fails, so neither can leave the
+  # Workers deployed and the frontend behind.
+  preflight:
+    needs: checks
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check deploy secrets are set
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          missing=0
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+            if [[ -z "${!name// /}" ]]; then
+              echo "::error::Secret $name is not set or not available to this repository"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - &check-frontend-access
+        name: Check frontend Access credentials
+        env:
+          RELAY_ADMIN_UI_ACCESS_CLIENT_ID: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_ID }}
+          RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET }}
+          HEALTH_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+        run: |
+          if [[ -z "${RELAY_ADMIN_UI_ACCESS_CLIENT_ID// /}" || -z "${RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET// /}" ]]; then
+            echo "::error::Set RELAY_ADMIN_UI_ACCESS_CLIENT_ID and RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET for the frontend build"
+            exit 1
+          fi
+          if [[ "$RELAY_ADMIN_UI_ACCESS_CLIENT_ID" == "$HEALTH_ACCESS_CLIENT_ID" ]]; then
+            echo "::error::Configure a dedicated frontend Access service token"
+            exit 1
+          fi
+
+      - &check-pages-target
+        name: Check Pages production target
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          url="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT"
+          if ! printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
+            curl -fsS --max-time 20 -K - "$url" |
+            jq -e --arg branch "$GITHUB_REF_NAME" '
+              .success == true and .result.production_branch == $branch and
+              (.result.source == null or .result.source.config.deployments_enabled == false or
+               (.result.source.config.production_deployments_enabled == false and
+                .result.source.config.preview_deployment_setting == "none"))
+            ' >/dev/null; then
+            echo "::error::Verify that the Pages project uses $GITHUB_REF_NAME for production and that Git-triggered deploys are disabled"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Clean install dependencies
+        run: npm ci
+
+      # Exercise the production build before either Worker deploys. The app
+      # only checks that these build inputs are present.
+      - name: Production build check
+        env:
+          VITE_CF_ACCESS_CLIENT_ID: preflight-placeholder
+          VITE_CF_ACCESS_CLIENT_SECRET: preflight-placeholder
+        run: |
+          npx vite build
+          cp dist/index.html dist/404.html
+
+  deploy-staging:
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # --legacy-peer-deps: see the matching step in test.yml.
+      - name: Worker install
+        working-directory: worker
+        run: npm ci --legacy-peer-deps
+
+      - name: Verify locked Wrangler
+        working-directory: worker
+        run: npx --no-install wrangler --version
+
+      # Ignore an out-of-order push as well as a stale rerun before the first upload.
+      - name: Refuse stale deploy
+        env: &deploy-head-env
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_SHA: ${{ github.sha }}
+        run: &check-deploy-head |
+          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
+          if [[ "$head" != "$RUN_SHA" ]]; then
+            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; rerun the latest Deploy run for main instead."
+            exit 1
+          fi
+
+      - name: Deploy staging Worker
+        id: deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: worker
+          command: deploy --config wrangler.staging.toml
+
+      - name: Verify staging Worker deployment
+        env:
+          DEPLOY_OUTPUT: ${{ steps.deploy.outputs.command-output }}
+        run: |
+          if [[ "$DEPLOY_OUTPUT" != *"Deployed divine-relay-admin-api-staging"* ]]; then
+            echo "Expected divine-relay-admin-api-staging to be reported as deployed" >&2
+            exit 1
+          fi
+
+  deploy-production:
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Worker install
+        working-directory: worker
+        run: npm ci --legacy-peer-deps
+
+      - name: Verify locked Wrangler
+        working-directory: worker
+        run: npx --no-install wrangler --version
+
+      # Rerunning only failed jobs may skip the staging job's freshness check.
+      - name: Refuse stale rerun
+        if: fromJSON(github.run_attempt) > 1
+        env: *deploy-head-env
+        run: *check-deploy-head
+
+      - name: Deploy production Worker
+        id: deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: worker
+          command: deploy --config wrangler.prod.toml
+
+      - name: Verify production Worker deployment
+        env:
+          DEPLOY_OUTPUT: ${{ steps.deploy.outputs.command-output }}
+        run: |
+          if [[ "$DEPLOY_OUTPUT" != *"Deployed divine-relay-admin-api-prod"* ]]; then
+            echo "Expected divine-relay-admin-api-prod to be reported as deployed" >&2
+            exit 1
+          fi
+
+  deploy-pages:
+    needs: deploy-production
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Clean install dependencies
+        run: npm ci
+
+      - *check-frontend-access
+
+      # The Access service token is compiled into the bundle (src/lib/adminApi.ts)
+      # and the build refuses to run without it (scripts/require-access-token.ts).
+      # Same steps as `npm run build`, minus its `npm i`, which could rewrite the
+      # lockfile. Built here rather than in an earlier job: the bundle holds the
+      # token in plain text, and an uploaded artifact on this public repository
+      # can be downloaded by anyone signed in to GitHub.
+      - name: Build frontend
+        env:
+          VITE_CF_ACCESS_CLIENT_ID: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_ID }}
+          VITE_CF_ACCESS_CLIENT_SECRET: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET }}
+        run: |
+          npx vite build
+          cp dist/index.html dist/404.html
+
+      # Installs the worker's locked Wrangler; the root package has none.
+      - name: Worker install
+        working-directory: worker
+        run: npm ci --legacy-peer-deps
+
+      # Rerunning only failed jobs may skip the staging job's freshness check.
+      - name: Refuse stale rerun
+        if: fromJSON(github.run_attempt) > 1
+        env: *deploy-head-env
+        run: *check-deploy-head
+
+      # A Pages-only rerun can skip preflight, and project settings can change.
+      - *check-pages-target
+
+      - name: Deploy Pages site
+        id: deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: worker
+          command: pages deploy ../dist --project-name ${{ env.PAGES_PROJECT }} --branch ${{ github.ref_name }}
+
+      # A branch other than the project's production branch (main) would land
+      # as a preview deployment and leave production unchanged. Wrangler can
+      # also exit successfully without knowing whether the deployment finished,
+      # so this polls the deployment until it reaches a final state.
+      - name: Verify Pages production deployment
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PAGES_ENVIRONMENT: ${{ steps.deploy.outputs.pages-environment }}
+          DEPLOYMENT_ID: ${{ steps.deploy.outputs.pages-deployment-id }}
+        run: |
+          if [[ "$PAGES_ENVIRONMENT" != "production" ]]; then
+            echo "::error::Pages reported environment '$PAGES_ENVIRONMENT', expected production"
+            exit 1
+          fi
+          if [[ -z "$DEPLOYMENT_ID" ]]; then
+            echo "::error::Wrangler did not report a Pages deployment id"
+            exit 1
+          fi
+          url="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT/deployments/$DEPLOYMENT_ID"
+          deadline=$((SECONDS + 300))
+          while (( SECONDS < deadline )); do
+            # The token goes to curl on stdin, not in its arguments.
+            resp=$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" | curl -fsS --max-time 20 -K - "$url") || {
+              echo "::error::Could not read Pages deployment $DEPLOYMENT_ID"
+              exit 1
+            }
+            stage=$(jq -r '.result.latest_stage.name' <<<"$resp")
+            status=$(jq -r '.result.latest_stage.status' <<<"$resp")
+            echo "Pages deployment $DEPLOYMENT_ID: stage=$stage status=$status"
+            if [[ "$stage" == "deploy" && "$status" == "success" ]]; then
+              exit 0
+            fi
+            if [[ "$status" == "failure" || "$status" == "canceled" || "$status" == "skipped" ]]; then
+              echo "::error::Pages deployment $DEPLOYMENT_ID ended with stage=$stage status=$status"
+              exit 1
+            fi
+            sleep 10
+          done
+          echo "::error::Pages deployment $DEPLOYMENT_ID did not finish within 5 minutes"
+          exit 1
