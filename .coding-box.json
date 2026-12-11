@@ -65,6 +65,7 @@
     "tsconfig.shared.test.json",
     "scripts/check-shared-isolation.mjs",
     "scripts/*.test.ts",
+    "src/test/**",
     "src/**/*.test.ts",
     "src/**/*.test.tsx",
     "shared/**/*.test.ts",
@@ -73,6 +74,8 @@
     "worker/tsconfig.json",
     "worker/tsconfig.test.json",
     "worker/vitest*.config.ts",
+    "worker/src/test-helpers/**",
+    "worker/src/**/*.test.ts",
     "worker/test/**/*.ts"
   ]
 }

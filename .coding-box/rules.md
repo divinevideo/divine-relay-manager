@@ -28,5 +28,5 @@ Changes under `shared/` trigger both root and `worker/` checks. Run the narrowes
 
 ## Protected Files and Change Boundaries
 
-- Never edit protected test suites, check scripts, configs, or lockfiles listed in `protectedTestPaths` (root and `worker/` `package*.json`, `.npmrc`, `eslint.config.js`, `eslint-rules/**`, `vite.config.ts`, `tsconfig*.json`, `worker/tsconfig*.json`, `worker/vitest*.config.ts`, `scripts/check-shared-isolation.mjs`, and pre-existing `*.test.ts(x)` / `worker/test/**` files) to weaken or silence a check; explain any necessary edit in the pull request summary.
+- Never edit protected test suites, shared test helpers (`src/test/**`, `worker/src/test-helpers/**`), check scripts, configs, or lockfiles listed in `protectedTestPaths` (root and `worker/` `package*.json`, `.npmrc`, `eslint.config.js`, `eslint-rules/**`, `vite.config.ts`, `tsconfig*.json`, `worker/tsconfig*.json`, `worker/vitest*.config.ts`, `scripts/check-shared-isolation.mjs`, and pre-existing `*.test.ts(x)` / `worker/test/**` files) to weaken or silence a check; explain any necessary edit in the pull request summary.
 - Adding new unit or regression test files under `src/`, `shared/`, or `worker/` is encouraged.
