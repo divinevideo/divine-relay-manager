@@ -40,14 +40,13 @@
         "worker/**",
         "shared/**",
         "eslint-rules/**",
+        "scripts/**",
         "package.json",
         "package-lock.json",
+        ".npmrc",
         "eslint.config.js",
-        "tsconfig.json",
-        "tsconfig.app.json",
-        "worker/package.json",
-        "worker/package-lock.json",
-        "worker/tsconfig.json"
+        "vite.config.ts",
+        "tsconfig*.json"
       ],
       "description": "Root frontend and Cloudflare Worker Vitest/D1 setup, offline checks, and protected configs for divine-relay-manager."
     }
@@ -55,11 +54,25 @@
   "protectedTestPaths": [
     "package.json",
     "package-lock.json",
+    ".npmrc",
     "eslint.config.js",
+    "eslint-rules/**",
+    "vite.config.ts",
     "tsconfig.json",
     "tsconfig.app.json",
+    "tsconfig.node.json",
+    "tsconfig.shared.json",
+    "tsconfig.shared.test.json",
+    "scripts/check-shared-isolation.mjs",
+    "scripts/*.test.ts",
+    "src/**/*.test.ts",
+    "src/**/*.test.tsx",
+    "shared/**/*.test.ts",
     "worker/package.json",
     "worker/package-lock.json",
-    "worker/tsconfig.json"
+    "worker/tsconfig.json",
+    "worker/tsconfig.test.json",
+    "worker/vitest*.config.ts",
+    "worker/test/**/*.ts"
   ]
 }
