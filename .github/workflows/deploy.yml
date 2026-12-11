@@ -15,18 +15,11 @@ on:
 permissions:
   contents: read
 
-# Main pushes share one group and are never cancelled: stopping a deploy
-# halfway can leave staging, production and the frontend on different commits.
-# GitHub keeps a single waiting slot per group, so if a third push arrives while
-# one deploy runs and another waits, the waiting run is cancelled and replaced
-# by the newest one. That is fine, because the newest commit contains the older
-# one. Reruns (run_attempt > 1) wait in their own group, so rerunning an old run
-# can never take that slot from a newer pending deploy; the stale-rerun guard in
-# each deploy job then refuses the old commit. Pull request runs get a group per
-# branch and cancel each other.
+# Pushes and reruns share a queue so their deploys cannot overlap. Multiple
+# pending runs let a stale rerun wait without replacing a pending push.
 concurrency:
-  group: deploy-${{ github.event_name == 'pull_request' && github.ref || (github.run_attempt == '1' && 'main' || 'main-rerun') }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: deploy-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  queue: max
 
 jobs:
   # The same checks test.yml runs, so a change cannot pass review under one set
@@ -104,18 +97,13 @@ jobs:
         working-directory: worker
         run: npx --no-install wrangler --version
 
-      # A rerun keeps its original commit. Refuse one once main has moved on,
-      # so rerunning an old failed run cannot put older code over newer code.
-      # Checked right before the deploy command, after install and build, so
-      # a newer push would have to finish its whole pipeline during this one
-      # upload to be overwritten.
-      - name: Refuse stale rerun
-        if: fromJSON(github.run_attempt) > 1
-        env:
+      # Ignore an out-of-order push as well as a stale rerun before the first upload.
+      - name: Refuse stale deploy
+        env: &deploy-head-env
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_SHA: ${{ github.sha }}
-        run: |
+        run: &check-deploy-head |
           head=$(gh api "repos/$REPO/commits/main" --jq .sha)
           if [[ "$head" != "$RUN_SHA" ]]; then
             echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; rerun the latest Deploy run for main instead."
@@ -160,23 +148,11 @@ jobs:
         working-directory: worker
         run: npx --no-install wrangler --version
 
-      # A rerun keeps its original commit. Refuse one once main has moved on,
-      # so rerunning an old failed run cannot put older code over newer code.
-      # Checked right before the deploy command, after install and build, so
-      # a newer push would have to finish its whole pipeline during this one
-      # upload to be overwritten.
+      # Rerunning only failed jobs may skip the staging job's freshness check.
       - name: Refuse stale rerun
         if: fromJSON(github.run_attempt) > 1
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_SHA: ${{ github.sha }}
-        run: |
-          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
-          if [[ "$head" != "$RUN_SHA" ]]; then
-            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; rerun the latest Deploy run for main instead."
-            exit 1
-          fi
+        env: *deploy-head-env
+        run: *check-deploy-head
 
       - name: Deploy production Worker
         id: deploy
@@ -230,23 +206,11 @@ jobs:
         working-directory: worker
         run: npm ci --legacy-peer-deps
 
-      # A rerun keeps its original commit. Refuse one once main has moved on,
-      # so rerunning an old failed run cannot put older code over newer code.
-      # Checked right before the deploy command, after install and build, so
-      # a newer push would have to finish its whole pipeline during this one
-      # upload to be overwritten.
+      # Rerunning only failed jobs may skip the staging job's freshness check.
       - name: Refuse stale rerun
         if: fromJSON(github.run_attempt) > 1
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_SHA: ${{ github.sha }}
-        run: |
-          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
-          if [[ "$head" != "$RUN_SHA" ]]; then
-            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; rerun the latest Deploy run for main instead."
-            exit 1
-          fi
+        env: *deploy-head-env
+        run: *check-deploy-head
 
       - name: Deploy Pages site
         id: deploy
