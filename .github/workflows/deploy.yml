@@ -11,6 +11,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PAGES_PROJECT: divine-relay-admin
+
 # Pushes and reruns share a queue so their deploys cannot overlap. Multiple
 # pending runs let a stale rerun wait without replacing a pending push.
 concurrency:
@@ -57,6 +60,25 @@ jobs:
           fi
           if [[ "$RELAY_ADMIN_UI_ACCESS_CLIENT_ID" == "$HEALTH_ACCESS_CLIENT_ID" ]]; then
             echo "::error::Configure a dedicated frontend Access service token"
+            exit 1
+          fi
+
+      - &check-pages-target
+        name: Check Pages production target
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          url="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT"
+          if ! printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" |
+            curl -fsS --max-time 20 -K - "$url" |
+            jq -e --arg branch "$GITHUB_REF_NAME" '
+              .success == true and .result.production_branch == $branch and
+              (.result.source == null or .result.source.config.deployments_enabled == false or
+               (.result.source.config.production_deployments_enabled == false and
+                .result.source.config.preview_deployment_setting == "none"))
+            ' >/dev/null; then
+            echo "::error::Verify that the Pages project uses $GITHUB_REF_NAME for production and that Git-triggered deploys are disabled"
             exit 1
           fi
 
@@ -219,6 +241,9 @@ jobs:
         env: *deploy-head-env
         run: *check-deploy-head
 
+      # A Pages-only rerun can skip preflight, and project settings can change.
+      - *check-pages-target
+
       - name: Deploy Pages site
         id: deploy
         uses: cloudflare/wrangler-action@v3
@@ -226,7 +251,7 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: worker
-          command: pages deploy ../dist --project-name divine-relay-admin --branch main
+          command: pages deploy ../dist --project-name ${{ env.PAGES_PROJECT }} --branch ${{ github.ref_name }}
 
       # A branch other than the project's production branch (main) would land
       # as a preview deployment and leave production unchanged. Wrangler can
@@ -247,7 +272,7 @@ jobs:
             echo "::error::Wrangler did not report a Pages deployment id"
             exit 1
           fi
-          url="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/divine-relay-admin/deployments/$DEPLOYMENT_ID"
+          url="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT/deployments/$DEPLOYMENT_ID"
           deadline=$((SECONDS + 300))
           while (( SECONDS < deadline )); do
             # The token goes to curl on stdin, not in its arguments.
@@ -261,7 +286,7 @@ jobs:
             if [[ "$stage" == "deploy" && "$status" == "success" ]]; then
               exit 0
             fi
-            if [[ "$status" == "failure" || "$status" == "canceled" ]]; then
+            if [[ "$status" == "failure" || "$status" == "canceled" || "$status" == "skipped" ]]; then
               echo "::error::Pages deployment $DEPLOYMENT_ID ended with stage=$stage status=$status"
               exit 1
             fi
