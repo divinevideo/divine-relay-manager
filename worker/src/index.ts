@@ -81,7 +81,7 @@ import { isResolutionLabel as isResolutionLabelEvent, recordResolutionLabel } fr
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
 import {
   applyUnbanChoice,
-  autoLiftEnabled, markEndTold, type NoticeEnd, WITHDRAWN_REASON,
+  autoLiftEnabled, markEndTold, type NoticeEnd, type NoticeOutcome, WITHDRAWN_REASON,
   endSuspensionRecord,
   clearEndedEndTold,
   getSuspensionRecord,
@@ -274,6 +274,108 @@ async function getCfAccessCredentials(env: Env): Promise<{ clientId: string; cli
   return { clientId, clientSecret };
 }
 
+// The moderation-service notify request, shared by notifyModerationService and
+// moderationNoticeOutcome. Null when no credentials are configured (nothing to send with).
+// Throws, before anything is sent, when the token resolves empty, MODERATION_ADMIN_URL is unset,
+// or the caller gave up during the secret lookup.
+async function buildNotifyRequest(
+  env: Env,
+  recipientPubkey: string,
+  action: string,
+  reason: string,
+  o: { sha256?: string; eventId?: string; end?: NoticeEnd; signal?: AbortSignal; suspension?: SuspensionNotice },
+): Promise<Request | null> {
+  const headers = await buildModerationServiceHeaders(env);
+  if (!headers) {
+    console.warn('[notifyModerationService] No auth credentials configured, skipping DM');
+    return null;
+  }
+
+  // The caller may have given up during the secret lookup: send nothing late.
+  o.signal?.throwIfAborted();
+  const { sha256, eventId, end, signal, suspension } = o;
+  return new Request(`${getModerationAdminUrl(env)}/api/v1/notify`, {
+    method: 'POST',
+    headers,
+    ...(signal && { signal }),
+    body: JSON.stringify({
+      recipientPubkey,
+      action,
+      reason,
+      ...(sha256 && { sha256 }),
+      ...(eventId && { eventId }),
+      ...(typeof end === 'string' && end && { endsAt: end }),
+      ...(typeof end === 'object' && end?.withdrawn === true && { endDateWithdrawn: true }),
+      ...(suspension && { suspension }),
+    }),
+  });
+}
+
+// moderation-service's dm_sent false reasons that it returns before anything is published (its
+// notify route and sendModerationDM, read at moderation-service dfbeeee). Every other dm_sent
+// false can follow a real publish: 'All relay publishes failed' counts a relay that stored the
+// message but whose OK was lost (a timeout or a closed socket) as failed, and an unexpected
+// error's message is passed through as the reason. Other pre-publish reasons ('Invalid sha256',
+// no template, a moderator-key error) are left out on purpose: reading one as unknown costs at
+// most the one resend.
+const DEFINITE_NOT_SENT_REASONS = new Set(['DM sending not configured', 'Invalid recipient pubkey', 'Rate limited']);
+
+/**
+ * The timer's restored message, reporting what became of it so the timer can record it and
+ * decide on a resend. Never throws.
+ * - 'not_sent': nothing was dispatched (no credentials, an empty or unreadable token, no
+ *   MODERATION_ADMIN_URL, the caller gave up first), a 400, or a 2xx with dm_sent false for one
+ *   of DEFINITE_NOT_SENT_REASONS.
+ * - 'sent': a 2xx with dm_sent true.
+ * - 'unknown': the message may have arrived: the fetch or binding threw after dispatch, any
+ *   other non-2xx answer, a 2xx body that is unreadable or has no boolean dm_sent, or any other
+ *   dm_sent false.
+ */
+export async function moderationNoticeOutcome(
+  env: Env,
+  recipientPubkey: string,
+  action: string,
+  reason: string,
+  end?: NoticeEnd,
+  signal?: AbortSignal,
+): Promise<NoticeOutcome> {
+  let notifyRequest: Request | null;
+  try {
+    notifyRequest = await buildNotifyRequest(env, recipientPubkey, action, reason, { end, signal });
+  } catch (error) {
+    console.error('[moderationNoticeOutcome] not sent, request not built:', error instanceof Error ? error.message : String(error));
+    return 'not_sent';
+  }
+  if (!notifyRequest) return 'not_sent';
+  let response: Response;
+  try {
+    response = env.MODERATION_API ? await env.MODERATION_API.fetch(notifyRequest) : await fetch(notifyRequest);
+  } catch (error) {
+    console.error('[moderationNoticeOutcome] may have been sent, the request failed:', error instanceof Error ? error.name : String(error));
+    return 'unknown';
+  }
+  if (!response.ok) {
+    console.error(`[moderationNoticeOutcome] moderation-service answered ${response.status}`);
+    return response.status === 400 ? 'not_sent' : 'unknown';
+  }
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    console.error('[moderationNoticeOutcome] may have been sent, unreadable response body');
+    return 'unknown';
+  }
+  const answer = body !== null && typeof body === 'object' ? body as { dm_sent?: unknown; reason?: unknown } : {};
+  if (typeof answer.dm_sent !== 'boolean') {
+    console.error('[moderationNoticeOutcome] may have been sent, the answer has no dm_sent');
+    return 'unknown';
+  }
+  const why = typeof answer.reason === 'string' ? answer.reason : null;
+  console.log(`[moderationNoticeOutcome] DM sent=${answer.dm_sent}${why ? ` (${why})` : ''}`);
+  if (answer.dm_sent) return 'sent';
+  return why !== null && DEFINITE_NOT_SENT_REASONS.has(why) ? 'not_sent' : 'unknown';
+}
+
 /**
  * Notify moderation-service to send a DM to an affected user.
  * Non-critical side effect — caller must wrap in try/catch.
@@ -281,7 +383,7 @@ async function getCfAccessCredentials(env: Env): Promise<{ clientId: string; cli
  * Uses Bearer auth when SERVICE_API_TOKEN is configured,
  * falls back to CF Access headers otherwise.
  * If a dedicated DM service is extracted later (support-trust-safety#118),
- * this function is the single call site to update.
+ * buildNotifyRequest is the single place to update.
  */
 export async function notifyModerationService(
   env: Env,
@@ -302,29 +404,8 @@ export async function notifyModerationService(
   // except that it refuses a withdrawn end on ACCOUNT_SUSPENDED with a 400.
   suspension?: SuspensionNotice
 ): Promise<boolean> {
-  const headers = await buildModerationServiceHeaders(env);
-  if (!headers) {
-    console.warn('[notifyModerationService] No auth credentials configured, skipping DM');
-    return false;
-  }
-
-  // The caller may have given up during the secret lookup: send nothing late.
-  signal?.throwIfAborted();
-  const notifyRequest = new Request(`${getModerationAdminUrl(env)}/api/v1/notify`, {
-    method: 'POST',
-    headers,
-    ...(signal && { signal }),
-    body: JSON.stringify({
-      recipientPubkey,
-      action,
-      reason,
-      ...(sha256 && { sha256 }),
-      ...(eventId && { eventId }),
-      ...(typeof end === 'string' && end && { endsAt: end }),
-      ...(typeof end === 'object' && end?.withdrawn === true && { endDateWithdrawn: true }),
-      ...(suspension && { suspension }),
-    }),
-  });
+  const notifyRequest = await buildNotifyRequest(env, recipientPubkey, action, reason, { sha256, eventId, end, signal, suspension });
+  if (!notifyRequest) return false;
 
   const response = env.MODERATION_API
     ? await env.MODERATION_API.fetch(notifyRequest)
@@ -1282,7 +1363,7 @@ export default {
       try {
         await ensureSchemaOnce(env.DB);
         const io = tickSuspensionIo(env, (signal, pk, action, text, end) =>
-          notifyModerationService(env, pk, action, text, undefined, undefined, end, signal));
+          moderationNoticeOutcome(env, pk, action, text, end, signal));
         const summary = await runTimedSuspensionTick({
           DB: env.DB, ENVIRONMENT: env.ENVIRONMENT, TIMED_SUSPENSION_AUTO_LIFT_ENABLED: env.TIMED_SUSPENSION_AUTO_LIFT_ENABLED,
         }, io);

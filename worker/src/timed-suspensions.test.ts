@@ -3,7 +3,7 @@
 // ABOUTME: compareListedSuspension, which decides whether a listed suspension replaced a lift target.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
-  restoreAfterLift, restoreAfterManualUnsuspend, applyUnbanChoice, compareListedSuspension, parseRelayTime, type SuspensionIo,
+  restoreAfterLift, restoreAfterTimedLift, restoreAfterManualUnsuspend, applyUnbanChoice, compareListedSuspension, parseRelayTime, type SuspensionIo,
 } from './timed-suspensions';
 import type { KeycastResult } from './keycast-client';
 
@@ -14,10 +14,14 @@ function fakeIo(keycast: () => Promise<KeycastResult>, notify: SuspensionIo['not
   const order: string[] = [];
   const io = {
     readBan: vi.fn(async () => false), readSuspension: vi.fn<SuspensionIo['readSuspension']>(),
-    readKeycastStatus: vi.fn(), hasOpenAgeReviewCase: vi.fn(),
+    readKeycastStatus: vi.fn(), readKeycastStatusVersioned: vi.fn(), hasOpenAgeReviewCase: vi.fn(),
     relayUnsuspend: vi.fn(async () => ({ success: true })), keycastSuspend: vi.fn(), alert: vi.fn(),
     relayUnsuspendIf: vi.fn<SuspensionIo['relayUnsuspendIf']>(),
     notify: vi.fn(async (...args: Parameters<SuspensionIo['notify']>) => { order.push('notify'); return notify(...args); }),
+    notifyOutcome: vi.fn(async (...args: Parameters<SuspensionIo['notifyOutcome']>) => {
+      order.push('notify');
+      return (await notify(...args)) ? 'sent' as const : 'unknown' as const;
+    }),
     keycastActivate: vi.fn<SuspensionIo['keycastActivate']>(async () => { order.push('keycast'); return keycast(); }),
   } satisfies SuspensionIo;
   return { io, order };
@@ -73,23 +77,50 @@ describe('restoreAfterLift', () => {
     expect(errors.mock.calls.some(c => String(c[0]).includes('restored notice'))).toBe(true);
   });
 
-  describe('expectedStatus (the timer only)', () => {
-    it('passes expectedStatus to Keycast when the caller sets it, and answers ok', async () => {
-      const { io } = fakeIo(async () => ({ success: true }));
-      expect(await restoreAfterLift(io, PK, { reason: 'r', expectedStatus: 'suspended' })).toBe('ok');
-      expect(io.keycastActivate).toHaveBeenCalledWith(PK, undefined, { expectedStatus: 'suspended' });
+  describe('restoreAfterTimedLift (the timer only)', () => {
+    it('activates against the status and version the timer read, and answers ok with the notice sent', async () => {
+      const { io, order } = fakeIo(async () => ({ success: true }));
+      expect(await restoreAfterTimedLift(io, PK, { reason: 'r', expectedVersion: 41 })).toEqual({ keycast: 'ok', notice: 'sent' });
+      expect(order).toEqual(['notify', 'keycast']);
+      expect(io.keycastActivate).toHaveBeenCalledWith(PK, undefined, { expectedStatus: 'suspended', expectedVersion: 41 });
     });
 
-    // A handled, expected outcome (the change Keycast holds stands, and nobody needs to act): the
-    // timer's caller logs it once, at log level, so restoreAfterLift itself writes nothing for it.
+    it('passes a null version through, for a Keycast without status_version', async () => {
+      const { io } = fakeIo(async () => ({ success: true }));
+      await restoreAfterTimedLift(io, PK, { reason: 'r', expectedVersion: null });
+      expect(io.keycastActivate).toHaveBeenCalledWith(PK, undefined, { expectedStatus: 'suspended', expectedVersion: null });
+    });
+
+    // A handled, expected outcome: the timer's caller logs or alerts on it, so this writes nothing.
     it('maps a Keycast status_mismatch to conflict and leaves the logging to the caller', async () => {
       const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
       const logs = vi.spyOn(console, 'log').mockImplementation(() => {});
       const { io } = fakeIo(async () => ({ success: false, conflict: true, error: '409: status_mismatch: active' }));
-      expect(await restoreAfterLift(io, PK, { reason: 'r', expectedStatus: 'suspended' })).toBe('conflict');
+      expect((await restoreAfterTimedLift(io, PK, { reason: 'r', expectedVersion: 3 })).keycast).toBe('conflict');
       expect(errors).not.toHaveBeenCalled();
       expect(logs).not.toHaveBeenCalled();
     });
+
+    it.each([
+      ['not accepted', async () => false],
+      ['throws', async () => { throw new Error('notify down'); }],
+    ])('a notice that is %s reads as unknown, and Keycast still activates', async (_label, notify) => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { io } = fakeIo(async () => ({ success: true }), notify as SuspensionIo['notify']);
+      expect(await restoreAfterTimedLift(io, PK, { reason: 'r', expectedVersion: 1 })).toEqual({ keycast: 'ok', notice: 'unknown' });
+    });
+
+    it('answers failed when the Keycast call throws', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { io } = fakeIo(async () => { throw new Error('boom'); });
+      expect((await restoreAfterTimedLift(io, PK, { reason: 'r', expectedVersion: 1 })).keycast).toBe('failed');
+    });
+  });
+
+  it('restoreAfterLift (moderator paths) never sends a precondition', async () => {
+    const { io } = fakeIo(async () => ({ success: true }));
+    await restoreAfterLift(io, PK, { reason: 'r', moderator: MOD });
+    expect(vi.mocked(io.keycastActivate).mock.calls[0]).toEqual([PK, MOD]);
   });
 
   it('restoreAfterManualUnsuspend never sends expectedStatus', async () => {

@@ -8,7 +8,7 @@ import { isHumanHandling } from '../../shared/handling';
 import { DURATION_ERROR, formatSuspensionEnd, suspensionEndsAt } from '../../shared/suspension';
 import { emptyManagementState, managementFake, suspension, type ManagementState } from '../src/test-helpers/management-fake';
 import { markEndTold, runTimedSuspensionTick } from '../src/timed-suspensions';
-import { liveSuspensionIo } from '../src/timed-suspensions-io';
+import { liveSuspensionIo, tickSuspensionIo } from '../src/timed-suspensions-io';
 
 const TEST_NSEC = 'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5';
 const PK = 'c3'.repeat(32);
@@ -491,6 +491,8 @@ describe('unsuspendpubkey and the timer', () => {
     expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_RESTORED', recipientPubkey: PK });
     expect('endsAt' in fake.notifies[0]).toBe(false);
     expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', actor: MOD }]);
+    // Unconditional: neither precondition rides on a moderator's restore.
+    expect(fake.keycastBodies.map(b => JSON.parse(b))).toEqual([{ status: 'active', actor: MOD }]);
     expect(fake.state.keycast.get(PK)).toBe('active');
   });
 
@@ -1263,6 +1265,18 @@ describe('unbanpubkey and a running suspension', () => {
       .toEqual(expected);
   });
 
+  // This unban suspends in Keycast, which moves its status_version. A version kept from a lift
+  // attempted before would refuse the next one for nothing.
+  it.each([['cancelled_ban', 'resume'], ['active', 'resume'], ['active', undefined]] as const)(
+    'an unban that keeps the suspension of a %s record (choice %s) forgets the Keycast version of an earlier lift attempt', async (status, choice) => {
+      suspendedSetup();
+      await seedRecord(status, FUTURE_END);
+      await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
+      await unban(choice);
+      expect(await DB.prepare('SELECT status, lift_keycast_version FROM timed_suspensions WHERE pubkey = ?').bind(PK).first())
+        .toEqual({ status: 'active', lift_keycast_version: null });
+    });
+
   // A stored target that is not a valid time can never be lifted conditionally (the tick fails it
   // closed), so an explicit Resume clears it, as Change end date does, with its sent lift. The end
   // is then told and reported as for any resumed suspension. A choice-less unban never chose that
@@ -1552,6 +1566,76 @@ describe('unbanpubkey and a running suspension', () => {
     expect(await record()).toMatchObject({ status: 'cancelled_ban' });
     expect(fake.notifies).toHaveLength(0);
     expect(await decisions()).toHaveLength(0);
+  });
+
+  // The failed "end now" still suspends in Keycast, which moves its status_version, as the unbans
+  // that keep the suspension do. A version left from an earlier lift attempt would refuse the next
+  // lift's activate: the person is told they are restored while Keycast stays suspended.
+  const seedWithLiftVersion = async (status: string) => {
+    await seedRecord(status, FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
+  };
+  // Puts `around` in charge of the write that forgets the version.
+  const aroundForget = (around: (write: () => Promise<unknown>) => Promise<unknown>) => new Proxy(DB, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop);
+      if (prop !== 'prepare') return typeof v === 'function' ? v.bind(target) : v;
+      return (sql: string) => {
+        const statement = target.prepare(sql);
+        if (!/^\s*UPDATE timed_suspensions SET lift_keycast_version = NULL, version/.test(sql)) return statement;
+        return { bind: (...args: unknown[]) => ({ run: () => around(() => statement.bind(...args).run()) }) };
+      };
+    },
+  });
+
+  it.each(['active', 'cancelled_ban'])('end_now where the relay unsuspend fails forgets the Keycast version of a %s record, before Keycast is suspended', async (status) => {
+    const fake = suspendedSetup({ fail: { unsuspendpubkey: true } });
+    await seedWithLiftVersion(status);
+    const before = (await record())!;
+    const putsOnceForgotten: number[] = [];
+    const db = aroundForget(async (write) => {
+      const res = await write();
+      putsOnceForgotten.push(fake.keycastPuts.length);
+      return res;
+    });
+    const res = await call('POST', '/api/relay-rpc', { method: 'unbanpubkey', params: [PK], suspensionChoice: 'end_now' },
+      { ...(env() as object), DB: db });
+
+    expect(res.json.suspension).toMatchObject({ state: 'end_failed' });
+    // The version bump makes a tick that read the row before lose its claim.
+    expect(await record()).toEqual({ ...before, lift_keycast_version: null, version: before.version + 1 });
+    expect(putsOnceForgotten).toEqual([0]);
+    expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'suspended', actor: MOD }]);
+  });
+
+  it.each(['lifting', 'keycast_pending', 'lifted', 'already_lifted', 'cancelled_unsuspend'])(
+    'end_now where the relay unsuspend fails leaves a %s record untouched', async (status) => {
+      suspendedSetup({ fail: { unsuspendpubkey: true } });
+      await seedWithLiftVersion(status);
+      const before = await record();
+      const res = await unban('end_now');
+
+      expect(res.json.suspension).toMatchObject({ state: 'end_failed' });
+      expect(await record()).toEqual(before);
+    });
+
+  it('end_now where the relay unsuspend fails answers the same when the version cannot be forgotten', async () => {
+    suspendedSetup({ fail: { unsuspendpubkey: true } });
+    await seedWithLiftVersion('active');
+    const usual = await unban('end_now');
+
+    const fake = suspendedSetup({ fail: { unsuspendpubkey: true } });
+    await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let failed = 0;
+    const res = await call('POST', '/api/relay-rpc', { method: 'unbanpubkey', params: [PK], suspensionChoice: 'end_now' },
+      { ...(env() as object), DB: aroundForget(async () => { failed += 1; throw new Error('D1 down'); }) });
+
+    expect(failed).toBe(1);
+    expect(res.status).toBe(200);
+    expect(res).toEqual(usual);
+    expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'suspended', actor: MOD }]);
+    expect(logged.mock.calls.map(c => c.join(' ')).join('\n')).toContain(`forgetting the Keycast version failed for ${PK}`);
   });
 
   it.each(['resume', 'open_ended'])('%s while the timer is lifting (F7): nothing changes, no message, state unknown', async (choice) => {
@@ -1897,6 +1981,7 @@ describe('unbanpubkey with the timer version the dialog showed', () => {
   it.each(['resume', 'end_now', 'open_ended'])('%s racing the tick\'s ban cancel no longer strands the timer', async (choice) => {
     const fake = suspendedSetup();
     await seedRecord('active', PAST_END);
+    await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
     const tickCancels = () => DB.prepare(
       `UPDATE timed_suspensions SET status = 'cancelled_ban', version = version + 1 WHERE pubkey = ?`,
     ).bind(PK).run();
@@ -1904,7 +1989,8 @@ describe('unbanpubkey with the timer version the dialog showed', () => {
 
     expect(res.json.suspension).toMatchObject({ state: 'changed' });
     expect(fake.relayWrites().map(c => c.method)).toEqual(['unbanpubkey']);
-    expect(await record()).toMatchObject({ status: 'cancelled_ban', ends_at: PAST_END });
+    // This unban's Keycast suspend moves the version, so an earlier lift attempt's is forgotten.
+    expect(await record()).toMatchObject({ status: 'cancelled_ban', ends_at: PAST_END, lift_keycast_version: null });
     expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'suspended', actor: MOD }]);
     expect(fake.state.keycast.get(PK)).toBe('suspended');
 
@@ -1934,7 +2020,7 @@ describe('unbanpubkey with the timer version the dialog showed', () => {
     const failingCheck = new Proxy(moved, {
       get(target, prop) {
         if (prop !== 'prepare') return Reflect.get(target, prop);
-        return (sql: string) => (sql.includes('SET version = version + 1 WHERE pubkey = ? AND status IN')
+        return (sql: string) => (/^\s*UPDATE timed_suspensions SET lift_keycast_version = NULL, version/.test(sql)
           ? { bind: () => ({ run: async () => { throw new Error('D1 down'); } }) }
           : target.prepare(sql));
       },
@@ -2087,11 +2173,62 @@ describe('the timer\'s conditional Keycast activate', () => {
     expect(summary).toMatchObject({ lifted: 1, failed: 0 });
     expect(fake.state.suspended.has(PK)).toBe(false);
     expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', expected_status: 'suspended' }]);
+    // This fake Keycast reads without status_version (today's build): the status-only body.
+    expect(fake.keycastBodies).toEqual(['{"status":"active","expected_status":"suspended"}']);
     expect(fake.state.keycast.get(PK)).toBe('banned');
     expect(await record()).toMatchObject({ status: 'lifted' });
     // The restored message starts alongside the activate, so it still went out (a residual the
     // design accepts; the Keycast write no longer undoes the ban).
     expect(tickNotifies).toEqual(['ACCOUNT_RESTORED']);
+  });
+});
+
+describe('a late Keycast activate after a moderator re-suspend', () => {
+  it('a slow activate that lands after a moderator re-suspend leaves Keycast suspended', async () => {
+    const fake = setup({
+      suspended: new Map([[PK, suspension('policy')]]),
+      keycast: new Map([[PK, 'suspended']]),
+      keycastVersions: new Map([[PK, 5]]),
+    });
+    // Hold only the timer's activate; the moderator's own Keycast suspend goes straight through.
+    let release!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    let held: Promise<void> | undefined;
+    const heldBodies: unknown[] = [];
+    fake.state.holdKeycastPut = (body) => {
+      if (body.status !== 'active') return Promise.resolve();
+      heldBodies.push(body);
+      held = released;
+      return released;
+    };
+    await seedRecord('active', PAST_END);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const io = tickSuspensionIo(env() as never, async () => 'sent' as const, { noticeMs: 50, keycastWriteMs: 50 });
+
+    // Tick 1: the relay lift lands, the activate is still in flight when the tick stops waiting.
+    await runTimedSuspensionTick({ DB, ENVIRONMENT: 'test', TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'true' }, io);
+    expect(await record()).toMatchObject({ status: 'keycast_pending' });
+    expect(fake.state.suspended.has(PK)).toBe(false);
+    expect(heldBodies).toHaveLength(1);
+
+    // A moderator suspends the account again. Keycast already reads suspended, so only its
+    // status_version moves.
+    const res = await rpc({ method: 'suspendpubkey', params: [PK, 'policy'], suspension: { duration: { value: 3, unit: 'days' } } });
+    expect(res.status).toBe(200);
+    expect(fake.state.keycast.get(PK)).toBe('suspended');
+    expect(fake.state.keycastVersions!.get(PK)).toBe(6);
+
+    // The slow activate finally reaches Keycast.
+    release();
+    await held;
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    // The outcome first, so a dropped precondition fails on what the person would get.
+    expect(fake.state.keycast.get(PK)).toBe('suspended');
+    expect(fake.state.keycastVersions!.get(PK)).toBe(6);
+    expect(fake.state.suspended.has(PK)).toBe(true);
+    expect(heldBodies[0]).toEqual({ status: 'active', expected_status: 'suspended', expected_status_version: 5 });
   });
 });
 

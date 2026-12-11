@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
-import worker, { buildModerationServiceHeaders, notifyAccountState, notifyModerationService } from './index';
+import worker, { buildModerationServiceHeaders, moderationNoticeOutcome, notifyAccountState, notifyModerationService } from './index';
 import { LABEL_PAGE_SIZE } from './resolution-labels';
 import { RELAY_WALK_PAGE_TIMEOUT_MS } from './relay-profile';
 import * as ageReview from './age-review';
@@ -445,6 +445,90 @@ describe('notifyModerationService sent report', () => {
     const body = await sentBody('2030-01-01T00:00:00.000Z');
     expect(body.endsAt).toBe('2030-01-01T00:00:00.000Z');
     expect(body).not.toHaveProperty('endDateWithdrawn');
+  });
+});
+
+// The timer's restored message records what became of it, so it needs more than a boolean:
+// 'not_sent' (nothing went out), 'sent' (moderation-service confirmed it), or 'unknown' (it may
+// have gone out). Never throws.
+describe('moderationNoticeOutcome', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  const PK = 'e5'.repeat(32);
+  const env = { MODERATION_ADMIN_URL: 'https://moderation-api.divine.video', SERVICE_API_TOKEN: 'test-token' };
+  const answer = (res: Response) => vi.spyOn(globalThis, 'fetch').mockResolvedValue(res);
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+
+  it.each([
+    ['dm_sent true', 'sent', () => json({ success: true, dm_sent: true })],
+    // Returned by moderation-service before anything is published: certainly not sent.
+    ['dm_sent false, not configured', 'not_sent', () => json({ success: true, dm_sent: false, reason: 'DM sending not configured' })],
+    ['dm_sent false, invalid recipient', 'not_sent', () => json({ success: true, dm_sent: false, reason: 'Invalid recipient pubkey' })],
+    ['dm_sent false, rate limited', 'not_sent', () => json({ success: true, dm_sent: false, reason: 'Rate limited' })],
+    // A relay that stored the message but whose OK was lost counts as a failed publish there, so
+    // this may have arrived.
+    ['dm_sent false, all relay publishes failed', 'unknown',
+      () => json({ success: true, dm_sent: false, reason: 'All relay publishes failed' })],
+    ['dm_sent false, an unrecognised reason', 'unknown', () => json({ success: true, dm_sent: false, reason: 'socket hang up' })],
+    ['dm_sent false, no reason', 'unknown', () => json({ success: true, dm_sent: false, reason: null })],
+    ['a 400', 'not_sent', () => json({ error: 'bad' }, 400)],
+    ['a 500', 'unknown', () => json({ error: 'down' }, 500)],
+    ['a 502', 'unknown', () => new Response('bad gateway', { status: 502 })],
+    ['a 200 without dm_sent', 'unknown', () => json({ success: true })],
+    ['a 200 with a non-boolean dm_sent', 'unknown', () => json({ dm_sent: 'true' })],
+    ['a non-JSON 200', 'unknown', () => new Response('<html>ok</html>', { status: 200 })],
+    ['a JSON null 200', 'unknown', () => new Response('null', { status: 200 })],
+  ] as const)('answers %s as %s', async (_name, expected, res) => {
+    answer(res());
+    expect(await moderationNoticeOutcome(env as never, PK, 'ACCOUNT_RESTORED', 'r')).toBe(expected);
+  });
+
+  it('sends the same request notifyModerationService does', async () => {
+    const spy = answer(json({ dm_sent: true }));
+    await moderationNoticeOutcome(env as never, PK, 'ACCOUNT_RESTORED', 'Timed suspension ended');
+    const req = spy.mock.calls[0][0] as Request;
+    expect(req.url).toBe('https://moderation-api.divine.video/api/v1/notify');
+    expect(req.headers.get('Authorization')).toBe('Bearer test-token');
+    expect(await req.json()).toEqual({ recipientPubkey: PK, action: 'ACCOUNT_RESTORED', reason: 'Timed suspension ended' });
+  });
+
+  it('a fetch that throws after dispatch is unknown', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('network connection lost'));
+    expect(await moderationNoticeOutcome(env as never, PK, 'ACCOUNT_RESTORED', 'r')).toBe('unknown');
+  });
+
+  it('a moderation-service binding whose fetch rejects is unknown', async () => {
+    const binding = { fetch: vi.fn(async () => { throw new Error('binding reset'); }) };
+    expect(await moderationNoticeOutcome({ ...env, MODERATION_API: binding } as never, PK, 'ACCOUNT_RESTORED', 'r')).toBe('unknown');
+    expect(binding.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['no credentials', { MODERATION_ADMIN_URL: 'https://m.example.test' }],
+    ['an empty token', { ...env, SERVICE_API_TOKEN: { get: async () => '' } }],
+    ['a token lookup that throws', { ...env, SERVICE_API_TOKEN: { get: async () => { throw new Error('store down'); } } }],
+    ['no MODERATION_ADMIN_URL', { SERVICE_API_TOKEN: 'test-token' }],
+  ])('nothing dispatched (%s) is not_sent', async (_name, e) => {
+    const spy = answer(json({ dm_sent: true }));
+    expect(await moderationNoticeOutcome(e as never, PK, 'ACCOUNT_RESTORED', 'r')).toBe('not_sent');
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('aborted before dispatch is not_sent, and nothing is sent', async () => {
+    const controller = new AbortController();
+    const binding = { fetch: vi.fn(async () => Response.json({ dm_sent: true })) };
+    let resolveToken!: (v: string) => void;
+    const token = { get: () => new Promise<string>(r => { resolveToken = r; }) };
+    const outcome = moderationNoticeOutcome({ ...env, SERVICE_API_TOKEN: token, MODERATION_API: binding } as never,
+      PK, 'ACCOUNT_RESTORED', 'r', undefined, controller.signal);
+    controller.abort();
+    resolveToken('late-token');
+    expect(await outcome).toBe('not_sent');
+    expect(binding.fetch).not.toHaveBeenCalled();
   });
 });
 
@@ -3256,14 +3340,15 @@ describe('scheduled cron — timed-suspension tick', () => {
     try {
       let outcome: unknown = 'waiting';
       const call: Promise<unknown> = which === 'notify'
-        ? io.notify('ab'.repeat(32), 'ACCOUNT_RESTORED', 'r')
+        ? io.notifyOutcome('ab'.repeat(32), 'ACCOUNT_RESTORED', 'r')
         : io.keycastActivate('ab'.repeat(32), undefined, { expectedStatus: 'suspended' });
       call.then(v => { outcome = v; }, e => { outcome = e; });
       await vi.advanceTimersByTimeAsync(timeoutMs - 1);
       expect(outcome).toBe('waiting');
       await vi.advanceTimersByTimeAsync(1);
       if (which === 'notify') {
-        expect(outcome).toMatchObject({ name: 'TimeoutError' });
+        // It may still have gone out: an answer of its own, never a rejection.
+        expect(outcome).toBe('timed_out');
         // The request the binding was given is aborted too.
         expect(hung.mock.calls[0][0].signal.aborted).toBe(true);
       } else {

@@ -185,16 +185,17 @@ describe('end_told flag store functions', () => {
     await force(PK, 'active');
     await setEndTold(PK, 1);
     const row = (await getSuspensionRecord(DB, PK))!;
-    await clearEndTold(DB, PK, '2099-01-01T00:00:00.000Z');
+    expect(await clearEndTold(DB, PK, '2099-01-01T00:00:00.000Z')).toBe(false);
     expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(1);
-    await clearEndTold(DB, PK, row.set_at);
+    expect(await clearEndTold(DB, PK, row.set_at)).toBe(true);
     expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(0);
   });
 
   it('clearEndTold resolves without throwing when the database throws', async () => {
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     const broken = { prepare: () => { throw new Error('D1 down'); } } as unknown as D1Database;
-    await expect(clearEndTold(broken, PK, '2026-01-01T00:00:00.000Z')).resolves.toBeUndefined();
+    // True: a failed write does not show that the record was replaced.
+    await expect(clearEndTold(broken, PK, '2026-01-01T00:00:00.000Z')).resolves.toBe(true);
     expect(err).toHaveBeenCalled();
     err.mockRestore();
   });
@@ -487,6 +488,63 @@ describe('lift_sent_at and last_prompted_at', () => {
     await setSent('already_lifted');
     expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD })).toMatchObject({ created: true });
     expect(await stamps()).toEqual(cleared);
+  });
+});
+
+describe('the columns a lift fills in for its restore', () => {
+  const stamp = '2026-11-20T00:00:00.000Z';
+  const setNotice = (status: string) => DB.prepare(`UPDATE timed_suspensions SET status = ?, restore_notice = 'failed',
+    restore_notice_attempts = 1, restore_notice_at = ?, restore_notice_alerted_at = ?, lift_keycast_version = 7 WHERE pubkey = ?`)
+    .bind(status, stamp, stamp, PK).run();
+  const notice = async () => {
+    const row = (await getSuspensionRecord(DB, PK))!;
+    return {
+      restore_notice: row.restore_notice, restore_notice_attempts: row.restore_notice_attempts,
+      restore_notice_at: row.restore_notice_at, restore_notice_alerted_at: row.restore_notice_alerted_at,
+      lift_keycast_version: row.lift_keycast_version,
+    };
+  };
+  const cleared = { restore_notice: null, restore_notice_attempts: 0, restore_notice_at: null, restore_notice_alerted_at: null, lift_keycast_version: null };
+
+  it('a moderator re-suspend of a lifted row resets them, so no resend follows', async () => {
+    await force(PK, 'active');
+    await setNotice('lifted');
+    expect((await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: END2, moderator: MOD2 })).recorded).toBe(true);
+    expect(await notice()).toEqual(cleared);
+  });
+
+  it('a moderator re-suspend of a keycast_pending row resets them', async () => {
+    await force(PK, 'active');
+    await setNotice('keycast_pending');
+    expect((await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: END2, moderator: MOD2 })).recorded).toBe(true);
+    expect(await notice()).toEqual(cleared);
+  });
+
+  it('a new period from Change end date on a lifted row resets them', async () => {
+    await force(PK, 'active');
+    await setNotice('lifted');
+    expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD })).toMatchObject({ created: true });
+    expect(await notice()).toEqual(cleared);
+  });
+
+  // The same suspension with a new end: the version belongs with the lift attempt that is forgotten.
+  it('Change end date on an active row forgets the Keycast version of an earlier lift attempt', async () => {
+    await force(PK, 'active');
+    await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
+    expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD })).toMatchObject({ created: false });
+    expect((await getSuspensionRecord(DB, PK))!.lift_keycast_version).toBeNull();
+  });
+
+  it('casSuspensionRecord writes them', async () => {
+    await force(PK, 'active');
+    expect(await casSuspensionRecord(DB, PK, 3, {
+      restore_notice: 'sending', restore_notice_attempts: 1, restore_notice_at: stamp, restore_notice_alerted_at: stamp,
+      lift_keycast_version: 9,
+    })).toBe(true);
+    expect(await notice()).toEqual({
+      restore_notice: 'sending', restore_notice_attempts: 1, restore_notice_at: stamp, restore_notice_alerted_at: stamp,
+      lift_keycast_version: 9,
+    });
   });
 });
 

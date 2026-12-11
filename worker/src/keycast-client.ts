@@ -89,7 +89,7 @@ async function resolveToken(binding: string | SecretStoreSecret | undefined): Pr
 
 async function callKeycast(
   pubkey: string,
-  body: { status: string; reason?: KeycastReason; expected_status?: 'suspended' },
+  body: { status: string; reason?: KeycastReason; expected_status?: 'suspended'; expected_status_version?: number },
   env: KeycastEnv,
   actor?: string,
   signal?: AbortSignal,
@@ -112,7 +112,9 @@ async function callKeycast(
   // keycast#279). A malformed actor is dropped (keycast 400s on it, which would
   // fail the whole status change) so keycast falls back to log-only. Mirrors
   // clearVerifiedMinor.
-  const payload: { status: string; reason?: KeycastReason; expected_status?: 'suspended'; actor?: string } = { ...body };
+  const payload: {
+    status: string; reason?: KeycastReason; expected_status?: 'suspended'; expected_status_version?: number; actor?: string;
+  } = { ...body };
   if (actor) {
     if (HEX_64.test(actor)) {
       payload.actor = actor;
@@ -171,11 +173,17 @@ export async function unsuspendUser(
   pubkey: string,
   env: KeycastEnv,
   actor?: string,
-  opts?: { expectedStatus?: 'suspended'; signal?: AbortSignal },
+  opts?: { expectedStatus?: 'suspended'; expectedVersion?: number | null; signal?: AbortSignal },
 ): Promise<KeycastResult> {
-  // Only the timer passes expectedStatus and signal; moderator lifts stay unconditional and unlimited.
-  const body: { status: string; expected_status?: 'suspended' } = { status: 'active' };
+  // Only the timer passes expectedStatus, expectedVersion and signal; moderator
+  // lifts stay unconditional and unlimited. expectedVersion is the status_version
+  // the timer read: Keycast refuses the write (409) if any status write landed
+  // since, including a re-suspend of an already suspended account. A Keycast
+  // build without status_version returns none, and the write falls back to the
+  // status-only precondition.
+  const body: { status: string; expected_status?: 'suspended'; expected_status_version?: number } = { status: 'active' };
   if (opts?.expectedStatus) body.expected_status = opts.expectedStatus;
+  if (typeof opts?.expectedVersion === 'number') body.expected_status_version = opts.expectedVersion;
   return callKeycast(pubkey, body, env, actor, opts?.signal);
 }
 
@@ -292,6 +300,11 @@ export interface UserStatusResult {
   verified_minor_at?: string;
   /** Absent until Keycast ships the field; only an explicit boolean is carried. */
   email_unconfirmed?: boolean;
+  /**
+   * Counter Keycast bumps on every status write. Absent on Keycast builds without
+   * it; only a safe integer is carried, so a malformed value reads as absent.
+   */
+  status_version?: number;
   notFound?: boolean;
   error?: string;
 }
@@ -354,6 +367,7 @@ export async function getUserStatus(
       verified_minor: data.verified_minor === true,
       verified_minor_at: typeof data.verified_minor_at === 'string' ? data.verified_minor_at : undefined,
       email_unconfirmed: typeof data.email_unconfirmed === 'boolean' ? data.email_unconfirmed : undefined,
+      ...(Number.isSafeInteger(data.status_version) ? { status_version: data.status_version as number } : {}),
     };
   } catch (err) {
     if (err instanceof Error && err.name === 'TimeoutError') {
