@@ -2985,14 +2985,25 @@ describe('the restored message', () => {
     expect(noticeAlerts(io)).toHaveLength(0);
   });
 
-  it('Phase 2 settle on relay ban or re-suspend preserves an already-sent restored message', async () => {
+  // The same three settles leave a delivered message recorded as sent.
+  it.each([
+    ['relay ban', { autoLift: false, endTold: 0, ioOpts: { readBan: async () => true } }],
+    ['re-suspend with Keycast active', {
+      autoLift: false, endTold: 1,
+      ioOpts: { readKeycastStatus: async () => 'active' as const, readSuspension: async () => ({ suspended: true as const, reason: null, suspendedAt: NOW.toISOString() }) },
+    }],
+    ['re-suspend with Keycast suspended', {
+      autoLift: true, endTold: 0,
+      ioOpts: { readKeycastStatus: async () => 'suspended' as const, readSuspension: async () => ({ suspended: true as const, reason: null, suspendedAt: NOW.toISOString() }) },
+    }],
+  ])('Phase 2 settle on %s preserves an already-sent restored message', async (_label, c) => {
     await seed(PK, {
-      status: 'keycast_pending',
+      status: 'keycast_pending', end_told: c.endTold,
       restore_notice: 'sent', restore_notice_attempts: 1, restore_notice_at: at(-5).toISOString(),
     });
-    const io = fakeIo({ readBan: async () => true });
+    const io = fakeIo(c.ioOpts);
 
-    await runTimedSuspensionTick(envOff(), io, NOW);
+    await runTimedSuspensionTick(c.autoLift ? env() : envOff(), io, NOW);
 
     expect(await record()).toMatchObject({ status: 'lifted', restore_notice: 'sent', restore_notice_attempts: 1 });
     expect(noticeAlerts(io)).toHaveLength(0);
