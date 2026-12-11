@@ -87,21 +87,6 @@ jobs:
     needs: preflight
     runs-on: ubuntu-latest
     steps:
-      # A rerun keeps its original commit. Refuse one once main has moved on,
-      # so rerunning an old failed run cannot put older code over newer code.
-      - name: Refuse stale rerun
-        if: fromJSON(github.run_attempt) > 1
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_SHA: ${{ github.sha }}
-        run: |
-          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
-          if [[ "$head" != "$RUN_SHA" ]]; then
-            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; rerun the latest Deploy run for main instead."
-            exit 1
-          fi
-
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -118,6 +103,24 @@ jobs:
       - name: Verify locked Wrangler
         working-directory: worker
         run: npx --no-install wrangler --version
+
+      # A rerun keeps its original commit. Refuse one once main has moved on,
+      # so rerunning an old failed run cannot put older code over newer code.
+      # Checked right before the deploy command, after install and build, so
+      # a newer push would have to finish its whole pipeline during this one
+      # upload to be overwritten.
+      - name: Refuse stale rerun
+        if: fromJSON(github.run_attempt) > 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
+          if [[ "$head" != "$RUN_SHA" ]]; then
+            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; rerun the latest Deploy run for main instead."
+            exit 1
+          fi
 
       - name: Deploy staging Worker
         id: deploy
@@ -141,21 +144,6 @@ jobs:
     needs: deploy-staging
     runs-on: ubuntu-latest
     steps:
-      # A rerun keeps its original commit. Refuse one once main has moved on,
-      # so rerunning an old failed run cannot put older code over newer code.
-      - name: Refuse stale rerun
-        if: fromJSON(github.run_attempt) > 1
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_SHA: ${{ github.sha }}
-        run: |
-          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
-          if [[ "$head" != "$RUN_SHA" ]]; then
-            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; rerun the latest Deploy run for main instead."
-            exit 1
-          fi
-
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -171,6 +159,24 @@ jobs:
       - name: Verify locked Wrangler
         working-directory: worker
         run: npx --no-install wrangler --version
+
+      # A rerun keeps its original commit. Refuse one once main has moved on,
+      # so rerunning an old failed run cannot put older code over newer code.
+      # Checked right before the deploy command, after install and build, so
+      # a newer push would have to finish its whole pipeline during this one
+      # upload to be overwritten.
+      - name: Refuse stale rerun
+        if: fromJSON(github.run_attempt) > 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
+          if [[ "$head" != "$RUN_SHA" ]]; then
+            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; rerun the latest Deploy run for main instead."
+            exit 1
+          fi
 
       - name: Deploy production Worker
         id: deploy
@@ -194,21 +200,6 @@ jobs:
     needs: deploy-production
     runs-on: ubuntu-latest
     steps:
-      # A rerun keeps its original commit. Refuse one once main has moved on,
-      # so rerunning an old failed run cannot put older code over newer code.
-      - name: Refuse stale rerun
-        if: fromJSON(github.run_attempt) > 1
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_SHA: ${{ github.sha }}
-        run: |
-          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
-          if [[ "$head" != "$RUN_SHA" ]]; then
-            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; rerun the latest Deploy run for main instead."
-            exit 1
-          fi
-
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -239,6 +230,24 @@ jobs:
         working-directory: worker
         run: npm ci --legacy-peer-deps
 
+      # A rerun keeps its original commit. Refuse one once main has moved on,
+      # so rerunning an old failed run cannot put older code over newer code.
+      # Checked right before the deploy command, after install and build, so
+      # a newer push would have to finish its whole pipeline during this one
+      # upload to be overwritten.
+      - name: Refuse stale rerun
+        if: fromJSON(github.run_attempt) > 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
+          if [[ "$head" != "$RUN_SHA" ]]; then
+            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; rerun the latest Deploy run for main instead."
+            exit 1
+          fi
+
       - name: Deploy Pages site
         id: deploy
         uses: cloudflare/wrangler-action@v3
@@ -268,7 +277,8 @@ jobs:
             exit 1
           fi
           url="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/divine-relay-admin/deployments/$DEPLOYMENT_ID"
-          for _ in $(seq 1 30); do
+          deadline=$((SECONDS + 300))
+          while (( SECONDS < deadline )); do
             # The token goes to curl on stdin, not in its arguments.
             resp=$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" | curl -fsS --max-time 20 -K - "$url") || {
               echo "::error::Could not read Pages deployment $DEPLOYMENT_ID"
