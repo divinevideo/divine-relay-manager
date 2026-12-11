@@ -6,25 +6,19 @@ name: Deploy
 on:
   push:
     branches: [ "main" ]
-  # Pull requests run the checks only. Every job that touches a secret is
-  # gated on a push to main, so a PR run never sees the Cloudflare credentials.
-  pull_request:
-    branches: [ "main" ]
 
-# GITHUB_TOKEN is only needed to check out the repository.
+# Checkout and the main head check need read-only repository access.
 permissions:
   contents: read
 
 # Pushes and reruns share a queue so their deploys cannot overlap. Multiple
 # pending runs let a stale rerun wait without replacing a pending push.
 concurrency:
-  group: deploy-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  group: deploy-main
   queue: max
 
 jobs:
-  # The same checks test.yml runs, so a change cannot pass review under one set
-  # of checks and ship under another. Named `checks` so its status context does
-  # not collide with test.yml's own `test` job.
+  # Reuse the pull request suite before deploying a main push.
   checks:
     uses: ./.github/workflows/test.yml
 
