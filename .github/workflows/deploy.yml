@@ -24,8 +24,7 @@ jobs:
 
   # Fails the run before anything deploys if a secret the deploy needs is not
   # set or the production frontend build fails, so neither can leave the
-  # Workers deployed and the frontend behind. The secret check only tests that
-  # each value is non-empty; it never prints one.
+  # Workers deployed and the frontend behind.
   preflight:
     needs: checks
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -35,17 +34,31 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
-          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: |
           missing=0
-          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CF_ACCESS_CLIENT_ID CF_ACCESS_CLIENT_SECRET; do
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
             if [[ -z "${!name// /}" ]]; then
               echo "::error::Secret $name is not set or not available to this repository"
               missing=1
             fi
           done
           exit "$missing"
+
+      - &check-frontend-access
+        name: Check frontend Access credentials
+        env:
+          RELAY_ADMIN_UI_ACCESS_CLIENT_ID: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_ID }}
+          RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET }}
+          HEALTH_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+        run: |
+          if [[ -z "${RELAY_ADMIN_UI_ACCESS_CLIENT_ID// /}" || -z "${RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET// /}" ]]; then
+            echo "::error::Set RELAY_ADMIN_UI_ACCESS_CLIENT_ID and RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET for the frontend build"
+            exit 1
+          fi
+          if [[ "$RELAY_ADMIN_UI_ACCESS_CLIENT_ID" == "$HEALTH_ACCESS_CLIENT_ID" ]]; then
+            echo "::error::Configure a dedicated frontend Access service token"
+            exit 1
+          fi
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -58,17 +71,15 @@ jobs:
       - name: Clean install dependencies
         run: npm ci
 
-      # Pull requests only build in development mode (`npm run test`), so this
-      # is the first production build. It runs here so a failure stops the run
-      # before either Worker deploys. The output is thrown away, not uploaded:
-      # it holds the Access token in plain text, and an artifact on this public
-      # repository can be downloaded by anyone signed in to GitHub. deploy-pages
-      # builds the same commit again.
+      # Exercise the production build before either Worker deploys. The app
+      # only checks that these build inputs are present.
       - name: Production build check
         env:
-          VITE_CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
-          VITE_CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-        run: npx vite build
+          VITE_CF_ACCESS_CLIENT_ID: preflight-placeholder
+          VITE_CF_ACCESS_CLIENT_SECRET: preflight-placeholder
+        run: |
+          npx vite build
+          cp dist/index.html dist/404.html
 
   deploy-staging:
     needs: preflight
@@ -181,6 +192,8 @@ jobs:
       - name: Clean install dependencies
         run: npm ci
 
+      - *check-frontend-access
+
       # The Access service token is compiled into the bundle (src/lib/adminApi.ts)
       # and the build refuses to run without it (scripts/require-access-token.ts).
       # Same steps as `npm run build`, minus its `npm i`, which could rewrite the
@@ -189,8 +202,8 @@ jobs:
       # can be downloaded by anyone signed in to GitHub.
       - name: Build frontend
         env:
-          VITE_CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
-          VITE_CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          VITE_CF_ACCESS_CLIENT_ID: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_ID }}
+          VITE_CF_ACCESS_CLIENT_SECRET: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET }}
         run: |
           npx vite build
           cp dist/index.html dist/404.html
