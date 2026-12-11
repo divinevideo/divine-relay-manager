@@ -20,9 +20,12 @@ permissions:
 # GitHub keeps a single waiting slot per group, so if a third push arrives while
 # one deploy runs and another waits, the waiting run is cancelled and replaced
 # by the newest one. That is fine, because the newest commit contains the older
-# one. Pull request runs get a group per branch and cancel each other.
+# one. Reruns (run_attempt > 1) wait in their own group, so rerunning an old run
+# can never take that slot from a newer pending deploy; the stale-rerun guard in
+# each deploy job then refuses the old commit. Pull request runs get a group per
+# branch and cancel each other.
 concurrency:
-  group: deploy-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  group: deploy-${{ github.event_name == 'pull_request' && github.ref || (github.run_attempt == '1' && 'main' || 'main-rerun') }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -95,7 +98,7 @@ jobs:
         run: |
           head=$(gh api "repos/$REPO/commits/main" --jq .sha)
           if [[ "$head" != "$RUN_SHA" ]]; then
-            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; the newer push deploys itself."
+            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; rerun the latest Deploy run for main instead."
             exit 1
           fi
 
@@ -149,7 +152,7 @@ jobs:
         run: |
           head=$(gh api "repos/$REPO/commits/main" --jq .sha)
           if [[ "$head" != "$RUN_SHA" ]]; then
-            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; the newer push deploys itself."
+            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; rerun the latest Deploy run for main instead."
             exit 1
           fi
 
@@ -202,7 +205,7 @@ jobs:
         run: |
           head=$(gh api "repos/$REPO/commits/main" --jq .sha)
           if [[ "$head" != "$RUN_SHA" ]]; then
-            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; the newer push deploys itself."
+            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; rerun the latest Deploy run for main instead."
             exit 1
           fi
 
@@ -246,12 +249,42 @@ jobs:
           command: pages deploy ../dist --project-name divine-relay-admin --branch main
 
       # A branch other than the project's production branch (main) would land
-      # as a preview deployment and leave production unchanged.
+      # as a preview deployment and leave production unchanged. Wrangler can
+      # also exit successfully without knowing whether the deployment finished,
+      # so this polls the deployment until it reaches a final state.
       - name: Verify Pages production deployment
         env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           PAGES_ENVIRONMENT: ${{ steps.deploy.outputs.pages-environment }}
+          DEPLOYMENT_ID: ${{ steps.deploy.outputs.pages-deployment-id }}
         run: |
           if [[ "$PAGES_ENVIRONMENT" != "production" ]]; then
-            echo "::error::Pages reported environment '$PAGES_ENVIRONMENT', expected production" >&2
+            echo "::error::Pages reported environment '$PAGES_ENVIRONMENT', expected production"
             exit 1
           fi
+          if [[ -z "$DEPLOYMENT_ID" ]]; then
+            echo "::error::Wrangler did not report a Pages deployment id"
+            exit 1
+          fi
+          url="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/divine-relay-admin/deployments/$DEPLOYMENT_ID"
+          for _ in $(seq 1 30); do
+            # The token goes to curl on stdin, not in its arguments.
+            resp=$(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" | curl -fsS --max-time 20 -K - "$url") || {
+              echo "::error::Could not read Pages deployment $DEPLOYMENT_ID"
+              exit 1
+            }
+            stage=$(jq -r '.result.latest_stage.name' <<<"$resp")
+            status=$(jq -r '.result.latest_stage.status' <<<"$resp")
+            echo "Pages deployment $DEPLOYMENT_ID: stage=$stage status=$status"
+            if [[ "$stage" == "deploy" && "$status" == "success" ]]; then
+              exit 0
+            fi
+            if [[ "$status" == "failure" || "$status" == "canceled" ]]; then
+              echo "::error::Pages deployment $DEPLOYMENT_ID ended with stage=$stage status=$status"
+              exit 1
+            fi
+            sleep 10
+          done
+          echo "::error::Pages deployment $DEPLOYMENT_ID did not finish within 5 minutes"
+          exit 1
