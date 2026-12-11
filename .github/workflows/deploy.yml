@@ -33,8 +33,9 @@ jobs:
     uses: ./.github/workflows/test.yml
 
   # Fails the run before anything deploys if a secret the deploy needs is not
-  # set, so a missing frontend secret cannot leave the Workers deployed and the
-  # frontend behind. Only checks that each value is non-empty; never prints it.
+  # set or the production frontend build fails, so neither can leave the
+  # Workers deployed and the frontend behind. The secret check only tests that
+  # each value is non-empty; it never prints one.
   preflight:
     needs: checks
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -56,10 +57,48 @@ jobs:
           done
           exit "$missing"
 
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Clean install dependencies
+        run: npm ci
+
+      # Pull requests only build in development mode (`npm run test`), so this
+      # is the first production build. It runs here so a failure stops the run
+      # before either Worker deploys. The output is thrown away, not uploaded:
+      # it holds the Access token in plain text, and an artifact on this public
+      # repository can be downloaded by anyone signed in to GitHub. deploy-pages
+      # builds the same commit again.
+      - name: Production build check
+        env:
+          VITE_CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          VITE_CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: npx vite build
+
   deploy-staging:
     needs: preflight
     runs-on: ubuntu-latest
     steps:
+      # A rerun keeps its original commit. Refuse one once main has moved on,
+      # so rerunning an old failed run cannot put older code over newer code.
+      - name: Refuse stale rerun
+        if: fromJSON(github.run_attempt) > 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
+          if [[ "$head" != "$RUN_SHA" ]]; then
+            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; the newer push deploys itself."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -99,6 +138,21 @@ jobs:
     needs: deploy-staging
     runs-on: ubuntu-latest
     steps:
+      # A rerun keeps its original commit. Refuse one once main has moved on,
+      # so rerunning an old failed run cannot put older code over newer code.
+      - name: Refuse stale rerun
+        if: fromJSON(github.run_attempt) > 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
+          if [[ "$head" != "$RUN_SHA" ]]; then
+            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; the newer push deploys itself."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -137,6 +191,21 @@ jobs:
     needs: deploy-production
     runs-on: ubuntu-latest
     steps:
+      # A rerun keeps its original commit. Refuse one once main has moved on,
+      # so rerunning an old failed run cannot put older code over newer code.
+      - name: Refuse stale rerun
+        if: fromJSON(github.run_attempt) > 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          head=$(gh api "repos/$REPO/commits/main" --jq .sha)
+          if [[ "$head" != "$RUN_SHA" ]]; then
+            echo "::error::main is now at $head, not $RUN_SHA. Not redeploying an older commit; the newer push deploys itself."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -168,9 +237,21 @@ jobs:
         run: npm ci --legacy-peer-deps
 
       - name: Deploy Pages site
+        id: deploy
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: worker
           command: pages deploy ../dist --project-name divine-relay-admin --branch main
+
+      # A branch other than the project's production branch (main) would land
+      # as a preview deployment and leave production unchanged.
+      - name: Verify Pages production deployment
+        env:
+          PAGES_ENVIRONMENT: ${{ steps.deploy.outputs.pages-environment }}
+        run: |
+          if [[ "$PAGES_ENVIRONMENT" != "production" ]]; then
+            echo "::error::Pages reported environment '$PAGES_ENVIRONMENT', expected production" >&2
+            exit 1
+          fi
