@@ -1,0 +1,176 @@
+# ABOUTME: Runs the test suite, then on push to main deploys the staging Worker,
+# ABOUTME: the production Worker, and the Cloudflare Pages frontend, in that order.
+
+name: Deploy
+
+on:
+  push:
+    branches: [ "main" ]
+  # Pull requests run the checks only. Every job that touches a secret is
+  # gated on a push to main, so a PR run never sees the Cloudflare credentials.
+  pull_request:
+    branches: [ "main" ]
+
+# GITHUB_TOKEN is only needed to check out the repository.
+permissions:
+  contents: read
+
+# Main pushes share one group and are never cancelled: stopping a deploy
+# halfway can leave staging, production and the frontend on different commits.
+# GitHub keeps a single waiting slot per group, so if a third push arrives while
+# one deploy runs and another waits, the waiting run is cancelled and replaced
+# by the newest one. That is fine, because the newest commit contains the older
+# one. Pull request runs get a group per branch and cancel each other.
+concurrency:
+  group: deploy-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The same checks test.yml runs, so a change cannot pass review under one set
+  # of checks and ship under another. Named `checks` so its status context does
+  # not collide with test.yml's own `test` job.
+  checks:
+    uses: ./.github/workflows/test.yml
+
+  # Fails the run before anything deploys if a secret the deploy needs is not
+  # set, so a missing frontend secret cannot leave the Workers deployed and the
+  # frontend behind. Only checks that each value is non-empty; never prints it.
+  preflight:
+    needs: checks
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check deploy secrets are set
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          missing=0
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CF_ACCESS_CLIENT_ID CF_ACCESS_CLIENT_SECRET; do
+            if [[ -z "${!name// /}" ]]; then
+              echo "::error::Secret $name is not set or not available to this repository"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+  deploy-staging:
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # --legacy-peer-deps: see the matching step in test.yml.
+      - name: Worker install
+        working-directory: worker
+        run: npm ci --legacy-peer-deps
+
+      - name: Verify locked Wrangler
+        working-directory: worker
+        run: npx --no-install wrangler --version
+
+      - name: Deploy staging Worker
+        id: deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: worker
+          command: deploy --config wrangler.staging.toml
+
+      - name: Verify staging Worker deployment
+        env:
+          DEPLOY_OUTPUT: ${{ steps.deploy.outputs.command-output }}
+        run: |
+          if [[ "$DEPLOY_OUTPUT" != *"Deployed divine-relay-admin-api-staging"* ]]; then
+            echo "Expected divine-relay-admin-api-staging to be reported as deployed" >&2
+            exit 1
+          fi
+
+  deploy-production:
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Worker install
+        working-directory: worker
+        run: npm ci --legacy-peer-deps
+
+      - name: Verify locked Wrangler
+        working-directory: worker
+        run: npx --no-install wrangler --version
+
+      - name: Deploy production Worker
+        id: deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: worker
+          command: deploy --config wrangler.prod.toml
+
+      - name: Verify production Worker deployment
+        env:
+          DEPLOY_OUTPUT: ${{ steps.deploy.outputs.command-output }}
+        run: |
+          if [[ "$DEPLOY_OUTPUT" != *"Deployed divine-relay-admin-api-prod"* ]]; then
+            echo "Expected divine-relay-admin-api-prod to be reported as deployed" >&2
+            exit 1
+          fi
+
+  deploy-pages:
+    needs: deploy-production
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Clean install dependencies
+        run: npm ci
+
+      # The Access service token is compiled into the bundle (src/lib/adminApi.ts)
+      # and the build refuses to run without it (scripts/require-access-token.ts).
+      # Same steps as `npm run build`, minus its `npm i`, which could rewrite the
+      # lockfile. Built here rather than in an earlier job: the bundle holds the
+      # token in plain text, and an uploaded artifact on this public repository
+      # can be downloaded by anyone signed in to GitHub.
+      - name: Build frontend
+        env:
+          VITE_CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          VITE_CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          npx vite build
+          cp dist/index.html dist/404.html
+
+      # Installs the worker's locked Wrangler; the root package has none.
+      - name: Worker install
+        working-directory: worker
+        run: npm ci --legacy-peer-deps
+
+      - name: Deploy Pages site
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: worker
+          command: pages deploy ../dist --project-name divine-relay-admin --branch main

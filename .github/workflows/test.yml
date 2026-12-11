@@ -7,6 +7,8 @@ on:
     branches: [ "main" ]
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+  # Lets deploy.yml run these same checks before it deploys.
+  workflow_call:
 
 jobs:
   test:
