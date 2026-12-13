@@ -334,6 +334,17 @@ describe('ReportDetail inside a list item', () => {
     ]);
   });
 
+  // A report on a list with no a tag: the panel reads the list by the
+  // version's coordinate, which skips a d tag with no value.
+  it("reads the panel by the shown list's first valued d when the report has no a tag", () => {
+    reportCtx.event = { ...LIST_EVENT, tags: [['d'], ['d', 'faves'], ['title', 'Best clips']] };
+    renderDetail({
+      report: { ...REPORT, tags: [['e', VERSION_ID], ['p', REPORTED_PUBKEY]] },
+      groupTarget: { type: 'event', value: VERSION_ID },
+    });
+    expect(panelProps.calls.at(-1)!.list).toEqual({ kind: 30005, pubkey: REPORTED_PUBKEY, d: 'faves' });
+  });
+
   it('hands the list address to the event and account actions, and nothing without one', () => {
     renderDetail();
     expect(seen.eventActions.at(-1)).toMatchObject({ seriesAddress: ADDR });

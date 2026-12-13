@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button';
 import { SeriesPanel } from '@/components/SeriesPanel';
 import { useSeries } from '@/hooks/useSeries';
 import { episodeNumber, episodeSeriesAddress } from '@/lib/series';
-import { parseListAddress } from '../../shared/list-report';
+import { firstValuedD, parseListAddress } from '../../shared/list-report';
 
 interface EpisodeBannerProps {
   episode: NostrEvent;
@@ -47,9 +47,9 @@ export function EpisodeBanner({ episode, seriesItem, onOpenSeriesItem, onActionC
   }
 
   const title = tagValue(series.version, 'title') || tagValue(series.version, 'd') || 'Untitled series';
-  // The raw d: it is part of the episode's coordinate, so trimming it would miss
-  // an episode whose d starts or ends with a space. Only display text is trimmed.
-  const d = episode.tags.find((t) => t[0] === 'd')?.[1];
+  // The raw d of the episode's coordinate: trimming it would miss an episode
+  // whose d starts or ends with a space. Only display text is trimmed.
+  const d = firstValuedD(episode.tags);
   const number = d ? episodeNumber(series.version, `${episode.kind}:${episode.pubkey.toLowerCase()}:${d}`) : null;
 
   return (

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { getReportedList, LIST_KIND, parseListAddress, listAddressValue } from './list-report';
+import { getReportedList, LIST_KIND, parseListAddress, listAddressValue, firstValuedD, isVersionOf } from './list-report';
 
 // Full-length 64-char hex pubkey, never truncated.
 const AUTHOR = 'a'.repeat(64);
@@ -75,4 +75,38 @@ describe('parseListAddress', () => {
 it('listAddressValue round-trips a parsed coordinate', () => {
   const c = `30000:${'c'.repeat(64)}:a/b?c#d %e`;
   expect(listAddressValue(parseListAddress(c)!)).toBe(c);
+});
+
+// A relay's coordinate (funnelcake get_d_tag) reads the first d tag that has a
+// value, skipping a bare ["d"].
+describe('firstValuedD', () => {
+  it('reads the first d tag that has a value, raw', () => {
+    expect(firstValuedD([['title', 'x'], ['d', ' show '], ['d', 'other']])).toBe(' show ');
+  });
+  it('skips a d tag with no value', () => {
+    expect(firstValuedD([['d'], ['d', 'show']])).toBe('show');
+  });
+  it('keeps an empty value, which is a value', () => {
+    expect(firstValuedD([['d', ''], ['d', 'show']])).toBe('');
+  });
+  it('is undefined with no valued d tag, or no tags', () => {
+    expect(firstValuedD([['d'], ['title', 'x']])).toBeUndefined();
+    expect(firstValuedD(undefined)).toBeUndefined();
+    expect(firstValuedD([null, 'd', ['d']])).toBeUndefined();
+  });
+});
+
+describe('isVersionOf', () => {
+  const LIST = { kind: LIST_KIND.videos, pubkey: AUTHOR, d: 'show' };
+  const ev = (tags: unknown) => ({ kind: 30005, pubkey: AUTHOR, tags });
+  it('reads a list whose first d tag has no value by its first valued d', () => {
+    expect(isVersionOf(ev([['d'], ['d', 'show']]), LIST)).toBe(true);
+  });
+  it('rejects a different first valued d, whatever d follows', () => {
+    expect(isVersionOf(ev([['d', 'other'], ['d', 'show']]), LIST)).toBe(false);
+  });
+  it("reads a list with no valued d as d ''", () => {
+    expect(isVersionOf(ev([['d']]), { ...LIST, d: '' })).toBe(true);
+    expect(isVersionOf(ev([['d']]), LIST)).toBe(false);
+  });
 });

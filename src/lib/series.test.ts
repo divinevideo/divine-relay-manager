@@ -103,6 +103,11 @@ describe('isListEntry', () => {
     expect(isListEntry(series, 'd4'.repeat(32), post(34236, AUTHOR.toUpperCase(), 'ep2'))).toBe(true);
   });
 
+  // The relay's coordinate skips a d tag with no value.
+  it('reads an episode whose first d tag has no value by its first valued d', () => {
+    expect(isListEntry(series, 'd4'.repeat(32), { id: 'd4'.repeat(32), kind: 34236, pubkey: AUTHOR, tags: [['d'], ['d', 'ep1']] })).toBe(true);
+  });
+
   it("is not another creator's video a series names, nor an e ref, nor a post off the list", () => {
     expect(isListEntry(series, 'd4'.repeat(32), post(34236, OTHER, 'theirs'))).toBe(false);
     expect(isListEntry(series, E1, post(34236, AUTHOR, 'zzz', E1))).toBe(false);
@@ -111,7 +116,6 @@ describe('isListEntry', () => {
     // Another creator's video with an episode's d is not that episode.
     expect(isListEntry(series, 'd4'.repeat(32), post(34236, OTHER, 'ep1'))).toBe(false);
     expect(isListEntry(series, 'd4'.repeat(32), { id: 'd4'.repeat(32), kind: 34236, pubkey: AUTHOR, tags: [['d', 'other'], ['d', 'ep1']] })).toBe(false);
-    expect(isListEntry(series, 'd4'.repeat(32), { id: 'd4'.repeat(32), kind: 34236, pubkey: AUTHOR, tags: [['d'], ['d', 'ep1']] })).toBe(false);
   });
 
   it("is a plain list's e ref by id, even without the post, and its video a refs by coordinate", () => {

@@ -2,6 +2,8 @@
 // ABOUTME: series panel and the episode banner. Mirrors the app's rule that a
 // ABOUTME: series' episodes are only the list author's own 34236 videos.
 
+import { firstValuedD } from '../../shared/list-report';
+
 export const MAX_ITEMS = 100;
 
 const SERIES_VIDEO_KIND = 34236;
@@ -87,9 +89,10 @@ export function listVideoRefs(list: { pubkey: string; kind: number; tags: string
 /**
  * Whether a post is one of a video list's own entries (listVideoRefs): a
  * series' own episode, or a plain list's `e` ref (by id) or video `a` ref (by
- * kind, author and first d). An address ref needs the post itself; without it
- * only an id ref can match. Nothing is an entry of a list that is not a video
- * list. Used to decide whether a single post's delete acts on the list.
+ * kind, author and coordinate d, firstValuedD). An address ref needs the post
+ * itself; without it only an id ref can match. Nothing is an entry of a list
+ * that is not a video list. Used to decide whether a single post's delete acts
+ * on the list.
  */
 export function isListEntry(
   list: { pubkey: string; kind: number; tags: string[][] },
@@ -98,11 +101,8 @@ export function isListEntry(
 ): boolean {
   if (list.kind !== 30005) return false;
   const id = postId.toLowerCase();
-  // The first d tag, as a coordinate reads it, not the first well-formed one.
-  const first = post && Array.isArray(post.tags)
-    ? post.tags.find((t): t is unknown[] => Array.isArray(t) && t[0] === 'd')
-    : undefined;
-  const d = first ? first[1] : undefined;
+  // The d of the post's coordinate, as the relay reads it.
+  const d = post ? firstValuedD(post.tags) : undefined;
   return listVideoRefs(list).some((ref) => ref.kind === 'id'
     ? ref.id === id
     : !!post && post.kind === ref.videoKind && typeof post.pubkey === 'string'

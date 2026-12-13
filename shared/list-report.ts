@@ -42,28 +42,37 @@ export function isListKind(kind: number): kind is ListKind {
 }
 
 /**
- * The list a coordinate `<kind>:<pubkey>:<d>` names, or `null` when it is not a
- * Divine list coordinate. Only the first two colons separate fields; a `d` tag
- * may contain more.
+ * The raw value of an event's first d tag that has a value, or undefined when
+ * none does. This is the d of the event's coordinate as the relay reads it
+ * (funnelcake's get_d_tag takes the first d tag with a value, so a bare `["d"]`
+ * is skipped). Raw: trimming would miss a d that starts or ends with a space.
  */
+export function firstValuedD(tags: unknown): string | undefined {
+  if (!Array.isArray(tags)) return undefined;
+  const d = tags.find((t): t is [unknown, string] => Array.isArray(t) && t[0] === 'd' && typeof t[1] === 'string');
+  return d?.[1];
+}
+
 /**
  * Whether an event is a version of a list: the same kind, author (any case)
- * and first d tag, raw (a missing d tag is ''). A report names a list in its
- * `a` tag and a version in its `e` tag, and nothing makes the two agree; a
- * relay's `#d` filter matches any d tag, not the first. So this, not a tag
- * match, decides whether an event belongs to a list.
+ * and coordinate d (firstValuedD; none is '', as the relay reads it). A report
+ * names a list in its `a` tag and a version in its `e` tag, and nothing makes
+ * the two agree; a relay's `#d` filter matches any d tag, not the first. So
+ * this, not a tag match, decides whether an event belongs to a list.
  */
 export function isVersionOf(
   event: { kind: number; pubkey: string; tags?: unknown },
   list: ReportedList,
 ): boolean {
   if (event.kind !== list.kind || typeof event.pubkey !== 'string' || event.pubkey.toLowerCase() !== list.pubkey) return false;
-  const tags = Array.isArray(event.tags) ? event.tags : [];
-  const d = tags.find((t): t is unknown[] => Array.isArray(t) && t[0] === 'd');
-  const value = d === undefined ? '' : d[1];
-  return typeof value === 'string' && value === list.d;
+  return (firstValuedD(event.tags) ?? '') === list.d;
 }
 
+/**
+ * The list a coordinate `<kind>:<pubkey>:<d>` names, or `null` when it is not a
+ * Divine list coordinate. Only the first two colons separate fields; a `d` tag
+ * may contain more.
+ */
 export function parseListAddress(coordinate: string): ReportedList | null {
   const first = coordinate.indexOf(':');
   const second = first < 0 ? -1 : coordinate.indexOf(':', first + 1);

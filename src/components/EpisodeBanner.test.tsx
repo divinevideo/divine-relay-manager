@@ -124,6 +124,14 @@ describe('EpisodeBanner', () => {
     expect(panelProps.calls.at(-1)!.onActionComplete).toBe(onActionComplete);
   });
 
+  it('numbers an episode whose first d tag has no value by its first valued d', () => {
+    seriesState.value = ready(version());
+    const e = episode();
+    render(<EpisodeBanner episode={{ ...e, tags: [['d'], ...e.tags] }} />);
+    // Fails if a bare ["d"] stops the read: the relay's coordinate skips it.
+    expect(screen.getByText('Episode 2 of My Show')).toBeInTheDocument();
+  });
+
   it('numbers an episode whose d tag has surrounding spaces by its exact address', () => {
     seriesState.value = ready(version(AUTHOR, ['vid-1', ' vid-2 ']));
     render(<EpisodeBanner episode={episode(' vid-2 ')} />);

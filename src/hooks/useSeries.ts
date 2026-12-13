@@ -6,7 +6,7 @@ import type { NostrEvent, NostrFilter } from '@nostrify/nostrify';
 import { useNostr } from '@/hooks/useNostr';
 import { useAppContext } from '@/hooks/useAppContext';
 import { queryStrict } from '@/lib/relayRead';
-import { isVersionOf, listAddressValue, type ReportedList } from '../../shared/list-report';
+import { firstValuedD, isVersionOf, listAddressValue, type ReportedList } from '../../shared/list-report';
 import { listVideoRefs, MAX_ITEMS, type ListVideoRef } from '@/lib/series';
 import { VIDEO_KINDS, isVideoKind } from '@/lib/kindNames';
 
@@ -31,11 +31,6 @@ export type SeriesState =
 /** Newest by created_at; on a tie the lowest id (NIP-01). */
 function isNewer(a: NostrEvent, b: NostrEvent): boolean {
   return a.created_at > b.created_at || (a.created_at === b.created_at && a.id < b.id);
-}
-
-function dTag(event: NostrEvent): string | null {
-  const t = (Array.isArray(event.tags) ? event.tags : []).find((x) => Array.isArray(x) && x[0] === 'd');
-  return t && typeof t[1] === 'string' ? t[1] : null;
 }
 
 function filtersFor(refs: ListVideoRef[]): NostrFilter[] {
@@ -101,8 +96,9 @@ export function useSeries(list: ReportedList | null): SeriesState {
         // The relay is not trusted to have honoured the kinds filter.
         if (!isVideoKind(v.kind)) continue;
         byId.set(v.id.toLowerCase(), v);
-        const d = dTag(v);
-        if (d === null) continue;
+        // The d of the video's coordinate, as the relay reads it.
+        const d = firstValuedD(v.tags);
+        if (d === undefined) continue;
         const key = `${v.kind}:${v.pubkey.toLowerCase()}:${d}`;
         const prior = byAddress.get(key);
         if (!prior || isNewer(v, prior)) byAddress.set(key, v);

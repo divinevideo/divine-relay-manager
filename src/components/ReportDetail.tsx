@@ -84,7 +84,7 @@ import { ReportedListCard } from "@/components/ReportedListCard";
 import { SeriesPanel } from "@/components/SeriesPanel";
 import { EpisodeBanner } from "@/components/EpisodeBanner";
 import { episodeSeriesAddress, isListEntry, isSeriesList } from "@/lib/series";
-import { LIST_KIND, LIST_KIND_LABEL, isListKind, isVersionOf, parseListAddress } from "../../shared/list-report";
+import { LIST_KIND, LIST_KIND_LABEL, firstValuedD, isListKind, isVersionOf, parseListAddress } from "../../shared/list-report";
 import { canonicalHex64 } from "../../shared/hex-id";
 import type { ReportTarget } from "../../shared/report-target";
 import { toUtcIso } from "../../shared/age-review";
@@ -1534,7 +1534,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               list={{
                 kind: LIST_KIND.videos,
                 pubkey: displayEvent.pubkey.toLowerCase(),
-                d: displayEvent.tags.find((t) => t[0] === 'd')?.[1] ?? '',
+                d: firstValuedD(displayEvent.tags) ?? '',
               }}
               reportedVersion={displayEvent}
               onActionComplete={handleActionComplete}

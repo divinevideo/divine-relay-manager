@@ -85,6 +85,17 @@ describe('useSeries', () => {
     expect(s.items.map((i) => i.ref.kind === 'address' && i.ref.d)).toEqual(['right']);
   });
 
+  // The relay's coordinate skips a d tag with no value (funnelcake get_d_tag).
+  it('reads a version, and an episode, whose first d tag has no value', async () => {
+    const version = { ...listEvent([['series', 'true'], ['a', `34236:${AUTHOR}:ep1`]]), tags: [['d'], ['d', 'show'], ['series', 'true'], ['a', `34236:${AUTHOR}:ep1`]] };
+    const episode = { ...video(AUTHOR, 'ep1'), tags: [['d'], ['d', 'ep1']] };
+    relayReturns([version], [episode]);
+    const { result } = render();
+    await waitFor(() => expect(result.current.status).toBe('ready'));
+    const s = result.current as Extract<typeof result.current, { status: 'ready' }>;
+    expect(s.items[0].event?.id).toBe(episode.id);
+  });
+
   it('reads no version when the relay returns only impostors', async () => {
     relayReturns([{ id: '44'.repeat(32), pubkey: AUTHOR, created_at: 9, kind: 30005, tags: [['d', 'other'], ['d', 'show']], content: '', sig: '' }]);
     const { result } = render();
