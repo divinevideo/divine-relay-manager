@@ -748,6 +748,25 @@ describe('ReportDetail: an address-only report', () => {
     ]);
   });
 
+  // An e or p tag with no value at all still makes a target object, with an
+  // undefined value. The pane must open, and Dismiss must take the address.
+  it.each([
+    ['an e with no value', { type: 'event', value: undefined as unknown as string }],
+    ['a p with no value', { type: 'pubkey', value: undefined as unknown as string }],
+  ])('opens and dismisses by the address a report with %s', async (_why, target) => {
+    reportCtx.target = target;
+    const onDismiss = vi.fn();
+    renderDetail({ report: { ...REPORT, tags: [['a', ADDR], [target.type === 'event' ? 'e' : 'p']] }, onDismiss });
+
+    dismiss();
+
+    await waitFor(() => expect(onDismiss).toHaveBeenCalled());
+    expect(api.markAsReviewed).not.toHaveBeenCalled();
+    expect(lastCalls(api.logDecision)).toEqual([
+      expect.objectContaining({ targetType: 'address', targetId: ADDR, action: 'dismissed' }),
+    ]);
+  });
+
   it('a failed address write fails the Dismiss, and the report stays', async () => {
     api.logDecision.mockRejectedValue(new Error('down'));
     const onDismiss = vi.fn();

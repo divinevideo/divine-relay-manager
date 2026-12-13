@@ -1866,12 +1866,18 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                     Reported {context.target.type === 'event' ? 'Event' : 'User'}
                   </span>
                   <div className="flex flex-col gap-1">
-                    <CopyableId
-                      value={context.target.value}
-                      type={context.target.type === 'event' ? 'note' : 'npub'}
-                      label={context.target.type === 'event' ? 'ID:' : 'npub:'}
-                      size="xs"
-                    />
+                    {/* A report's e or p tag can carry no value at all, and the
+                        target then has none to show (CopyableId needs a string). */}
+                    {typeof context.target.value === 'string' ? (
+                      <CopyableId
+                        value={context.target.value}
+                        type={context.target.type === 'event' ? 'note' : 'npub'}
+                        label={context.target.type === 'event' ? 'ID:' : 'npub:'}
+                        size="xs"
+                      />
+                    ) : (
+                      <span className="text-xs text-muted-foreground">No id in the report</span>
+                    )}
                     {context.reportedUser.pubkey && context.target.type === 'event' && (
                       <CopyableId value={context.reportedUser.pubkey} type="npub" label={accountNamedOnly ? 'Account named in report:' : 'Author:'} size="xs" />
                     )}
