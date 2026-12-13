@@ -81,7 +81,8 @@ import { Flag, CheckCircle, History, Ban, ShieldX, User, Repeat2, FileCode, Refr
 import { CopyableId, CopyableTags } from "@/components/CopyableId";
 import { RelatedReportsCard } from "@/components/RelatedReportsCard";
 import { ReportedListCard } from "@/components/ReportedListCard";
-import { LIST_KIND_LABEL, isListKind } from "../../shared/list-report";
+import { SeriesPanel } from "@/components/SeriesPanel";
+import { LIST_KIND, LIST_KIND_LABEL, isListKind } from "../../shared/list-report";
 import { canonicalHex64 } from "../../shared/hex-id";
 import type { ReportTarget } from "../../shared/report-target";
 import { toUtcIso } from "../../shared/age-review";
@@ -1418,9 +1419,20 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
           )}
 
           {/* A list's content is empty or encrypted, so summarize it from its tags */}
-          {displayEvent && isListKind(displayEvent.kind) && (
+          {displayEvent && displayEvent.kind === LIST_KIND.videos ? (
+            <SeriesPanel
+              list={{
+                kind: LIST_KIND.videos,
+                pubkey: displayEvent.pubkey.toLowerCase(),
+                d: displayEvent.tags.find((t) => t[0] === 'd')?.[1] ?? '',
+              }}
+              reportedVersion={displayEvent}
+              seriesAddress={seriesAddress}
+              onActionComplete={handleActionComplete}
+            />
+          ) : displayEvent && isListKind(displayEvent.kind) ? (
             <ReportedListCard event={displayEvent} />
-          )}
+          ) : null}
 
           {/* Repost Original Content - show when the reported event is a repost */}
           {(context.thread?.isRepost || isRepostEvent) && (

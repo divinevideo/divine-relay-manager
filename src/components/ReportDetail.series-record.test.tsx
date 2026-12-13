@@ -49,6 +49,11 @@ vi.mock('@/hooks/useModerationStatus', () => ({
 }));
 vi.mock('@/hooks/useBannedEvent', () => ({ useBannedEvent: () => ({ data: null, isLoading: false }) }));
 vi.mock('@/hooks/useUserSummary', () => ({ useUserSummary: () => ({ data: null, isLoading: false }) }));
+vi.mock('@/hooks/useSeries', () => ({ useSeries: () => ({ status: 'error' }) }));
+vi.mock('@/hooks/useRelayBanLists', async (orig) => ({
+  ...(await orig<typeof import('@/hooks/useRelayBanLists')>()),
+  useBannedEvents: () => ({ isError: false, data: [] }),
+}));
 vi.mock('@/hooks/useMediaStatus', () => ({ useMediaStatus: () => ({ results: [] }) }));
 
 const LIST_EVENT: NostrEvent = {

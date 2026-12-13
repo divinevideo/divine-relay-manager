@@ -79,6 +79,11 @@ vi.mock('@/hooks/useModerationStatus', () => ({
 }));
 vi.mock('@/hooks/useBannedEvent', () => ({ useBannedEvent: () => ({ data: null, isLoading: false }) }));
 vi.mock('@/hooks/useUserSummary', () => ({ useUserSummary: () => ({ data: null, isLoading: false }) }));
+vi.mock('@/hooks/useSeries', () => ({ useSeries: () => ({ status: 'error' }) }));
+vi.mock('@/hooks/useRelayBanLists', async (orig) => ({
+  ...(await orig<typeof import('@/hooks/useRelayBanLists')>()),
+  useBannedEvents: () => ({ isError: false, data: [] }),
+}));
 vi.mock('@/hooks/useMediaStatus', () => ({ useMediaStatus: () => ({ results: [] }) }));
 
 const reportTarget = vi.hoisted(() => ({
@@ -199,5 +204,19 @@ describe('ReportDetail for a reported list', () => {
     const card = within(screen.getByRole('region', { name: 'Reported list' }));
     expect(card.getByText('Best skate clips')).toBeInTheDocument();
     expect(card.getByText('Only the good ones')).toBeInTheDocument();
+  });
+
+  it('a people list keeps the list card', () => {
+    // Fails if a people list (30000) renders the series panel.
+    const original = LIST_EVENT.value;
+    LIST_EVENT.value = { ...original, kind: 30000, tags: [['d', 'crew'], ['title', 'Crew'], ['p', '1'.repeat(64)]] };
+    try {
+      renderDetail();
+      const card = within(screen.getByRole('region', { name: 'Reported list' }));
+      expect(card.getByText('1 person')).toBeInTheDocument();
+      expect(screen.queryByText(/the newest version couldn't be read/)).not.toBeInTheDocument();
+    } finally {
+      LIST_EVENT.value = original;
+    }
   });
 });
