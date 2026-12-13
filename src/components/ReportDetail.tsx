@@ -223,6 +223,34 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       })
       .catch((e) => console.warn('[ReportDetail] audit refresh failed', e));
 
+  // For an action with no browser audit write of its own (the worker records it,
+  // or the pane writes only through its own mutation): after the action
+  // succeeded, record it on the list's address too, and say whether that failed.
+  // Awaited by the caller, so the queue is refreshed only once the address write
+  // has settled. `seriesAddress` is read when the action is clicked: pass it in.
+  const recordOnList = async (
+    act: ModeratorApi,
+    address: string | undefined,
+    decision: { action: string; reason?: string },
+  ): Promise<boolean> => {
+    if (!address) return false;
+    let notMarked = false;
+    await recordOnSeries(act, address, { ...decision, reportId: report?.id }, {
+      onRecorded: () => {},
+      onFailed: (e) => {
+        console.warn('[ReportDetail] list audit log failed', e);
+        notMarked = true;
+      },
+    });
+    return notMarked;
+  };
+  // One toast shows at a time, so a list item that was not marked handled
+  // carries what the action showed rather than replacing it.
+  const withListNote = <T extends { title: string; description?: string }>(shown: T, notMarked: boolean): T =>
+    notMarked
+      ? { ...shown, title: SERIES_NOT_MARKED_HANDLED, description: [shown.title, shown.description].filter(Boolean).join('. ') }
+      : shown;
+
   const { config } = useAppContext();
   const navigate = useNavigate();
   const [showThreadModal, setShowThreadModal] = useState(false);
@@ -744,6 +772,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const confirmAutoHideMutation = useMutation({
     mutationFn: async ({ targetId, targetType }: { targetId: string; targetType: 'event' | 'pubkey' }) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
+      const address = seriesAddress; // and the list, for the same reason
       if (targetType === 'event') {
         await act.confirmAutoHide({
           eventId: targetId,
@@ -760,16 +789,22 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
           reportId: report?.id,
         });
       }
-      return targetId;
+      // The worker (or the write above) recorded the confirm; inside a list's
+      // item it is now recorded on the address, before the queue is refreshed.
+      const listNotMarked = await recordOnList(act, address, {
+        action: 'auto_hide_confirmed',
+        reason: 'Auto-hide confirmed by moderator',
+      });
+      return { targetId, listNotMarked };
     },
-    onSuccess: async () => {
+    onSuccess: async ({ listNotMarked }) => {
       queryClient.invalidateQueries({ queryKey: ['decisions'] });
       // The pending-review view is built from the resolution-state projection's
       // auto-hide states, so a confirm has to refresh it to leave that view.
       invalidateResolutionState(queryClient);
 
       decisionLog.refetch();
-      toast({ title: "Auto-hide confirmed", description: "Content will remain hidden" });
+      toast(withListNote({ title: "Auto-hide confirmed", description: "Content will remain hidden" }, listNotMarked));
     },
     onError: (error: Error) => {
       toast({
@@ -784,23 +819,29 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const restoreAutoHideMutation = useMutation({
     mutationFn: async ({ eventId }: { eventId: string }) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
-      return act.restoreEvent(eventId, 'Auto-hide reversed by moderator');
+      const address = seriesAddress; // the list, taken at the click too
+      const result = await act.restoreEvent(eventId, 'Auto-hide reversed by moderator');
+      const listNotMarked = await recordOnList(act, address, {
+        action: 'restore_event',
+        reason: 'Auto-hide reversed by moderator',
+      });
+      return { result, listNotMarked };
     },
-    onSuccess: async (result, { eventId }) => {
+    onSuccess: async ({ result, listNotMarked }, { eventId }) => {
       queryClient.invalidateQueries({ queryKey: ['decisions'] });
       invalidateResolutionState(queryClient);
 
       moderationStatus.recheckAfterContentAction();
       rereadRestoredPost(eventId);
       decisionLog.refetch();
-      toast(result.recorded === true && result.reconciled !== false
+      toast(withListNote(result.recorded === true && result.reconciled !== false
         ? { title: "Content restored", description: "Auto-hide has been reversed" }
         : {
             title: result.recorded === true
               ? "Restore recorded; final relay state uncertain"
               : "Restore applied but not recorded",
-            variant: "destructive",
-          });
+            variant: "destructive" as const,
+          }, listNotMarked));
     },
     onError: (error: Error) => {
       toast({
@@ -1536,6 +1577,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             onDeleteEvent={withholdAccountActions ? undefined : async (eventId) => {
               try {
                 const act = api.asModerator(getModeratorToken()); // take the login at the click
+                const listAddress = seriesAddress; // the list this delete was made in
                 await act.deleteEvent(eventId, 'Deleted from report review');
                 markBannedEventStale(eventId);
                 logAudit(act, {
@@ -1553,9 +1595,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                       // The undo is its own action, by whoever clicks it.
                       // Only the restore call is guarded: a throw from the success
                       // handling below must not be reported as a failed restore.
+                      const undo = api.asModerator(getModeratorToken()); // take the login at the click
                       let result: Awaited<ReturnType<ModeratorApi['restoreEvent']>>;
                       try {
-                        const undo = api.asModerator(getModeratorToken()); // take the login at the click
                         result = await undo.restoreEvent(eventId, 'Deletion undone by moderator');
                       } catch (error) {
                         // Without this the rejection is unhandled and the moderator
@@ -1568,16 +1610,23 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         });
                         return;
                       }
+                      // The worker recorded the restore; inside a list's item it is
+                      // now recorded on the address too, before the queue is
+                      // refreshed. `listAddress` is the list the delete was made in.
+                      const listNotMarked = await recordOnList(undo, listAddress, {
+                        action: 'restore_event',
+                        reason: 'Deletion undone by moderator',
+                      });
                       rereadRestoredPost(eventId);
                       handleActionComplete();
-                      toast(result.recorded === true && result.reconciled !== false
+                      toast(withListNote(result.recorded === true && result.reconciled !== false
                         ? { title: "Event restored" }
                         : {
                             title: result.recorded === true
                               ? "Restore recorded; final relay state uncertain"
                               : "Restore applied but not recorded",
-                            variant: "destructive",
-                          });
+                            variant: "destructive" as const,
+                          }, listNotMarked));
                     }}>
                       Undo
                     </ToastAction>

@@ -2472,6 +2472,15 @@ describe('UserActions inside a list item', () => {
     expect(refreshedQueue()).toBe(true);
   });
 
+  it('without a seriesAddress, a bulk action writes its account decision and nothing on an address', async () => {
+    renderWithProvider(<UserActions pubkey={PUBKEY} />);
+    fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'bulk_age_restrict' })));
+    await new Promise(r => setTimeout(r, 20));
+    expect(api.logDecision).toHaveBeenCalledTimes(1);
+    expect(addressWrites()).toEqual([]);
+  });
+
   it('without a seriesAddress, no action writes on an address', async () => {
     renderWithProvider(<UserActions pubkey={PUBKEY} />);
     fireEvent.click(screen.getByRole('button', { name: /Ban User/i }));

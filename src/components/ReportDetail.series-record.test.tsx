@@ -1,7 +1,7 @@
 // ABOUTME: Pins what a moderator's action inside a list's report item records: the version's
 // ABOUTME: own decision, and the list's address, which is what the queue groups by.
 
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -22,6 +22,7 @@ const api = vi.hoisted(() => ({
   logDecision: vi.fn(),
   deleteDecisions: vi.fn(),
   getDecisions: vi.fn(),
+  confirmAutoHide: vi.fn(),
 }));
 const toast = vi.hoisted(() => vi.fn());
 const seen = vi.hoisted(() => ({
@@ -83,7 +84,11 @@ vi.mock('@/hooks/useReportContext', () => ({
 }));
 
 vi.mock('@/components/ThreadContext', () => ({ ThreadContext: () => null }));
-vi.mock('@/components/UserProfileCard', () => ({ UserProfileCard: () => null }));
+vi.mock('@/components/UserProfileCard', () => ({
+  UserProfileCard: ({ onDeleteEvent }: { onDeleteEvent?: (eventId: string) => void }) => (
+    onDeleteEvent ? <button onClick={() => onDeleteEvent('7'.repeat(64))}>Delete recent post</button> : null
+  ),
+}));
 vi.mock('@/components/AISummary', () => ({ AISummary: () => null }));
 vi.mock('@/components/HiveAIReport', () => ({ HiveAIReport: () => null }));
 vi.mock('@/components/AIDetectionReport', () => ({ AIDetectionReport: () => null }));
@@ -140,6 +145,9 @@ beforeEach(() => {
   api.markAsReviewed.mockResolvedValue({ recorded: true, reconciled: true });
   api.logDecision.mockResolvedValue(undefined);
   api.deleteDecisions.mockResolvedValue({ deleted: 1 });
+  api.confirmAutoHide.mockResolvedValue({ success: true, recorded: true });
+  api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+  api.deleteEvent.mockResolvedValue({ success: true });
   api.getDecisions.mockImplementation(async (_id: string, type?: string) => (type === 'address' ? rows.address : rows.version));
 });
 
@@ -250,5 +258,110 @@ describe('ReportDetail inside a list item', () => {
   it('reads related reports by the list address', () => {
     renderDetail();
     expect(JSON.parse(screen.getByTestId('related').dataset.target!)).toEqual({ type: 'address', value: ADDR });
+  });
+});
+
+// The auto-hide confirm, the auto-hide restore and the delete's Undo have no
+// browser audit write of their own: the worker records them. Inside a list item
+// each is then recorded on the address, after the action, before the queue is
+// refreshed.
+describe('ReportDetail auto-hide and undo inside a list item', () => {
+  const HIDDEN: Row = { id: 9, action: 'auto_hidden', created_at: '2026-10-02 10:00:00', target_type: 'event', target_id: VERSION_ID };
+  const isQueueRefresh = ([f]: unknown[]) => (f as { queryKey?: string[] } | undefined)?.queryKey?.[0] === 'resolution-state';
+
+  const sites = [
+    {
+      name: 'Confirm Hide',
+      action: 'auto_hide_confirmed',
+      run: async () => {
+        rows.version = [HIDDEN];
+        return async () => { fireEvent.click(await screen.findByRole('button', { name: 'Confirm Hide' })); };
+      },
+      called: () => api.confirmAutoHide,
+    },
+    {
+      name: 'Restore Content',
+      action: 'restore_event',
+      run: async () => {
+        rows.version = [HIDDEN];
+        return async () => { fireEvent.click(await screen.findByRole('button', { name: 'Restore Content' })); };
+      },
+      called: () => api.restoreEvent,
+    },
+    {
+      name: 'Undo delete',
+      action: 'restore_event',
+      run: async () => async () => {
+        fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
+        await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event deleted' })));
+        const { action } = toast.mock.calls.find(([arg]) => arg.title === 'Event deleted')![0] as {
+          action: React.ReactElement<{ onClick: () => Promise<void> }>;
+        };
+        // The delete writes its own audit rows; only the undo is under test.
+        await new Promise((r) => setTimeout(r, 30));
+        api.logDecision.mockClear();
+        toast.mockClear(); // what the delete said is not what the undo says
+        await act(action.props.onClick);
+      },
+      called: () => api.restoreEvent,
+    },
+  ] as const;
+
+  describe.each(sites)('$name', ({ name, action, run, called }) => {
+    it('records on the address once, after the action, and not on the event', async () => {
+      const click = await run();
+      renderDetail();
+
+      await click();
+
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(called()).toHaveBeenCalledTimes(1);
+      expect(api.logDecision).toHaveBeenCalledTimes(1);
+      expect(lastCalls(api.logDecision)[0]).toMatchObject({ targetType: 'address', targetId: ADDR, action });
+    });
+
+    it('refreshes the queue only after the address write has landed', async () => {
+      const click = await run();
+      let settle!: () => void;
+      api.logDecision.mockImplementation(() => new Promise<void>((resolve) => { settle = resolve; }));
+      const { invalidate } = renderDetail();
+      // Look at the refreshes after the action has finished and its address write is out.
+      const pending = click();
+      await waitFor(() => expect(called()).toHaveBeenCalled());
+      await waitFor(() => expect(api.logDecision.mock.calls.some(([p]) => p.targetType === 'address')).toBe(true));
+      const before = invalidate.mock.calls.filter(isQueueRefresh).length;
+      await new Promise((r) => setTimeout(r, 20));
+      expect(invalidate.mock.calls.filter(isQueueRefresh).length).toBe(before);
+      expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Auto-hide confirmed' }));
+
+      // The Undo handler runs inside its own act(); the buttons need one here.
+      if (name === 'Undo delete') { settle(); await pending; } else { await act(async () => { settle(); await pending; }); }
+
+      await waitFor(() => expect(invalidate.mock.calls.filter(isQueueRefresh).length).toBeGreaterThan(before));
+    });
+
+    it('shows one toast, naming the list item, when the address write fails', async () => {
+      const click = await run();
+      api.logDecision.mockRejectedValue(new Error('down'));
+      renderDetail();
+
+      await click();
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Action applied; the list's report item was not marked handled" }),
+      ));
+    });
+
+    it('without a list address, writes nothing on an address', async () => {
+      const click = await run();
+      renderDetail({ groupTarget: { type: 'event', value: VERSION_ID } });
+
+      await click();
+
+      await waitFor(() => expect(called()).toHaveBeenCalled());
+      await new Promise((r) => setTimeout(r, 20));
+      expect(lastCalls(api.logDecision).filter((p) => p.targetType === 'address')).toEqual([]);
+    });
   });
 });
