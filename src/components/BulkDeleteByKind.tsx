@@ -207,6 +207,9 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     // the list's address, awaited (it never rejects) so the queue is refreshed
     // only once it has landed. A job that failed before touching anything
     // changed nothing, so it marks nothing handled.
+    // The outcome toast waits for that write, so the moderator hears about the
+    // job no later than the write's own request timeout (API_TIMEOUT_MS in
+    // adminApi), which bounds it.
     const list = listRef.current;
     let listNotMarked = false;
     if (list && !bulkJobChangedNothing(job)) {
