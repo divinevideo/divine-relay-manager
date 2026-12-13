@@ -533,7 +533,17 @@ describe('ReportDetail: the list item is the address, not the report\'s own even
 
   it("gives the pane's post actions the address, as a version of the list", () => {
     renderDetail();
-    expect(mainEventActions()).toMatchObject({ seriesAddress: ADDR, listVersion: true });
+    expect(mainEventActions()).toMatchObject({ seriesAddress: ADDR, listVersion: 'series' });
+  });
+
+  it("calls a people list's version a version of a list, not of a series", () => {
+    const PEOPLE_ADDR = `30000:${REPORTED_PUBKEY}:faves`;
+    reportCtx.event = { ...LIST_EVENT, kind: 30000 };
+    renderDetail({
+      report: { ...REPORT, tags: [['e', VERSION_ID], ['p', REPORTED_PUBKEY], ['a', PEOPLE_ADDR]] },
+      groupTarget: { type: 'address', value: PEOPLE_ADDR },
+    });
+    expect(mainEventActions()).toMatchObject({ seriesAddress: PEOPLE_ADDR, listVersion: 'list' });
   });
 
   describe('a crafted report: a names the list, e names an unrelated event by another account', () => {

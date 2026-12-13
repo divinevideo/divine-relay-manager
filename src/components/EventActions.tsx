@@ -100,13 +100,18 @@ interface EventActionsProps {
    * post actions in a list's item). Ban Event and Delete Event then act on that
    * version alone: the relay serves the previous version, so the series stays up,
    * and they record nothing on the address, leaving the item open. Every other
-   * action still records. A note above the buttons says so.
+   * action still records. A note above the buttons says so, naming the list a
+   * series when it is one (a video list) and a list otherwise.
    */
-  listVersion?: boolean;
+  listVersion?: 'series' | 'list';
 }
 
 // Shown above a list version's Ban Event and Delete Event (see listVersion).
-export const LIST_VERSION_ONLY_NOTE = 'Acts on this version only. The relay will show the previous version, so the series stays up. The series item stays open until you dismiss it or act on the whole series or account.';
+// The series wording is the one Matt approved; any other list says "list".
+const LIST_VERSION_ONLY_NOTE: Record<NonNullable<EventActionsProps['listVersion']>, string> = {
+  series: 'Acts on this version only. The relay will show the previous version, so the series stays up. The series item stays open until you dismiss it or act on the whole series or account.',
+  list: 'Acts on this version only. The relay will show the previous version, so the list stays up. The list item stays open until you dismiss it or act on the whole list or account.',
+};
 
 export function EventActions({
   eventId,
@@ -123,7 +128,7 @@ export function EventActions({
   onEventRestored,
   onEventBanned,
   seriesAddress,
-  listVersion = false,
+  listVersion,
 }: EventActionsProps) {
   const { toast } = useToast();
   const api = useAdminApi();
@@ -810,7 +815,7 @@ export function EventActions({
     <div className="flex flex-wrap gap-2">
       {listVersion && (
         <p role="note" className="basis-full text-xs text-amber-700 dark:text-amber-400">
-          {LIST_VERSION_ONLY_NOTE}
+          {LIST_VERSION_ONLY_NOTE[listVersion]}
         </p>
       )}
       {banStatusUnknown && (

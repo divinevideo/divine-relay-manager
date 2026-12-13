@@ -1976,7 +1976,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 // Only a version of the list counts for its item, and that
                 // version's Ban Event and Delete Event still do not (listVersion).
                 seriesAddress={eventSeriesAddress}
-                listVersion={displayIsVersion}
+                listVersion={!displayIsVersion ? undefined : seriesList?.kind === LIST_KIND.videos ? 'series' : 'list'}
               />
             )}
 

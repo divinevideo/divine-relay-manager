@@ -2388,7 +2388,7 @@ describe('EventActions inside a list item', () => {
     const addressWrites = () => api.logDecision.mock.calls.map(([p]) => p).filter((p) => p.targetType === 'address');
 
     it('Ban Event writes the event decision and no address row', async () => {
-      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion />);
+      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion="series" />);
 
       fireEvent.click(screen.getByRole('button', { name: /Ban Event/i }));
 
@@ -2399,7 +2399,7 @@ describe('EventActions inside a list item', () => {
     });
 
     it('Delete Event writes the event decision and no address row', async () => {
-      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion />);
+      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion="series" />);
 
       fireEvent.click(screen.getByRole('button', { name: 'Delete Event' }));
       fireEvent.click(await screen.findByRole('button', { name: 'Confirm Delete' }));
@@ -2411,7 +2411,7 @@ describe('EventActions inside a list item', () => {
     });
 
     it('Restore Event still records on the address', async () => {
-      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion isEventBanned />);
+      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion="series" isEventBanned />);
 
       fireEvent.click(screen.getByRole('button', { name: /Restore Event/i }));
 
@@ -2419,9 +2419,25 @@ describe('EventActions inside a list item', () => {
       expect(addressWrites()[0]).toMatchObject({ targetId: ADDR, action: 'restore_event' });
     });
 
-    it('says the version actions act on this version only', () => {
-      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion />);
+    it('says the version actions act on this version only, in the words Matt approved for a series', () => {
+      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion="series" />);
       expect(screen.getByText(WARNING)).toBeInTheDocument();
+    });
+
+    it('says "list" for a version of a list that is not a series', () => {
+      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion="list" />);
+      expect(screen.getByText('Acts on this version only. The relay will show the previous version, so the list stays up. The list item stays open until you dismiss it or act on the whole list or account.')).toBeInTheDocument();
+      expect(screen.queryByText(WARNING)).not.toBeInTheDocument();
+    });
+
+    it('a version of a list that is not a series records no address row either', async () => {
+      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion="list" />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Ban Event/i }));
+
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(addressWrites()).toEqual([]);
     });
 
     it('says nothing of the kind outside a version of a list', () => {
