@@ -4,7 +4,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReportDetail } from './ReportDetail';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { moderationStatusMock } from '@/test/moderationStatusMock';
@@ -38,7 +38,9 @@ vi.mock('react-router-dom', async (orig) => ({
   useNavigate: () => vi.fn(),
 }));
 vi.mock('@/hooks/useAdminApi', () => ({ useAdminApi: () => withAsModerator(api) }));
-vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ toast }) }));
+// What the toast store reports on screen; empty unless a test puts a toast there.
+const toastsOnScreen = vi.hoisted(() => ({ value: [] as Array<{ id: string; open: boolean }> }));
+vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ toast }), getToasts: () => toastsOnScreen.value }));
 vi.mock('@/hooks/useCurrentUser', () => ({
   useCurrentUser: () => ({ user: { pubkey: MOD_PUBKEY }, getModeratorToken: () => 'moderator-login-token' }),
 }));
@@ -172,6 +174,7 @@ function dismiss() {
 beforeEach(() => {
   vi.clearAllMocks();
   resetContext();
+  toastsOnScreen.value = [];
   seriesRead.value = { status: 'error' };
   panelProps.calls.length = 0;
   seen.eventActions.length = 0;
@@ -681,5 +684,63 @@ describe('ReportDetail: an address-only report', () => {
 
     await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to mark as reviewed', variant: 'destructive' })));
     expect(onDismiss).not.toHaveBeenCalled();
+  });
+});
+
+// The app shows one toast at a time. The delete's toast carries its Undo, so a
+// failed write after it changes it in place rather than replacing it.
+describe("ReportDetail: a delete from the account's card keeps its Undo", () => {
+  const slowFailure = () => new Promise((_, reject) => setTimeout(() => reject(new Error('down')), 20));
+  afterEach(() => toast.mockReset()); // clearAllMocks keeps an implementation
+  const shownDelete = () => {
+    toastsOnScreen.value = [{ id: 'delete-toast', open: true }];
+    const handle = { id: 'delete-toast', update: vi.fn(), dismiss: vi.fn() };
+    toast.mockImplementation((arg: { title?: string }) => (arg.title === 'Event deleted' ? handle : { id: 'other', update: vi.fn(), dismiss: vi.fn() }));
+    return handle;
+  };
+
+  it("adds a failed address write to the delete's toast, which keeps its Undo", async () => {
+    api.logDecision.mockResolvedValueOnce(undefined).mockImplementationOnce(slowFailure);
+    const handle = shownDelete();
+    renderDetail();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
+
+    await waitFor(() => expect(handle.update).toHaveBeenCalledWith({
+      id: 'delete-toast',
+      title: "Action applied; the list's report item was not marked handled",
+      description: 'Event deleted. The event has been removed from the relay.',
+    }));
+    // Changed in place, so the Undo the delete's toast carries stays on it.
+    expect(toast.mock.calls.map(([arg]) => (arg as { title: string }).title)).toEqual(['Event deleted']);
+  });
+
+  it("adds a failed audit write to the delete's toast too", async () => {
+    api.logDecision.mockImplementationOnce(slowFailure).mockResolvedValueOnce(undefined);
+    const handle = shownDelete();
+    renderDetail();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
+
+    await waitFor(() => expect(handle.update).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'delete-toast',
+      title: 'Event deleted',
+      description: expect.stringMatching(/audit log not recorded/i),
+    })));
+    expect(toast.mock.calls.map(([arg]) => (arg as { title: string }).title)).toEqual(['Event deleted']);
+  });
+
+  it('says it on a toast of its own once the delete toast is closed', async () => {
+    api.logDecision.mockResolvedValueOnce(undefined).mockImplementationOnce(slowFailure);
+    shownDelete();
+    toastsOnScreen.value = [{ id: 'delete-toast', open: false }];
+    renderDetail();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
+
+    await waitFor(() => expect(toast).toHaveBeenLastCalledWith({
+      title: "Action applied; the list's report item was not marked handled",
+      description: 'Event deleted. The event has been removed from the relay.',
+    }));
   });
 });

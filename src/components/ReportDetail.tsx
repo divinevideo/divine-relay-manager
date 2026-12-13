@@ -21,7 +21,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useToast } from "@/hooks/useToast";
+import { useToast, getToasts } from "@/hooks/useToast";
 import { ToastAction } from "@/components/ui/toast";
 import { useReportContext } from "@/hooks/useReportContext";
 import { isRepostKind, looksLikeEventCopy, verifiedRepostedEvent } from "@/lib/nip18";
@@ -213,6 +213,16 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // also recorded on the address, which is what moves the item out of the queue.
   const seriesAddress = groupTarget?.type === 'address' ? groupTarget.value : undefined;
 
+  // A toast for a failed write: in place on `handle` while that toast is still
+  // open, so what it carries stays; otherwise a toast of its own.
+  const showOn = (handle: ReturnType<typeof toast> | undefined, shown: ReviewToast) => {
+    if (handle && getToasts().some((t) => t.id === handle.id && t.open)) {
+      handle.update({ ...shown, id: handle.id });
+    } else {
+      toast(shown);
+    }
+  };
+
   // Audit logging is a non-critical side effect. It is awaited inside its own
   // caught chain, never inside the action, so a failing /api/decisions write
   // can't make an action whose authoritative step already SUCCEEDED
@@ -233,13 +243,17 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
     // What the action itself told the moderator, where it has a toast the audit
     // warning must not replace: a failure is then added to it.
     done?: ReviewToast,
+    // That toast's handle, where it is already on screen and carries something
+    // a new toast would lose (the delete's Undo): while it is open, a failure
+    // changes it in place.
+    shownHandle?: ReturnType<typeof toast>,
   ) =>
     // Started from a resolved promise so that even a synchronous throw lands in
     // the handler below rather than failing the action.
     void Promise.resolve().then(() => act.logDecision(params))
       .then(() => true, (e) => {
         console.warn('[ReportDetail] audit log failed', e);
-        toast(done ? withAuditNote(done) : { title: AUDIT_NOT_RECORDED });
+        showOn(shownHandle, done ? withAuditNote(done) : { title: AUDIT_NOT_RECORDED });
         return false;
       })
       .then(async (versionLogged) => {
@@ -254,7 +268,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               onFailed: (e) => {
                 console.warn('[ReportDetail] list audit log failed', e);
                 // One toast, saying both where both writes failed.
-                toast(done
+                showOn(shownHandle, done
                   ? listNotMarkedToast(versionLogged ? done : withAuditNote(done))
                   : listNotMarkedAloneToast(!versionLogged));
               },
@@ -1701,16 +1715,11 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 const listAddress = accountSeriesAddress;
                 await act.deleteEvent(eventId, 'Deleted from report review');
                 markBannedEventStale(eventId);
-                logAudit(act, {
-                  targetType: 'event',
-                  targetId: eventId,
-                  action: 'delete_event',
-                  reason: 'Deleted from report review',
-                  reportId: report?.id,
-                }, listAddress);
-                toast({
-                  title: "Event deleted",
-                  description: "The event has been removed from the relay.",
+                // Shown first, and its handle kept: a failed write later changes
+                // this toast in place, so its Undo stays on screen.
+                const deleted = { title: "Event deleted", description: "The event has been removed from the relay." };
+                const deletedToast = toast({
+                  ...deleted,
                   action: (
                     <ToastAction altText="Undo delete" onClick={async () => {
                       // The undo is its own action, by whoever clicks it.
@@ -1753,6 +1762,13 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                     </ToastAction>
                   ),
                 });
+                logAudit(act, {
+                  targetType: 'event',
+                  targetId: eventId,
+                  action: 'delete_event',
+                  reason: 'Deleted from report review',
+                  reportId: report?.id,
+                }, listAddress, deleted, deletedToast);
                 handleActionComplete();
               } catch (error) {
                 toast({ title: "Failed to delete event", description: String(error), variant: "destructive" });

@@ -2302,6 +2302,36 @@ describe('EventActions inside a list item', () => {
     expect(toast).toHaveBeenCalledTimes(1);
   });
 
+  // The undos carry their toast through the same holder as the forward media
+  // actions, so a failed address write joins it rather than replacing it.
+  it.each([
+    ['Unblock Media', { isBlocked: true, isRestricted: false, action: 'PERMANENT_BAN' }, 'SAFE', 'Media unblocked'],
+    ['Unblock thumbnail (1)', { isBlocked: false, isRestricted: false, action: 'SAFE' }, 'PERMANENT_BAN', 'Thumbnail unblocked'],
+  ] as const)("adds a failed address write to %s's own toast instead of replacing it", async (button, video, thumbAction, title) => {
+    const VIDEO_HASH = 'b1'.repeat(32);
+    const THUMB_HASH = 'b2'.repeat(32);
+    api.logDecision.mockResolvedValueOnce(undefined).mockImplementationOnce(slowFailure);
+    const shown = openToast();
+    toast.mockReturnValueOnce(shown);
+    renderWithProvider(
+      <EventActions eventId="event-1" pubkey={'a'.repeat(64)} mediaHashes={[VIDEO_HASH]} thumbnailHashes={[THUMB_HASH]}
+        hasBlockedMedia={video.isBlocked} seriesAddress={ADDR}
+        mediaHashStatuses={[
+          { hash: VIDEO_HASH, ...video },
+          { hash: THUMB_HASH, isBlocked: thumbAction === 'PERMANENT_BAN', isRestricted: false, action: thumbAction },
+        ]} />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: button }));
+
+    await waitFor(() => expect(shown.update).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'action-toast',
+      title: "Action applied; the list's report item was not marked handled",
+      description: expect.stringContaining(title),
+    })));
+    expect(toast).toHaveBeenCalledTimes(1);
+  });
+
   // The app shows one toast at a time and only changes one in place when it is a
   // warning (Ban's "review state not recorded"), so that is the toast that can
   // still be open when both audit writes fail.

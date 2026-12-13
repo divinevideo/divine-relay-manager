@@ -651,13 +651,16 @@ export function EventActions({
     await liftEach(files, apiReason, act, audit);
     const left = leftGatedNote(gatedThumbnailCount(gated), state);
     const note = joinNotes(left, unreadNote);
+    // The holder, as for the forward media actions: a failed audit or address
+    // write joins this toast instead of replacing it.
+    const shown: ShownToast = { toast: note ? { title, description: sentence(note) } : { title } };
     logAudit(act, {
       targetType: 'event',
       targetId: eventId,
       action: audit.action,
       reason: withNote(audit.reason(files.length), left, unreadNote),
-    });
-    return { toast: note ? { title, description: sentence(note) } : { title } };
+    }, shown);
+    return shown;
   };
 
   // A person lifting a thumbnail's own gate. The thumbnail is the whole action
@@ -670,8 +673,9 @@ export function EventActions({
   ): Promise<ShownToast> => {
     const act = api.asModerator(getModeratorToken()); // take the login at the click
     await liftEach(hashes, apiReason, act, audit);
-    logAudit(act, { targetType: 'event', targetId: eventId, action: audit.action, reason: audit.reason(hashes.length) });
-    return { toast: { title: sentence(title(thumbnailWord(hashes.length))) } };
+    const shown: ShownToast = { toast: { title: sentence(title(thumbnailWord(hashes.length))) } };
+    logAudit(act, { targetType: 'event', targetId: eventId, action: audit.action, reason: audit.reason(hashes.length) }, shown);
+    return shown;
   };
 
   const unblockMediaMutation = useMutation({
