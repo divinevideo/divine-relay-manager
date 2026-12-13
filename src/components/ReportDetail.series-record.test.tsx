@@ -308,6 +308,27 @@ describe('ReportDetail inside a list item', () => {
     expect(api.getDecisions).not.toHaveBeenCalledWith(expect.anything(), 'address');
   });
 
+  // Outside a list item the value is labelled as written, as before this work:
+  // a report naming an account by a non-hex p (an npub, say) must still be
+  // dismissable, or no one can clear it from the queue.
+  it('outside a list item, Dismiss still labels a p that is not 64-hex', async () => {
+    reportCtx.target = { type: 'pubkey', value: 'npub1notanid' };
+    const onDismiss = vi.fn();
+    renderDetail({
+      report: { ...REPORT, tags: [['p', 'npub1notanid']] },
+      groupTarget: { type: 'pubkey', value: 'npub1notanid' },
+      onDismiss,
+    });
+
+    dismiss();
+
+    await waitFor(() => expect(onDismiss).toHaveBeenCalled());
+    expect(api.markAsReviewed).toHaveBeenCalledWith('pubkey', 'npub1notanid', 'dismissed', expect.anything());
+    expect(lastCalls(api.logDecision)).toEqual([
+      expect.objectContaining({ targetType: 'pubkey', targetId: 'npub1notanid', action: 'dismissed' }),
+    ]);
+  });
+
   it('hands the list address to the event and account actions, and nothing without one', () => {
     renderDetail();
     expect(seen.eventActions.at(-1)).toMatchObject({ seriesAddress: ADDR });

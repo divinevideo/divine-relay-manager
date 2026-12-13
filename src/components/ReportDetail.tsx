@@ -621,9 +621,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       // An e or p whose value is not an id still makes a target object, but it
       // names nothing a label can go on: inside a list item that report is
-      // address-only, like one with no e or p at all, and outside one it has
-      // no target to dismiss.
-      const labelTarget = context.target && isHex64(context.target.value) ? context.target : null;
+      // address-only, like one with no e or p at all. Outside one the value is
+      // labelled as written, as it always was: the queue groups such a report
+      // under that value, so the label and decision written on it clear it.
+      const labelTarget = context.target && (isHex64(context.target.value) || !seriesAddress)
+        ? context.target
+        : null;
       if (!labelTarget) {
         // A report naming a list only by its address (no usable e or p). The
         // address decision is the whole action: a resolution label names an
