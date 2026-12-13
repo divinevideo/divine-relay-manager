@@ -1,6 +1,6 @@
 # Series reports: one queue item per series, with series and episode actions
 
-Status: design, awaiting approval. Companion relay work: divinevideo/divine-funnelcake#1782.
+Status: approved by Matt 2026-12-13; PR 1 built (see "Decisions after approval"). Companion relay work: divinevideo/divine-funnelcake#1782.
 
 ## Why
 
@@ -109,7 +109,7 @@ A moderator looking at a series report needs to:
   queue, and a new report later reopens it. To do this, the action records a decision on the
   series address as well as on its own target.
 
-## Builder's calls (marked as proposals; correct if wrong)
+## Builder's calls (approved with the design)
 
 - **A third target type for grouping only.** `ReportTarget` gains `'address'`. A new
   `getGroupTarget` returns the list address when `getReportedList` finds one, and
@@ -137,15 +137,33 @@ A moderator looking at a series report needs to:
 - **Episode banner.** It shows only when the series is found at that address and has the same
   author as the episode. Otherwise a quiet line says "Marked as an episode of a series that
   couldn't be found". There is no page for one event by id, so the banner expands the same series
-  panel inline, whole-series actions included, and links to the series' queue item when one exists.
+  panel inline (whole-series actions arrive with PR 2), and links to the series' queue item when one exists.
 - **How a series is told apart from a plain list.** The `["series","true"]` tag on the version
   being shown.
 
 ## Left to the builder
 
 - Exact component structure, query keys and stale times (follow existing hooks).
-- The exact shape of the address-ref migration.
 - Copy wording, in the style of existing cards.
+
+## Decisions after approval (Matt, 2026-12-13, during the PR 1 build)
+
+- **Version-only actions leave the item open.** Inside a list item, actions on the one version
+  shown (Ban, Delete, Delete & Media, Restore, media buttons) act on that version but do not mark
+  the list handled: the relay serves the previous version, so the list stays up. A note above those
+  buttons says so ("series" or "list" wording by the series marker). This is the one exception to
+  "any action from the item marks it handled".
+- **Old version decisions keep their effect up to a cutoff.** A version decision or label counts
+  toward its list item only if it predates `VERSION_DECISIONS_COUNT_BEFORE`, set to the deploy
+  day. A version reopen counts at any date and fences only inherited version handling.
+- **Profile-card single-post delete** marks the list handled only when the post is an entry of the
+  list version the panel shows.
+- **Reports naming only the list** open to the panel and Dismiss records on the address.
+- **Bulk jobs** mark the list handled when writes landed or files were already in the requested
+  state; an all-failed job does not. A job left running when the moderator leaves the report is a
+  follow-up (worker-side record).
+- **Legacy auto-hidden list versions** (before #297) are not tied to their list item; accepted,
+  since list reports are no longer auto-hidden.
 
 ## Open, outside Relay Manager
 
