@@ -68,6 +68,7 @@ import { AUTO_HIDE_STATE_ACTIONS } from '../../shared/autohide';
 import { isAccountRestrictedAgeReviewState, type AgeReviewState } from '../../shared/age-review';
 import { canonicalHex64 } from '../../shared/hex-id';
 import { REOPENED_ACTION } from '../../shared/handling';
+import { listAddressValue, parseListAddress } from '../../shared/list-report';
 import { getAutoHideStates, getHandlingRows } from './resolution-state';
 import { isHex64, isLowerHex64 } from './hex';
 import { readResolutionLabelTargets, resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
@@ -1026,14 +1027,19 @@ export default {
       // A hex id in the path is canonicalized, the form decisions are now
       // written in: an older frontend can still ask with a report's uppercase
       // tag (#313, #315). The match itself stays exact.
-      if (path.startsWith('/api/decisions/') && request.method === 'GET') {
-        const rawId = path.replace('/api/decisions/', '');
-        return handleGetDecisions(canonicalHex64(rawId) ?? rawId, env, corsHeaders);
-      }
+      //
+      // The path is still percent-encoded here (url.pathname), and a list
+      // address's d tag is free text, so the id is decoded exactly once.
+      if (path.startsWith('/api/decisions/') && (request.method === 'GET' || request.method === 'DELETE')) {
+        const rawId = decodeDecisionPathId(path.replace('/api/decisions/', ''));
+        if (rawId === null) {
+          return jsonResponse({ success: false, error: 'Invalid target id' }, 400, corsHeaders);
+        }
 
-      if (path.startsWith('/api/decisions/') && request.method === 'DELETE') {
-        const rawId = path.replace('/api/decisions/', '');
-        const targetId = canonicalHex64(rawId) ?? rawId;
+        if (request.method === 'GET') {
+          return handleGetDecisions(canonicalHex64(rawId) ?? rawId, env, corsHeaders);
+        }
+
         // Reopen (#324): records a `reopened` row; the method and path are kept
         // for a Pages build that predates it. targetType is optional: an older
         // frontend omits it, and then both types are reopened. A
@@ -1041,9 +1047,18 @@ export default {
         // written as a type no reader matches, but that makes a client-side
         // typo invisible in production, so it is logged.
         const rawType = url.searchParams.get('targetType');
-        const targetType = rawType === 'event' || rawType === 'pubkey' ? rawType : undefined;
+        const targetType = rawType === 'event' || rawType === 'pubkey' || rawType === 'address' ? rawType : undefined;
         if (rawType !== null && targetType === undefined) {
           console.warn('[reopen] unrecognised targetType, reopening both types:', rawType);
+        }
+        // An address is validated and canonicalized exactly as POST does, so a
+        // reopen written with a differently-cased pubkey still matches the
+        // decision it cancels.
+        let targetId = canonicalHex64(rawId) ?? rawId;
+        if (targetType === 'address') {
+          const list = parseListAddress(rawId);
+          if (!list) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
+          targetId = listAddressValue(list);
         }
         return handleReopenTarget(targetId, env, corsHeaders, moderator, targetType);
       }
@@ -2691,6 +2706,17 @@ Respond with JSON only:
   }
 }
 
+// The id in a /api/decisions/<id> path, decoded once, or null when its
+// percent-encoding is malformed. A hex id has no `%`, so decoding leaves it as is.
+function decodeDecisionPathId(encoded: string): string | null {
+  try {
+    return decodeURIComponent(encoded);
+  } catch (error) {
+    if (error instanceof URIError) return null;
+    throw error;
+  }
+}
+
 async function handleLogDecision(
   request: Request,
   env: Env,
@@ -2703,7 +2729,7 @@ async function handleLogDecision(
     }
 
     const body = await request.json() as {
-      targetType: 'event' | 'pubkey' | 'media';
+      targetType: 'event' | 'pubkey' | 'media' | 'address';
       targetId: string;
       action: string;
       reason?: string;
@@ -2741,7 +2767,14 @@ async function handleLogDecision(
     // assumes the app sends the ids its tickets store, which are lowercase.)
     // An older frontend can post a report's tag as written (#313, #315). Any
     // other value is kept as written.
-    const targetId = canonicalHex64(body.targetId) ?? body.targetId;
+    // A list address is stored in its canonical form, the one the reopen and
+    // the report's group key use, or 400 when it is not a list coordinate.
+    let targetId = canonicalHex64(body.targetId) ?? body.targetId;
+    if (body.targetType === 'address') {
+      const list = parseListAddress(body.targetId);
+      if (!list) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
+      targetId = listAddressValue(list);
+    }
     await env.DB.prepare(`
       INSERT INTO moderation_decisions (target_type, target_id, action, reason, moderator_pubkey, report_id)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -2989,7 +3022,7 @@ async function handleReopenTarget(
   env: Env,
   corsHeaders: Record<string, string>,
   moderator: string | undefined,
-  targetType?: 'event' | 'pubkey'
+  targetType?: 'event' | 'pubkey' | 'address'
 ): Promise<Response> {
   try {
     if (!env.DB) {

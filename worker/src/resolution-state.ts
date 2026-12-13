@@ -20,9 +20,9 @@ export interface AutoHideStateRow {
 // query. Chunk boundaries are invisible in the result.
 const ROW_CHUNK_SIZE = 1000;
 
-// The decision rows the handled-before rule reads (#324): every event and
-// pubkey row except auto-hide actions, with automated and `reopened` rows
-// included, because handlingByTarget (shared/handling.ts) is the one place that
+// The decision rows the handled-before rule reads (#324): every event,
+// pubkey and list-address row except auto-hide actions, with automated and
+// `reopened` rows included, because handlingByTarget (shared/handling.ts) is the one place that
 // decides which of them count. The worker feed and the screen both pass these
 // rows to it, so the two cannot disagree on a target.
 //
@@ -46,7 +46,7 @@ export async function getHandlingRows(
                 CAST(strftime('%s', created_at) AS INTEGER) AS at
            FROM moderation_decisions
           WHERE action NOT IN (${placeholders})
-            AND target_type IN ('event', 'pubkey')
+            AND target_type IN ('event', 'pubkey', 'address')
             AND id > ?
           ORDER BY id
           LIMIT ?`
