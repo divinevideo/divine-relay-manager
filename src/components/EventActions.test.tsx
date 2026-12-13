@@ -2186,3 +2186,95 @@ describe('EventActions: media actions send the state the screen showed', () => {
   });
 });
 
+// Inside a list's report item, an action also records on the list's address, so
+// the item leaves the queue (series reports). The address write follows the
+// event write and is part of the same caught audit chain.
+describe('EventActions inside a list item', () => {
+  const ADDR = '30005:' + 'a1'.repeat(32) + ':faves';
+
+  it('with a seriesAddress, Ban Event writes the event decision, then the address decision', async () => {
+    renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Ban Event/i }));
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    expect(api.logDecision.mock.calls.map(([p]) => [p.targetType, p.targetId, p.action])).toEqual([
+      ['event', 'event-1', 'ban_event'],
+      ['address', ADDR, 'ban_event'],
+    ]);
+  });
+
+  it('starts the address write only after the event write settles', async () => {
+    let settleEvent!: () => void;
+    api.logDecision.mockImplementationOnce(() => new Promise<void>((resolve) => { settleEvent = resolve; }));
+    renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Ban Event/i }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(api.logDecision).toHaveBeenCalledTimes(1);
+
+    settleEvent();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+  });
+
+  it('still writes the address decision when the event write fails', async () => {
+    api.logDecision.mockRejectedValueOnce(new Error('event audit down'));
+    renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Ban Event/i }));
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    expect(api.logDecision.mock.calls[1][0]).toMatchObject({ targetType: 'address', targetId: ADDR });
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringMatching(/audit log not recorded/i) }));
+  });
+
+  it('refreshes the queue only after the address write has landed', async () => {
+    let settleAddress!: () => void;
+    api.logDecision
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { settleAddress = resolve; }));
+    const { invalidate } = renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} />);
+    const refreshedQueue = () => invalidate.mock.calls.some(([f]) => f?.queryKey?.[0] === 'resolution-state');
+
+    fireEvent.click(screen.getByRole('button', { name: /Ban Event/i }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(refreshedQueue()).toBe(false);
+
+    settleAddress();
+    await waitFor(() => expect(refreshedQueue()).toBe(true));
+  });
+
+  it('refreshes the queue when the address write lands although the event write failed', async () => {
+    api.logDecision.mockRejectedValueOnce(new Error('event audit down'));
+    const { invalidate } = renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Ban Event/i }));
+
+    await waitFor(() => expect(invalidate.mock.calls.some(([f]) => f?.queryKey?.[0] === 'resolution-state')).toBe(true));
+  });
+
+  it('shows one toast, naming the list item, when only the address write fails', async () => {
+    api.logDecision.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('address down'));
+    renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Ban Event/i }));
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith({
+      title: "Action applied; the list's report item was not marked handled",
+    }));
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringMatching(/audit log not recorded/i) }));
+  });
+
+  it('without a seriesAddress, writes only the event decision', async () => {
+    renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Ban Event/i }));
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(api.logDecision).toHaveBeenCalledTimes(1);
+    expect(api.logDecision.mock.calls[0][0]).toMatchObject({ targetType: 'event' });
+  });
+});

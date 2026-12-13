@@ -1,0 +1,254 @@
+// ABOUTME: Pins what a moderator's action inside a list's report item records: the version's
+// ABOUTME: own decision, and the list's address, which is what the queue groups by.
+
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ReportDetail } from './ReportDetail';
+import type { NostrEvent } from '@nostrify/nostrify';
+import { moderationStatusMock } from '@/test/moderationStatusMock';
+import { withAsModerator } from '@/test/adminApiMock';
+
+const REPORTED_PUBKEY = 'd'.repeat(64);
+const MOD_PUBKEY = 'e'.repeat(64);
+const VERSION_ID = 'c'.repeat(64);
+const ADDR = `30005:${REPORTED_PUBKEY}:faves`;
+
+const api = vi.hoisted(() => ({
+  deleteEvent: vi.fn(),
+  restoreEvent: vi.fn(),
+  markAsReviewed: vi.fn(),
+  logDecision: vi.fn(),
+  deleteDecisions: vi.fn(),
+  getDecisions: vi.fn(),
+}));
+const toast = vi.hoisted(() => vi.fn());
+const seen = vi.hoisted(() => ({
+  eventActions: [] as Record<string, unknown>[],
+  userActions: [] as Record<string, unknown>[],
+}));
+
+vi.mock('@/components/AccountTypeBadge', () => ({ AccountTypeLabel: () => null }));
+vi.mock('react-router-dom', async (orig) => ({
+  ...(await orig<typeof import('react-router-dom')>()),
+  useNavigate: () => vi.fn(),
+}));
+vi.mock('@/hooks/useAdminApi', () => ({ useAdminApi: () => withAsModerator(api) }));
+vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ toast }) }));
+vi.mock('@/hooks/useCurrentUser', () => ({
+  useCurrentUser: () => ({ user: { pubkey: MOD_PUBKEY }, getModeratorToken: () => 'moderator-login-token' }),
+}));
+vi.mock('@/hooks/useAppContext', () => ({
+  useAppContext: () => ({ config: { relayUrl: 'wss://relay.example' } }),
+}));
+vi.mock('@/hooks/useModerationStatus', () => ({
+  useModerationStatus: () => moderationStatusMock({ isUserBanned: false, isEventGone: false }),
+}));
+vi.mock('@/hooks/useBannedEvent', () => ({ useBannedEvent: () => ({ data: null, isLoading: false }) }));
+vi.mock('@/hooks/useUserSummary', () => ({ useUserSummary: () => ({ data: null, isLoading: false }) }));
+vi.mock('@/hooks/useMediaStatus', () => ({ useMediaStatus: () => ({ results: [] }) }));
+
+const LIST_EVENT: NostrEvent = {
+  id: VERSION_ID,
+  pubkey: REPORTED_PUBKEY,
+  created_at: 1751000000,
+  kind: 30005,
+  tags: [['d', 'faves'], ['title', 'Best clips']],
+  content: '',
+  sig: 'b'.repeat(128),
+};
+const REPORT: NostrEvent = {
+  id: 'f'.repeat(64),
+  pubkey: 'a'.repeat(64),
+  created_at: 1751000000,
+  kind: 1984,
+  tags: [['e', VERSION_ID], ['p', REPORTED_PUBKEY], ['a', ADDR]],
+  content: 'harassment',
+  sig: 'b'.repeat(128),
+};
+vi.mock('@/hooks/useReportContext', () => ({
+  useReportContext: () => ({
+    target: { type: 'event', value: VERSION_ID },
+    thread: { event: LIST_EVENT, ancestors: [], replies: [] },
+    threadLoading: false,
+    accountCheck: 'confirmed',
+    reportedUser: { profile: undefined, pubkey: REPORTED_PUBKEY, isFunnelcakeUser: false },
+    userStats: undefined,
+    isLoading: false,
+    error: null,
+    relayHint: undefined,
+    reportTags: REPORT.tags,
+  }),
+}));
+
+vi.mock('@/components/ThreadContext', () => ({ ThreadContext: () => null }));
+vi.mock('@/components/UserProfileCard', () => ({ UserProfileCard: () => null }));
+vi.mock('@/components/AISummary', () => ({ AISummary: () => null }));
+vi.mock('@/components/HiveAIReport', () => ({ HiveAIReport: () => null }));
+vi.mock('@/components/AIDetectionReport', () => ({ AIDetectionReport: () => null }));
+vi.mock('@/components/MediaPreview', () => ({ MediaPreview: () => null }));
+vi.mock('@/components/ThreadModal', () => ({ ThreadModal: () => null }));
+vi.mock('@/components/EventActions', () => ({
+  EventActions: (props: Record<string, unknown>) => { seen.eventActions.push(props); return null; },
+}));
+vi.mock('@/components/UserActions', () => ({
+  UserActions: (props: Record<string, unknown>) => { seen.userActions.push(props); return null; },
+}));
+vi.mock('@/components/BulkDeleteByKind', () => ({ BulkDeleteByKind: () => null }));
+vi.mock('@/components/ReporterCard', () => ({ ReporterInline: () => null }));
+vi.mock('@/components/UserIdentifier', () => ({ UserIdentifier: () => null }));
+vi.mock('@/components/RelatedReportsCard', () => ({
+  RelatedReportsCard: ({ currentTarget }: { currentTarget: unknown }) => (
+    <div data-testid="related" data-target={JSON.stringify(currentTarget)} />
+  ),
+}));
+
+type Row = { id: number; action: string; created_at: string; target_type: string; target_id: string; moderator_pubkey?: string };
+const rows = vi.hoisted(() => ({ version: [] as Row[], address: [] as Row[] }));
+
+const lastCalls = (fn: ReturnType<typeof vi.fn>) => fn.mock.calls.map(([p]) => p);
+
+function renderDetail(props: Partial<React.ComponentProps<typeof ReportDetail>> = {}) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  const invalidate = vi.spyOn(qc, 'invalidateQueries');
+  render(
+    <QueryClientProvider client={qc}>
+      <TooltipProvider>
+        <ReportDetail
+          report={REPORT}
+          groupTarget={{ type: 'address', value: ADDR }}
+          {...props}
+        />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+  return { invalidate };
+}
+
+function dismiss() {
+  fireEvent.click(screen.getByRole('button', { name: 'Dismiss Report' }));
+  fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Dismiss Report' }));
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  seen.eventActions.length = 0;
+  seen.userActions.length = 0;
+  rows.version = [];
+  rows.address = [];
+  api.markAsReviewed.mockResolvedValue({ recorded: true, reconciled: true });
+  api.logDecision.mockResolvedValue(undefined);
+  api.deleteDecisions.mockResolvedValue({ deleted: 1 });
+  api.getDecisions.mockImplementation(async (_id: string, type?: string) => (type === 'address' ? rows.address : rows.version));
+});
+
+describe('ReportDetail inside a list item', () => {
+  it('reads the address decision log, by type', async () => {
+    renderDetail();
+
+    await waitFor(() => expect(api.getDecisions).toHaveBeenCalledWith(ADDR, 'address'));
+    // The version's own log is still read: it drives the delete and auto-hide flags.
+    expect(api.getDecisions).toHaveBeenCalledWith(VERSION_ID);
+  });
+
+  it('Dismiss writes the version decision, then the address decision', async () => {
+    renderDetail();
+
+    dismiss();
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    expect(lastCalls(api.logDecision)).toEqual([
+      expect.objectContaining({ targetType: 'event', targetId: VERSION_ID, action: 'dismissed' }),
+      expect.objectContaining({ targetType: 'address', targetId: ADDR, action: 'dismissed', reportId: REPORT.id }),
+    ]);
+  });
+
+  it('refreshes the queue only after the address write has landed', async () => {
+    let settleAddress!: () => void;
+    api.logDecision
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { settleAddress = resolve; }));
+    const { invalidate } = renderDetail();
+    // markAsReviewed's own onSuccess refreshes the queue early; that read can
+    // only be the old one. Count the refreshes after both writes were sent.
+    dismiss();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await new Promise((r) => setTimeout(r, 20));
+    const before = invalidate.mock.calls.filter(([f]) => f?.queryKey?.[0] === 'resolution-state').length;
+
+    settleAddress();
+
+    await waitFor(() =>
+      expect(invalidate.mock.calls.filter(([f]) => f?.queryKey?.[0] === 'resolution-state').length).toBeGreaterThan(before));
+  });
+
+  it('shows one toast, naming the list item, when only the address write fails', async () => {
+    api.logDecision.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('down'));
+    renderDetail();
+
+    dismiss();
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith({
+      title: "Action applied; the list's report item was not marked handled",
+    }));
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Action applied; audit log not recorded' }));
+  });
+
+  it('without a list address, Dismiss writes only the version decision', async () => {
+    renderDetail({ groupTarget: { type: 'event', value: VERSION_ID } });
+
+    dismiss();
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(api.logDecision).toHaveBeenCalledTimes(1);
+    expect(lastCalls(api.logDecision)[0]).toMatchObject({ targetType: 'event' });
+    expect(api.getDecisions).not.toHaveBeenCalledWith(expect.anything(), 'address');
+  });
+
+  it('hands the list address to the event and account actions, and nothing without one', () => {
+    renderDetail();
+    expect(seen.eventActions.at(-1)).toMatchObject({ seriesAddress: ADDR });
+    expect(seen.userActions.at(-1)).toMatchObject({ seriesAddress: ADDR });
+  });
+
+  it('hands no address to the actions outside a list item', () => {
+    renderDetail({ groupTarget: { type: 'event', value: VERSION_ID } });
+    expect(seen.eventActions.at(-1)?.seriesAddress).toBeUndefined();
+    expect(seen.userActions.at(-1)?.seriesAddress).toBeUndefined();
+  });
+
+  it('Reopen on a list item reopens the address, not the version', async () => {
+    rows.address = [{ id: 5, action: 'dismissed', created_at: '2026-10-02 10:00:00', target_type: 'address', target_id: ADDR, moderator_pubkey: MOD_PUBKEY }];
+    renderDetail();
+
+    fireEvent.click(await screen.findByRole('button', { name: /reopen/i }));
+
+    await waitFor(() => expect(api.deleteDecisions).toHaveBeenCalledWith(ADDR, 'address'));
+    expect(api.deleteDecisions).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers Reopen for handling recorded only on the address', async () => {
+    rows.address = [{ id: 5, action: 'ban_event', created_at: '2026-10-02 10:00:00', target_type: 'address', target_id: ADDR, moderator_pubkey: MOD_PUBKEY }];
+    renderDetail();
+
+    expect(await screen.findByRole('button', { name: /reopen/i })).toBeInTheDocument();
+    expect(screen.getByText(/Last action: ban event/)).toBeInTheDocument();
+  });
+
+  it('does not offer Reopen once the address was reopened after the version was handled', async () => {
+    rows.version = [{ id: 1, action: 'ban_event', created_at: '2026-10-02 10:00:00', target_type: 'event', target_id: VERSION_ID, moderator_pubkey: MOD_PUBKEY }];
+    rows.address = [{ id: 2, action: 'reopened', created_at: '2026-10-03 10:00:00', target_type: 'address', target_id: ADDR, moderator_pubkey: MOD_PUBKEY }];
+    renderDetail();
+
+    await waitFor(() => expect(api.getDecisions).toHaveBeenCalledWith(ADDR, 'address'));
+    await waitFor(() => expect(screen.getByText(/Decision History/)).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: /reopen/i })).not.toBeInTheDocument();
+  });
+
+  it('reads related reports by the list address', () => {
+    renderDetail();
+    expect(JSON.parse(screen.getByTestId('related').dataset.target!)).toEqual({ type: 'address', value: ADDR });
+  });
+});

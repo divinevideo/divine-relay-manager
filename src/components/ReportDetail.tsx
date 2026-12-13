@@ -61,6 +61,7 @@ import { invalidateResolutionState } from "@/lib/queueInvalidation";
 import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
+import { latestHandlingAcross, recordOnSeries, SERIES_NOT_MARKED_HANDLED } from "@/lib/seriesDecision";
 import { AccountHistoryCard } from "@/components/AccountHistory";
 import { DecisionList } from "@/components/DecisionList";
 import { HiveAIReport } from "@/components/HiveAIReport";
@@ -81,7 +82,7 @@ import { RelatedReportsCard } from "@/components/RelatedReportsCard";
 import { ReportedListCard } from "@/components/ReportedListCard";
 import { LIST_KIND_LABEL, isListKind } from "../../shared/list-report";
 import { canonicalHex64 } from "../../shared/hex-id";
-import type { ReportTarget, VersionTarget } from "../../shared/report-target";
+import type { ReportTarget } from "../../shared/report-target";
 import { toUtcIso } from "../../shared/age-review";
 import { handledBeforeBanText, type HandledBeforeView } from "@/lib/reportResolution";
 import type { NostrEvent } from "@nostrify/nostrify";
@@ -160,39 +161,67 @@ const REOPEN_PROMISE_AUTHOR_UNKNOWN =
 const ACCOUNT_HANDLED_BEFORE_PROMPT =
   "This account was handled before. Does this report, with the account's current state, change the call?";
 
-export function ReportDetail({ report, allReportsForTarget, allReportsForTargetTruncated = false, targetReportsMayBePartial = false, targetLeftList = false, onDismiss, switchState, handledBefore, queueHandled = false, authorBanned = null }: ReportDetailProps) {
+export function ReportDetail({ report, allReportsForTarget, allReportsForTargetTruncated = false, targetReportsMayBePartial = false, targetLeftList = false, onDismiss, switchState, handledBefore, queueHandled = false, authorBanned = null, groupTarget }: ReportDetailProps) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const api = useAdminApi();
   const { getModeratorToken } = useCurrentUser();
 
-  // Audit logging is a non-critical side effect. Fire-and-forget so a failing
-  // /api/decisions write can't make an action whose authoritative step already
-  // SUCCEEDED (markAsReviewed label publish, restoreEvent) report failure. On a
-  // successful write, re-invalidate the decision log; on failure, a non-blocking
-  // toast. Mirrors UserActions.logAudit.
-  // Detached audit write. `act` is the api bound to the moderator's login when
-  // the action started, so a logout or switch mid-request can't retarget it.
-  // Never blocks the action.
+  // The address of the list this report is about, when the queue groups it by
+  // one: the pane is then a list's report item, and an action taken in it is
+  // also recorded on the address, which is what moves the item out of the queue.
+  const seriesAddress = groupTarget?.type === 'address' ? groupTarget.value : undefined;
+
+  // Audit logging is a non-critical side effect. It is awaited inside its own
+  // caught chain, never inside the action, so a failing /api/decisions write
+  // can't make an action whose authoritative step already SUCCEEDED
+  // (markAsReviewed label publish, restoreEvent) report failure. Once the writes
+  // have settled, re-invalidate the decision log and the queue; on failure, a
+  // non-blocking toast. Mirrors UserActions.logAudit.
+  // `act` is the api bound to the moderator's login when the action started, so
+  // a logout or switch mid-request can't retarget it. Never blocks the action.
+  // Inside a list item, the same action is then recorded on the list's address,
+  // after the version write settles whether or not it succeeded, and with a
+  // toast of its own, since the address write is what marks the item handled.
+  // The queue is refreshed only once it has landed.
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
   ) =>
     // Started from a resolved promise so that even a synchronous throw lands in
-    // the catch below rather than failing the action.
+    // the handler below rather than failing the action.
     void Promise.resolve().then(() => act.logDecision(params))
-      .then(() => {
-        queryClient.invalidateQueries({ queryKey: ['decisions'] });
-        // The queue reads its resolved set from the resolution-state
-        // projection, not the decision log, and the worker filters both
-        // report feeds by the same decisions, so all of them need refreshing
-        // or the target stays listed until the next poll.
-        invalidateResolutionState(queryClient);
-      })
-      .catch((e) => {
+      .then(() => true, (e) => {
         console.warn('[ReportDetail] audit log failed', e);
         toast({ title: 'Action applied; audit log not recorded' });
-      });
+        return false;
+      })
+      .then(async (versionLogged) => {
+        let addressRecorded = false;
+        if (seriesAddress) {
+          await recordOnSeries(
+            act,
+            seriesAddress,
+            { action: params.action, reason: params.reason, reportId: params.reportId },
+            {
+              onRecorded: () => { addressRecorded = true; },
+              onFailed: (e) => {
+                console.warn('[ReportDetail] list audit log failed', e);
+                toast({ title: SERIES_NOT_MARKED_HANDLED });
+              },
+            },
+          );
+        }
+        if (versionLogged || addressRecorded) {
+          queryClient.invalidateQueries({ queryKey: ['decisions'] });
+          // The queue reads its resolved set from the resolution-state
+          // projection, not the decision log, and the worker filters both
+          // report feeds by the same decisions, so all of them need refreshing
+          // or the target stays listed until the next poll.
+          invalidateResolutionState(queryClient);
+        }
+      })
+      .catch((e) => console.warn('[ReportDetail] audit refresh failed', e));
 
   const { config } = useAppContext();
   const navigate = useNavigate();
@@ -369,6 +398,15 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
 
   // Get decision history for this target
   const decisionLog = useDecisionLog(context.target?.value);
+  // A list's item is handled by an action in the version's log or on the list's
+  // address (the queue groups by it), so the banner and Reopen read both. The
+  // version log stays as it is: it also drives the deleted, auto-hidden and
+  // pending-review flags, and shows decisions logged before the address existed.
+  const addressLog = useDecisionLog(seriesAddress, 'address');
+  const seriesHandling = seriesAddress
+    ? latestHandlingAcross(decisionLog.decisions, addressLog.decisions)
+    : undefined;
+  const hasHandlingDecisions = seriesAddress ? seriesHandling !== undefined : decisionLog.hasHandlingDecisions;
 
   // The resolution banner uses the same account as the live moderation check.
   const historyAccount = context.target?.type === 'event' ? canonicalHex64(reportedPubkey) : null;
@@ -454,9 +492,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // the queue (spec decision 3, reportResolution.ts). Counted otherwise, a new
   // post report by an author once marked OK would read as resolved here, with
   // a Reopen, while the queue lists it as new.
-  const isResolved = decisionLog.hasHandlingDecisions || isUserBanned || isEventDeleted;
+  const isResolved = hasHandlingDecisions || isUserBanned || isEventDeleted;
   // The banner names what handled the report, not a skip logged after it.
-  const lastHandlingDecision = decisionLog.latestHandlingDecision
+  const lastHandlingDecision = (seriesAddress ? seriesHandling : decisionLog.latestHandlingDecision)
     || (isUserBanned ? pubkeyDecisionLog.latestHandlingDecision : undefined);
 
   // A relay ban that keeps this report handled whatever a Reopen does: on a
@@ -468,7 +506,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const reopenPromise = isPostReport && authorBanned === null ? REOPEN_PROMISE_AUTHOR_UNKNOWN : REOPEN_PROMISE;
 
   // The decision log card's "Already Handled" title and colour.
-  const showAlreadyHandled = decisionLog.hasHandlingDecisions && !handledBefore;
+  const showAlreadyHandled = hasHandlingDecisions && !handledBefore;
 
   // Auto-hide specific status
   const isPendingReview = decisionLog.isPendingReview;
@@ -534,7 +572,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // flight cannot send it at another report.
   // Likewise the promise its toast makes, which depends on what was known
   // about the author's ban at the click.
-  type ReopenRequest = { target: VersionTarget | null; promise: string };
+  type ReopenRequest = { target: ReportTarget | null; promise: string };
 
   const reopenMutation = useMutation({
     mutationFn: async ({ target }: ReopenRequest) => {
@@ -1605,7 +1643,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
 
           {/* Related Reports: every report naming this account, read in full,
               not just the loaded queue */}
-          <RelatedReportsCard pubkey={context.reportedUser.pubkey ?? ''} currentTarget={context.target} />
+          <RelatedReportsCard pubkey={context.reportedUser.pubkey ?? ''} currentTarget={groupTarget ?? context.target} />
 
           {/* Section: Technical Details */}
           <h4 className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Technical Details</h4>
@@ -1682,13 +1720,18 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                   banned, and Reopen is not offered once the queue applies that
                   ban (banKeepsHandled; see reopenMutation for when the queue
                   cannot say). */}
-              {(decisionLog.hasHandlingDecisions || queueHandled) && !banKeepsHandled && !isEventDeleted && (
+              {(hasHandlingDecisions || queueHandled) && !banKeepsHandled && !isEventDeleted && (
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Button
                       variant="outline"
                       className="border-orange-500 text-orange-600 hover:bg-orange-50"
-                      onClick={() => reopenMutation.mutate({ target: context.target, promise: reopenPromise })}
+                      // A list's item is reopened on its address, which is what the queue
+                      // groups it by, not on the one version the pane shows.
+                      onClick={() => reopenMutation.mutate({
+                        target: seriesAddress ? { type: 'address', value: seriesAddress } : context.target,
+                        promise: reopenPromise,
+                      })}
                       disabled={reopenMutation.isPending}
                     >
                       <History className="h-4 w-4 mr-1" />
@@ -1744,6 +1787,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 // shows the old status while neither pending nor fetching (isPaused).
                 mediaStatusLoading={mediaStatus.isPending || mediaStatus.isFetching || mediaStatus.isPaused}
                 onActionComplete={handleActionComplete}
+                seriesAddress={seriesAddress}
               />
             )}
 
@@ -1775,6 +1819,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 statusPending={moderationStatus.isAccountStatusLoading}
                 statusStale={moderationStatus.isUserBannedStale || moderationStatus.isUserSuspendedStale}
                 onActionComplete={handleActionComplete}
+                seriesAddress={seriesAddress}
               />
             )}
 

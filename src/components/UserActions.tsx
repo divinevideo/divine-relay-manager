@@ -11,6 +11,7 @@ import { suspendBannedEventReads, useBannedEventApiUrl } from '@/lib/bannedEvent
 import { markRestored, resetAccountContentReads, runHidingAction, useRestoreEnvironment } from '@/lib/userStatsCache';
 import { banFailureToast, banSuccessNote, refreshAfterUnconfirmedBan } from '@/lib/banFeedback';
 import { invalidateResolutionState } from '@/lib/queueInvalidation';
+import { recordOnSeries, SERIES_NOT_MARKED_HANDLED } from '@/lib/seriesDecision';
 import { isTerminal, useBulkModerateJob } from '@/hooks/useBulkModerateJob';
 import { useBulkJobNotes } from '@/hooks/useBulkJobNotes';
 import { countIssues } from '../../shared/bulk-moderation';
@@ -95,6 +96,13 @@ interface UserActionsProps {
   groupRef?: RefObject<HTMLDivElement>;
   reportTarget?: AccountActionTarget['reportTarget'];
   onActionComplete?: (change: UserActionChange) => void;
+  /**
+   * The address of the list this account's report item is about, when the host
+   * pane is a list's report item. Every action is then also recorded on the
+   * address, so the item leaves the queue whatever was done inside it. Omitted
+   * everywhere else.
+   */
+  seriesAddress?: string;
 }
 
 interface AccountActionTarget {
@@ -149,6 +157,7 @@ export function UserActions({
   groupRef,
   reportTarget,
   onActionComplete,
+  seriesAddress,
 }: UserActionsProps) {
   const { toast } = useToast();
   const api = useAdminApi();
@@ -160,6 +169,8 @@ export function UserActions({
   // The api bound to the moderator's login at bulk-job start; a logout/switch
   // during the long job must not retarget its completion audit write (#178).
   const bulkActRef = useRef<ModeratorApi>();
+  // The list address the job was started from, for the same reason.
+  const bulkSeriesRef = useRef<string>();
   const navigate = useNavigate();
 
   // An under-16 report must be worked through the Age Review flow, not the
@@ -210,28 +221,53 @@ export function UserActions({
   // by invalidateResolutionState.
   // A report legitimately stays unresolved when no row was written (the .catch
   // path), which is correct.
-  // Detached audit write. `act` is the api bound to the moderator's login when
-  // the action started, so a logout or switch mid-request can't retarget it.
-  // Never blocks the action.
+  // Audit write, run in its own caught chain and never awaited by the action.
+  // `act` is the api bound to the moderator's login when the action started, so
+  // a logout or switch mid-request can't retarget it.
   // `failToast` is the warning shown on failure. The app shows one toast at a
   // time, so it carries what the action just showed (a ban's note, an unban's
   // outcome) rather than replacing it.
+  // Inside a list's report item (`seriesAddress`), the same action is then
+  // recorded on the list's address, after the account write settles whether or
+  // not it succeeded: the address write is what moves the item out of the queue,
+  // so a failed account audit must not skip it, and it has a toast of its own.
+  // The queue is refreshed only once the address write has landed, or the
+  // refresh would read the item as still open.
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
     failToast: { title: string; description?: string; variant?: 'destructive' } = { title: AUDIT_NOT_RECORDED },
   ) =>
     // Started from a resolved promise so that even a synchronous throw lands in
-    // the catch below rather than failing the action.
+    // the handler below rather than failing the action.
     void Promise.resolve().then(() => act.logDecision(params))
-      .then(() => {
-        queryClient.invalidateQueries({ queryKey: ['decisions'] });
-        invalidateResolutionState(queryClient);
-      })
-      .catch((e) => {
+      .then(() => true, (e) => {
         console.warn('[UserActions] audit log failed', e);
         toast(failToast);
-      });
+        return false;
+      })
+      .then(async (accountLogged) => {
+        let addressRecorded = false;
+        if (seriesAddress) {
+          await recordOnSeries(
+            act,
+            seriesAddress,
+            { action: params.action, reason: params.reason, reportId: params.reportId },
+            {
+              onRecorded: () => { addressRecorded = true; },
+              onFailed: (e) => {
+                console.warn('[UserActions] list audit log failed', e);
+                toast({ title: SERIES_NOT_MARKED_HANDLED });
+              },
+            },
+          );
+        }
+        if (accountLogged || addressRecorded) {
+          queryClient.invalidateQueries({ queryKey: ['decisions'] });
+          invalidateResolutionState(queryClient);
+        }
+      })
+      .catch((e) => console.warn('[UserActions] audit refresh failed', e));
 
   // The worker writes the suspend's decision row itself (with the end date it
   // saved) and reports whether it did, so there is no browser audit write here.
@@ -239,7 +275,9 @@ export function UserActions({
   // (worker before frontend) covers that (F15).
   const suspendUserMutation = useMutation({
     // The environment the click happened in, not the one on screen when it lands.
-    onMutate: () => ({ bannedEventApiUrl }),
+    // The list address and the login, taken with it: onSuccess runs with the
+    // latest render's props, which may be another report's by then.
+    onMutate: () => ({ bannedEventApiUrl, seriesAddress, act: api.asModerator(getModeratorToken()) }),
     mutationFn: async ({ pubkey: target, duration, message }: AccountActionTarget & {
       duration: SuspensionDuration | null; message?: SuspensionMessage;
     }) => {
@@ -247,7 +285,26 @@ export function UserActions({
       const env = restoreEnvironment; // the environment the action ran in
       return runHidingAction(queryClient, target, env, () => act.suspendPubkey(target, 'Suspended by moderator', duration, message));
     },
-    onSuccess: (outcome, variables, started) => {
+    onSuccess: async (outcome, variables, started) => {
+      // The worker writes the account's own row, so there is no browser audit
+      // write to chain onto; inside a list's report item the address write is
+      // awaited here (it never rejects), so the item is marked before the host
+      // is told the action is done and refreshes.
+      let listNotMarked = false;
+      if (started?.seriesAddress) {
+        await recordOnSeries(
+          started.act,
+          started.seriesAddress,
+          { action: 'suspend_user', reason: 'Suspended by moderator' },
+          {
+            onRecorded: () => {},
+            onFailed: (e) => {
+              console.warn('[UserActions] list audit log failed', e);
+              listNotMarked = true;
+            },
+          },
+        );
+      }
       // Suspend resolution comes only from the decision row, already written.
       queryClient.invalidateQueries({ queryKey: ['decisions'] });
       invalidateResolutionState(queryClient);
@@ -256,7 +313,12 @@ export function UserActions({
       // fails; the line then says the end is unavailable.
       void queryClient.resetQueries({ queryKey: TIMED_SUSPENSIONS_KEY });
       const done = suspendToast(outcome, variables.duration);
-      toast(variables.message?.note !== undefined && outcome.messageRecorded !== true ? withNoteNotSaved(done) : done);
+      const shown = variables.message?.note !== undefined && outcome.messageRecorded !== true ? withNoteNotSaved(done) : done;
+      // One toast shows at a time, so a list item that was not marked handled
+      // carries what the suspend showed rather than replacing it.
+      toast(listNotMarked
+        ? { ...shown, title: SERIES_NOT_MARKED_HANDLED, description: [shown.title, shown.description].filter(Boolean).join('. ') }
+        : shown);
       onActionComplete?.({ ...accountOf(variables), accountStatusChanged: true, action: 'suspend' });
       // A banned-event read cached before this Suspend must not show the
       // author's post outside the audited viewer, in any host (#445). The report
@@ -420,15 +482,30 @@ export function UserActions({
       // than whoever is signed in now: unattributed, or refused (and only
       // warned about below) once REQUIRE_MODERATOR_LOGIN is on.
       const act = bulkActRef.current ?? api.asModerator(undefined);
+      const listAddress = bulkSeriesRef.current;
+      const bulkAction = job.action === 'delete-all' ? 'bulk_delete' : 'bulk_age_restrict';
+      const bulkReason = `Bulk ${job.action}: ${job.mediaProcessed} media file(s)`;
       void Promise.resolve()
-        .then(() => act.logDecision({
-          targetType: 'pubkey',
-          targetId: pubkey,
-          action: job.action === 'delete-all' ? 'bulk_delete' : 'bulk_age_restrict',
-          reason: `Bulk ${job.action}: ${job.mediaProcessed} media file(s)`,
-        }))
-        .then(() => queryClient.invalidateQueries({ queryKey: ['decisions', job.pubkey], exact: true }))
-        .catch((e) => console.warn('[UserActions] bulk audit log failed', e));
+        .then(() => act.logDecision({ targetType: 'pubkey', targetId: pubkey, action: bulkAction, reason: bulkReason }))
+        .then(() => {
+          queryClient.invalidateQueries({ queryKey: ['decisions', job.pubkey], exact: true });
+        }, (e) => console.warn('[UserActions] bulk audit log failed', e))
+        .then(async () => {
+          // Inside a list's report item, then on the list's address, after the
+          // account write settles. The queue is refreshed only once it lands.
+          if (!listAddress) return;
+          await recordOnSeries(act, listAddress, { action: bulkAction, reason: bulkReason }, {
+            onRecorded: () => {
+              queryClient.invalidateQueries({ queryKey: ['decisions'] });
+              invalidateResolutionState(queryClient);
+            },
+            onFailed: (e) => {
+              console.warn('[UserActions] list audit log failed', e);
+              toast({ title: SERIES_NOT_MARKED_HANDLED });
+            },
+          });
+        })
+        .catch((e) => console.warn('[UserActions] audit refresh failed', e));
       onActionComplete?.(job.action === 'delete-all'
         ? { accountStatusChanged: false, action: 'delete-all' }
         : { accountStatusChanged: false });
@@ -682,7 +759,7 @@ export function UserActions({
           <Tooltip>
             <TooltipTrigger asChild>
               <Button variant="outline" className="border-orange-500 text-orange-600 hover:bg-orange-50"
-                onClick={() => { const token = getModeratorToken(); bulkActRef.current = api.asModerator(token); bulkJob.start('age-gate-all', undefined, token); }} disabled={bulkBlocked}>
+                onClick={() => { const token = getModeratorToken(); bulkActRef.current = api.asModerator(token); bulkSeriesRef.current = seriesAddress; bulkJob.start('age-gate-all', undefined, token); }} disabled={bulkBlocked}>
                 <ShieldAlert className="h-4 w-4 mr-1" />
                 {bulkJob.runningAction === 'age-gate-all' ? 'Restricting...' : 'Age Restrict All'}
               </Button>
@@ -702,7 +779,7 @@ export function UserActions({
             summary="This will permanently delete all events and media from this user. This cannot be undone."
             confirmLabel="Confirm Delete"
             pendingLabel="Starting..."
-            onConfirm={async () => { const token = getModeratorToken(); bulkActRef.current = api.asModerator(token); await bulkJob.startAsync('delete-all', undefined, token); }}
+            onConfirm={async () => { const token = getModeratorToken(); bulkActRef.current = api.asModerator(token); bulkSeriesRef.current = seriesAddress; await bulkJob.startAsync('delete-all', undefined, token); }}
             isPending={bulkJob.runningAction === 'delete-all'}
           />
         </>

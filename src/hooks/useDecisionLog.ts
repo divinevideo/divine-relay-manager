@@ -3,25 +3,19 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { useAdminApi } from "@/hooks/useAdminApi";
-import { AUTO_HIDE_ACTION, AUTO_HIDE_ACTIONS, getLatestAutoHideState } from "@/lib/constants";
-import { REOPENED_ACTION, isHumanHandling } from "../../shared/handling";
+import { AUTO_HIDE_ACTION, getLatestAutoHideState } from "@/lib/constants";
+import { latestHandlingSinceReopen } from "@/lib/seriesDecision";
 
-// Every auto-hide action except the three that leave the report waiting for a
-// moderator. See latestHandlingDecision below.
-const PANE_HANDLING_AUTO_HIDE_ACTIONS: readonly string[] = AUTO_HIDE_ACTIONS.filter(
-  action => action !== AUTO_HIDE_ACTION.skipped
-    && action !== AUTO_HIDE_ACTION.failed
-    && action !== AUTO_HIDE_ACTION.pending,
-);
-
-export function useDecisionLog(targetId: string | null | undefined) {
+// `targetType` is for a list address, whose rows the worker returns only when asked
+// for by type; a version's event id needs none.
+export function useDecisionLog(targetId: string | null | undefined, targetType?: 'address') {
   const { getDecisions } = useAdminApi();
 
   const { data, isLoading, isPending, error, refetch } = useQuery({
-    queryKey: ['decisions', targetId],
+    queryKey: targetType ? ['decisions', targetId, targetType] : ['decisions', targetId],
     queryFn: async () => {
       if (!targetId) return [];
-      return getDecisions(targetId);
+      return targetType ? getDecisions(targetId, targetType) : getDecisions(targetId);
     },
     enabled: !!targetId,
     staleTime: 30_000, // Cache decisions for 30s when navigating between reports
@@ -30,27 +24,9 @@ export function useDecisionLog(targetId: string | null | undefined) {
   // Check if target has any decisions
   const hasDecisions = (data?.length ?? 0) > 0;
 
-  // Reopen (#324) records a `reopened` row instead of deleting the history, and
-  // only what came after the newest one says the report is handled, as in the
-  // queue's handlingByTarget. Rows come newest first (created_at, then id), so
-  // that is everything before it in the list.
-  const reopenIndex = data?.findIndex(d => d.action === REOPENED_ACTION) ?? -1;
-  const sinceReopen = reopenIndex === -1 ? data : data?.slice(0, reopenIndex);
-
-  // The newest decision that handled the report: a person's decision
-  // (isHumanHandling), which leaves out the worker's own decisions, such as
-  // opening an age-review case, since no person has looked at the report.
-  //
-  // The pane also counts the auto-hide actions the queue does not (a hide, its
-  // confirmation or restore, and the unresolved and failed-restore states).
-  // An auto-hide that was skipped (a list report,
-  // an untrusted client), failed at the relay, or is still pending leaves the
-  // report waiting for a moderator, so it records history without handling
-  // anything, and must not stand in for the moderator's action when it lands
-  // later.
-  const latestHandlingDecision = sinceReopen?.find(
-    d => isHumanHandling(d) || PANE_HANDLING_AUTO_HIDE_ACTIONS.includes(d.action),
-  );
+  // The newest decision that handled the report, since its last reopen (#324):
+  // see latestHandlingSinceReopen. Rows come newest first (created_at, then id).
+  const latestHandlingDecision = latestHandlingSinceReopen(data);
   const hasHandlingDecisions = latestHandlingDecision !== undefined;
 
   // A delete counts until a later restore_event row: EventActions' and

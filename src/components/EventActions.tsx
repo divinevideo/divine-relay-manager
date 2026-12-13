@@ -5,6 +5,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { getToasts, useToast } from '@/hooks/useToast';
 import type { toast as showToast } from '@/hooks/useToast';
 import { useAdminApi, type ModeratorApi } from '@/hooks/useAdminApi';
+import { recordOnSeries, SERIES_NOT_MARKED_HANDLED } from '@/lib/seriesDecision';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import type { ExpectedMediaState, ModerationAction } from '@/lib/adminApi';
 import { describeStateRefusal, expectedStateOf } from '@/lib/mediaState';
@@ -78,6 +79,12 @@ interface EventActionsProps {
   onEventRestored?: (eventId: string) => void;
   /** The post was banned (Ban, Delete, or Delete & Media, even when its media then failed): the caller marks what it kept about it stale. */
   onEventBanned?: (eventId: string) => void;
+  /**
+   * The address of the list this post sits in, when the host pane is a list's
+   * report item. Every audit write is then also recorded on the address, so the
+   * item leaves the queue whatever was done inside it. Omitted everywhere else.
+   */
+  seriesAddress?: string;
 }
 
 export function EventActions({
@@ -94,6 +101,7 @@ export function EventActions({
   onActionComplete,
   onEventRestored,
   onEventBanned,
+  seriesAddress,
 }: EventActionsProps) {
   const { toast } = useToast();
   const api = useAdminApi();
@@ -324,15 +332,23 @@ export function EventActions({
     })
     && filesToBlock.some((hash) => thumbnails.includes(hash));
 
-  // Audit logging is a non-critical side effect. Fire-and-forget so a slow, hung,
-  // or failing /api/decisions write can never make a relay/media action that already
-  // SUCCEEDED report failure (or leave a confirm dialog stuck open). The relay/media
-  // action is the source of truth. On a successful write, re-invalidate the decision
-  // log so the report converges without a manual refresh; on failure, surface a
-  // non-blocking toast. Mirrors UserActions.logAudit.
-  // Detached audit write. `act` is the api bound to the moderator's login when
-  // the action started, so a logout or switch mid-request can't retarget it;
-  // the action passes the same one to each of its writes. Never blocks the action.
+  // Audit logging is a non-critical side effect. It is awaited inside its own
+  // caught chain, never inside the action, so a slow, hung, or failing
+  // /api/decisions write can never make a relay/media action that already
+  // SUCCEEDED report failure (or leave a confirm dialog stuck open). The
+  // relay/media action is the source of truth. Once the writes have settled,
+  // re-invalidate the decision log and the queue so the report converges without
+  // a manual refresh; on failure, surface a non-blocking toast. Mirrors
+  // UserActions.logAudit.
+  // `act` is the api bound to the moderator's login when the action started, so
+  // a logout or switch mid-request can't retarget it; the action passes the same
+  // one to each of its writes. Never blocks the action.
+  // Inside a list's report item (`seriesAddress`), the same action is then
+  // recorded on the list's address, after the event write settles whether or not
+  // it succeeded: the address write is what moves the item out of the queue, so
+  // a failed event audit must not skip it. It has a toast of its own for that
+  // reason. The queue is refreshed only once it has landed, or the refresh would
+  // read the item as still open.
   // One toast shows at a time and the write usually settles after the action's
   // own toast, so a failure toast of its own would replace a warning, the only
   // sign that a thumbnail was left open. While the warning is open, a failure is
@@ -346,17 +362,13 @@ export function EventActions({
     shown?: ShownToast,
   ) =>
     // Started from a resolved promise so that even a synchronous throw lands in
-    // the catch below rather than failing the action.
+    // the handler below rather than failing the action.
     void Promise.resolve().then(() => act.logDecision(params))
-      .then(() => {
-        queryClient.invalidateQueries({ queryKey: ['decisions'] });
-        invalidateResolutionState(queryClient);
-      })
-      .catch((e) => {
+      .then(() => true, (e) => {
         console.warn('[EventActions] audit log failed', e);
         if (shown && !shown.handle) {
           shown.auditFailed = true;
-          return;
+          return false;
         }
         const warning = shown?.toast?.variant === 'destructive' ? shown.toast : undefined;
         const handle = shown?.handle;
@@ -365,7 +377,30 @@ export function EventActions({
         } else {
           toast({ title: 'Action applied; audit log not recorded' });
         }
-      });
+        return false;
+      })
+      .then(async (eventLogged) => {
+        let addressRecorded = false;
+        if (seriesAddress) {
+          await recordOnSeries(
+            act,
+            seriesAddress,
+            { action: params.action, reason: params.reason, reportId: params.reportId },
+            {
+              onRecorded: () => { addressRecorded = true; },
+              onFailed: (e) => {
+                console.warn('[EventActions] list audit log failed', e);
+                toast({ title: SERIES_NOT_MARKED_HANDLED });
+              },
+            },
+          );
+        }
+        if (eventLogged || addressRecorded) {
+          queryClient.invalidateQueries({ queryKey: ['decisions'] });
+          invalidateResolutionState(queryClient);
+        }
+      })
+      .catch((e) => console.warn('[EventActions] audit refresh failed', e));
 
   const withAuditNote = (done: DoneToast): DoneToast => ({
     ...done,

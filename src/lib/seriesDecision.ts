@@ -1,0 +1,73 @@
+// ABOUTME: Records a moderator's action on a list's address as well as on the version it was
+// ABOUTME: taken in, and reads the handling that results. The queue groups a list by address.
+
+import type { ModeratorApi } from '@/hooks/useAdminApi';
+import type { ModerationDecision } from '@/lib/adminApi';
+import { AUTO_HIDE_ACTION, AUTO_HIDE_ACTIONS } from '@/lib/constants';
+import { REOPENED_ACTION, isHumanHandling } from '../../shared/handling';
+import { toUtcIso } from '../../shared/age-review';
+
+// Every auto-hide action except the three that leave the report waiting for a
+// moderator: a skipped, failed or pending hide records history without handling
+// anything, and must not stand in for the moderator's action when it lands later.
+const PANE_HANDLING_AUTO_HIDE_ACTIONS: readonly string[] = AUTO_HIDE_ACTIONS.filter(
+  action => action !== AUTO_HIDE_ACTION.skipped
+    && action !== AUTO_HIDE_ACTION.failed
+    && action !== AUTO_HIDE_ACTION.pending,
+);
+
+/**
+ * The newest decision that handled the report, from rows newest first. Only
+ * what came after the newest `reopened` row counts (#324), and the worker's own
+ * decisions do not. The pane counts auto-hide actions the queue does not.
+ */
+export function latestHandlingSinceReopen<T extends { action: string; moderator_pubkey?: string | null }>(
+  rowsNewestFirst: readonly T[] | undefined,
+): T | undefined {
+  if (!rowsNewestFirst) return undefined;
+  const reopenIndex = rowsNewestFirst.findIndex(d => d.action === REOPENED_ACTION);
+  const sinceReopen = reopenIndex === -1 ? rowsNewestFirst : rowsNewestFirst.slice(0, reopenIndex);
+  return sinceReopen.find(d => isHumanHandling(d) || PANE_HANDLING_AUTO_HIDE_ACTIONS.includes(d.action));
+}
+
+/**
+ * What handled a list's report item, from the version's own decisions and the
+ * list address's. An item is handled by an action in either place, and a reopen
+ * on the address ends the handling written before it, version rows included.
+ * Merged newest first by time, then by id (one table, one sequence).
+ */
+export function latestHandlingAcross(
+  versionRows: readonly ModerationDecision[],
+  addressRows: readonly ModerationDecision[],
+): ModerationDecision | undefined {
+  const at = (row: ModerationDecision) => {
+    const iso = toUtcIso(row.created_at);
+    const ms = iso ? Date.parse(iso) : NaN;
+    return Number.isNaN(ms) ? 0 : ms;
+  };
+  const merged = [...versionRows, ...addressRows].sort((a, b) => at(b) - at(a) || b.id - a.id);
+  return latestHandlingSinceReopen(merged);
+}
+
+/** The one toast a failed address write shows. */
+export const SERIES_NOT_MARKED_HANDLED = "Action applied; the list's report item was not marked handled";
+
+/**
+ * Writes the action a moderator just took on the address of the list the report
+ * is about. It never rejects: the action it follows already succeeded, so a
+ * failure is handed to `onFailed` for a toast instead.
+ */
+export async function recordOnSeries(
+  act: ModeratorApi,
+  seriesAddress: string,
+  decision: { action: string; reason?: string; reportId?: string },
+  done: { onRecorded: () => void; onFailed: (e: unknown) => void },
+): Promise<void> {
+  try {
+    await act.logDecision({ targetType: 'address', targetId: seriesAddress, ...decision });
+  } catch (e) {
+    done.onFailed(e);
+    return;
+  }
+  done.onRecorded();
+}
