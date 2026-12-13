@@ -1037,7 +1037,8 @@ export async function fetchResolutionState(
 
 export interface ResolutionLabelTargetsResult {
   // `at` (#324): unix seconds of the newest label on the target.
-  targets: Array<{ type: 'event' | 'pubkey'; value: string; at: number }>;
+  // listAt: see HandlingLabel (shared/handling.ts).
+  targets: Array<{ type: 'event' | 'pubkey'; value: string; at: number; listAt?: number }>;
   truncated: boolean;
   oldestCovered: number | null;
 }
@@ -1064,7 +1065,8 @@ export async function fetchResolutionLabelTargets(
   // un-hide handled work (#221).
   const targets = data.targets;
   if (!Array.isArray(targets)) throw new ApiError('Resolution label targets response has no targets');
-  if (targets.some(t => typeof t.at !== 'number' || !Number.isFinite(t.at))) {
+  const isDate = (at: unknown) => typeof at === 'number' && Number.isFinite(at);
+  if (targets.some(t => !isDate(t.at) || (t.listAt !== undefined && !isDate(t.listAt)))) {
     throw new ApiError('Resolution label targets include one with no date');
   }
 

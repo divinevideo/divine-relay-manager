@@ -326,6 +326,25 @@ describe('GET /api/reports needs-attention mode, against real D1', () => {
     expect(history.events.map(e => e.id)).toEqual([id(2)]);
   });
 
+  // A version's label from before the cutoff still handles its list item when
+  // a newer label on the same version lands after the cutoff.
+  it('keeps a list item handled by an old label on its version once a newer label lands', async () => {
+    const ADDR = `30005:${'ab'.repeat(32)}:show`;
+    const V1 = 'c1'.repeat(32);
+    const CUT = VERSION_DECISIONS_COUNT_BEFORE;
+    stubRelay([
+      report(1, CUT - 1000, [['e', V1], ['p', 'ab'.repeat(32)], ['a', ADDR]]),
+      label(1, CUT - 100, ['e', V1]),
+      label(2, CUT + 100, ['e', V1]),
+    ]);
+
+    const feed = await (await get('/api/reports?needs_attention=1')).json() as { events: RelayEvent[] };
+    const history = await (await get('/api/reports/resolved?limit=50')).json() as { events: RelayEvent[] };
+
+    expect(feed.events.map(e => e.id)).toEqual([]);
+    expect(history.events.map(e => e.id)).toEqual([id(1)]);
+  });
+
   it('does not hold a handled list in the feed for an unrelated auto-hidden event a report names as its version', async () => {
     // The e tag is the reporter's word, and nothing in D1 says the hidden event
     // is a version of this list, so its pending review must not hold the list.

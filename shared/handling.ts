@@ -27,6 +27,10 @@ export interface HandlingLabel {
   type: 'event' | 'pubkey';
   value: string;
   at: number;
+  // The newest label from before VERSION_DECISIONS_COUNT_BEFORE, present only
+  // when `at` is not: a list item counts a version's labels only from before
+  // then, so a newer label must not hide the older one that handled the item.
+  listAt?: number;
 }
 
 export interface HandlingEntry {
@@ -87,9 +91,9 @@ function addRow(p: Pending, row: HandlingRow): void {
   }
 }
 
-function addLabel(p: Pending, label: HandlingLabel): void {
-  p.humanDated.push(label.at);
-  p.labelHistory.push({ action: LABEL_ACTION, at: label.at });
+function addLabel(p: Pending, at: number): void {
+  p.humanDated.push(at);
+  p.labelHistory.push({ action: LABEL_ACTION, at });
 }
 
 function entryOf(p: Pending): HandlingEntry | null {
@@ -137,7 +141,7 @@ export function handlingByTarget(
     if (!isHandlingTarget(row.target_type)) continue;
     addRow(slot(rowKey(row)), row);
   }
-  for (const label of labels) addLabel(slot(`${label.type}:${label.value}`), label);
+  for (const label of labels) addLabel(slot(`${label.type}:${label.value}`), label.at);
 
   const result = new Map<string, HandlingEntry>();
   for (const [key, p] of pending) {
@@ -179,7 +183,7 @@ export interface VersionPair {
 // and its report shows as new again. Set it to the deploy day when this ships.
 export const VERSION_DECISIONS_COUNT_BEFORE = 1_797_120_000; // 2026-12-13T00:00:00Z
 
-function countsForList(at: number | null): boolean {
+export function countsForList(at: number | null): boolean {
   return at === null || at < VERSION_DECISIONS_COUNT_BEFORE;
 }
 
@@ -233,10 +237,12 @@ export function versionedHandling(
     for (const p of byKey.get(rowKey(row)) ?? []) addRow(p, row);
   }
   // An address never carries a label: labels name an event or a pubkey, so
-  // every label here is on a version.
+  // every label here is on a version. Its newest label from before the cutoff
+  // is the one that counts.
   for (const label of labels) {
-    if (!countsForList(label.at)) continue;
-    for (const p of byKey.get(`${label.type}:${label.value}`) ?? []) addLabel(p, label);
+    const at = countsForList(label.at) ? label.at : label.listAt;
+    if (at === undefined) continue;
+    for (const p of byKey.get(`${label.type}:${label.value}`) ?? []) addLabel(p, at);
   }
 
   const result = new Map<string, HandlingEntry>();

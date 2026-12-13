@@ -4,6 +4,7 @@
 import { pageByUntil } from '../../shared/relay-pager';
 import { relayPageFetcher } from './relay-profile';
 import { getAdminPubkey, type Nip86Env } from './nip86';
+import { countsForList } from '../../shared/handling';
 
 export interface LabelTarget {
   type: 'event' | 'pubkey';
@@ -11,6 +12,9 @@ export interface LabelTarget {
   // Unix seconds of the newest label on this target: when a person last
   // resolved it, which the handled-before rule compares reports with (#324).
   at: number;
+  // The newest label from before VERSION_DECISIONS_COUNT_BEFORE, only when
+  // `at` is later: what a list item's handling reads (shared/handling.ts).
+  listAt?: number;
 }
 
 export interface ResolutionLabelEvent {
@@ -139,9 +143,12 @@ export function reduceLabelsToTargets(events: ResolutionLabelEvent[], signer: st
   const add = (type: LabelTarget['type'], value: unknown, at: number) => {
     if (typeof value !== 'string' || value.length === 0) return;
     const key = `${type}:${value}`;
-    const target = byKey.get(key);
-    if (!target) byKey.set(key, { type, value, at });
-    else if (at > target.at) target.at = at;
+    let target = byKey.get(key);
+    if (!target) {
+      target = { type, value, at };
+      byKey.set(key, target);
+    } else if (at > target.at) target.at = at;
+    if (countsForList(at) && (target.listAt === undefined || at > target.listAt)) target.listAt = at;
   };
 
   for (const event of events) {
@@ -152,6 +159,10 @@ export function reduceLabelsToTargets(events: ResolutionLabelEvent[], signer: st
     add('pubkey', tags.find((t) => t[0] === 'p')?.[1], at);
   }
 
+  // listAt goes out only when it differs from at, which is then after the cutoff.
+  for (const target of byKey.values()) {
+    if (target.listAt === target.at) delete target.listAt;
+  }
   return [...byKey.values()];
 }
 

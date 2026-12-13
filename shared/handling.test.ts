@@ -238,6 +238,16 @@ describe('address handling', () => {
         const m = versionedHandling([vrow(V1, 'ban_event', at)], [], [pair(V1)]);
         expect(m.get(versionedHandlingKey(pair(V1)))?.handledAt).toBe(at);
       });
+      it("counts the version's older label when a newer one lands after the cutoff", () => {
+        const m = versionedHandling([], [{ type: 'event', value: V1, at: LATER, listAt: 120 }], [pair(V1)]);
+        const entry = m.get(versionedHandlingKey(pair(V1)));
+        expect(entry?.handledAt).toBe(120);
+        expect(entry?.history).toEqual([{ action: 'resolution_label', at: 120 }]);
+      });
+      it('reads a plain event report by the newest label, not listAt', () => {
+        const m = handlingByTarget([], [{ type: 'event', value: V1, at: LATER, listAt: 120 }]);
+        expect(m.get(`event:${V1}`)?.handledAt).toBe(LATER);
+      });
       it("does not count a later resolution label on the version", () => {
         const m = versionedHandling([], [{ type: 'event', value: V1, at: LATER }], [pair(V1)]);
         expect(m.get(versionedHandlingKey(pair(V1)))).toBeUndefined();

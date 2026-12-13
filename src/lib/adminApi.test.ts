@@ -2804,6 +2804,26 @@ describe('adminApi', () => {
       await expect(fetchResolutionLabelTargets(API_URL)).rejects.toThrow('no date');
     });
 
+    it("keeps a label target's listAt, the newest label from before the cutoff", async () => {
+      const target = { type: 'event', value: 'c'.repeat(64), at: 1_799_000_000, listAt: 1_759_999_000 };
+      mockFetchOnce({ success: true, targets: [target], truncated: false, oldest_covered: null });
+
+      const result = await fetchResolutionLabelTargets(API_URL);
+
+      expect(result.targets).toEqual([target]);
+    });
+
+    it('throws when a label target has a listAt that is not a date', async () => {
+      mockFetchOnce({
+        success: true,
+        targets: [{ type: 'event', value: 'c'.repeat(64), at: 1_799_000_000, listAt: 'soon' }],
+        truncated: false,
+        oldest_covered: null,
+      });
+
+      await expect(fetchResolutionLabelTargets(API_URL)).rejects.toThrow('no date');
+    });
+
     it('throws when the label-target read reports failure', async () => {
       mockFetchOnce({ success: false, error: 'Relay query timed out before EOSE' });
 
