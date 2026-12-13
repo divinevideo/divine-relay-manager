@@ -303,23 +303,25 @@ describe('GET /api/reports needs-attention mode, against real D1', () => {
     expect(feedIds.filter(i => historyIds.includes(i))).toEqual([]);
   });
 
-  it("keeps a series report in the feed, not resolved history, while its own version's auto-hide is pending review", async () => {
+  it('does not hold a handled list in the feed for an unrelated auto-hidden event a report names as its version', async () => {
+    // The e tag is the reporter's word, and nothing in D1 says the hidden event
+    // is a version of this list, so its pending review must not hold the list.
     const ADDR = `30005:${'ab'.repeat(32)}:show`;
-    const V1 = 'c1'.repeat(32);
+    const UNRELATED = 'f9'.repeat(32);
     const V2 = 'c2'.repeat(32);
     const tags = (v: string) => [['e', v], ['p', 'ab'.repeat(32)], ['a', ADDR]];
     stubRelay([
-      report(1, DECIDED_AT_S - 100, tags(V1)),  // its version was auto-hidden: pending review
+      report(1, DECIDED_AT_S - 100, tags(UNRELATED)),
       report(2, DECIDED_AT_S - 50, tags(V2)),
     ]);
-    await decide('event', V1, 'auto_hidden', 'auto');
+    await decide('event', UNRELATED, 'auto_hidden', 'auto');
     await decide('address', ADDR, 'reviewed', 'f'.repeat(64));
 
     const feed = await (await get('/api/reports?needs_attention=1')).json() as { events: RelayEvent[] };
     const history = await (await get('/api/reports/resolved?limit=50')).json() as { events: RelayEvent[] };
 
-    expect(feed.events.map(e => e.id)).toEqual([id(1)]);
-    expect(history.events.map(e => e.id)).toEqual([id(2)]);
+    expect(feed.events.map(e => e.id)).toEqual([]);
+    expect(history.events.map(e => e.id).sort()).toEqual([id(1), id(2)].sort());
   });
 
   // No person has handled a target only the worker has decided on, so the

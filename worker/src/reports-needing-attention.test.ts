@@ -197,11 +197,9 @@ describe('isResolvedForReview', () => {
     expect(isResolvedForReview('handled', `event:${E2}`, pendingReview)).toBe(false);
   });
 
-  it("is false for a list report whose own version is pending review", () => {
+  it("ignores a list report's own e tag: the reporter's word does not make a group pending", () => {
     const pendingReview = new Set([`event:${E2}`]);
     const ADDR_KEY = `address:30005:${'ab'.repeat(32)}:show`;
-    expect(isResolvedForReview('handled', ADDR_KEY, pendingReview, `event:${E2}`)).toBe(false);
-    expect(isResolvedForReview('handled', ADDR_KEY, pendingReview, `event:${E1}`)).toBe(true);
     expect(isResolvedForReview('handled', ADDR_KEY, pendingReview)).toBe(true);
   });
 });
@@ -366,13 +364,14 @@ describe('list reports (series)', () => {
     expect(out.counts.handled_before).toBe(1);
   });
 
-  it("keeps a handled report whose own version is still pending review, keyed by that version", () => {
-    // Auto-hide pending review is keyed by the version (event:<id>), not by the
-    // address the report groups under. Fails if only the group key is checked.
+  it('lets a handled list leave the feed when a report names an unrelated auto-hidden event as its version', () => {
+    // The e tag is the reporter's word; nothing we hold confirms that event is a
+    // version of this list. Fails if a pending auto-hide on it holds the report.
+    const UNRELATED = 'f9'.repeat(32);
     const keys = keysFrom([addressRow('reviewed', 100)]);
-    const reports = [r('1'.repeat(64), 10, V1), r('2'.repeat(64), 20, V2)];
-    const out = selectReportsNeedingAttention(reports, handlingFor(keys, reports), new Set([`event:${V1}`]));
-    expect(out.events.map(e => e.id)).toEqual(['1'.repeat(64)]);
+    const reports = [r('1'.repeat(64), 10, UNRELATED), r('2'.repeat(64), 20, V2)];
+    const out = selectReportsNeedingAttention(reports, handlingFor(keys, reports), new Set([`event:${UNRELATED}`]));
+    expect(out.events.map(e => e.id)).toEqual([]);
   });
 
   it('keeps a report whose tags are malformed', () => {

@@ -421,26 +421,19 @@ describe('buildSwitchMembership: a list address group', () => {
     expect(handled.has(`address:${ADDRESS}`)).toBe(false);
   });
 
-  it("puts an address group behind the switch when a report's own version is auto-hidden", () => {
-    // Pending review is keyed by the version; the row is keyed by the address.
-    // Fails if the lookup uses only the group key: the row would land in the default view.
-    const plain = { ...candidate, reports: [{ ...csamReport, tags: [['e', VERSION], ['a', ADDRESS], ['p', OWNER, 'spam']] }] };
-    const hidden = build({ consolidated: [plain], pendingReview: new Map([[`event:${VERSION}`, 'auto_hidden']]) });
-    expect(hidden.get(`address:${ADDRESS}`)).toBe('auto-hidden');
-
-    const needsCheck = build({ consolidated: [plain], pendingReview: new Map([[`event:${VERSION}`, 'auto_hide_unresolved']]) });
-    expect(needsCheck.get(`address:${ADDRESS}`)).toBe('hidden-needs-check');
-
-    expect(build({ consolidated: [plain] }).has(`address:${ADDRESS}`)).toBe(false);
-  });
-
-  it('labels an address group "needs a check" when any of its versions does, whatever the report order', () => {
-    const V2 = 'e2'.repeat(32);
-    const on = (version: string, id: string) => ({ ...csamReport, id, tags: [['e', version], ['a', ADDRESS], ['p', OWNER, 'spam']] });
-    const pendingReview = new Map([[`event:${VERSION}`, 'auto_hide_unresolved'], [`event:${V2}`, 'auto_hidden']]);
-    // Fails if a later version's plain hide overwrites an earlier one's needs-check.
-    const group = { ...candidate, reports: [on(VERSION, '5'.repeat(64)), on(V2, '6'.repeat(64))] };
-    expect(build({ consolidated: [group], pendingReview }).get(`address:${ADDRESS}`)).toBe('hidden-needs-check');
+  // A report's e tag is the reporter's word, not ours: nothing we hold confirms
+  // the event is a version of the list in its a tag. So an auto-hide on that
+  // event must not put the list's row behind the switch, or anyone could take a
+  // list out of the default view by naming an unrelated hidden event.
+  it('keeps a list out of the switch when a report names an unrelated auto-hidden event as its version', () => {
+    const UNRELATED = 'f9'.repeat(32);
+    const crafted = { ...candidate, reports: [{ ...csamReport, tags: [['e', UNRELATED], ['a', ADDRESS], ['p', OWNER, 'spam']] }] };
+    for (const state of ['auto_hidden', 'auto_hide_unresolved']) {
+      const membership = build({ consolidated: [crafted], pendingReview: new Map([[`event:${UNRELATED}`, state]]) });
+      expect(membership.has(`address:${ADDRESS}`)).toBe(false);
+      // The hidden event itself is still behind the switch, under its own key.
+      expect(membership.has(`event:${UNRELATED}`)).toBe(true);
+    }
   });
 
   it("counts an old decision on the report's own version as answering it", () => {
