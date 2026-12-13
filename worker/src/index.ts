@@ -1036,7 +1036,15 @@ export default {
           return jsonResponse({ success: false, error: 'Invalid target id' }, 400, corsHeaders);
         }
 
+        // An address is canonicalized as POST and DELETE do, so the read finds
+        // the rows a canonical write created. GET names a type only for an
+        // address; a hex id needs none.
         if (request.method === 'GET') {
+          if (url.searchParams.get('targetType') === 'address') {
+            const address = canonicalListAddress(rawId);
+            if (address === null) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
+            return handleGetDecisions(address, env, corsHeaders);
+          }
           return handleGetDecisions(canonicalHex64(rawId) ?? rawId, env, corsHeaders);
         }
 
@@ -1056,9 +1064,9 @@ export default {
         // decision it cancels.
         let targetId = canonicalHex64(rawId) ?? rawId;
         if (targetType === 'address') {
-          const list = parseListAddress(rawId);
-          if (!list) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
-          targetId = listAddressValue(list);
+          const address = canonicalListAddress(rawId);
+          if (address === null) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
+          targetId = address;
         }
         return handleReopenTarget(targetId, env, corsHeaders, moderator, targetType);
       }
@@ -2706,6 +2714,15 @@ Respond with JSON only:
   }
 }
 
+// The canonical `<kind>:<pubkey>:<d>` of a list address (lowercase pubkey), or
+// null when the id is not a list coordinate. Every decision route that takes an
+// address goes through this, so a write and the read or reopen that must match
+// it cannot disagree on the spelling.
+function canonicalListAddress(id: string): string | null {
+  const list = parseListAddress(id);
+  return list ? listAddressValue(list) : null;
+}
+
 // The id in a /api/decisions/<id> path, decoded once, or null when its
 // percent-encoding is malformed. A hex id has no `%`, so decoding leaves it as is.
 function decodeDecisionPathId(encoded: string): string | null {
@@ -2771,9 +2788,9 @@ async function handleLogDecision(
     // the report's group key use, or 400 when it is not a list coordinate.
     let targetId = canonicalHex64(body.targetId) ?? body.targetId;
     if (body.targetType === 'address') {
-      const list = parseListAddress(body.targetId);
-      if (!list) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
-      targetId = listAddressValue(list);
+      const address = canonicalListAddress(body.targetId);
+      if (address === null) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
+      targetId = address;
     }
     await env.DB.prepare(`
       INSERT INTO moderation_decisions (target_type, target_id, action, reason, moderator_pubkey, report_id)

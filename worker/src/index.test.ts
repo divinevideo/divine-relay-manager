@@ -4345,6 +4345,33 @@ describe('bulk relay-query integrity (/api/reports, /api/resolution-labels)', ()
       expect(read?.binds).toEqual([address]);
     });
 
+    // Reads normalize like writes: the decision was stored with a lowercase pubkey.
+    it('reads the history of an address asked for with an uppercase pubkey', async () => {
+      const { db, statements } = recordingDb();
+
+      const res = await worker.fetch(
+        new Request(`https://api.example/api/decisions/${encodeURIComponent(`30005:${PK.toUpperCase()}:show`)}?targetType=address`, { headers: asAdmin }),
+        env(db),
+        ctx,
+      );
+
+      expect(res.status).toBe(200);
+      expect(statements.find((s) => /FROM moderation_decisions d/.test(s.sql))?.binds).toEqual([`30005:${PK}:show`]);
+    });
+
+    it('refuses to read the history of an address that is not a list coordinate', async () => {
+      const { db, statements } = recordingDb();
+
+      const res = await worker.fetch(
+        new Request(`https://api.example/api/decisions/${encodeURIComponent('1:abc:x')}?targetType=address`, { headers: asAdmin }),
+        env(db),
+        ctx,
+      );
+
+      expect(res.status).toBe(400);
+      expect(statements.some((s) => /FROM moderation_decisions d/.test(s.sql))).toBe(false);
+    });
+
     it('answers 400 for a malformed percent-encoding', async () => {
       const { db, decisionWrites } = recordingDb();
 
