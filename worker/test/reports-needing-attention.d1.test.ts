@@ -9,6 +9,7 @@ import { ensureSchema } from '../src/db';
 import worker from '../src/index';
 import { REPORTS_PAGE_SIZE } from '../src/reports-filter';
 import { getReportsNeedingAttention, getResolvedReportsPage } from '../src/reports-needing-attention';
+import { VERSION_DECISIONS_COUNT_BEFORE } from '../../shared/handling';
 
 let mf: Miniflare;
 let DB: D1Database;
@@ -310,7 +311,7 @@ describe('GET /api/reports needs-attention mode, against real D1', () => {
     const V1 = 'c1'.repeat(32);
     const V2 = 'c2'.repeat(32);
     const tags = (v: string) => [['e', v], ['p', 'ab'.repeat(32)], ['a', ADDR]];
-    const LATER_S = 1_797_120_000 + 3600; // after VERSION_DECISIONS_COUNT_BEFORE
+    const LATER_S = VERSION_DECISIONS_COUNT_BEFORE + 3600; // after the cutoff, wherever it is set
     stubRelay([
       report(1, LATER_S - 60, tags(V1)),
       report(2, DECIDED_AT_S - 100, tags(V2)),

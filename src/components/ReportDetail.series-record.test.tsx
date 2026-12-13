@@ -9,7 +9,7 @@ import { ReportDetail } from './ReportDetail';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { moderationStatusMock } from '@/test/moderationStatusMock';
 import { withAsModerator } from '@/test/adminApiMock';
-import { isHumanHandling } from '../../shared/handling';
+import { isHumanHandling, VERSION_DECISIONS_COUNT_BEFORE } from '../../shared/handling';
 
 const REPORTED_PUBKEY = 'd'.repeat(64);
 const MOD_PUBKEY = 'e'.repeat(64);
@@ -161,6 +161,11 @@ type Row = { id: number; action: string; created_at: string; target_type: string
 const rows = vi.hoisted(() => ({ version: [] as Row[], address: [] as Row[] }));
 
 const lastCalls = (fn: ReturnType<typeof vi.fn>) => fn.mock.calls.map(([p]) => p);
+
+// A D1 created_at (UTC, no zone), `days` either side of the cutoff, so the
+// cutoff tests hold wherever the constant is set at deploy.
+const daysFromCutoff = (days: number) =>
+  new Date((VERSION_DECISIONS_COUNT_BEFORE + days * 86_400) * 1000).toISOString().replace('T', ' ').slice(0, 19);
 
 function renderDetail(props: Partial<React.ComponentProps<typeof ReportDetail>> = {}) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
@@ -366,7 +371,7 @@ describe('ReportDetail inside a list item', () => {
   it.each(['ban_event', 'delete_event_permanent', 'delete_event_and_media', 'restore_event'])(
     'does not read %s on the version, written after the cutoff, as handling the item',
     async (action) => {
-      rows.version = [{ id: 1, action, created_at: '2026-12-20 10:00:00', target_type: 'event', target_id: VERSION_ID, moderator_pubkey: MOD_PUBKEY }];
+      rows.version = [{ id: 1, action, created_at: daysFromCutoff(7), target_type: 'event', target_id: VERSION_ID, moderator_pubkey: MOD_PUBKEY }];
       renderDetail();
 
       await waitFor(() => expect(api.getDecisions).toHaveBeenCalledWith(ADDR, 'address'));
@@ -377,7 +382,7 @@ describe('ReportDetail inside a list item', () => {
   );
 
   it('still reads a version ban from before the cutoff as handling the item', async () => {
-    rows.version = [{ id: 1, action: 'ban_event', created_at: '2026-12-12 10:00:00', target_type: 'event', target_id: VERSION_ID, moderator_pubkey: MOD_PUBKEY }];
+    rows.version = [{ id: 1, action: 'ban_event', created_at: daysFromCutoff(-1), target_type: 'event', target_id: VERSION_ID, moderator_pubkey: MOD_PUBKEY }];
     renderDetail();
 
     expect(await screen.findByText(/Already Handled/)).toBeInTheDocument();
