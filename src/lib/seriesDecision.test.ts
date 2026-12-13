@@ -3,7 +3,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import type { ModeratorApi } from '@/hooks/useAdminApi';
-import { recordOnSeries, latestHandlingAcross, listNotMarkedAloneToast, SERIES_NOT_MARKED_HANDLED, bulkJobChangedSomething } from './seriesDecision';
+import { recordOnSeries, latestHandlingAcross, listNotMarkedAloneToast, SERIES_NOT_MARKED_HANDLED, bulkJobLanded } from './seriesDecision';
 
 const ADDR = '30005:' + 'a1'.repeat(32) + ':faves';
 
@@ -14,27 +14,43 @@ function api(logDecision: ReturnType<typeof vi.fn>) {
 // What each bulk action's counters mean (worker/src/bulk-moderate.ts): for a delete,
 // eventsProcessed counts successful bans; for a media-only action it counts the
 // videos enumerated, so only mediaProcessed (files changed) says a write landed.
-describe('bulkJobChangedSomething', () => {
+describe('bulkJobLanded', () => {
   const job = (action: string, eventsProcessed: number, mediaProcessed: number) =>
-    ({ action, eventsProcessed, mediaProcessed }) as Parameters<typeof bulkJobChangedSomething>[0];
+    ({ action, eventsProcessed, mediaProcessed }) as Parameters<typeof bulkJobLanded>[0];
 
   it.each(['age-restrict-all', 'age-gate-all', 'un-age-restrict-all'])(
     '%s changed nothing when no file was written, however many videos it enumerated',
     (action) => {
-      expect(bulkJobChangedSomething(job(action, 5, 0))).toBe(false);
-      expect(bulkJobChangedSomething(job(action, 5, 1))).toBe(true);
+      expect(bulkJobLanded(job(action, 5, 0))).toBe(false);
+      expect(bulkJobLanded(job(action, 5, 1))).toBe(true);
     },
   );
 
   it('a delete-kind job changed something only when an event ban landed', () => {
-    expect(bulkJobChangedSomething(job('delete-kind', 0, 0))).toBe(false);
-    expect(bulkJobChangedSomething(job('delete-kind', 1, 0))).toBe(true);
+    expect(bulkJobLanded(job('delete-kind', 0, 0))).toBe(false);
+    expect(bulkJobLanded(job('delete-kind', 1, 0))).toBe(true);
   });
 
   it('a delete-all job changed something when an event ban or a file delete landed', () => {
-    expect(bulkJobChangedSomething(job('delete-all', 0, 0))).toBe(false);
-    expect(bulkJobChangedSomething(job('delete-all', 1, 0))).toBe(true);
-    expect(bulkJobChangedSomething(job('delete-all', 0, 1))).toBe(true);
+    expect(bulkJobLanded(job('delete-all', 0, 0))).toBe(false);
+    expect(bulkJobLanded(job('delete-all', 1, 0))).toBe(true);
+    expect(bulkJobLanded(job('delete-all', 0, 1))).toBe(true);
+  });
+  // Matt: a file already in the requested state is the job reaching its end,
+  // not a failure, so a job whose only outcome was skips counts.
+  it.each(['age-restrict-all', 'age-gate-all', 'un-age-restrict-all', 'delete-all'])(
+    '%s counts a job whose only outcome was files already in the requested state',
+    (action) => {
+      // A delete's eventsProcessed counts bans that landed; a media action's, only videos enumerated.
+      const enumerated = action === 'delete-all' ? 0 : 5;
+      expect(bulkJobLanded({ ...job(action, enumerated, 0), mediaSkipped: 2 })).toBe(true);
+      // Every write failed: no success and no skip.
+      expect(bulkJobLanded({ ...job(action, enumerated, 0), mediaSkipped: 0 })).toBe(false);
+    },
+  );
+
+  it('reads a job from a worker that sends no skip count as having none', () => {
+    expect(bulkJobLanded(job('age-gate-all', 5, 0))).toBe(false);
   });
 });
 

@@ -2623,6 +2623,17 @@ describe('UserActions inside a list item: what the moderator is told, and in wha
       expect(addressWrites()).toEqual([]);
     });
 
+    it('a finished media job whose only outcome was files already in that state writes the address row', async () => {
+      api.getBulkJobStatus.mockResolvedValue(doneJob('age-gate-all', {
+        eventsProcessed: 3, mediaProcessed: 0, mediaSkipped: 2, failures: [],
+      }));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+    });
+
     it('a finished media job that changed some files writes the address row', async () => {
       api.getBulkJobStatus.mockResolvedValue(doneJob('age-gate-all', {
         eventsProcessed: 3, mediaProcessed: 1, failures: ['media:y:boom'],

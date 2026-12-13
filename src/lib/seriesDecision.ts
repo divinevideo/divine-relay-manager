@@ -77,14 +77,16 @@ export function listNotMarkedAloneToast(auditFailed: boolean): { title: string; 
 }
 
 /**
- * Whether a bulk job's own writes landed, whatever its status: a job that wrote
- * nothing has nothing to mark the list's item handled for, and one that wrote
- * anything, including one that then failed, did act. The counters mean
- * different things per action (worker/src/bulk-moderate.ts): eventsProcessed
- * counts successful bans for a delete, but only the videos enumerated for a
+ * Whether a bulk job got anywhere, whatever its status: a write landed, or a
+ * file was already in the requested state (mediaSkipped, which is the job
+ * reaching its end, not a failure: Matt). A job whose every write failed has
+ * nothing to mark the list's item handled for. The counters mean different
+ * things per action (worker/src/bulk-moderate.ts): eventsProcessed counts
+ * successful bans for a delete, but only the videos enumerated for a
  * media-only action, so there mediaProcessed (files changed) is the measure.
  */
-export function bulkJobChangedSomething(job: Pick<BulkJob, 'action' | 'eventsProcessed' | 'mediaProcessed'>): boolean {
+export function bulkJobLanded(job: Pick<BulkJob, 'action' | 'eventsProcessed' | 'mediaProcessed' | 'mediaSkipped'>): boolean {
+  if ((job.mediaSkipped ?? 0) > 0) return true;
   switch (job.action) {
     case 'delete-kind':
       return job.eventsProcessed > 0;

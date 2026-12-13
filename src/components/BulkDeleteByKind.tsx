@@ -6,7 +6,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAdminApi, type ModeratorApi } from "@/hooks/useAdminApi";
 import { isTerminal, useBulkModerateJob } from "@/hooks/useBulkModerateJob";
 import { useAgeReviewGuardRedirect } from "@/hooks/useAgeReviewGuardRedirect";
-import { bulkJobChangedSomething, listNotMarkedToast, recordOnSeries } from "@/lib/seriesDecision";
+import { bulkJobLanded, listNotMarkedToast, recordOnSeries } from "@/lib/seriesDecision";
 import { useToast } from "@/hooks/useToast";
 import { getKindName } from "@/lib/kindNames";
 import { ApiError, type BulkJob } from "@/lib/adminApi";
@@ -80,7 +80,7 @@ interface BulkDeleteByKindProps {
    *  right account. Kept mounted meanwhile, so a running job is still followed. */
   withheld?: boolean;
   /** The address of the list whose report item this is taken from. A job that
-   *  changed something is then recorded on the address too, so the item leaves
+   *  got anywhere (bulkJobLanded) is then recorded on the address too, so the item leaves
    *  the queue. Omitted everywhere else. */
   seriesAddress?: string;
 }
@@ -203,16 +203,16 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     const outcomeToast = outcome.clean || outcome.neutral
       ? { title: outcome.title, description: outcome.description }
       : { title: outcome.title, description: outcome.description, variant: "destructive" as const, className: WRAP_IDS };
-    // Inside a list's report item, a job that changed something is recorded on
-    // the list's address, awaited (it never rejects) so the queue is refreshed
-    // only once it has landed. A job none of whose bans landed changed nothing,
-    // so it marks nothing handled.
+    // Inside a list's report item, a job that got anywhere (bulkJobLanded) is
+    // recorded on the list's address, awaited (it never rejects) so the queue is
+    // refreshed only once it has landed. A job whose every write failed marks
+    // nothing handled.
     // The outcome toast waits for that write, so the moderator hears about the
     // job no later than the write's own request timeout (API_TIMEOUT_MS in
     // adminApi), which bounds it.
     const list = listRef.current;
     let listNotMarked = false;
-    if (list && bulkJobChangedSomething(job)) {
+    if (list && bulkJobLanded(job)) {
       await recordOnSeries(list.act, list.address, {
         action: "bulk_delete_kind",
         reason: `Bulk delete: kind ${job.kind ?? expected?.kind}, ${job.eventsProcessed} event(s)`,
