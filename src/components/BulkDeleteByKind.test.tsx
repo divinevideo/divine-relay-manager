@@ -961,6 +961,23 @@ describe('BulkDeleteByKind inside a list item', () => {
     await waitFor(() => expect(api.getBulkKindCounts).toHaveBeenCalledTimes(2));
   });
 
+  it('records nothing for a finished job whose every ban failed', async () => {
+    // Fails if the gate reads the job's status rather than its successful bans.
+    await run({ status: 'done', eventsProcessed: 0, failures: ['event:' + EVENT_ID + ':boom'] });
+
+    await waitFor(() => expect(toast).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(api.logDecision).not.toHaveBeenCalled();
+    await waitFor(() => expect(api.getBulkKindCounts).toHaveBeenCalledTimes(2));
+  });
+
+  it('records a finished job that deleted some of its events', async () => {
+    await run({ status: 'done', eventsProcessed: 1, failures: ['event:' + EVENT_ID + ':boom'] });
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(api.getBulkKindCounts).toHaveBeenCalledTimes(2));
+  });
+
   it('records nothing for a job that failed before it deleted anything', async () => {
     await run({ status: 'failed', eventsProcessed: 0, mediaProcessed: 0, failures: ['job:boom'] });
 

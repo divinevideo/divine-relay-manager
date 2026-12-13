@@ -12,7 +12,7 @@ import { markRestored, resetAccountContentReads, runHidingAction, useRestoreEnvi
 import { banFailureToast, banSuccessNote, refreshAfterUnconfirmedBan } from '@/lib/banFeedback';
 import { invalidateResolutionState } from '@/lib/queueInvalidation';
 import { AUDIT_NOT_RECORDED } from '@/lib/auditToast';
-import { bulkJobChangedNothing, listNotMarkedToast, recordOnSeries } from '@/lib/seriesDecision';
+import { bulkJobChangedSomething, listNotMarkedToast, recordOnSeries } from '@/lib/seriesDecision';
 import { isTerminal, useBulkModerateJob } from '@/hooks/useBulkModerateJob';
 import { useBulkJobNotes } from '@/hooks/useBulkJobNotes';
 import { countIssues } from '../../shared/bulk-moderation';
@@ -500,9 +500,9 @@ export function UserActions({
         .then(async () => {
           // Inside a list's report item, then on the list's address, after the
           // account write settles. The queue is refreshed only once it lands.
-          // A job that failed before it touched anything changed nothing, so it
-          // marks nothing handled; one that processed anything did act.
-          if (!listAddress || bulkJobChangedNothing(job)) return;
+          // A job none of whose writes landed changed nothing, so it marks
+          // nothing handled; one that changed anything did act.
+          if (!listAddress || !bulkJobChangedSomething(job)) return;
           await recordOnSeries(act, listAddress, { action: bulkAction, reason: bulkReason }, {
             onRecorded: () => {
               queryClient.invalidateQueries({ queryKey: ['decisions'] });

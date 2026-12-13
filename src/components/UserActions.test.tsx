@@ -2598,9 +2598,34 @@ describe('UserActions inside a list item: what the moderator is told, and in wha
       expect(addressWrites()).toEqual([]);
     });
 
-    it('a failed job that processed something does write the address row', async () => {
+    it('a failed job that changed a file does write the address row', async () => {
       api.getBulkJobStatus.mockResolvedValue(doneJob('age-gate-all', {
-        status: 'failed', eventsProcessed: 1, mediaProcessed: 0, failures: ['job:boom'],
+        status: 'failed', eventsProcessed: 0, mediaProcessed: 1, failures: ['job:boom'],
+      }));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+    });
+
+    it('a finished media job whose every write failed writes no address row', async () => {
+      // eventsProcessed counts the videos enumerated, not writes: fails if it is read as success.
+      api.getBulkJobStatus.mockResolvedValue(doneJob('age-gate-all', {
+        eventsProcessed: 3, mediaProcessed: 0, failures: ['media:x:boom', 'media:y:boom'],
+      }));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      await new Promise(r => setTimeout(r, 20));
+      expect(addressWrites()).toEqual([]);
+    });
+
+    it('a finished media job that changed some files writes the address row', async () => {
+      api.getBulkJobStatus.mockResolvedValue(doneJob('age-gate-all', {
+        eventsProcessed: 3, mediaProcessed: 1, failures: ['media:y:boom'],
       }));
       renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
 

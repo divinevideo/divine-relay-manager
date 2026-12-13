@@ -3,13 +3,40 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import type { ModeratorApi } from '@/hooks/useAdminApi';
-import { recordOnSeries, latestHandlingAcross, listNotMarkedAloneToast, SERIES_NOT_MARKED_HANDLED } from './seriesDecision';
+import { recordOnSeries, latestHandlingAcross, listNotMarkedAloneToast, SERIES_NOT_MARKED_HANDLED, bulkJobChangedSomething } from './seriesDecision';
 
 const ADDR = '30005:' + 'a1'.repeat(32) + ':faves';
 
 function api(logDecision: ReturnType<typeof vi.fn>) {
   return { logDecision } as unknown as ModeratorApi;
 }
+
+// What each bulk action's counters mean (worker/src/bulk-moderate.ts): for a delete,
+// eventsProcessed counts successful bans; for a media-only action it counts the
+// videos enumerated, so only mediaProcessed (files changed) says a write landed.
+describe('bulkJobChangedSomething', () => {
+  const job = (action: string, eventsProcessed: number, mediaProcessed: number) =>
+    ({ action, eventsProcessed, mediaProcessed }) as Parameters<typeof bulkJobChangedSomething>[0];
+
+  it.each(['age-restrict-all', 'age-gate-all', 'un-age-restrict-all'])(
+    '%s changed nothing when no file was written, however many videos it enumerated',
+    (action) => {
+      expect(bulkJobChangedSomething(job(action, 5, 0))).toBe(false);
+      expect(bulkJobChangedSomething(job(action, 5, 1))).toBe(true);
+    },
+  );
+
+  it('a delete-kind job changed something only when an event ban landed', () => {
+    expect(bulkJobChangedSomething(job('delete-kind', 0, 0))).toBe(false);
+    expect(bulkJobChangedSomething(job('delete-kind', 1, 0))).toBe(true);
+  });
+
+  it('a delete-all job changed something when an event ban or a file delete landed', () => {
+    expect(bulkJobChangedSomething(job('delete-all', 0, 0))).toBe(false);
+    expect(bulkJobChangedSomething(job('delete-all', 1, 0))).toBe(true);
+    expect(bulkJobChangedSomething(job('delete-all', 0, 1))).toBe(true);
+  });
+});
 
 describe('listNotMarkedAloneToast', () => {
   it('is the bare title when the audit write landed', () => {

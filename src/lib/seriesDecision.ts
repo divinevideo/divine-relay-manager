@@ -77,12 +77,22 @@ export function listNotMarkedAloneToast(auditFailed: boolean): { title: string; 
 }
 
 /**
- * A bulk job that failed before it touched anything changed nothing, so there is
- * nothing to mark the list's item handled for. One that processed anything,
- * including a job that then failed, did act.
+ * Whether a bulk job's own writes landed, whatever its status: a job that wrote
+ * nothing has nothing to mark the list's item handled for, and one that wrote
+ * anything, including one that then failed, did act. The counters mean
+ * different things per action (worker/src/bulk-moderate.ts): eventsProcessed
+ * counts successful bans for a delete, but only the videos enumerated for a
+ * media-only action, so there mediaProcessed (files changed) is the measure.
  */
-export function bulkJobChangedNothing(job: Pick<BulkJob, 'status' | 'eventsProcessed' | 'mediaProcessed'>): boolean {
-  return job.status === 'failed' && job.eventsProcessed === 0 && job.mediaProcessed === 0;
+export function bulkJobChangedSomething(job: Pick<BulkJob, 'action' | 'eventsProcessed' | 'mediaProcessed'>): boolean {
+  switch (job.action) {
+    case 'delete-kind':
+      return job.eventsProcessed > 0;
+    case 'delete-all':
+      return job.eventsProcessed > 0 || job.mediaProcessed > 0;
+    default:
+      return job.mediaProcessed > 0;
+  }
 }
 
 /**
