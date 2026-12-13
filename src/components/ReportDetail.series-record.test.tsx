@@ -50,7 +50,18 @@ vi.mock('@/hooks/useModerationStatus', () => ({
 }));
 vi.mock('@/hooks/useBannedEvent', () => ({ useBannedEvent: () => ({ data: null, isLoading: false }) }));
 vi.mock('@/hooks/useUserSummary', () => ({ useUserSummary: () => ({ data: null, isLoading: false }) }));
-vi.mock('@/hooks/useSeries', () => ({ useSeries: () => ({ status: 'error' }) }));
+const seriesRead = vi.hoisted(() => ({ value: { status: 'error' } as Record<string, unknown> }));
+vi.mock('@/hooks/useSeries', () => ({ useSeries: () => seriesRead.value }));
+const panelProps = vi.hoisted(() => ({ calls: [] as Record<string, unknown>[] }));
+vi.mock('@/components/SeriesPanel', async (orig) => {
+  const real = await orig<typeof import('@/components/SeriesPanel')>();
+  return {
+    SeriesPanel: (props: React.ComponentProps<typeof real.SeriesPanel>) => {
+      panelProps.calls.push(props as unknown as Record<string, unknown>);
+      return <real.SeriesPanel {...props} />;
+    },
+  };
+});
 vi.mock('@/hooks/useRelayBanLists', async (orig) => ({
   ...(await orig<typeof import('@/hooks/useRelayBanLists')>()),
   useBannedEvents: () => ({ isError: false, data: [] }),
@@ -75,13 +86,26 @@ const REPORT: NostrEvent = {
   content: 'harassment',
   sig: 'b'.repeat(128),
 };
+// What the report's own tags resolve to. Each test starts from the list version
+// the report names (resetContext); a test can change the target, the event read,
+// or the account.
+const reportCtx = vi.hoisted(() => ({
+  target: null as { type: string; value: string } | null,
+  event: null as NostrEvent | null,
+  pubkey: null as string | null,
+}));
+function resetContext() {
+  reportCtx.target = { type: 'event', value: VERSION_ID };
+  reportCtx.event = LIST_EVENT;
+  reportCtx.pubkey = REPORTED_PUBKEY;
+}
 vi.mock('@/hooks/useReportContext', () => ({
   useReportContext: () => ({
-    target: { type: 'event', value: VERSION_ID },
-    thread: { event: LIST_EVENT, ancestors: [], replies: [] },
+    target: reportCtx.target,
+    thread: reportCtx.event ? { event: reportCtx.event, ancestors: [], replies: [] } : null,
     threadLoading: false,
     accountCheck: 'confirmed',
-    reportedUser: { profile: undefined, pubkey: REPORTED_PUBKEY, isFunnelcakeUser: false },
+    reportedUser: { profile: undefined, pubkey: reportCtx.pubkey, isFunnelcakeUser: false },
     userStats: undefined,
     isLoading: false,
     error: null,
@@ -147,6 +171,9 @@ function dismiss() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetContext();
+  seriesRead.value = { status: 'error' };
+  panelProps.calls.length = 0;
   seen.eventActions.length = 0;
   seen.userActions.length = 0;
   seen.bulkDelete.length = 0;
@@ -479,5 +506,180 @@ describe('ReportDetail auto-hide and undo inside a list item', () => {
       await new Promise((r) => setTimeout(r, 20));
       expect(lastCalls(api.logDecision).filter((p) => p.targetType === 'address')).toEqual([]);
     });
+  });
+});
+
+// The pane trusts the group address, not the opened report's own e tag: a
+// report can name a list in `a` and any other event in `e`. The panel is read
+// from the address, and nothing done to an event that is not a version of that
+// list marks the list's item handled.
+describe('ReportDetail: the list item is the address, not the report\'s own event', () => {
+  const MISMATCH = "This report's event isn't a version of this list";
+  const OTHER_AUTHOR = '9'.repeat(64);
+  const DECOY: NostrEvent = { ...LIST_EVENT, id: '8'.repeat(64), pubkey: OTHER_AUTHOR, tags: [['d', 'decoy'], ['title', 'Decoy']] };
+  const mainEventActions = () => seen.eventActions.filter((p) => p.eventId === reportCtx.target?.value).at(-1);
+
+  it('reads the panel from the address, and hands its own version to it', () => {
+    renderDetail();
+    const props = panelProps.calls.at(-1)!;
+    expect(props.list).toEqual({ kind: 30005, pubkey: REPORTED_PUBKEY, d: 'faves' });
+    expect((props.reportedVersion as NostrEvent).id).toBe(VERSION_ID);
+    expect(props.seriesAddress).toBe(ADDR);
+    expect(screen.queryByText(MISMATCH)).not.toBeInTheDocument();
+  });
+
+  it("gives the pane's post actions the address, as a version of the list", () => {
+    renderDetail();
+    expect(mainEventActions()).toMatchObject({ seriesAddress: ADDR, listVersion: true });
+  });
+
+  describe('a crafted report: a names the list, e names an unrelated event by another account', () => {
+    beforeEach(() => {
+      reportCtx.target = { type: 'event', value: DECOY.id };
+      reportCtx.event = DECOY;
+      reportCtx.pubkey = OTHER_AUTHOR;
+    });
+
+    it('warns, and still reads the panel from the address with no reported version', () => {
+      renderDetail();
+      expect(screen.getByText(MISMATCH)).toBeInTheDocument();
+      const props = panelProps.calls.at(-1)!;
+      expect(props.list).toEqual({ kind: 30005, pubkey: REPORTED_PUBKEY, d: 'faves' });
+      expect(props.reportedVersion).toBeNull();
+      expect(props.seriesAddress).toBe(ADDR);
+    });
+
+    it('hands no address to any action on that event or its account', () => {
+      renderDetail();
+      expect(mainEventActions()?.seriesAddress).toBeUndefined();
+      expect(mainEventActions()?.listVersion).toBeFalsy();
+      expect(seen.userActions.at(-1)?.seriesAddress).toBeUndefined();
+      expect(seen.bulkDelete.at(-1)?.seriesAddress).toBeUndefined();
+    });
+
+    it('Confirm Hide on that event writes nothing on the address', async () => {
+      rows.version = [{ id: 9, action: 'auto_hidden', created_at: '2026-10-02 10:00:00', target_type: 'event', target_id: DECOY.id }];
+      renderDetail();
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Confirm Hide' }));
+
+      await waitFor(() => expect(api.confirmAutoHide).toHaveBeenCalled());
+      await new Promise((r) => setTimeout(r, 20));
+      expect(lastCalls(api.logDecision).filter((p) => p.targetType === 'address')).toEqual([]);
+    });
+
+    it('Restore Content on that event writes nothing on the address', async () => {
+      rows.version = [{ id: 9, action: 'auto_hidden', created_at: '2026-10-02 10:00:00', target_type: 'event', target_id: DECOY.id }];
+      renderDetail();
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Restore Content' }));
+
+      await waitFor(() => expect(api.restoreEvent).toHaveBeenCalled());
+      await new Promise((r) => setTimeout(r, 20));
+      expect(lastCalls(api.logDecision).filter((p) => p.targetType === 'address')).toEqual([]);
+    });
+
+    it("a delete from the account's card writes nothing on the address", async () => {
+      renderDetail();
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
+
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalled());
+      await new Promise((r) => setTimeout(r, 20));
+      expect(lastCalls(api.logDecision).filter((p) => p.targetType === 'address')).toEqual([]);
+    });
+  });
+
+  // Each differs from the list's address in one field only.
+  it.each([
+    ['kind', { kind: 30000 }],
+    ['author', { pubkey: OTHER_AUTHOR }],
+    ['d tag', { tags: [['d', 'faves2'], ['title', 'Best clips']] }],
+  ] as const)('treats an event with another %s as not a version', (_field, change) => {
+    const other = { ...LIST_EVENT, id: '8'.repeat(64), ...change } as NostrEvent;
+    reportCtx.target = { type: 'event', value: other.id };
+    reportCtx.event = other;
+    renderDetail();
+    expect(screen.getByText(MISMATCH)).toBeInTheDocument();
+    expect(mainEventActions()?.seriesAddress).toBeUndefined();
+    expect(panelProps.calls.at(-1)!.reportedVersion).toBeNull();
+  });
+
+  it("keeps the address on the account's actions when the unrelated event is by the list's own author", () => {
+    reportCtx.target = { type: 'event', value: '8'.repeat(64) };
+    reportCtx.event = { ...LIST_EVENT, id: '8'.repeat(64), kind: 1, tags: [] };
+    renderDetail();
+    expect(screen.getByText(MISMATCH)).toBeInTheDocument();
+    expect(mainEventActions()?.seriesAddress).toBeUndefined();
+    expect(seen.userActions.at(-1)?.seriesAddress).toBe(ADDR);
+  });
+
+  it('reads the panel from the address when the reported version cannot be read', () => {
+    reportCtx.event = null;
+    renderDetail();
+    const props = panelProps.calls.at(-1)!;
+    expect(props.list).toEqual({ kind: 30005, pubkey: REPORTED_PUBKEY, d: 'faves' });
+    expect(props.reportedVersion).toBeNull();
+    // Not known to be a version, so nothing on it marks the item handled.
+    expect(mainEventActions()?.seriesAddress).toBeUndefined();
+    expect(screen.queryByText(MISMATCH)).not.toBeInTheDocument();
+  });
+
+  it("an episode's actions in the panel still record on the address, unlike the version's", () => {
+    const EPISODE: NostrEvent = { ...LIST_EVENT, id: '6'.repeat(64), kind: 34236, tags: [['d', 'ep1'], ['title', 'Ep 1']] };
+    seriesRead.value = {
+      status: 'ready', version: LIST_EVENT, moreCount: 0,
+      items: [{ ref: { kind: 'address', address: `34236:${REPORTED_PUBKEY}:ep1`, videoKind: 34236, pubkey: REPORTED_PUBKEY, d: 'ep1' }, event: EPISODE }],
+    };
+    renderDetail();
+
+    fireEvent.click(screen.getByRole('button', { name: /Ep 1/ }));
+
+    const episode = seen.eventActions.filter((p) => p.eventId === EPISODE.id).at(-1);
+    expect(episode).toMatchObject({ seriesAddress: ADDR });
+    expect(episode?.listVersion).toBeFalsy();
+  });
+});
+
+// A report naming a list only by its `a` tag, with no usable e or p (Matt: show
+// the series, allow Dismiss).
+describe('ReportDetail: an address-only report', () => {
+  const ADDRESS_ONLY: NostrEvent = { ...REPORT, tags: [['a', ADDR]] };
+  beforeEach(() => {
+    reportCtx.target = null;
+    reportCtx.event = null;
+    reportCtx.pubkey = null;
+  });
+
+  it('opens to the series panel, read from the address', () => {
+    renderDetail({ report: ADDRESS_ONLY });
+    expect(panelProps.calls.at(-1)!.list).toEqual({ kind: 30005, pubkey: REPORTED_PUBKEY, d: 'faves' });
+    expect(screen.getByRole('region', { name: 'Reported list' })).toBeInTheDocument();
+  });
+
+  it('Dismiss writes only the address decision, with no resolution label, and leaves the queue', async () => {
+    const onDismiss = vi.fn();
+    const { invalidate } = renderDetail({ report: ADDRESS_ONLY, onDismiss });
+
+    dismiss();
+
+    await waitFor(() => expect(onDismiss).toHaveBeenCalled());
+    expect(api.markAsReviewed).not.toHaveBeenCalled();
+    expect(lastCalls(api.logDecision)).toEqual([
+      expect.objectContaining({ targetType: 'address', targetId: ADDR, action: 'dismissed', reportId: REPORT.id }),
+    ]);
+    expect(invalidate.mock.calls.some(([f]) => f?.queryKey?.[0] === 'resolution-state')).toBe(true);
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ description: 'No target' }));
+  });
+
+  it('a failed address write fails the Dismiss, and the report stays', async () => {
+    api.logDecision.mockRejectedValue(new Error('down'));
+    const onDismiss = vi.fn();
+    renderDetail({ report: ADDRESS_ONLY, onDismiss });
+
+    dismiss();
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to mark as reviewed', variant: 'destructive' })));
+    expect(onDismiss).not.toHaveBeenCalled();
   });
 });

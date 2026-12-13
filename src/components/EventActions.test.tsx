@@ -2350,6 +2350,56 @@ describe('EventActions inside a list item', () => {
     expect(api.logDecision.mock.calls[0][0]).toMatchObject({ targetType: 'event' });
   });
 
+  // The pane's own Ban Event and Delete Event act on one version of the list. The
+  // relay then serves the previous version, so the series stays up: these two
+  // record no address row and the item stays open (Matt, option B).
+  describe('on a version of the list (listVersion)', () => {
+    const WARNING = 'Acts on this version only. The relay will show the previous version, so the series stays up. The series item stays open until you dismiss it or act on the whole series or account.';
+    const addressWrites = () => api.logDecision.mock.calls.map(([p]) => p).filter((p) => p.targetType === 'address');
+
+    it('Ban Event writes the event decision and no address row', async () => {
+      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Ban Event/i }));
+
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(api.logDecision.mock.calls[0][0]).toMatchObject({ targetType: 'event', action: 'ban_event' });
+      expect(addressWrites()).toEqual([]);
+    });
+
+    it('Delete Event writes the event decision and no address row', async () => {
+      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion />);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Delete Event' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Confirm Delete' }));
+
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(api.logDecision.mock.calls[0][0]).toMatchObject({ targetType: 'event', action: 'delete_event_permanent' });
+      expect(addressWrites()).toEqual([]);
+    });
+
+    it('Restore Event still records on the address', async () => {
+      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion isEventBanned />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Restore Event/i }));
+
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+      expect(addressWrites()[0]).toMatchObject({ targetId: ADDR, action: 'restore_event' });
+    });
+
+    it('says the version actions act on this version only', () => {
+      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion />);
+      expect(screen.getByText(WARNING)).toBeInTheDocument();
+    });
+
+    it('says nothing of the kind outside a version of a list', () => {
+      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} />);
+      expect(screen.queryByText(WARNING)).not.toBeInTheDocument();
+    });
+  });
+
   describe('Delete Event & Media', () => {
     const del = async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Delete Event & Media' }));

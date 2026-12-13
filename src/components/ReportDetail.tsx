@@ -84,7 +84,7 @@ import { ReportedListCard } from "@/components/ReportedListCard";
 import { SeriesPanel } from "@/components/SeriesPanel";
 import { EpisodeBanner } from "@/components/EpisodeBanner";
 import { episodeSeriesAddress } from "@/lib/series";
-import { LIST_KIND, LIST_KIND_LABEL, isListKind } from "../../shared/list-report";
+import { LIST_KIND, LIST_KIND_LABEL, isListKind, parseListAddress, type ReportedList } from "../../shared/list-report";
 import { canonicalHex64 } from "../../shared/hex-id";
 import type { ReportTarget } from "../../shared/report-target";
 import { toUtcIso } from "../../shared/age-review";
@@ -167,6 +167,19 @@ const ACCOUNT_HANDLED_BEFORE_PROMPT =
 
 type ReviewToast = { title: string; description?: string; variant?: 'destructive'; duration?: number };
 
+// Whether an event is a version of a list: same kind, author and d tag. A report
+// names a list in its `a` tag and a version in its `e` tag, and nothing makes the
+// two agree.
+function isVersionOf(event: NostrEvent, list: ReportedList): boolean {
+  return event.kind === list.kind
+    && event.pubkey.toLowerCase() === list.pubkey
+    && (event.tags.find((t) => t[0] === 'd')?.[1] ?? '') === list.d;
+}
+
+// The pane's warning when the opened report's own event is not a version of the
+// list the report is grouped under.
+const NOT_A_VERSION_WARNING = "This report's event isn't a version of this list";
+
 // What Dismiss or Mark reviewed tells the moderator, from what the worker did.
 // Also what a failed audit or list write joins, rather than replaces.
 function reviewToast(
@@ -208,13 +221,15 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // non-blocking toast. Mirrors UserActions.logAudit.
   // `act` is the api bound to the moderator's login when the action started, so
   // a logout or switch mid-request can't retarget it. Never blocks the action.
-  // Inside a list item, the same action is then recorded on the list's address,
-  // after the version write settles whether or not it succeeded, and with a
-  // toast of its own, since the address write is what marks the item handled.
-  // The queue is refreshed only once it has landed.
+  // Inside a list item, the same action is then recorded on the list's address
+  // (`address`, which the caller passes: only an action the list's item should
+  // count), after the version write settles whether or not it succeeded, and
+  // with a toast of its own, since the address write is what marks the item
+  // handled. The queue is refreshed only once it has landed.
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
+    address: string | undefined,
     // What the action itself told the moderator, where it has a toast the audit
     // warning must not replace: a failure is then added to it.
     done?: ReviewToast,
@@ -229,10 +244,10 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       })
       .then(async (versionLogged) => {
         let addressRecorded = false;
-        if (seriesAddress) {
+        if (address) {
           await recordOnSeries(
             act,
-            seriesAddress,
+            address,
             { action: params.action, reason: params.reason, reportId: params.reportId },
             {
               onRecorded: () => { addressRecorded = true; },
@@ -361,6 +376,21 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
 
   // Use banned event as fallback for display
   const displayEvent = context.thread?.event || bannedEvent;
+
+  // Inside a list's item, the list is the group address, never the report's own
+  // tags: a report can name the list in `a` and any other event in `e` (or
+  // `p`). Only an action on a version of that list, or on its author's account,
+  // is recorded on the address; one on any other event or account must not
+  // mark the list's item handled.
+  const seriesList = groupTarget?.type === 'address' ? parseListAddress(groupTarget.value) : null;
+  const displayIsVersion = !!seriesList && !!displayEvent && isVersionOf(displayEvent, seriesList);
+  // Known not to be a version: the event was read and does not match. An event
+  // that could not be read is not known either way, and gets no address either.
+  const displayNotAVersion = !!seriesList && !!displayEvent && !displayIsVersion;
+  const eventSeriesAddress = displayIsVersion ? seriesAddress : undefined;
+  const accountSeriesAddress = seriesList && context.reportedUser.pubkey?.toLowerCase() === seriesList.pubkey
+    ? seriesAddress
+    : undefined;
   const isDisplayedEventBanned = !context.thread?.event && !!bannedEvent;
   // True from the moment thread finishes with no event, until banned check completes.
   const isBannedEventLoading = shouldCheckBanned && (bannedEventQueryLoading || bannedEvent === undefined);
@@ -575,9 +605,25 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const isPendingReview = decisionLog.isPendingReview;
 
   const reviewMutation = useMutation({
-    mutationFn: async ({ status, comment }: { status: ResolutionStatus; comment?: string }) => {
-      if (!context.target) throw new Error('No target');
+    mutationFn: async ({ status, comment }: { status: ResolutionStatus; comment?: string }): Promise<
+      Awaited<ReturnType<ModeratorApi['markAsReviewed']>> | { addressOnly: true }
+    > => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
+      if (!context.target) {
+        // A report naming a list only by its address (no usable e or p). The
+        // address decision is the whole action: a resolution label names an
+        // event or an account, so there is none to publish. Critical, so a
+        // failure fails the Dismiss and the report stays.
+        if (!seriesAddress) throw new Error('No target');
+        await act.logDecision({
+          targetType: 'address',
+          targetId: seriesAddress,
+          action: status,
+          reason: comment,
+          reportId: report?.id,
+        });
+        return { addressOnly: true };
+      }
       const result = await act.markAsReviewed(
         context.target.type,
         context.target.value,
@@ -592,7 +638,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
         action: status,
         reason: comment,
         reportId: report?.id,
-      }, reviewToast(result, status));
+      }, seriesAddress, reviewToast(result, status));
       return result;
     },
     onSuccess: (result, variables) => {
@@ -604,7 +650,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       invalidateResolutionState(queryClient);
       queryClient.invalidateQueries({ queryKey: ['decisions'] });
       decisionLog.refetch();
-      const shown = reviewToast(result, variables.status);
+      const shown: ReviewToast = 'addressOnly' in result
+        ? { title: reviewToast({ recorded: true }, variables.status).title, description: "Recorded on the list's report item" }
+        : reviewToast(result, variables.status);
       toast(shown);
       if (shown.variant === 'destructive') return;
       onDismiss?.();
@@ -795,7 +843,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const confirmAutoHideMutation = useMutation({
     mutationFn: async ({ targetId, targetType }: { targetId: string; targetType: 'event' | 'pubkey' }) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
-      const address = seriesAddress; // and the list, for the same reason
+      // And the list, for the same reason: only when the hidden target is a
+      // version of it or its author's account.
+      const address = targetType === 'event' ? eventSeriesAddress : accountSeriesAddress;
       if (targetType === 'event') {
         await act.confirmAutoHide({
           eventId: targetId,
@@ -845,7 +895,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const restoreAutoHideMutation = useMutation({
     mutationFn: async ({ eventId }: { eventId: string }) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
-      const address = seriesAddress; // the list, taken at the click too
+      const address = eventSeriesAddress; // the list, taken at the click too, when this is a version of it
       const result = await act.restoreEvent(eventId, 'Auto-hide reversed by moderator');
       const listNotMarked = await recordOnList(act, address, {
         action: 'restore_event',
@@ -1443,8 +1493,25 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             </>
           )}
 
-          {/* A list's content is empty or encrypted, so summarize it from its tags */}
-          {displayEvent && displayEvent.kind === LIST_KIND.videos ? (
+          {displayNotAVersion && (
+            <div role="alert" className="flex items-center gap-2 px-3 py-2 rounded-md bg-amber-50 border border-amber-300 dark:bg-amber-950/30 dark:border-amber-800">
+              <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
+              <span className="text-sm text-amber-800 dark:text-amber-300">{NOT_A_VERSION_WARNING}</span>
+            </div>
+          )}
+
+          {/* A list's content is empty or encrypted, so summarize it from its tags.
+              Inside a list's item the panel is read from the group address, even
+              when no version can be read, and is handed the reported version only
+              when it is one. */}
+          {seriesList?.kind === LIST_KIND.videos ? (
+            <SeriesPanel
+              list={seriesList}
+              reportedVersion={displayIsVersion ? displayEvent : null}
+              seriesAddress={seriesAddress}
+              onActionComplete={handleActionComplete}
+            />
+          ) : !seriesList && displayEvent && displayEvent.kind === LIST_KIND.videos ? (
             <SeriesPanel
               list={{
                 kind: LIST_KIND.videos,
@@ -1452,7 +1519,6 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 d: displayEvent.tags.find((t) => t[0] === 'd')?.[1] ?? '',
               }}
               reportedVersion={displayEvent}
-              seriesAddress={seriesAddress}
               onActionComplete={handleActionComplete}
             />
           ) : displayEvent && isListKind(displayEvent.kind) ? (
@@ -1631,7 +1697,8 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             onDeleteEvent={withholdAccountActions ? undefined : async (eventId) => {
               try {
                 const act = api.asModerator(getModeratorToken()); // take the login at the click
-                const listAddress = seriesAddress; // the list this delete was made in
+                // The list this delete was made in, when the account is the list's author.
+                const listAddress = accountSeriesAddress;
                 await act.deleteEvent(eventId, 'Deleted from report review');
                 markBannedEventStale(eventId);
                 logAudit(act, {
@@ -1640,7 +1707,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                   action: 'delete_event',
                   reason: 'Deleted from report review',
                   reportId: report?.id,
-                });
+                }, listAddress);
                 toast({
                   title: "Event deleted",
                   description: "The event has been removed from the relay.",
@@ -1890,7 +1957,10 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 // shows the old status while neither pending nor fetching (isPaused).
                 mediaStatusLoading={mediaStatus.isPending || mediaStatus.isFetching || mediaStatus.isPaused}
                 onActionComplete={handleActionComplete}
-                seriesAddress={seriesAddress}
+                // Only a version of the list counts for its item, and that
+                // version's Ban Event and Delete Event still do not (listVersion).
+                seriesAddress={eventSeriesAddress}
+                listVersion={displayIsVersion}
               />
             )}
 
@@ -1922,7 +1992,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 statusPending={moderationStatus.isAccountStatusLoading}
                 statusStale={moderationStatus.isUserBannedStale || moderationStatus.isUserSuspendedStale}
                 onActionComplete={handleActionComplete}
-                seriesAddress={seriesAddress}
+                seriesAddress={accountSeriesAddress}
               />
             )}
 
@@ -1944,7 +2014,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         isBanned={isUserBanned}
                         isSuspended={moderationStatus.isUserSuspendedFromList}
                         onComplete={() => { markAllBannedEventsStale(); handleActionComplete(); }}
-                        seriesAddress={seriesAddress}
+                        seriesAddress={accountSeriesAddress}
                       />
                     </div>
                   </TooltipTrigger>

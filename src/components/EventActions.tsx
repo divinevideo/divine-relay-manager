@@ -91,10 +91,22 @@ interface EventActionsProps {
   /**
    * The address of the list this post sits in, when the host pane is a list's
    * report item. Every audit write is then also recorded on the address, so the
-   * item leaves the queue whatever was done inside it. Omitted everywhere else.
+   * item leaves the queue whatever was done inside it, except a list version's
+   * Ban Event and Delete Event (listVersion). Omitted everywhere else.
    */
   seriesAddress?: string;
+  /**
+   * The post is one version of the list in `seriesAddress` (the report pane's own
+   * post actions in a list's item). Ban Event and Delete Event then act on that
+   * version alone: the relay serves the previous version, so the series stays up,
+   * and they record nothing on the address, leaving the item open. Every other
+   * action still records. A note above the buttons says so.
+   */
+  listVersion?: boolean;
 }
+
+// Shown above a list version's Ban Event and Delete Event (see listVersion).
+export const LIST_VERSION_ONLY_NOTE = 'Acts on this version only. The relay will show the previous version, so the series stays up. The series item stays open until you dismiss it or act on the whole series or account.';
 
 export function EventActions({
   eventId,
@@ -111,6 +123,7 @@ export function EventActions({
   onEventRestored,
   onEventBanned,
   seriesAddress,
+  listVersion = false,
 }: EventActionsProps) {
   const { toast } = useToast();
   const api = useAdminApi();
@@ -365,9 +378,10 @@ export function EventActions({
   // usual toast, and an out-of-date warning never comes back. A failure before
   // the action's toast shows goes on that toast. The toasts are read from the
   // store when the write settles, so this holds after the panel unmounts too.
-  // `recordOnList: false` leaves the address write to a later write of the same
-  // click: Delete Event & Media logs the delete and then the whole action, and
-  // the list's item is marked handled once, by the whole action.
+  // `recordOnList: false` skips the address write. Delete Event & Media leaves it
+  // to a later write of the same click (it logs the delete and then the whole
+  // action, and the list's item is marked handled once, by the whole action). A
+  // list version's Ban Event and Delete Event skip it outright (listVersion).
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
@@ -472,7 +486,7 @@ export function EventActions({
         targetId: bannedId,
         action: 'ban_event',
         reason: 'Banned by moderator',
-      }, shown);
+      }, shown, { recordOnList: !listVersion });
       return shown;
     },
     onSuccess: (shown, bannedId) => {
@@ -534,7 +548,7 @@ export function EventActions({
         targetId: bannedId,
         action: 'delete_event_permanent',
         reason: 'Permanently deleted (banevent)',
-      }, shown);
+      }, shown, { recordOnList: !listVersion });
       return shown;
     },
     onSuccess: (shown, bannedId) => {
@@ -790,6 +804,11 @@ export function EventActions({
 
   return (
     <div className="flex flex-wrap gap-2">
+      {listVersion && (
+        <p role="note" className="basis-full text-xs text-amber-700 dark:text-amber-400">
+          {LIST_VERSION_ONLY_NOTE}
+        </p>
+      )}
       {banStatusUnknown && (
         <p role="status" className="basis-full text-xs text-muted-foreground">
           {statusPending ? 'Checking post status' : 'Post status could not be confirmed'}
