@@ -83,7 +83,7 @@ import { RelatedReportsCard } from "@/components/RelatedReportsCard";
 import { ReportedListCard } from "@/components/ReportedListCard";
 import { SeriesPanel } from "@/components/SeriesPanel";
 import { EpisodeBanner } from "@/components/EpisodeBanner";
-import { episodeSeriesAddress, isSeriesList } from "@/lib/series";
+import { episodeSeriesAddress, isListEntry, isSeriesList } from "@/lib/series";
 import { LIST_KIND, LIST_KIND_LABEL, isListKind, isVersionOf, parseListAddress } from "../../shared/list-report";
 import { canonicalHex64 } from "../../shared/hex-id";
 import type { ReportTarget } from "../../shared/report-target";
@@ -1702,8 +1702,14 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             onDeleteEvent={withholdAccountActions ? undefined : async (eventId) => {
               try {
                 const act = api.asModerator(getModeratorToken()); // take the login at the click
-                // The list this delete was made in, when the account is the list's author.
-                const listAddress = accountSeriesAddress;
+                // The list this delete was made in, only when the post is one of
+                // its own entries in the version shown (ruling F22): deleting
+                // any other post by the author does not act on the list. Its
+                // Undo follows the delete.
+                const post = context.userStats?.recentPosts?.find((p) => p.id.toLowerCase() === eventId.toLowerCase());
+                const listAddress = displayIsVersion && displayEvent && isListEntry(displayEvent, eventId, post)
+                  ? seriesAddress
+                  : undefined;
                 await act.deleteEvent(eventId, 'Deleted from report review');
                 markBannedEventStale(eventId);
                 // Shown first, and its handle kept: a failed write later changes

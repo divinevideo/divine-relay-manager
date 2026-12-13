@@ -75,7 +75,9 @@ const LIST_EVENT: NostrEvent = {
   pubkey: REPORTED_PUBKEY,
   created_at: 1751000000,
   kind: 30005,
-  tags: [['d', 'faves'], ['title', 'Best clips']],
+  // The profile card's "Delete recent post" deletes POST_ID, one of this
+  // plain list's entries (an e ref), so it counts for the list's item.
+  tags: [['d', 'faves'], ['title', 'Best clips'], ['e', '7'.repeat(64)]],
   content: '',
   sig: 'b'.repeat(128),
 };
@@ -95,11 +97,13 @@ const reportCtx = vi.hoisted(() => ({
   target: null as { type: string; value: string } | null,
   event: null as NostrEvent | null,
   pubkey: null as string | null,
+  recentPosts: undefined as NostrEvent[] | undefined,
 }));
 function resetContext() {
   reportCtx.target = { type: 'event', value: VERSION_ID };
   reportCtx.event = LIST_EVENT;
   reportCtx.pubkey = REPORTED_PUBKEY;
+  reportCtx.recentPosts = undefined;
 }
 vi.mock('@/hooks/useReportContext', () => ({
   useReportContext: () => ({
@@ -108,7 +112,7 @@ vi.mock('@/hooks/useReportContext', () => ({
     threadLoading: false,
     accountCheck: 'confirmed',
     reportedUser: { profile: undefined, pubkey: reportCtx.pubkey, isFunnelcakeUser: false },
-    userStats: undefined,
+    userStats: reportCtx.recentPosts ? { recentPosts: reportCtx.recentPosts } : undefined,
     isLoading: false,
     error: null,
     relayHint: undefined,
@@ -781,5 +785,58 @@ describe("ReportDetail: a delete from the account's card keeps its Undo", () => 
       title: "Action applied; the list's report item was not marked handled",
       description: 'Event deleted. The event has been removed from the relay.',
     }));
+  });
+});
+
+// Ruling F22: a single post deleted from the author's card counts for the
+// list's item only when it is one of the list's own entries in the version
+// shown; its Undo follows the delete.
+describe("ReportDetail: a single post deleted from the author's card", () => {
+  const POST_ID = '7'.repeat(64);
+  const addressWrites = () => lastCalls(api.logDecision).filter((p) => p.targetType === 'address');
+  const deleteThenUndo = async () => {
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event deleted' })));
+    await new Promise((r) => setTimeout(r, 30));
+    const deleteWrites = addressWrites();
+    const { action } = toast.mock.calls.find(([arg]) => arg.title === 'Event deleted')![0] as {
+      action: React.ReactElement<{ onClick: () => Promise<void> }>;
+    };
+    api.logDecision.mockClear();
+    await act(action.props.onClick);
+    await waitFor(() => expect(api.restoreEvent).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 30));
+    return { deleteWrites, undoWrites: addressWrites() };
+  };
+
+  it("records nothing on the address, nor does its Undo, for a post that isn't one of the list's entries", async () => {
+    reportCtx.event = { ...LIST_EVENT, tags: [['d', 'faves'], ['title', 'Best clips']] };
+    renderDetail();
+
+    const { deleteWrites, undoWrites } = await deleteThenUndo();
+
+    expect(deleteWrites).toEqual([]);
+    expect(undoWrites).toEqual([]);
+  });
+
+  it("records a series' own episode on the address, and its Undo too", async () => {
+    reportCtx.event = { ...LIST_EVENT, tags: [['d', 'faves'], ['series', 'true'], ['a', `34236:${REPORTED_PUBKEY}:ep1`]] };
+    reportCtx.recentPosts = [{ ...LIST_EVENT, id: POST_ID, kind: 34236, tags: [['d', 'ep1']] }];
+    renderDetail();
+
+    const { deleteWrites, undoWrites } = await deleteThenUndo();
+
+    expect(deleteWrites).toEqual([expect.objectContaining({ targetId: ADDR, action: 'delete_event' })]);
+    expect(undoWrites).toEqual([expect.objectContaining({ targetId: ADDR, action: 'restore_event' })]);
+  });
+
+  it("records nothing for a series video by its author that the version shown doesn't name", async () => {
+    reportCtx.event = { ...LIST_EVENT, tags: [['d', 'faves'], ['series', 'true'], ['a', `34236:${REPORTED_PUBKEY}:ep1`]] };
+    reportCtx.recentPosts = [{ ...LIST_EVENT, id: POST_ID, kind: 34236, tags: [['d', 'ep2']] }];
+    renderDetail();
+
+    const { deleteWrites } = await deleteThenUndo();
+
+    expect(deleteWrites).toEqual([]);
   });
 });

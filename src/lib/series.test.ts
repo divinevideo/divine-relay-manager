@@ -6,6 +6,7 @@ import {
   otherItemCount,
   episodeSeriesAddress,
   episodeNumber,
+  isListEntry,
 } from './series';
 
 const AUTHOR = 'a1'.repeat(32);
@@ -88,5 +89,39 @@ describe('series rules', () => {
     expect(episodeNumber(series, own('ep1'))).toBe(1);
     expect(episodeNumber(series, own('ep2'))).toBe(2);
     expect(episodeNumber(series, own('nope'))).toBeNull();
+  });
+});
+
+// Ruling F22: a single post deleted from the author's card counts for the
+// list's item only when it is one of the list's own entries.
+describe('isListEntry', () => {
+  const post = (kind: number, pubkey: string, d: string | null, id = 'd4'.repeat(32)) =>
+    ({ id, kind, pubkey, tags: d === null ? [] : [['d', d]] });
+
+  it("is a series' own episode, matched by kind, author and first d", () => {
+    expect(isListEntry(series, 'd4'.repeat(32), post(34236, AUTHOR, 'ep1'))).toBe(true);
+    expect(isListEntry(series, 'd4'.repeat(32), post(34236, AUTHOR.toUpperCase(), 'ep2'))).toBe(true);
+  });
+
+  it("is not another creator's video a series names, nor an e ref, nor a post off the list", () => {
+    expect(isListEntry(series, 'd4'.repeat(32), post(34236, OTHER, 'theirs'))).toBe(false);
+    expect(isListEntry(series, E1, post(34236, AUTHOR, 'zzz', E1))).toBe(false);
+    expect(isListEntry(series, 'd4'.repeat(32), post(34236, AUTHOR, 'ep9'))).toBe(false);
+    expect(isListEntry(series, 'd4'.repeat(32), post(34235, AUTHOR, 'ep1'))).toBe(false);
+    // Another creator's video with an episode's d is not that episode.
+    expect(isListEntry(series, 'd4'.repeat(32), post(34236, OTHER, 'ep1'))).toBe(false);
+    expect(isListEntry(series, 'd4'.repeat(32), { id: 'd4'.repeat(32), kind: 34236, pubkey: AUTHOR, tags: [['d', 'other'], ['d', 'ep1']] })).toBe(false);
+    expect(isListEntry(series, 'd4'.repeat(32), { id: 'd4'.repeat(32), kind: 34236, pubkey: AUTHOR, tags: [['d'], ['d', 'ep1']] })).toBe(false);
+  });
+
+  it("is a plain list's e ref by id, even without the post, and its video a refs by coordinate", () => {
+    expect(isListEntry(plain, E1.toUpperCase(), undefined)).toBe(true);
+    expect(isListEntry(plain, 'd4'.repeat(32), post(34236, OTHER, 'theirs'))).toBe(true);
+    expect(isListEntry(plain, 'd4'.repeat(32), undefined)).toBe(false);
+    expect(isListEntry(plain, 'd4'.repeat(32), post(1, AUTHOR, null))).toBe(false);
+  });
+
+  it('is nothing for a list that is not a video list', () => {
+    expect(isListEntry({ ...plain, kind: 30000 }, E1, undefined)).toBe(false);
   });
 });
