@@ -250,6 +250,14 @@ describe('address handling', () => {
         expect(entry?.handledAt).toBe(120);
         expect(entry?.history).toEqual([{ action: 'resolution_label', at: 120 }]);
       });
+      // A worker built with a later cutoff can send a listAt past this build's
+      // cutoff; this build's cutoff still decides.
+      it('ignores a listAt at or after the cutoff', () => {
+        const atCutoff = versionedHandling([], [{ type: 'event', value: V1, at: LATER + 10, listAt: VERSION_DECISIONS_COUNT_BEFORE }], [pair(V1)]);
+        expect(atCutoff.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
+        const later = versionedHandling([], [{ type: 'event', value: V1, at: LATER + 10, listAt: LATER }], [pair(V1)]);
+        expect(later.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
+      });
       it('reads a plain event report by the newest label, not listAt', () => {
         const m = handlingByTarget([], [{ type: 'event', value: V1, at: LATER, listAt: 120 }]);
         expect(m.get(`event:${V1}`)?.handledAt).toBe(LATER);

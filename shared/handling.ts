@@ -277,9 +277,12 @@ export function versionedHandling(
   }
   // An address never carries a label: labels name an event or a pubkey, so
   // every label here is on a version. Its newest label from before the cutoff
-  // is the one that counts.
+  // is the one that counts. listAt is checked against this build's cutoff too:
+  // a worker built with a later one can send a listAt this build must ignore.
   for (const label of labels) {
-    const at = countsForList(label.at) ? label.at : label.listAt;
+    const at = countsForList(label.at) ? label.at
+      : label.listAt !== undefined && countsForList(label.listAt) ? label.listAt
+      : undefined;
     if (at === undefined) continue;
     for (const slot of byKey.get(`${label.type}:${label.value}`) ?? []) {
       addLabel(slot.version, at);
