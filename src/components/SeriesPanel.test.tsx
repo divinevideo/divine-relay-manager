@@ -181,9 +181,27 @@ describe('SeriesPanel', () => {
   });
 
   it('does not mark a series episode as by another creator', () => {
-    seriesState.value = ready(seriesVersion(), [{ event: video('1', LIST_AUTHOR, 'Pilot'), address: addr(LIST_AUTHOR, '1') }]);
+    // Fails if the series branch applies the plain-list rule (drop `!isSeries` in byAnotherCreator).
+    seriesState.value = ready(seriesVersion(), [
+      { event: video('1', LIST_AUTHOR, 'Pilot'), address: addr(LIST_AUTHOR, '1') },
+      { event: video('2', OTHER_AUTHOR, 'Stray'), address: addr(OTHER_AUTHOR, '2') },
+    ]);
     renderPanel();
+    expect(screen.getAllByRole('listitem')).toHaveLength(2);
     expect(screen.queryByText('By another creator')).not.toBeInTheDocument();
+  });
+
+  it('titles a list with neither a title nor a d tag "Untitled list"', () => {
+    // Fails if the title fallback chain loses its last step.
+    seriesState.value = { status: 'error' };
+    renderPanel({ reportedVersion: listEvent([]) });
+    expect(screen.getByText('Untitled list')).toBeInTheDocument();
+  });
+
+  it('titles a list by its d tag when it has no title', () => {
+    seriesState.value = { status: 'error' };
+    renderPanel({ reportedVersion: listEvent([['d', 'just-d']]) });
+    expect(screen.getByText('just-d')).toBeInTheDocument();
   });
 
   it('falls back to the reported version and says so', () => {
