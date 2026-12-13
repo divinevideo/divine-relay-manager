@@ -401,6 +401,13 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const accountSeriesAddress = seriesList && context.reportedUser.pubkey?.toLowerCase() === seriesList.pubkey
     ? seriesAddress
     : undefined;
+  // The version of the list the panel shows: the newest at the address once
+  // read, the reported version until then. A post's delete counts as the
+  // list's entry by this, so by what the moderator sees listed. What a panel
+  // last showed for another list does not count: the pane is not remounted
+  // between reports, and a people list shows no panel to replace it.
+  const [panelVersion, setPanelVersion] = useState<NostrEvent | null>(null);
+  const shownListVersion = seriesList && panelVersion && isVersionOf(panelVersion, seriesList) ? panelVersion : null;
   const isDisplayedEventBanned = !context.thread?.event && !!bannedEvent;
   // True from the moment thread finishes with no event, until banned check completes.
   const isBannedEventLoading = shouldCheckBanned && (bannedEventQueryLoading || bannedEvent === undefined);
@@ -1528,6 +1535,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               reportedVersion={displayIsVersion ? displayEvent : null}
               seriesAddress={seriesAddress}
               onActionComplete={handleActionComplete}
+              onShownVersion={setPanelVersion}
             />
           ) : !seriesList && displayEvent && displayEvent.kind === LIST_KIND.videos ? (
             <SeriesPanel
@@ -1716,11 +1724,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               try {
                 const act = api.asModerator(getModeratorToken()); // take the login at the click
                 // The list this delete was made in, only when the post is one of
-                // its own entries in the version shown (ruling F22): deleting
-                // any other post by the author does not act on the list. Its
-                // Undo follows the delete.
+                // its own entries in the version the panel shows (ruling F22):
+                // deleting any other post by the author does not act on the
+                // list. Read here, at the delete, so its Undo follows the delete
+                // even if the version shown changes in between.
                 const post = context.userStats?.recentPosts?.find((p) => p.id.toLowerCase() === eventId.toLowerCase());
-                const listAddress = displayIsVersion && displayEvent && isListEntry(displayEvent, eventId, post)
+                const listAddress = shownListVersion && isListEntry(shownListVersion, eventId, post)
                   ? seriesAddress
                   : undefined;
                 await act.deleteEvent(eventId, 'Deleted from report review');

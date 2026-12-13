@@ -170,18 +170,20 @@ const daysFromCutoff = (days: number) =>
 function renderDetail(props: Partial<React.ComponentProps<typeof ReportDetail>> = {}) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   const invalidate = vi.spyOn(qc, 'invalidateQueries');
-  render(
+  const tree = (p: Partial<React.ComponentProps<typeof ReportDetail>>) => (
     <QueryClientProvider client={qc}>
       <TooltipProvider>
         <ReportDetail
           report={REPORT}
           groupTarget={{ type: 'address', value: ADDR }}
-          {...props}
+          {...p}
         />
       </TooltipProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { invalidate };
+  const { rerender } = render(tree(props));
+  // The pane stays mounted from one report to the next, as in the queue.
+  return { invalidate, rerender: (p: Partial<React.ComponentProps<typeof ReportDetail>>) => rerender(tree(p)) };
 }
 
 function dismiss() {
@@ -946,6 +948,57 @@ describe("ReportDetail: a single post deleted from the author's card", () => {
 
     expect(deleteWrites).toEqual([expect.objectContaining({ targetId: ADDR, action: 'delete_event' })]);
     expect(undoWrites).toEqual([expect.objectContaining({ targetId: ADDR, action: 'restore_event' })]);
+  });
+
+  // Membership is read from the version the panel shows: the newest version at
+  // the address once it is read, the reported one only until then.
+  const versionWith = (d: string, id = '9'.repeat(64)): NostrEvent =>
+    ({ ...LIST_EVENT, id, created_at: LIST_EVENT.created_at + 10, tags: [['d', 'faves'], ['series', 'true'], ['a', `34236:${REPORTED_PUBKEY}:${d}`]] });
+
+  it('records nothing for an episode the newer version shown has removed, nor does its Undo', async () => {
+    reportCtx.event = { ...LIST_EVENT, tags: [['d', 'faves'], ['series', 'true'], ['a', `34236:${REPORTED_PUBKEY}:ep1`]] };
+    reportCtx.recentPosts = [{ ...LIST_EVENT, id: POST_ID, kind: 34236, tags: [['d', 'ep1']] }];
+    seriesRead.value = { status: 'ready', version: versionWith('ep2'), items: [], moreCount: 0 };
+    renderDetail();
+
+    const { deleteWrites, undoWrites } = await deleteThenUndo();
+
+    expect(deleteWrites).toEqual([]);
+    expect(undoWrites).toEqual([]);
+  });
+
+  it('records an episode the newer version shown has added on the address, and its Undo too', async () => {
+    reportCtx.event = { ...LIST_EVENT, tags: [['d', 'faves'], ['series', 'true'], ['a', `34236:${REPORTED_PUBKEY}:ep2`]] };
+    reportCtx.recentPosts = [{ ...LIST_EVENT, id: POST_ID, kind: 34236, tags: [['d', 'ep1']] }];
+    seriesRead.value = { status: 'ready', version: versionWith('ep1'), items: [], moreCount: 0 };
+    renderDetail();
+
+    const { deleteWrites, undoWrites } = await deleteThenUndo();
+
+    expect(deleteWrites).toEqual([expect.objectContaining({ targetId: ADDR, action: 'delete_event' })]);
+    expect(undoWrites).toEqual([expect.objectContaining({ targetId: ADDR, action: 'restore_event' })]);
+  });
+
+  it("does not read membership from the last list's panel once the pane shows another list", async () => {
+    // A video list whose version names the post, then a people list's report
+    // in the same pane: the people list shows no panel, so the video list's
+    // version is the last one any panel showed.
+    seriesRead.value = { status: 'ready', version: LIST_EVENT, items: [], moreCount: 0 };
+    const { rerender } = renderDetail();
+    await waitFor(() => expect(panelProps.calls.length).toBeGreaterThan(0));
+    const PEOPLE = `30000:${REPORTED_PUBKEY}:crew`;
+    reportCtx.event = { ...LIST_EVENT, id: '8'.repeat(64), kind: 30000, tags: [['d', 'crew'], ['p', 'a'.repeat(64)]] };
+    reportCtx.target = { type: 'event', value: '8'.repeat(64) };
+    rerender({
+      report: { ...REPORT, id: '6'.repeat(64), tags: [['e', '8'.repeat(64)], ['p', REPORTED_PUBKEY], ['a', PEOPLE]] },
+      groupTarget: { type: 'address', value: PEOPLE },
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event deleted' })));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(addressWrites()).toEqual([]);
   });
 
   it("records nothing for a series video by its author that the version shown doesn't name", async () => {

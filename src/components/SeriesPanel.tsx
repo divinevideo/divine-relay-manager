@@ -2,7 +2,7 @@
 // ABOUTME: per-video actions. A whole-series action never lives here (PR 2); every
 // ABOUTME: action acts on one video, whose own author is the account told about it.
 
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { ChevronDown, ChevronRight, List } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
@@ -30,9 +30,11 @@ interface SeriesPanelProps {
   /** Slot for whole-series actions (a later change). Rendered in the header, unused here. */
   seriesActions?: ReactNode;
   onActionComplete?: () => void;
+  /** Told the version shown whenever it changes, for a caller that acts on what is listed. */
+  onShownVersion?: (version: NostrEvent | null) => void;
 }
 
-export function SeriesPanel({ list, reportedVersion, seriesAddress, seriesActions, onActionComplete }: SeriesPanelProps) {
+export function SeriesPanel({ list, reportedVersion, seriesAddress, seriesActions, onActionComplete, onShownVersion }: SeriesPanelProps) {
   const series = useSeries(list);
   const bannedEvents = useBannedEvents();
 
@@ -41,6 +43,9 @@ export function SeriesPanel({ list, reportedVersion, seriesAddress, seriesAction
   const title = (shown && (firstTagValue(shown, 'title') || firstTagValue(shown, 'd'))) || 'Untitled list';
   const description = shown ? firstTagValue(shown, 'description') : undefined;
   const others = useMemo(() => (shown ? otherItemCount(shown) : 0), [shown]);
+  useEffect(() => {
+    onShownVersion?.(shown);
+  }, [shown, onShownVersion]);
 
   return (
     <Card
