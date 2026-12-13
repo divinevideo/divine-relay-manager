@@ -8,6 +8,7 @@ import {
   SWITCH_STATE_LABELS,
 } from './sensitiveSwitch';
 import { datedHandling, queueResolution, type HandlingContext } from './reportResolution';
+import { versionedHandling, versionPairsOf } from '../../shared/handling';
 
 const EVENT = 'a'.repeat(64);
 const AUTHOR = 'b'.repeat(64);
@@ -384,5 +385,47 @@ describe('SWITCH_STATE_LABELS', () => {
       'hidden-needs-check': 'Hidden, needs a check',
       'not-hidden': 'Not hidden, needs review',
     });
+  });
+});
+
+describe('buildSwitchMembership: a list address group', () => {
+  const OWNER = 'd'.repeat(64);
+  const ADDRESS = `30005:${OWNER}:series-one`;
+  const VERSION = 'e1'.repeat(32);
+  const csamReport: Report = {
+    id: '4'.repeat(64),
+    created_at: 150,
+    tags: [['e', VERSION], ['a', ADDRESS], ['p', OWNER, 'illegal'], ['l', 'NS-csam', 'social.nos.ontology']],
+    content: '',
+  };
+  const candidate = { target: { type: 'address' as const, value: ADDRESS }, authorPubkey: OWNER, reports: [csamReport] };
+  const resolve = (rows: { target_type: string; target_id: string; action: string; at: number }[]) =>
+    queueResolution({
+      dated: datedHandling(rows.map(r => ({ moderator_pubkey: 'c'.repeat(64), ...r })), []),
+      versioned: versionedHandling(
+        rows.map(r => ({ moderator_pubkey: 'c'.repeat(64), ...r })), [], versionPairsOf(candidate.reports),
+      ),
+      arrivals: new Map(),
+      bannedPubkeys: new Set(),
+      bannedEvents: new Set(),
+    });
+
+  it('an address group with a CSAM-signal report no one answered is a member, and leaves once the address is handled', () => {
+    const open = build({ consolidated: [candidate], resolution: resolve([]) });
+    expect(open.get(`address:${ADDRESS}`)).toBe('not-hidden');
+
+    const handled = build({
+      consolidated: [candidate],
+      resolution: resolve([{ target_type: 'address', target_id: ADDRESS, action: 'dismissed', at: 900 }]),
+    });
+    expect(handled.has(`address:${ADDRESS}`)).toBe(false);
+  });
+
+  it("counts an old decision on the report's own version as answering it", () => {
+    const answered = build({
+      consolidated: [candidate],
+      resolution: resolve([{ target_type: 'event', target_id: VERSION, action: 'dismissed', at: 900 }]),
+    });
+    expect(answered.has(`address:${ADDRESS}`)).toBe(false);
   });
 });

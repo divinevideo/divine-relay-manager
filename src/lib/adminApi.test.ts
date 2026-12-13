@@ -1926,6 +1926,48 @@ describe('adminApi', () => {
     });
   });
 
+  describe('decisions on a list address', () => {
+    // Not hex, and a d tag may hold anything: it has to survive as one path
+    // segment, escaped exactly once.
+    const address = `30005:${'1'.repeat(64)}:a/b?c#d%e f`;
+
+    it('encodes an address in the decisions path', async () => {
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ success: true, deleted: 1 }) });
+
+      await deleteDecisions(API_URL, address, 'address');
+
+      expect(mockFetch.mock.calls[0][0]).toBe(
+        `${API_URL}/api/decisions/${encodeURIComponent(address)}?targetType=address`,
+      );
+    });
+
+    it('reads an address under its target type, escaped once', async () => {
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ success: true, decisions: [] }) });
+
+      await getDecisions(API_URL, address, 'address');
+
+      expect(mockFetch.mock.calls[0][0]).toBe(
+        `${API_URL}/api/decisions/${encodeURIComponent(address)}?targetType=address`,
+      );
+    });
+
+    it('leaves a read with no target type as before', async () => {
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ success: true, decisions: [] }) });
+
+      await getDecisions(API_URL, 'event123');
+
+      expect(mockFetch.mock.calls[0][0]).toBe(`${API_URL}/api/decisions/event123`);
+    });
+
+    it('logs an address decision', async () => {
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ success: true }) });
+
+      await logDecision(API_URL, { targetType: 'address', targetId: address, action: 'dismissed' });
+
+      expect(JSON.parse(mockFetch.mock.calls[0][1].body)).toMatchObject({ targetType: 'address', targetId: address });
+    });
+  });
+
   describe('extractMediaHashes', () => {
     it('should extract sha256 from x tags', () => {
       const tags = [

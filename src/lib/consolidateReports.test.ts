@@ -123,4 +123,24 @@ describe('reportTargetKeys', () => {
   it('is empty for no reports', () => {
     expect(reportTargetKeys([])).toEqual(new Set());
   });
+
+  it('puts reports on two versions of one list in one group keyed by the address', () => {
+    const owner = hex(0xc);
+    const address = `30005:${owner}:series-one`;
+    const onVersion = (version: string, reporter: string, at: number): NostrEvent => ({
+      id: hex(++nextId, 'f'),
+      pubkey: reporter,
+      created_at: at,
+      kind: 1984,
+      tags: [['e', version], ['a', address], ['p', owner], ['report', 'spam']],
+      content: '',
+      sig: '',
+    });
+
+    const groups = consolidateReports([onVersion(EVENT_A, R1, 2), onVersion(EVENT_B, R2, 1)]);
+
+    expect(groups).toHaveLength(1);
+    expect(groups[0].target).toEqual({ type: 'address', value: address });
+    expect(groups[0].reports).toHaveLength(2);
+  });
 });

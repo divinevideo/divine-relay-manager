@@ -3,10 +3,10 @@
 
 import type { NostrEvent } from '@nostrify/nostrify';
 import { getReportCategory, getReportTargetIds } from '@/lib/constants';
-import { getReportTarget, reportTargetKey, type VersionTarget } from '../../shared/report-target';
+import { getGroupTarget, reportTargetKey, type ReportTarget } from '../../shared/report-target';
 
 export interface ConsolidatedReport {
-  target: VersionTarget;
+  target: ReportTarget;
   reports: NostrEvent[];
   categories: string[];
   reporters: string[];
@@ -25,7 +25,7 @@ export function consolidateReports(reports: NostrEvent[]): ConsolidatedReport[] 
   const reportersSeen = new Map<string, Set<string>>();
 
   for (const report of reports) {
-    const target = getReportTarget(report);
+    const target = getGroupTarget(report);
     if (!target) continue;
 
     const key = reportTargetKey(target);
@@ -97,7 +97,7 @@ export function consolidateReports(reports: NostrEvent[]): ConsolidatedReport[] 
 export function reportTargetKeys(reports: NostrEvent[]): Set<string> {
   const keys = new Set<string>();
   for (const report of reports) {
-    const target = getReportTarget(report);
+    const target = getGroupTarget(report);
     if (target) keys.add(reportTargetKey(target));
   }
   return keys;

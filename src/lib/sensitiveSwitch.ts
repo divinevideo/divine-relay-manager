@@ -2,7 +2,8 @@
 // ABOUTME: Auto-hidden targets, plus targets with an unanswered CSAM-signal report that nothing has hidden.
 
 import { AUTO_HIDE_ACTION, type AutoHideStateRowLike } from '../../shared/autohide';
-import { reportTime } from '../../shared/handling';
+import { handlingKeyOf, reportTime } from '../../shared/handling';
+import type { ReportTarget } from '../../shared/report-target';
 import { hasCsamSignal } from './constants';
 import {
   latestAutoHideAtByTarget,
@@ -45,7 +46,7 @@ export function humanHandledAutoHideTargets(
 }
 
 interface SwitchCandidate {
-  target: { type: 'event' | 'pubkey'; value: string };
+  target: ReportTarget;
   authorPubkey?: string;
   reports: readonly { id: string; created_at: number; tags: string[][]; content?: string }[];
 }
@@ -122,7 +123,13 @@ function unansweredReports(
       if (autoHideAt > reportTime(report, resolution.arrivals)) return false;
     }
     return reportHandlingStatus(
-      { target: c.target, authorPubkey: c.authorPubkey, id: report.id, created_at: report.created_at },
+      {
+        target: c.target,
+        authorPubkey: c.authorPubkey,
+        id: report.id,
+        created_at: report.created_at,
+        handlingKey: handlingKeyOf(report) ?? undefined,
+      },
       resolution,
     ) !== 'handled';
   });

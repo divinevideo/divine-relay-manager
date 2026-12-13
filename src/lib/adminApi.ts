@@ -1249,7 +1249,7 @@ export async function unblockMedia(apiUrl: string, sha256: string, reason?: stri
 // Decision log types
 export interface ModerationDecision {
   id: number;
-  target_type: 'event' | 'pubkey' | 'media';
+  target_type: 'event' | 'pubkey' | 'media' | 'address';
   target_id: string;
   action: string;
   reason?: string;
@@ -1262,7 +1262,7 @@ export interface ModerationDecision {
 
 // Log a moderation decision
 export async function logDecision(apiUrl: string, params: {
-  targetType: 'event' | 'pubkey' | 'media';
+  targetType: 'event' | 'pubkey' | 'media' | 'address';
   targetId: string;
   action: string;
   reason?: string;
@@ -1306,10 +1306,17 @@ export async function confirmAutoHide(apiUrl: string, params: {
 }
 
 // Get decisions for a target
-export async function getDecisions(apiUrl: string, targetId: string): Promise<ModerationDecision[]> {
+// An address must be read with targetType 'address': without it the worker
+// takes the id as hex and finds nothing.
+export async function getDecisions(
+  apiUrl: string,
+  targetId: string,
+  targetType?: 'event' | 'pubkey' | 'address',
+): Promise<ModerationDecision[]> {
+  const qs = targetType ? `?targetType=${targetType}` : '';
   const data = await apiRequest<{ success: boolean; decisions: ModerationDecision[] }>(
     apiUrl,
-    `/api/decisions/${targetId}`,
+    `/api/decisions/${encodeURIComponent(targetId)}${qs}`,
     'GET'
   );
   return data.decisions || [];
@@ -1351,13 +1358,13 @@ export async function getAllDecisions(
 export async function deleteDecisions(
   apiUrl: string,
   targetId: string,
-  targetType?: 'event' | 'pubkey',
+  targetType?: 'event' | 'pubkey' | 'address',
   opts?: LoginOpts,
 ): Promise<{ deleted: number }> {
   const qs = targetType ? `?targetType=${targetType}` : '';
   const data = await apiRequest<{ success: boolean; deleted: number }>(
     apiUrl,
-    `/api/decisions/${targetId}${qs}`,
+    `/api/decisions/${encodeURIComponent(targetId)}${qs}`,
     'DELETE',
     undefined,
     opts,

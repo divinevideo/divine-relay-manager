@@ -77,13 +77,14 @@ import {
   type HandledBeforeView,
   type HandlingVerdict,
 } from "@/lib/reportResolution";
-import type { ReportStatus } from "../../shared/handling";
+import { handlingKeyOf, versionedHandling, versionPairsOf, type ReportStatus } from "../../shared/handling";
 import { SWITCH_STATE_LABELS, buildSwitchMembership, humanHandledAutoHideTargets, type SwitchState } from "@/lib/sensitiveSwitch";
 import { mergeReportFeeds } from "@/lib/reportFeeds";
 import { historyFooterState } from "@/lib/historyFooter";
 import { captureScrollAnchor, restoreScrollAnchor, type ScrollAnchor } from "@/lib/scrollAnchor";
 import { ResolvedHistoryFooter } from "@/components/ResolvedHistoryFooter";
-import { getReportTarget, getWrittenReportTarget, reportTargetKey, type ReportTarget } from "../../shared/report-target";
+import { getGroupTarget, getReportTarget, getWrittenReportTarget, reportTargetKey, type ReportTarget } from "../../shared/report-target";
+import { LIST_KIND_LABEL, parseListAddress } from "../../shared/list-report";
 import { canonicalHex64, hexTagFilterValues } from "../../shared/hex-id";
 import { pendingReviewTargetStates } from "../../shared/autohide";
 import { useIsMobile } from "@/hooks/useIsMobile";
@@ -129,6 +130,11 @@ const TARGET_TYPE_LABELS: Record<TargetTypeFilter, string> = {
   pubkey: 'Users',
   event: 'Events',
 };
+
+// A list is content, not an account, so its address passes the Events filter.
+function matchesTargetTypeFilter(type: ReportTarget['type'], filter: TargetTypeFilter): boolean {
+  return filter === 'all' || (type === 'address' ? filter === 'event' : type === filter);
+}
 
 // The chosen category as a chip that clears it, the same in the open panel
 // and the closed summary. A real button, so the keyboard reaches it, and the
@@ -199,14 +205,28 @@ interface ReportsProps {
   selectedReportId?: string;
 }
 
+// The kind badge on a row: a list address shows what kind of list it is.
+function targetBadgeLabel(target: ReportTarget): string {
+  if (target.type === 'address') {
+    const list = parseListAddress(target.value);
+    return list ? LIST_KIND_LABEL[list.kind] : 'List';
+  }
+  return target.type === 'event' ? 'Event' : 'User';
+}
+
 // Full-width bech32 ID with CSS truncation and copy button.
 // Shows as much of the ID as the layout allows, like UserProfileCard's npub row.
-function TargetId({ value, type }: { value: string; type: 'event' | 'pubkey' }) {
+function TargetId({ value, type }: { value: string; type: 'event' | 'pubkey' | 'address' }) {
   const [copied, setCopied] = useState(false);
 
   let displayValue = value;
   try {
-    displayValue = type === 'pubkey' ? nip19.npubEncode(value) : nip19.noteEncode(value);
+    if (type === 'address') {
+      const list = parseListAddress(value);
+      if (list) displayValue = nip19.naddrEncode({ kind: list.kind, pubkey: list.pubkey, identifier: list.d });
+    } else {
+      displayValue = type === 'pubkey' ? nip19.npubEncode(value) : nip19.noteEncode(value);
+    }
   } catch {
     // keep hex
   }
@@ -385,7 +405,7 @@ function ConsolidatedReportItem({
               </Badge>
             )}
             <Badge variant="secondary" className="text-xs">
-              {consolidated.target.type === 'event' ? 'Event' : 'User'}
+              {targetBadgeLabel(consolidated.target)}
             </Badge>
             <SwitchStateBadge state={switchState} />
             <HandledBeforeBadge handling={handling} />
@@ -431,7 +451,7 @@ function IndividualReportItem({
   handling?: HandlingVerdict;
 }) {
   const category = getReportCategory(report);
-  const target = getReportTarget(report);
+  const target = getGroupTarget(report);
   const categoryLabel = getCategoryLabel(category);
   const isHighPriority = HIGH_PRIORITY_CATEGORIES.includes(category) || hasCsamSignal([report]);
   const isMediumPriority = MEDIUM_PRIORITY_CATEGORIES.includes(category);
@@ -467,7 +487,7 @@ function IndividualReportItem({
             </Badge>
             {target && (
               <Badge variant="secondary" className="text-xs">
-                {target.type === 'event' ? 'Event' : 'User'}
+                {targetBadgeLabel(target)}
               </Badge>
             )}
             <SwitchStateBadge state={switchState} />
@@ -547,7 +567,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // the post it opens was not itself read.
   const [targetedHistory, setTargetedHistory] =
     useState<{ relayUrl: string; target: ReportTarget; truncated: boolean; exact: boolean } | null>(null);
-  const selectedTarget = selectedReport ? getReportTarget(selectedReport) : null;
+  const selectedTarget = selectedReport ? getGroupTarget(selectedReport) : null;
   const targetedHistoryOfSelected =
     targetedHistory !== null && selectedTarget !== null
     && targetedHistory.relayUrl === relayUrl
@@ -947,14 +967,25 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     [autoHideStates, handlingRows],
   );
 
+  // A list report's own handled state: the address's decisions plus its own
+  // version's (shared/handling.ts versionedHandling). Built over every report
+  // the list holds, history pages included, so a resolved-history row is read
+  // as it is in the feed. Without it a grouped report reads as new, because its
+  // versioned key is not in `dated.handling`.
+  const versioned = useMemo(
+    () => versionedHandling(handlingRows ?? [], labelTargets ?? [], versionPairsOf(listReports ?? [])),
+    [handlingRows, labelTargets, listReports],
+  );
+
   // What the dated rule reads to decide whether a report is handled.
   const resolution = useMemo(() => queueResolution({
     dated,
+    versioned,
     arrivals,
     bannedPubkeys: bannedPubkeySet,
     bannedEvents: bannedEventSet,
     confirmedAutoHide,
-  }), [dated, arrivals, bannedPubkeySet, bannedEventSet, confirmedAutoHide]);
+  }), [dated, versioned, arrivals, bannedPubkeySet, bannedEventSet, confirmedAutoHide]);
 
   // Targets auto-hidden and still waiting for a human, keyed to their latest
   // auto-hide state so a row can say when a hide needs a check
@@ -1301,7 +1332,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
 
     // Filter by target type
     if (filterTargetType !== 'all') {
-      items = items.filter(c => c.target.type === filterTargetType);
+      items = items.filter(c => matchesTargetTypeFilter(c.target.type, filterTargetType));
     }
 
     // Classify each target once, not on every comparison: the CSAM signal
@@ -1386,6 +1417,16 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     [opensByTarget, arrivals],
   );
 
+  // The report each list address's row opens, by address value. The series
+  // panel opens an episode's own row through it.
+  const seriesItems = useMemo(() => {
+    const items = new Map<string, NostrEvent>();
+    for (const c of allConsolidated) {
+      if (c.target.type === 'address') items.set(c.target.value, opensOf(c));
+    }
+    return items;
+  }, [allConsolidated, opensOf]);
+
   // The reports of the open report's target. From every grouped report, not the
   // filtered list: a filter that drops the open row must not empty the pane's
   // report set. With the queue failed cold there is no list to draw the target's
@@ -1407,7 +1448,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // Undefined for any other report.
   const selectedHandledBefore = useMemo<HandledBeforeView | undefined>(() => {
     if (!selectedReport) return undefined;
-    const target = getReportTarget(selectedReport);
+    const target = getGroupTarget(selectedReport);
     if (!target) return undefined;
     return handledBeforeView(reportHandling(
       {
@@ -1415,6 +1456,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
         authorPubkey: authorByTarget.get(reportTargetKey(target)),
         id: selectedReport.id,
         created_at: selectedReport.created_at,
+        handlingKey: handlingKeyOf(selectedReport) ?? undefined,
       },
       resolution,
     ));
@@ -1426,8 +1468,8 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // be reopened.
   const selectedQueueHandled = useMemo(() => {
     if (!selectedReport) return false;
-    const target = getReportTarget(selectedReport);
-    return target ? resolution.handling.has(reportTargetKey(target)) : false;
+    const target = getGroupTarget(selectedReport);
+    return target ? resolution.handling.has(handlingKeyOf(selectedReport) ?? reportTargetKey(target)) : false;
   }, [resolution, selectedReport]);
 
   // Whether the queue's author rule applies to the open report (#432): its
@@ -1445,7 +1487,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // (queueResolution).
   const selectedAuthorBanned = useMemo<boolean | null>(() => {
     if (!selectedReport) return false;
-    const target = getReportTarget(selectedReport);
+    const target = getGroupTarget(selectedReport);
     if (!target) return false;
     const key = reportTargetKey(target);
     if (!authorByTarget.has(key)) return null;
@@ -1461,7 +1503,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   const reportVerdictById = useMemo(() => {
     const verdicts = new Map<string, HandlingVerdict>();
     for (const report of listReports ?? []) {
-      const target = getReportTarget(report);
+      const target = getGroupTarget(report);
       if (!target) continue;
       verdicts.set(report.id, reportHandling(
         {
@@ -1469,6 +1511,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
           authorPubkey: authorByTarget.get(reportTargetKey(target)),
           id: report.id,
           created_at: report.created_at,
+          handlingKey: handlingKeyOf(report) ?? undefined,
         },
         resolution,
       ));
@@ -1486,14 +1529,14 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     // If showing pending review, only show items behind the switch
     if (showPendingReview) {
       items = items.filter(report => {
-        const target = getReportTarget(report);
+        const target = getGroupTarget(report);
         if (!target) return false;
         return switchMembership.has(reportTargetKey(target));
       });
     } else {
       // Default view: EXCLUDE items behind the switch (moderators don't see CSAM unless they opt in)
       items = items.filter(report => {
-        const target = getReportTarget(report);
+        const target = getGroupTarget(report);
         if (!target) return true; // Keep reports without targets
         return !switchMembership.has(reportTargetKey(target));
       });
@@ -1513,8 +1556,8 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     // Filter by target type
     if (filterTargetType !== 'all') {
       items = items.filter(report => {
-        const target = getReportTarget(report);
-        return target?.type === filterTargetType;
+        const target = getGroupTarget(report);
+        return !!target && matchesTargetTypeFilter(target.type, filterTargetType);
       });
     }
 
@@ -1595,7 +1638,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   const resolvedRowsShown = useMemo(() => viewMode === 'consolidated'
     ? consolidated.filter(c => isListedTargetResolved(c.target, groupStatusOf(c))).length
     : filteredReports.filter(report => {
-        const target = getReportTarget(report);
+        const target = getGroupTarget(report);
         const status = reportVerdictById.get(report.id)?.status;
         if (!target || !status) return false;
         return isListedTargetResolved(target, status);
@@ -1703,11 +1746,17 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // where it is listed, else the report's own.
   useEffect(() => {
     if (!hideResolved || !selectedReport || !deepLinkSelectedRef.current || !switchMembershipKnown) return;
-    const target = getReportTarget(selectedReport);
+    const target = getGroupTarget(selectedReport);
     if (!target) return;
     const key = reportTargetKey(target);
     const status = groupVerdictByTarget.get(key)?.status ?? reportHandlingStatus(
-      { target, authorPubkey: authorByTarget.get(key), id: selectedReport.id, created_at: selectedReport.created_at },
+      {
+        target,
+        authorPubkey: authorByTarget.get(key),
+        id: selectedReport.id,
+        created_at: selectedReport.created_at,
+        handlingKey: handlingKeyOf(selectedReport) ?? undefined,
+      },
       resolution,
     );
     if (status !== 'new') {
@@ -1773,7 +1822,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // unscoped effect would reopen the switch underneath them every 15s.
   useEffect(() => {
     if (showPendingReview || !selectedReport || !deepLinkSelectedRef.current) return;
-    const target = getReportTarget(selectedReport);
+    const target = getGroupTarget(selectedReport);
     if (target && switchMembership.has(reportTargetKey(target))) {
       enterPendingReview();
       switchOpenedByDeepLinkRef.current = true;
@@ -1790,7 +1839,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // A switch the moderator turned on is never closed for them.
   useEffect(() => {
     if (!showPendingReview || !switchOpenedByDeepLinkRef.current || !selectedReport) return;
-    const target = getReportTarget(selectedReport);
+    const target = getGroupTarget(selectedReport);
     if (target && !switchMembership.has(reportTargetKey(target))) {
       switchOpenedByDeepLinkRef.current = false;
       leavePendingReview({ keepDeepLinkCourtesy: true });
@@ -1843,8 +1892,14 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
 
     // In the history view, loaded history rows count as already listed: the
     // target is selected from them without the targeted lookup, so no floor mark.
+    // A list's row is keyed by its address, not by the version a link names, so
+    // an address group also matches when one of its reports names that event.
     const inBulk = allConsolidated.find(
-      c => c.target.type === target.type && c.target.value === target.value
+      c => (c.target.type === target.type && c.target.value === target.value)
+        || (c.target.type === 'address' && c.reports.some(r => {
+          const version = getReportTarget(r);
+          return version?.type === target.type && version.value === target.value;
+        }))
     );
 
     if (inBulk) {
@@ -1943,7 +1998,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
           // Keyed by the selected report's own target, which is the list the
           // pane counts; it can differ from the deep-link target when no
           // returned report resolves to it (the fallback pool above).
-          const latestTarget = getReportTarget(latest);
+          const latestTarget = getGroupTarget(latest);
           const latestWritten = getWrittenReportTarget(latest);
           setTargetedHistory(latestTarget && latestWritten
             ? {
@@ -1956,7 +2011,10 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
                 // target, so the tag as written is compared: a mixed-case tag was
                 // never fetched. A malformed report's tag can have no value, and
                 // an absent value is never one of those strings.
-                exact: latestWritten.type === target.type
+                // Never for a list address: a read by one version's e tag does
+                // not return the other versions' reports.
+                exact: latestTarget.type !== 'address'
+                  && latestWritten.type === target.type
                   && hexTagFilterValues(target.value).includes(latestWritten.value),
               }
             : null);
@@ -2222,6 +2280,9 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
         handledBefore={selectedHandledBefore}
         queueHandled={selectedQueueHandled}
         authorBanned={selectedAuthorBanned}
+        groupTarget={selectedTarget}
+        seriesItems={seriesItems}
+        onOpenReport={handleSelectReport}
       />
     </ErrorBoundary>
   );
@@ -2258,7 +2319,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     );
   };
   const renderIndividualRow = (report: NostrEvent) => {
-    const target = getReportTarget(report);
+    const target = getGroupTarget(report);
     const key = target ? reportTargetKey(target) : undefined;
     return (
       <IndividualReportItem

@@ -81,7 +81,7 @@ import { RelatedReportsCard } from "@/components/RelatedReportsCard";
 import { ReportedListCard } from "@/components/ReportedListCard";
 import { LIST_KIND_LABEL, isListKind } from "../../shared/list-report";
 import { canonicalHex64 } from "../../shared/hex-id";
-import type { VersionTarget } from "../../shared/report-target";
+import type { ReportTarget, VersionTarget } from "../../shared/report-target";
 import { toUtcIso } from "../../shared/age-review";
 import { handledBeforeBanText, type HandledBeforeView } from "@/lib/reportResolution";
 import type { NostrEvent } from "@nostrify/nostrify";
@@ -140,6 +140,14 @@ interface ReportDetailProps {
   // an unchecked one. The pane's own ban check reads another author (the event's) and
   // ignores case, so it cannot stand in for this. Unused on an account report.
   authorBanned?: boolean | null;
+  // What the queue groups this report by: its list address for a list report,
+  // else the event or account. Declared ahead of the series panel and episode
+  // banner, which read it.
+  groupTarget?: ReportTarget | null;
+  // Each list address in the queue, mapped to the report its row opens.
+  seriesItems?: ReadonlyMap<string, NostrEvent>;
+  // Opens another report in the queue.
+  onOpenReport?: (report: NostrEvent) => void;
 }
 
 // Reopen's promise, in its tooltip and its toast. While the queue cannot say

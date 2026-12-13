@@ -13,7 +13,14 @@ import {
   reportHandlingStatus,
   type HandlingContext,
 } from './reportResolution';
-import { REOPENED_ACTION, type HandlingEntry, type HandlingRow } from '../../shared/handling';
+import {
+  handlingKeyOf,
+  REOPENED_ACTION,
+  versionedHandling,
+  versionPairsOf,
+  type HandlingEntry,
+  type HandlingRow,
+} from '../../shared/handling';
 
 const AUTHOR = 'a'.repeat(64);
 const EVENT = 'e'.repeat(64);
@@ -618,5 +625,70 @@ describe('datedHandling', () => {
       { target_type: 'pubkey', target_id: 'c'.repeat(64), action: 'age_review_case_created', moderator_pubkey: 'auto', at: 100 },
     ], []);
     expect([...dated.logged].sort()).toEqual([`event:${EVENT}`, `pubkey:${PROFILE}`].sort());
+  });
+});
+
+// A list reported by its address: reports on two versions group together.
+describe('series (list address) groups', () => {
+  const OWNER = '1'.repeat(64);
+  const ADDRESS = `30005:${OWNER}:series-one`;
+  const V1 = '2'.repeat(64);
+  const V2 = '3'.repeat(64);
+  const mod = 'd'.repeat(64);
+  const tags = (version: string) => [['e', version], ['a', ADDRESS], ['p', OWNER]];
+  const rep = (id: string, version: string, created_at: number) => ({ id, created_at, tags: tags(version) });
+  const R_V1 = rep('a1'.repeat(32), V1, 100);
+  const R_V2 = rep('a2'.repeat(32), V2, 300);
+  const group = (reports: { id: string; created_at: number; tags: string[][] }[], authorPubkey?: string) => ({
+    target: { type: 'address' as const, value: ADDRESS },
+    authorPubkey,
+    reports,
+  });
+  const rowOf = (target_type: string, target_id: string, action: string, at: number): HandlingRow =>
+    ({ target_type, target_id, action, at, moderator_pubkey: mod });
+  const ctxFor = (
+    rows: HandlingRow[],
+    reports: { tags: string[][] }[],
+    extra: { bannedPubkeys?: Set<string>; bannedEvents?: Set<string> } = {},
+  ) => queueResolution({
+    dated: datedHandling(rows, []),
+    versioned: versionedHandling(rows, [], versionPairsOf(reports)),
+    arrivals: new Map(),
+    bannedPubkeys: extra.bannedPubkeys ?? new Set(),
+    bannedEvents: extra.bannedEvents ?? new Set(),
+  });
+  // consolidatedHandling reads each report's handling key from its tags.
+  const verdict = (reports: typeof R_V1[], rows: HandlingRow[], authorPubkey?: string, extra = {}) =>
+    consolidatedHandling(group(reports, authorPubkey), ctxFor(rows, reports, extra));
+
+  it('a series group is handled by an address decision after all its reports', () => {
+    const rows = [rowOf('address', ADDRESS, 'dismissed', 500)];
+    expect(verdict([R_V1, R_V2], rows).status).toBe('handled');
+  });
+
+  it("an old decision on one version answers only that version's report", () => {
+    const rows = [rowOf('event', V1, 'dismissed', 500)];
+    expect(verdict([R_V1], rows).status).toBe('handled');
+    expect(verdict([R_V1, R_V2], rows).status).toBe('new');
+  });
+
+  it('Reopen on the address brings back a report an old version decision handled', () => {
+    const rows = [rowOf('event', V1, 'dismissed', 500), rowOf('address', ADDRESS, REOPENED_ACTION, 600)];
+    expect(verdict([R_V1], rows).status).toBe('new');
+  });
+
+  it('a series by a relay-banned author stays handled', () => {
+    const v = verdict([R_V1, R_V2], [], OWNER, { bannedPubkeys: new Set([OWNER]) });
+    expect(v.status).toBe('handled');
+  });
+
+  it('a relay ban on a series version does not handle the address group', () => {
+    const v = verdict([R_V1], [], undefined, { bannedEvents: new Set([ADDRESS, V1]) });
+    expect(v.status).toBe('new');
+  });
+
+  it('keys a report with a version pair by that pair and one without by the address', () => {
+    expect(handlingKeyOf(R_V1)).not.toBe(`address:${ADDRESS}`);
+    expect(handlingKeyOf({ tags: [['a', ADDRESS], ['p', OWNER]] })).toBe(`address:${ADDRESS}`);
   });
 });
