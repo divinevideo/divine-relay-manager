@@ -106,6 +106,11 @@ export function buildSwitchMembership(args: {
     // e tag names: that tag is the reporter's word, and nothing we hold says the
     // event is a version of the list, so any report could otherwise take any
     // list out of the default view. The hidden event keeps its own entry above.
+    // Leaving that event's report in the default view under the list is safe
+    // only because a list item never renders an event it has not checked as a
+    // version of the list: no media, content, thread or repost original
+    // (ReportDetail's withholdReportedEvent, ruling F29). Widening the switch
+    // with the reporter's tags instead would let any report move any list.
     // Auto-hidden wins: a hidden target with a CSAM report is listed once.
     if (membership.has(key)) continue;
     if (!hasCsamSignal(unansweredReports(c, key, args.humanHandled, args.resolution))) continue;

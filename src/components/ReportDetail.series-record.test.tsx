@@ -7,6 +7,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReportDetail } from './ReportDetail';
 import type { NostrEvent } from '@nostrify/nostrify';
+import { nip19 } from 'nostr-tools';
 import { moderationStatusMock } from '@/test/moderationStatusMock';
 import { withAsModerator } from '@/test/adminApiMock';
 import { isHumanHandling, VERSION_DECISIONS_COUNT_BEFORE } from '../../shared/handling';
@@ -129,7 +130,7 @@ vi.mock('@/hooks/useReportContext', () => ({
   }),
 }));
 
-vi.mock('@/components/ThreadContext', () => ({ ThreadContext: () => null }));
+vi.mock('@/components/ThreadContext', () => ({ ThreadContext: () => <div data-testid="thread-context" /> }));
 vi.mock('@/components/UserProfileCard', () => ({
   UserProfileCard: ({ onDeleteEvent }: { onDeleteEvent?: (eventId: string) => void }) => (
     onDeleteEvent ? <button onClick={() => onDeleteEvent('7'.repeat(64))}>Delete recent post</button> : null
@@ -138,7 +139,9 @@ vi.mock('@/components/UserProfileCard', () => ({
 vi.mock('@/components/AISummary', () => ({ AISummary: () => null }));
 vi.mock('@/components/HiveAIReport', () => ({ HiveAIReport: () => null }));
 vi.mock('@/components/AIDetectionReport', () => ({ AIDetectionReport: () => null }));
-vi.mock('@/components/MediaPreview', () => ({ MediaPreview: () => null }));
+vi.mock('@/components/MediaPreview', () => ({
+  MediaPreview: ({ event }: { event: NostrEvent }) => <div data-testid="media-preview" data-event={event.id} />,
+}));
 vi.mock('@/components/ThreadModal', () => ({ ThreadModal: () => null }));
 vi.mock('@/components/EventActions', () => ({
   EventActions: (props: Record<string, unknown>) => { seen.eventActions.push(props); return null; },
@@ -1009,5 +1012,131 @@ describe("ReportDetail: a single post deleted from the author's card", () => {
     const { deleteWrites } = await deleteThenUndo();
 
     expect(deleteWrites).toEqual([]);
+  });
+});
+
+// Ruling F29: a list item shows only what belongs to the list. A report can
+// name the list in `a` and any event in `e`; that event, unless it is a version
+// of the list, is not shown (no media, content, thread or repost original),
+// only the warning and its id, and Dismiss labels nothing but the list's own
+// version or author.
+describe("ReportDetail: a list item never shows a report's unverified event", () => {
+  const OTHER = '9'.repeat(64);
+  const CRAFTED: NostrEvent = {
+    id: '8'.repeat(64), pubkey: OTHER, created_at: 1751000000, kind: 34236, sig: 'b'.repeat(128),
+    content: 'words from the unrelated event',
+    tags: [['d', 'clip'], ['imeta', 'url https://media.example/x.mp4'], ['title', 'Unrelated title']],
+  };
+  const shortNote = (id: string) => {
+    const note = nip19.noteEncode(id);
+    return `${note.slice(0, 12)}...${note.slice(-4)}`;
+  };
+  const crafted = (event: NostrEvent | null, id = CRAFTED.id) => {
+    reportCtx.target = { type: 'event', value: id };
+    reportCtx.event = event;
+    reportCtx.pubkey = OTHER;
+  };
+
+  it("shows no media, thread or tags of an event that isn't a version, only the warning and its id", () => {
+    crafted(CRAFTED);
+    renderDetail({ report: { ...REPORT, tags: [['e', CRAFTED.id], ['p', OTHER], ['a', ADDR]] } });
+
+    expect(screen.queryByTestId('media-preview')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('thread-context')).not.toBeInTheDocument();
+    expect(screen.queryByText('Reported Event Tags')).not.toBeInTheDocument();
+    const alert = screen.getByText("This report's event isn't a version of this list").closest('[role="alert"]') as HTMLElement;
+    expect(within(alert).getByText(shortNote(CRAFTED.id))).toBeInTheDocument();
+    expect(screen.getAllByText('Event:')).toHaveLength(1);
+  });
+
+  it("shows no repost original of an event that isn't a version", () => {
+    crafted({ ...CRAFTED, kind: 6, content: '', tags: [['e', 'a'.repeat(64)], ['p', OTHER]] });
+    renderDetail();
+    expect(screen.queryByText(/This is a Repost/)).not.toBeInTheDocument();
+  });
+
+  it("shows no episode banner for an event that isn't a version", () => {
+    crafted({ ...CRAFTED, tags: [['d', 'clip'], ['a', `30005:${OTHER}:show`, '', 'series']] });
+    seriesRead.value = { status: 'ready', version: { ...LIST_EVENT, pubkey: OTHER, tags: [['d', 'show'], ['series', 'true'], ['a', `34236:${OTHER}:clip`]] }, items: [], moreCount: 0 };
+    renderDetail();
+    expect(screen.queryByRole('region', { name: 'Episode of a series' })).not.toBeInTheDocument();
+  });
+
+  it("shows no list card for a list event that isn't a version of a people list's item", () => {
+    const PEOPLE = `30000:${REPORTED_PUBKEY}:crew`;
+    crafted({ ...CRAFTED, kind: 30000, tags: [['d', 'other'], ['p', OTHER]] });
+    renderDetail({ groupTarget: { type: 'address', value: PEOPLE }, report: { ...REPORT, tags: [['e', CRAFTED.id], ['a', PEOPLE]] } });
+    expect(screen.queryByRole('region', { name: 'Reported list' })).not.toBeInTheDocument();
+  });
+
+  it('shows no thread for an event that could not be read, so is not known to be a version, only its id', () => {
+    crafted(null);
+    renderDetail();
+    expect(screen.queryByTestId('thread-context')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('media-preview')).not.toBeInTheDocument();
+    // Its id, beside the "Event:" label rather than only in Technical Details.
+    expect(screen.getByText('Event:').parentElement).toHaveTextContent(shortNote(CRAFTED.id));
+  });
+
+  it('still shows a genuine version as before', () => {
+    renderDetail();
+    expect(screen.getByTestId('thread-context')).toBeInTheDocument();
+    expect(screen.getByTestId('media-preview').dataset.event).toBe(VERSION_ID);
+    expect(screen.getByText('Reported Event Tags')).toBeInTheDocument();
+    expect(screen.queryByText("This report's event isn't a version of this list")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["an event that isn't a version", () => crafted(CRAFTED)],
+    ['an event that could not be read', () => crafted(null)],
+  ])('Dismiss on %s labels nothing and records only the address', async (_why, setUp) => {
+    setUp();
+    const onDismiss = vi.fn();
+    renderDetail({ onDismiss });
+
+    dismiss();
+
+    await waitFor(() => expect(onDismiss).toHaveBeenCalled());
+    expect(api.markAsReviewed).not.toHaveBeenCalled();
+    expect(lastCalls(api.logDecision)).toEqual([
+      expect.objectContaining({ targetType: 'address', targetId: ADDR, action: 'dismissed' }),
+    ]);
+  });
+
+  it('Dismiss on a genuine version still labels the version', async () => {
+    const onDismiss = vi.fn();
+    renderDetail({ onDismiss });
+
+    dismiss();
+
+    await waitFor(() => expect(onDismiss).toHaveBeenCalled());
+    expect(api.markAsReviewed).toHaveBeenCalledWith('event', VERSION_ID, 'dismissed', expect.anything());
+  });
+
+  it("Dismiss on an a+p report labels no account but the list's author", async () => {
+    reportCtx.target = { type: 'pubkey', value: OTHER };
+    reportCtx.event = null;
+    const onDismiss = vi.fn();
+    renderDetail({ report: { ...REPORT, tags: [['p', OTHER], ['a', ADDR]] }, onDismiss });
+
+    dismiss();
+
+    await waitFor(() => expect(onDismiss).toHaveBeenCalled());
+    expect(api.markAsReviewed).not.toHaveBeenCalled();
+    expect(lastCalls(api.logDecision)).toEqual([
+      expect.objectContaining({ targetType: 'address', targetId: ADDR, action: 'dismissed' }),
+    ]);
+  });
+
+  it("Dismiss on an a+p report naming the list's author still labels the author", async () => {
+    reportCtx.target = { type: 'pubkey', value: REPORTED_PUBKEY.toUpperCase() };
+    reportCtx.event = null;
+    const onDismiss = vi.fn();
+    renderDetail({ report: { ...REPORT, tags: [['p', REPORTED_PUBKEY], ['a', ADDR]] }, onDismiss });
+
+    dismiss();
+
+    await waitFor(() => expect(onDismiss).toHaveBeenCalled());
+    expect(api.markAsReviewed).toHaveBeenCalledWith('pubkey', REPORTED_PUBKEY.toUpperCase(), 'dismissed', expect.anything());
   });
 });

@@ -397,6 +397,14 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // Known not to be a version: the event was read and does not match. An event
   // that could not be read is not known either way, and gets no address either.
   const displayNotAVersion = !!seriesList && !!displayEvent && !displayIsVersion;
+  // Ruling F29: inside a list item the report's own event is shown only once
+  // it is read and checked as a version of the list. Until then, or when it
+  // is not one, its media, content, thread and repost original stay hidden:
+  // the item sits with the list (in the default view, not behind the
+  // sensitive switch), and a report can name any event in its e tag. Only the
+  // warning and the event's id are shown, for a deliberate look-up.
+  const withholdReportedEvent = !!seriesAddress && context.target?.type === 'event' && !displayIsVersion;
+  const shownEvent = withholdReportedEvent ? null : displayEvent;
   const eventSeriesAddress = displayIsVersion ? seriesAddress : undefined;
   const accountSeriesAddress = seriesList && context.reportedUser.pubkey?.toLowerCase() === seriesList.pubkey
     ? seriesAddress
@@ -626,13 +634,19 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       Awaited<ReturnType<ModeratorApi['markAsReviewed']>> | { addressOnly: true }
     > => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
-      // An e or p whose value is not an id still makes a target object, but it
-      // names nothing a label can go on: inside a list item that report is
-      // address-only, like one with no e or p at all. Outside one the value is
-      // labelled as written, as it always was: the queue groups such a report
-      // under that value, so the label and decision written on it clear it.
-      const labelTarget = context.target && (isHex64(context.target.value) || !seriesAddress)
-        ? context.target
+      // Inside a list item a label goes only on what is the list's own: its
+      // version (read and checked, displayIsVersion) or its author. A report
+      // can name the list in `a` and any event or account in e or p, and a
+      // label there would resolve that event's or account's own reports
+      // elsewhere (ruling F29). Anything else, including an e or p that is
+      // not an id, makes the Dismiss address-only. Outside a list item the
+      // value is labelled as written, as it always was: the queue groups such
+      // a report under that value, so the label and decision clear it.
+      const target = context.target;
+      const labelTarget = target && (!seriesAddress || (target.type === 'event'
+        ? displayIsVersion
+        : typeof target.value === 'string' && target.value.toLowerCase() === seriesList?.pubkey))
+        ? target
         : null;
       if (!labelTarget) {
         // A report naming a list only by its address (no usable e or p). The
@@ -1466,62 +1480,73 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                   <span className="text-xs text-red-600/70 dark:text-red-400/70">Content retrieved via admin API</span>
                 </div>
               )}
-              {displayEvent && displayedEpisodeSeries && (
+              {shownEvent && displayedEpisodeSeries && (
                 <EpisodeBanner
-                  episode={displayEvent}
+                  episode={shownEvent}
                   seriesItem={seriesItems?.get(displayedEpisodeSeries)}
                   onOpenSeriesItem={onOpenReport}
                   onActionComplete={handleActionComplete}
                 />
               )}
-              <ThreadContext
-                ancestors={context.thread?.ancestors || []}
-                reportedEvent={displayEvent || null}
-                onViewFullThread={() => setShowThreadModal(true)}
-                isLoading={context.threadLoading}
-                isCheckingBanned={isBannedEventLoading || (moderationStatus.isChecking && !displayEvent)}
-                apiUrl={config.apiUrl}
-                fetchSource={context.thread?.fetchSource}
-                triedExternalRelay={context.thread?.triedExternalRelay || context.relayHint}
-                reportTags={context.reportTags}
-                targetEventId={context.target?.type === 'event' ? context.target.value : undefined}
-                replies={context.thread?.replies}
-                reportedPubkey={context.reportedUser.pubkey}
-                isEventDeleted={moderationStatus.isEventGone}
-                isUserBanned={moderationStatus.isUserBanned}
-                isUserBannedStale={moderationStatus.isUserBannedStale}
-                goneCause={goneCause}
-                isUserBanChecking={moderationStatus.isUserBanChecking}
-                checkedAt={moderationStatus.checkedAt}
-                onRecheck={recheckPost}
-                isRechecking={moderationStatus.isChecking}
-                hideAvatars={hasHighPriorityReports !== false}
-                // The audited viewer, for a post the confirmed suspension
-                // explains, or may explain beside a ban nothing could check
-                // (Matt, 2026-11-09: a banned post then reads as hidden for
-                // another reason). The target id comes from the report's own
-                // tags, so only a 64-hex id is offered, the worker checks it
-                // again, and the post is checked against the reported account.
-                suspendedViewer={(goneCause.kind === 'suspended'
-                  || (goneCause.kind === 'unknown' && goneCause.suspensionNamed))
-                  && targetEventId && isHex64(targetEventId) ? (
-                  <SuspendedPostViewer
-                    key={targetEventId}
-                    eventId={targetEventId}
-                    surface="report"
-                    showMediaByDefault={mediaShownByDefault}
-                    expectedAuthor={reportedPubkey || undefined}
-                    subject="the reported account"
-                  />
-                ) : undefined}
-              />
+              {withholdReportedEvent ? (
+                !displayNotAVersion && typeof context.target.value === 'string' && (
+                  <div className="text-xs text-muted-foreground">
+                    <CopyableId value={context.target.value} type="note" label="Event:" size="xs" />
+                  </div>
+                )
+              ) : (
+                <ThreadContext
+                  ancestors={context.thread?.ancestors || []}
+                  reportedEvent={displayEvent || null}
+                  onViewFullThread={() => setShowThreadModal(true)}
+                  isLoading={context.threadLoading}
+                  isCheckingBanned={isBannedEventLoading || (moderationStatus.isChecking && !displayEvent)}
+                  apiUrl={config.apiUrl}
+                  fetchSource={context.thread?.fetchSource}
+                  triedExternalRelay={context.thread?.triedExternalRelay || context.relayHint}
+                  reportTags={context.reportTags}
+                  targetEventId={context.target?.type === 'event' ? context.target.value : undefined}
+                  replies={context.thread?.replies}
+                  reportedPubkey={context.reportedUser.pubkey}
+                  isEventDeleted={moderationStatus.isEventGone}
+                  isUserBanned={moderationStatus.isUserBanned}
+                  isUserBannedStale={moderationStatus.isUserBannedStale}
+                  goneCause={goneCause}
+                  isUserBanChecking={moderationStatus.isUserBanChecking}
+                  checkedAt={moderationStatus.checkedAt}
+                  onRecheck={recheckPost}
+                  isRechecking={moderationStatus.isChecking}
+                  hideAvatars={hasHighPriorityReports !== false}
+                  // The audited viewer, for a post the confirmed suspension
+                  // explains, or may explain beside a ban nothing could check
+                  // (Matt, 2026-11-09: a banned post then reads as hidden for
+                  // another reason). The target id comes from the report's own
+                  // tags, so only a 64-hex id is offered, the worker checks it
+                  // again, and the post is checked against the reported account.
+                  suspendedViewer={(goneCause.kind === 'suspended'
+                    || (goneCause.kind === 'unknown' && goneCause.suspensionNamed))
+                    && targetEventId && isHex64(targetEventId) ? (
+                    <SuspendedPostViewer
+                      key={targetEventId}
+                      eventId={targetEventId}
+                      surface="report"
+                      showMediaByDefault={mediaShownByDefault}
+                      expectedAuthor={reportedPubkey || undefined}
+                      subject="the reported account"
+                    />
+                  ) : undefined}
+                />
+              )}
             </>
           )}
 
           {displayNotAVersion && (
-            <div role="alert" className="flex items-center gap-2 px-3 py-2 rounded-md bg-amber-50 border border-amber-300 dark:bg-amber-950/30 dark:border-amber-800">
+            <div role="alert" className="flex flex-wrap items-center gap-2 px-3 py-2 rounded-md bg-amber-50 border border-amber-300 dark:bg-amber-950/30 dark:border-amber-800">
               <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
               <span className="text-sm text-amber-800 dark:text-amber-300">{NOT_A_VERSION_WARNING}</span>
+              {context.target?.type === 'event' && typeof context.target.value === 'string' && (
+                <CopyableId value={context.target.value} type="note" label="Event:" size="xs" />
+              )}
             </div>
           )}
 
@@ -1547,12 +1572,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               reportedVersion={displayEvent}
               onActionComplete={handleActionComplete}
             />
-          ) : displayEvent && isListKind(displayEvent.kind) ? (
-            <ReportedListCard event={displayEvent} />
+          ) : shownEvent && isListKind(shownEvent.kind) ? (
+            <ReportedListCard event={shownEvent} />
           ) : null}
 
           {/* Repost Original Content - show when the reported event is a repost */}
-          {(context.thread?.isRepost || isRepostEvent) && (
+          {!withholdReportedEvent && (context.thread?.isRepost || isRepostEvent) && (
             <Card className="border-blue-200 bg-blue-50/50 dark:bg-blue-950/20">
               <CardHeader className="py-3">
                 <CardTitle className="text-sm flex items-center gap-2 text-blue-700 dark:text-blue-400">
@@ -1614,7 +1639,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               on the same event with the same default would keep a Show the
               moderator made on this one. A fresh mount starts from
               showByDefault. */}
-          {displayPreviewEvent && (
+          {!withholdReportedEvent && displayPreviewEvent && (
             <MediaPreview
               key={report.id}
               event={displayPreviewEvent}
@@ -1903,12 +1928,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               )}
 
               {/* Reported Event Tags (if different from report) */}
-              {displayEvent && displayEvent.tags.length > 0 && (
+              {shownEvent && shownEvent.tags.length > 0 && (
                 <div className="pt-2 border-t">
                   <span className="text-xs font-medium text-muted-foreground block mb-1">
                     Reported Event Tags
                   </span>
-                  <CopyableTags tags={displayEvent.tags} maxTags={8} />
+                  <CopyableTags tags={shownEvent.tags} maxTags={8} />
                 </div>
               )}
             </CardContent>
