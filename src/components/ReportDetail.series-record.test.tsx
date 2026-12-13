@@ -31,6 +31,8 @@ const seen = vi.hoisted(() => ({
   eventActions: [] as Record<string, unknown>[],
   userActions: [] as Record<string, unknown>[],
   bulkDelete: [] as Record<string, unknown>[],
+  profileCard: [] as Record<string, unknown>[],
+  threadModalOpen: [] as string[],
 }));
 
 vi.mock('@/components/AccountTypeBadge', () => ({ AccountTypeLabel: () => null }));
@@ -130,11 +132,17 @@ vi.mock('@/hooks/useReportContext', () => ({
   }),
 }));
 
-vi.mock('@/components/ThreadContext', () => ({ ThreadContext: () => <div data-testid="thread-context" /> }));
-vi.mock('@/components/UserProfileCard', () => ({
-  UserProfileCard: ({ onDeleteEvent }: { onDeleteEvent?: (eventId: string) => void }) => (
-    onDeleteEvent ? <button onClick={() => onDeleteEvent('7'.repeat(64))}>Delete recent post</button> : null
+vi.mock('@/components/ThreadContext', () => ({
+  ThreadContext: ({ onViewFullThread }: { onViewFullThread?: () => void }) => (
+    <div data-testid="thread-context"><button onClick={onViewFullThread}>View full thread</button></div>
   ),
+}));
+vi.mock('@/components/UserProfileCard', () => ({
+  UserProfileCard: (props: { onDeleteEvent?: (eventId: string) => void }) => {
+    seen.profileCard.push(props as Record<string, unknown>);
+    const { onDeleteEvent } = props;
+    return onDeleteEvent ? <button onClick={() => onDeleteEvent('7'.repeat(64))}>Delete recent post</button> : null;
+  },
 }));
 vi.mock('@/components/AISummary', () => ({ AISummary: () => null }));
 vi.mock('@/components/HiveAIReport', () => ({ HiveAIReport: () => null }));
@@ -142,7 +150,12 @@ vi.mock('@/components/AIDetectionReport', () => ({ AIDetectionReport: () => null
 vi.mock('@/components/MediaPreview', () => ({
   MediaPreview: ({ event }: { event: NostrEvent }) => <div data-testid="media-preview" data-event={event.id} />,
 }));
-vi.mock('@/components/ThreadModal', () => ({ ThreadModal: () => null }));
+vi.mock('@/components/ThreadModal', () => ({
+  ThreadModal: ({ open, eventId }: { open: boolean; eventId: string }) => {
+    if (open) seen.threadModalOpen.push(eventId);
+    return open ? <div data-testid="thread-modal" /> : null;
+  },
+}));
 vi.mock('@/components/EventActions', () => ({
   EventActions: (props: Record<string, unknown>) => { seen.eventActions.push(props); return null; },
 }));
@@ -204,6 +217,8 @@ beforeEach(() => {
   seen.eventActions.length = 0;
   seen.userActions.length = 0;
   seen.bulkDelete.length = 0;
+  seen.profileCard.length = 0;
+  seen.threadModalOpen.length = 0;
   rows.version = [];
   rows.address = [];
   api.markAsReviewed.mockResolvedValue({ recorded: true, reconciled: true });
@@ -1076,6 +1091,48 @@ describe("ReportDetail: a list item never shows a report's unverified event", ()
     expect(screen.queryByTestId('media-preview')).not.toBeInTheDocument();
     // Its id, beside the "Event:" label rather than only in Technical Details.
     expect(screen.getByText('Event:').parentElement).toHaveTextContent(shortNote(CRAFTED.id));
+  });
+
+  it('says an unread event is not yet confirmed as a version', () => {
+    crafted(null);
+    renderDetail();
+    expect(screen.getByText('Not yet confirmed as a version of this list.')).toBeInTheDocument();
+  });
+
+  // Ruling F31: the author's card is the other place the event could show.
+  it("leaves the event out of the author's recent posts, and starts the card's media hidden", () => {
+    crafted(CRAFTED);
+    reportCtx.recentPosts = [CRAFTED, { ...CRAFTED, id: '5'.repeat(64) }];
+    renderDetail();
+    const card = seen.profileCard.at(-1)!;
+    expect((card.stats as { recentPosts: NostrEvent[] }).recentPosts.map((p) => p.id)).toEqual(['5'.repeat(64)]);
+    expect(card.hideMediaByDefault).toBe(true);
+  });
+
+  it("leaves a genuine version's author card as before", () => {
+    reportCtx.recentPosts = [LIST_EVENT, { ...LIST_EVENT, id: '5'.repeat(64) }];
+    renderDetail();
+    const card = seen.profileCard.at(-1)!;
+    expect((card.stats as { recentPosts: NostrEvent[] }).recentPosts.map((p) => p.id)).toEqual([VERSION_ID, '5'.repeat(64)]);
+    expect(card.hideMediaByDefault).not.toBe(true);
+  });
+
+  it("closes the full thread when the pane moves to a report whose event isn't shown", () => {
+    const { rerender } = renderDetail();
+    fireEvent.click(screen.getByRole('button', { name: 'View full thread' }));
+    expect(screen.getByTestId('thread-modal')).toBeInTheDocument();
+
+    crafted(CRAFTED);
+    rerender({ report: { ...REPORT, id: '6'.repeat(64), tags: [['e', CRAFTED.id], ['a', ADDR]] } });
+    expect(screen.queryByTestId('thread-modal')).not.toBeInTheDocument();
+    // Not even for the one render before the close lands: open, the modal
+    // would read and show that event's thread.
+    expect(seen.threadModalOpen).not.toContain(CRAFTED.id);
+
+    // And it stays closed on the way back, rather than reopening on its own.
+    resetContext();
+    rerender({ report: REPORT });
+    expect(screen.queryByTestId('thread-modal')).not.toBeInTheDocument();
   });
 
   it('still shows a genuine version as before', () => {

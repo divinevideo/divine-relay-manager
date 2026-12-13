@@ -405,6 +405,23 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // warning and the event's id are shown, for a deliberate look-up.
   const withholdReportedEvent = !!seriesAddress && context.target?.type === 'event' && !displayIsVersion;
   const shownEvent = withholdReportedEvent ? null : displayEvent;
+  // The author's card is the other place that event could show, as one of
+  // the account's recent posts (ruling F31): it is left out there too, and
+  // the card's media start hidden.
+  // Both ids are lowercase hex: a relay's, and the report's canonical target.
+  const withheldEventId = withholdReportedEvent ? context.target?.value ?? null : null;
+  const cardStats = useMemo(
+    () => (withheldEventId && context.userStats
+      ? { ...context.userStats, recentPosts: context.userStats.recentPosts.filter((p) => p.id !== withheldEventId) }
+      : context.userStats),
+    [withheldEventId, context.userStats],
+  );
+  // The full thread is that event's too. The pane stays mounted from one
+  // report to the next, so one left open closes when the event is withheld,
+  // rather than staying open, or opening again on the way back.
+  useEffect(() => {
+    if (withholdReportedEvent) setShowThreadModal(false);
+  }, [withholdReportedEvent]);
   const eventSeriesAddress = displayIsVersion ? seriesAddress : undefined;
   const accountSeriesAddress = seriesList && context.reportedUser.pubkey?.toLowerCase() === seriesList.pubkey
     ? seriesAddress
@@ -1124,7 +1141,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       </AlertDialog>
 
       {/* Thread Modal */}
-      {context.target?.type === 'event' && (
+      {context.target?.type === 'event' && !withholdReportedEvent && (
         <ThreadModal
           eventId={context.target.value}
           open={showThreadModal}
@@ -1490,7 +1507,8 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               )}
               {withholdReportedEvent ? (
                 !displayNotAVersion && typeof context.target.value === 'string' && (
-                  <div className="text-xs text-muted-foreground">
+                  <div className="text-xs text-muted-foreground space-y-1">
+                    <p>Not yet confirmed as a version of this list.</p>
                     <CopyableId value={context.target.value} type="note" label="Event:" size="xs" />
                   </div>
                 )
@@ -1731,13 +1749,13 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             key={report.id}
             profile={context.reportedUser.profile}
             pubkey={context.reportedUser.pubkey}
-            stats={context.userStats}
+            stats={cardStats}
             isLoading={false}
             isFunnelcakeUser={context.reportedUser.isFunnelcakeUser}
             isSuspended={moderationStatus.isUserSuspended}
             isSuspendedStale={moderationStatus.isUserSuspendedStale}
             isSuspensionChecking={moderationStatus.isUserSuspensionChecking}
-            hideMediaByDefault={mediaShownByDefault === null ? null : !mediaShownByDefault}
+            hideMediaByDefault={withholdReportedEvent || (mediaShownByDefault === null ? null : !mediaShownByDefault)}
             suspendedViewerSurface="report"
             onViewActivity={reportedPubkey ? () => {
               // Same drill-down the reporter rows get: Events tab filtered to this
