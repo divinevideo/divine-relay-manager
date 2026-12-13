@@ -196,6 +196,14 @@ describe('isResolvedForReview', () => {
     // Handled but still pending review.
     expect(isResolvedForReview('handled', `event:${E2}`, pendingReview)).toBe(false);
   });
+
+  it("is false for a list report whose own version is pending review", () => {
+    const pendingReview = new Set([`event:${E2}`]);
+    const ADDR_KEY = `address:30005:${'ab'.repeat(32)}:show`;
+    expect(isResolvedForReview('handled', ADDR_KEY, pendingReview, `event:${E2}`)).toBe(false);
+    expect(isResolvedForReview('handled', ADDR_KEY, pendingReview, `event:${E1}`)).toBe(true);
+    expect(isResolvedForReview('handled', ADDR_KEY, pendingReview)).toBe(true);
+  });
 });
 
 describe('handledBeforeByLastAction', () => {
@@ -356,6 +364,15 @@ describe('list reports (series)', () => {
     expect(out.events).toHaveLength(1);
     expect(out.handledBefore).toEqual([`address:${ADDR}`]);
     expect(out.counts.handled_before).toBe(1);
+  });
+
+  it("keeps a handled report whose own version is still pending review, keyed by that version", () => {
+    // Auto-hide pending review is keyed by the version (event:<id>), not by the
+    // address the report groups under. Fails if only the group key is checked.
+    const keys = keysFrom([addressRow('reviewed', 100)]);
+    const reports = [r('1'.repeat(64), 10, V1), r('2'.repeat(64), 20, V2)];
+    const out = selectReportsNeedingAttention(reports, handlingFor(keys, reports), new Set([`event:${V1}`]));
+    expect(out.events.map(e => e.id)).toEqual(['1'.repeat(64)]);
   });
 
   it('keeps a report whose tags are malformed', () => {

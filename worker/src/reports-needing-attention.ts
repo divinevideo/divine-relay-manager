@@ -1,7 +1,7 @@
 // ABOUTME: Selects the reports a moderator still needs to see, at any age.
 // ABOUTME: The worker's half of resolution: decisions and labels. Bans stay client-side.
 
-import { getGroupTarget, reportTargetKey } from '../../shared/report-target';
+import { getGroupTarget, getVersionKey, reportTargetKey } from '../../shared/report-target';
 import { relayPageFetcher } from './relay-profile';
 import { pageByUntil } from '../../shared/relay-pager';
 import { pendingReviewTargetKeys } from '../../shared/autohide';
@@ -25,12 +25,20 @@ export interface RelayReport {
 // person handled its target after it arrived, and the target is not still
 // pending review -- or it needs attention, never both, never neither.
 // Extracted so the two endpoints cannot drift apart.
+//
+// Pending review is keyed by what was auto-hidden, which for a list is one
+// version (`event:<id>`), while a list report groups by its address. So a list
+// report is also pending while its own version (getVersionKey) is. Decided per
+// report, not per group, as old decisions are (F4): the resolved-history page
+// sees only some of a group's reports, and a per-group rule would let the two
+// endpoints disagree about the rest.
 export function isResolvedForReview(
   status: ReportStatus,
   key: string,
   pendingReview: ReadonlySet<string>,
+  versionKey?: string,
 ): boolean {
-  return status === 'handled' && !pendingReview.has(key);
+  return status === 'handled' && !pendingReview.has(key) && !(versionKey && pendingReview.has(versionKey));
 }
 
 // A report's standing against its target's handling, by arrival time when the
@@ -94,7 +102,7 @@ export function selectReportsNeedingAttention<T extends RelayReport>(
     }
     const key = reportTargetKey(target);
     const status = statusOf(report, handling, arrivals);
-    if (isResolvedForReview(status, key, pendingReview)) {
+    if (isResolvedForReview(status, key, pendingReview, getVersionKey(report))) {
       droppedTargets.add(key);
       continue;
     }
@@ -392,7 +400,7 @@ export async function getResolvedReportsPage(
       const target = getGroupTarget(report);
       if (!target) return false;
       const key = reportTargetKey(target);
-      return isResolvedForReview(statusOf(report, handling, arrivals), key, keys.pendingReview);
+      return isResolvedForReview(statusOf(report, handling, arrivals), key, keys.pendingReview, getVersionKey(report));
     });
 
     // Only a whole, non-negative second anchors a cursor: it is sent back

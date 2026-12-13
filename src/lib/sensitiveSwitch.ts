@@ -3,7 +3,7 @@
 
 import { AUTO_HIDE_ACTION, type AutoHideStateRowLike } from '../../shared/autohide';
 import { handlingKeyOf, reportTime } from '../../shared/handling';
-import type { ReportTarget } from '../../shared/report-target';
+import { getVersionKey, type ReportTarget } from '../../shared/report-target';
 import { hasCsamSignal } from './constants';
 import {
   latestAutoHideAtByTarget,
@@ -90,17 +90,26 @@ export function buildSwitchMembership(args: {
 }): Map<string, SwitchState> {
   const membership = new Map<string, SwitchState>();
   // Every auto-hidden target, whether or not its reports are loaded.
-  for (const [key, latestAction] of args.pendingReview) {
-    membership.set(
-      key,
-      latestAction === AUTO_HIDE_ACTION.unresolved || latestAction === AUTO_HIDE_ACTION.restoreFailed
-        ? 'hidden-needs-check'
-        : 'auto-hidden',
-    );
-  }
+  const stateOf = (latestAction: string): SwitchState =>
+    (latestAction === AUTO_HIDE_ACTION.unresolved || latestAction === AUTO_HIDE_ACTION.restoreFailed
+      ? 'hidden-needs-check'
+      : 'auto-hidden');
+  for (const [key, latestAction] of args.pendingReview) membership.set(key, stateOf(latestAction));
 
   for (const c of args.consolidated) {
     const key = `${c.target.type}:${c.target.value}`;
+    // An auto-hide is keyed by what was hidden, which for a list is one version,
+    // while the list's row is keyed by its address. The row is behind the switch
+    // while any of its reports' versions is pending review; one that needs a
+    // check outranks a plain hide.
+    if (c.target.type === 'address' && !membership.has(key)) {
+      for (const report of c.reports) {
+        const latestAction = args.pendingReview.get(getVersionKey(report) ?? '');
+        if (latestAction === undefined) continue;
+        const state = stateOf(latestAction);
+        if (membership.get(key) !== 'hidden-needs-check') membership.set(key, state);
+      }
+    }
     // Auto-hidden wins: a hidden target with a CSAM report is listed once.
     if (membership.has(key)) continue;
     if (!hasCsamSignal(unansweredReports(c, key, args.humanHandled, args.resolution))) continue;

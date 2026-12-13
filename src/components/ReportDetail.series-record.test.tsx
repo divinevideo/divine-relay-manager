@@ -9,6 +9,7 @@ import { ReportDetail } from './ReportDetail';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { moderationStatusMock } from '@/test/moderationStatusMock';
 import { withAsModerator } from '@/test/adminApiMock';
+import { isHumanHandling } from '../../shared/handling';
 
 const REPORTED_PUBKEY = 'd'.repeat(64);
 const MOD_PUBKEY = 'e'.repeat(64);
@@ -347,7 +348,9 @@ describe('ReportDetail auto-hide and undo inside a list item', () => {
   const sites = [
     {
       name: 'Confirm Hide',
-      action: 'auto_hide_confirmed',
+      // A human handling action, which the queue counts: auto_hide_confirmed is
+      // an auto-hide row the queue leaves out, so the item would never move.
+      action: 'reviewed',
       run: async () => {
         rows.version = [HIDDEN];
         return async () => { fireEvent.click(await screen.findByRole('button', { name: 'Confirm Hide' })); };
@@ -381,6 +384,18 @@ describe('ReportDetail auto-hide and undo inside a list item', () => {
       called: () => api.restoreEvent,
     },
   ] as const;
+
+  it("Confirm Hide's address row is one the queue counts as a person's handling, as the pane does", async () => {
+    rows.version = [HIDDEN];
+    renderDetail();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm Hide' }));
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    const written = lastCalls(api.logDecision)[0] as { action: string };
+    // The queue's rule (getHandlingRows + handlingByTarget) and the pane's banner both read it as handled.
+    expect(isHumanHandling({ action: written.action, moderator_pubkey: MOD_PUBKEY })).toBe(true);
+  });
 
   describe.each(sites)('$name', ({ name, action, run, called }) => {
     it('records on the address once, after the action, and not on the event', async () => {

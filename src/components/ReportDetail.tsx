@@ -814,8 +814,11 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       }
       // The worker (or the write above) recorded the confirm; inside a list's
       // item it is now recorded on the address, before the queue is refreshed.
+      // As `reviewed`, a person's handling: the queue leaves auto-hide rows such
+      // as auto_hide_confirmed out of handling, so the item would never move
+      // while the pane called it handled.
       const listNotMarked = await recordOnList(act, address, {
-        action: 'auto_hide_confirmed',
+        action: 'reviewed',
         reason: 'Auto-hide confirmed by moderator',
       });
       return { targetId, listNotMarked };
