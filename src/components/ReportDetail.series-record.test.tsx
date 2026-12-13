@@ -305,6 +305,31 @@ describe('ReportDetail inside a list item', () => {
     expect(screen.queryByRole('button', { name: /reopen/i })).not.toBeInTheDocument();
   });
 
+  it("says it is still checking, not that the item is unhandled, while the address log loads", async () => {
+    let settle!: (r: Row[]) => void;
+    api.getDecisions.mockImplementation((_id: string, type?: string) => (type === 'address'
+      ? new Promise<Row[]>((resolve) => { settle = resolve; })
+      : Promise.resolve([])));
+    renderDetail();
+
+    // Fails if the pane renders its unhandled state (no banner, no Reopen) as settled while the address log is out.
+    expect(await screen.findByText("Checking whether this list's report item was handled")).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /reopen/i })).not.toBeInTheDocument();
+
+    await act(async () => {
+      settle([{ id: 5, action: 'dismissed', created_at: '2026-10-02 10:00:00', target_type: 'address', target_id: ADDR, moderator_pubkey: MOD_PUBKEY }]);
+    });
+
+    expect(await screen.findByRole('button', { name: /reopen/i })).toBeInTheDocument();
+    expect(screen.queryByText("Checking whether this list's report item was handled")).not.toBeInTheDocument();
+  });
+
+  it('shows no address-log check outside a list item', async () => {
+    renderDetail({ groupTarget: { type: 'event', value: VERSION_ID } });
+    await waitFor(() => expect(api.getDecisions).toHaveBeenCalledWith(VERSION_ID));
+    expect(screen.queryByText("Checking whether this list's report item was handled")).not.toBeInTheDocument();
+  });
+
   it('reads related reports by the list address', () => {
     renderDetail();
     expect(JSON.parse(screen.getByTestId('related').dataset.target!)).toEqual({ type: 'address', value: ADDR });

@@ -467,6 +467,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
     ? latestHandlingAcross(decisionLog.decisions, addressLog.decisions)
     : undefined;
   const hasHandlingDecisions = seriesAddress ? seriesHandling !== undefined : decisionLog.hasHandlingDecisions;
+  // Until the address log has answered, a list's item handled only on its address
+  // would read as unhandled, so the pane says it is still checking instead.
+  const seriesHandlingLoading = !!seriesAddress && addressLog.isPending;
 
   // The resolution banner uses the same account as the live moderation check.
   const historyAccount = context.target?.type === 'event' ? canonicalHex64(reportedPubkey) : null;
@@ -1127,6 +1130,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             </div>
           )}
 
+          {seriesHandlingLoading && !isPendingReview && !handledBefore && (
+            <p role="status" className="text-sm text-muted-foreground">
+              Checking whether this list&apos;s report item was handled
+            </p>
+          )}
+
           {/* Header */}
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 flex-wrap">
@@ -1384,6 +1393,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                   episode={displayEvent}
                   seriesItem={seriesItems?.get(displayedEpisodeSeries)}
                   onOpenSeriesItem={onOpenReport}
+                  onActionComplete={handleActionComplete}
                 />
               )}
               <ThreadContext

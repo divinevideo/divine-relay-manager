@@ -15,13 +15,15 @@ interface EpisodeBannerProps {
   /** The queue's report for the series' own row, when the queue holds one. */
   seriesItem?: NostrEvent;
   onOpenSeriesItem?: (report: NostrEvent) => void;
+  /** The host pane's refresh after an action, for the inline panel's episode actions. */
+  onActionComplete?: () => void;
 }
 
 function tagValue(event: NostrEvent, name: string): string | undefined {
   return event.tags.find((t) => t[0] === name)?.[1]?.trim() || undefined;
 }
 
-export function EpisodeBanner({ episode, seriesItem, onOpenSeriesItem }: EpisodeBannerProps) {
+export function EpisodeBanner({ episode, seriesItem, onOpenSeriesItem, onActionComplete }: EpisodeBannerProps) {
   const [expanded, setExpanded] = useState(false);
   const address = episodeSeriesAddress(episode);
   const list = address ? parseListAddress(address) : null;
@@ -45,7 +47,9 @@ export function EpisodeBanner({ episode, seriesItem, onOpenSeriesItem }: Episode
   }
 
   const title = tagValue(series.version, 'title') || tagValue(series.version, 'd') || 'Untitled series';
-  const d = tagValue(episode, 'd');
+  // The raw d: it is part of the episode's coordinate, so trimming it would miss
+  // an episode whose d starts or ends with a space. Only display text is trimmed.
+  const d = episode.tags.find((t) => t[0] === 'd')?.[1];
   const number = d ? episodeNumber(series.version, `${episode.kind}:${episode.pubkey.toLowerCase()}:${d}`) : null;
 
   return (
@@ -72,7 +76,7 @@ export function EpisodeBanner({ episode, seriesItem, onOpenSeriesItem }: Episode
         )}
       </div>
       {/* No seriesAddress: an action taken from an episode's own report must not mark the series item handled. */}
-      {expanded && <SeriesPanel list={list} reportedVersion={series.version} />}
+      {expanded && <SeriesPanel list={list} reportedVersion={series.version} onActionComplete={onActionComplete} />}
     </div>
   );
 }

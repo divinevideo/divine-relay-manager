@@ -298,5 +298,26 @@ describe('ReportDetail for a reported list', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Open series item' }));
       expect(onOpenReport).toHaveBeenCalledWith(queueItem);
     });
+
+    it("hands the banner's inline panel the pane's refresh after an action", () => {
+      // Fails if ReportDetail mounts the banner without onActionComplete: the
+      // inline panel's ban list and media status would stay stale after an action.
+      withVideo([['d', 'vid-1'], ['a', SERIES_ADDRESS, '', 'series']]);
+      seriesRead.value = {
+        status: 'ready', items: [], moreCount: 0,
+        version: { id: 'e'.repeat(64), pubkey: REPORTED_PUBKEY, created_at: 2, kind: 30005, content: '', sig: 'b'.repeat(128), tags: [['d', 'show'], ['title', 'My Show'], ['series', 'true']] },
+      } as unknown as { status: string };
+      const invalidate = vi.spyOn(QueryClient.prototype, 'invalidateQueries');
+      try {
+        renderDetail();
+        fireEvent.click(screen.getByRole('button', { name: /Show episodes/ }));
+        const onActionComplete = panelProps.calls.at(-1)!.onActionComplete as () => void;
+        invalidate.mockClear();
+        onActionComplete();
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: ['media-status'] });
+      } finally {
+        invalidate.mockRestore();
+      }
+    });
   });
 });

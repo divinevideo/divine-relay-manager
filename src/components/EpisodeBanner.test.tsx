@@ -114,4 +114,20 @@ describe('EpisodeBanner', () => {
     expect(panelProps.calls[0].seriesAddress).toBeUndefined();
     expect(panelProps.calls[0].list).toEqual({ kind: 30005, pubkey: AUTHOR, d: 'show' });
   });
+
+  it("hands the inline panel the pane's completion callback", () => {
+    seriesState.value = ready(version());
+    const onActionComplete = vi.fn();
+    render(<EpisodeBanner episode={episode()} onActionComplete={onActionComplete} />);
+    fireEvent.click(screen.getByRole('button', { name: /Show episodes/ }));
+    // Fails if the banner drops the callback: an episode's ban list and media status would go stale.
+    expect(panelProps.calls.at(-1)!.onActionComplete).toBe(onActionComplete);
+  });
+
+  it('numbers an episode whose d tag has surrounding spaces by its exact address', () => {
+    seriesState.value = ready(version(AUTHOR, ['vid-1', ' vid-2 ']));
+    render(<EpisodeBanner episode={episode(' vid-2 ')} />);
+    // Fails if d is trimmed before the lookup: the coordinate would no longer match.
+    expect(screen.getByText('Episode 2 of My Show')).toBeInTheDocument();
+  });
 });
