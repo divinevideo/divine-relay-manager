@@ -1,6 +1,7 @@
 // ABOUTME: The toast for an unban, worded from what the worker said became of the timed
 // ABOUTME: suspension. Never says it ended or resumed when the outcome says otherwise.
 import type { UnbanOutcome } from '@/lib/adminApi';
+import { AUDIT_NOT_RECORDED } from '@/lib/auditToast';
 import { SUSPENSION_END_UNAVAILABLE } from '@/lib/suspensionEndText';
 import { formatSuspensionEnd } from '../../shared/suspension';
 
@@ -9,7 +10,6 @@ import { formatSuspensionEnd } from '../../shared/suspension';
 
 export interface UnbanToast { title: string; description?: string; variant?: 'destructive' }
 
-const AUDIT_NOT_RECORDED = 'Action applied; audit log not recorded';
 const CHECK_ACCOUNT = 'Check the account before acting again.';
 const STILL_NO_END = 'User unbanned. Still suspended, no end date';
 

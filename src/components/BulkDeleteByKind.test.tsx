@@ -894,6 +894,40 @@ describe('BulkDeleteByKind inside a list item', () => {
     await closed();
   });
 
+  it('records the report the delete was started from, even if the pane moves to another report', async () => {
+    let finish!: () => void;
+    api.getBulkJobStatus.mockImplementation(() => new Promise((resolve) => { finish = () => resolve(job()); }));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const view = (reportId: string) => (
+      <QueryClientProvider client={qc}>
+        <BulkDeleteByKind pubkey={PUBKEY} getModeratorToken={() => MOD_TOKEN} seriesAddress={ADDR} reportId={reportId} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view(REPORT_ID));
+    await openAndPickReactions();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete 3 Reaction events' }));
+    await waitFor(() => expect(api.getBulkJobStatus).toHaveBeenCalled());
+
+    // Another report by the same author is now on screen when the job finishes.
+    rerender(view('e'.repeat(64)));
+    await act(async () => { finish(); });
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    expect(addressWrites()[0]).toMatchObject({ reportId: REPORT_ID });
+    await closed();
+  });
+
+  it('logs, rather than leaks, a failure while completing the job', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onComplete = vi.fn(() => { throw new Error('host refresh broke'); });
+    await run({}, { onComplete });
+
+    await waitFor(() => expect(onComplete).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining('completing the job failed'), expect.any(Error)));
+    error.mockRestore();
+    await closed();
+  });
+
   it('shows the outcome and refreshes the host only after the address write has landed', async () => {
     let settle!: () => void;
     api.logDecision.mockImplementation(() => new Promise<void>((resolve) => { settle = resolve; }));

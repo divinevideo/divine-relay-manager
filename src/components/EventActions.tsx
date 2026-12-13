@@ -5,6 +5,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { getToasts, useToast } from '@/hooks/useToast';
 import type { toast as showToast } from '@/hooks/useToast';
 import { useAdminApi, type ModeratorApi } from '@/hooks/useAdminApi';
+import { AUDIT_NOT_RECORDED, withAuditNote } from '@/lib/auditToast';
 import { listNotMarkedToast, recordOnSeries, SERIES_NOT_MARKED_HANDLED } from '@/lib/seriesDecision';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import type { ExpectedMediaState, ModerationAction } from '@/lib/adminApi';
@@ -387,7 +388,7 @@ export function EventActions({
         if (warning && handle && getToasts().some((t) => t.id === handle.id && t.open)) {
           handle.update({ ...withAuditNote(warning), id: handle.id });
         } else {
-          toast({ title: 'Action applied; audit log not recorded' });
+          toast({ title: AUDIT_NOT_RECORDED });
         }
         return false;
       })
@@ -432,11 +433,6 @@ export function EventActions({
     }
   };
 
-  const withAuditNote = (done: DoneToast): DoneToast => ({
-    ...done,
-    description: done.description ? `${done.description}; audit log not recorded` : 'Audit log not recorded',
-  });
-
   // What an action's toast says, with whatever failed to be recorded before it
   // showed. A list item that was not marked handled leads, and carries the rest.
   const doneWithNotes = (done: DoneToast, shown: ShownToast): DoneToast => {
@@ -450,7 +446,7 @@ export function EventActions({
     } else if (shown.listNotMarked) {
       toast({ title: SERIES_NOT_MARKED_HANDLED, ...(shown.auditFailed && { description: 'Audit log not recorded' }) });
     } else if (shown.auditFailed) {
-      toast({ title: 'Action applied; audit log not recorded' });
+      toast({ title: AUDIT_NOT_RECORDED });
     }
   };
 

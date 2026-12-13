@@ -194,45 +194,51 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     refetchOnWindowFocus: false,
   });
 
-  // The login and the list the job was started from, taken at the click: the
+  // The login, the list and the report the job was started from, taken at the click: the
   // job finishes later, and the pane may be on another report by then.
-  const listRef = useRef<{ act: ModeratorApi; address: string }>();
+  const listRef = useRef<{ act: ModeratorApi; address: string; reportId?: string }>();
+
+  const finishJob = async (job: BulkJob) => {
+    const outcome = describeOutcome(job, expected, contentHidden);
+    const outcomeToast = outcome.clean || outcome.neutral
+      ? { title: outcome.title, description: outcome.description }
+      : { title: outcome.title, description: outcome.description, variant: "destructive" as const, className: WRAP_IDS };
+    // Inside a list's report item, a job that changed something is recorded on
+    // the list's address, awaited (it never rejects) so the queue is refreshed
+    // only once it has landed. A job that failed before touching anything
+    // changed nothing, so it marks nothing handled.
+    const list = listRef.current;
+    let listNotMarked = false;
+    if (list && !bulkJobChangedNothing(job)) {
+      await recordOnSeries(list.act, list.address, {
+        action: "bulk_delete_kind",
+        reason: `Bulk delete: kind ${job.kind ?? expected?.kind}, ${job.eventsProcessed} event(s)`,
+        reportId: list.reportId,
+      }, {
+        onRecorded: () => {},
+        onFailed: (e) => {
+          console.warn("[BulkDeleteByKind] list audit log failed", e);
+          listNotMarked = true;
+        },
+      });
+    }
+    toast(listNotMarked ? listNotMarkedToast(outcomeToast) : outcomeToast);
+    queryClient.invalidateQueries({ queryKey: ["bulk-kind-counts", pubkey] });
+    queryClient.invalidateQueries({ queryKey: ["user-stats"] });
+    queryClient.invalidateQueries({ queryKey: ["relay-events"] });
+    if (outcome.clean) {
+      setReason("");
+      setDialogOpen(false);
+    }
+    onComplete?.();
+  };
 
   const bulkJob = useBulkModerateJob({
     pubkey,
-    onComplete: async (job) => {
-      const outcome = describeOutcome(job, expected, contentHidden);
-      const outcomeToast = outcome.clean || outcome.neutral
-        ? { title: outcome.title, description: outcome.description }
-        : { title: outcome.title, description: outcome.description, variant: "destructive" as const, className: WRAP_IDS };
-      // Inside a list's report item, a job that changed something is recorded on
-      // the list's address, awaited (it never rejects) so the queue is refreshed
-      // only once it has landed. A job that failed before touching anything
-      // changed nothing, so it marks nothing handled.
-      const list = listRef.current;
-      let listNotMarked = false;
-      if (list && !bulkJobChangedNothing(job)) {
-        await recordOnSeries(list.act, list.address, {
-          action: "bulk_delete_kind",
-          reason: `Bulk delete: kind ${job.kind ?? expected?.kind}, ${job.eventsProcessed} event(s)`,
-          reportId,
-        }, {
-          onRecorded: () => {},
-          onFailed: (e) => {
-            console.warn("[BulkDeleteByKind] list audit log failed", e);
-            listNotMarked = true;
-          },
-        });
-      }
-      toast(listNotMarked ? listNotMarkedToast(outcomeToast) : outcomeToast);
-      queryClient.invalidateQueries({ queryKey: ["bulk-kind-counts", pubkey] });
-      queryClient.invalidateQueries({ queryKey: ["user-stats"] });
-      queryClient.invalidateQueries({ queryKey: ["relay-events"] });
-      if (outcome.clean) {
-        setReason("");
-        setDialogOpen(false);
-      }
-      onComplete?.();
+    // useBulkModerateJob calls this as (job) => void, so a rejection would go
+    // unhandled; log it here instead.
+    onComplete: (job) => {
+      finishJob(job).catch((e) => console.error("[BulkDeleteByKind] completing the job failed", e));
     },
     onError: (error, target) => {
       // Like Delete All Content, the worker refuses a bulk job on an account
@@ -271,7 +277,7 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     if (!counts) return;
     const loginToken = getModeratorToken(); // take the login at the click
     const kind = Number(selectedKind);
-    listRef.current = seriesAddress ? { act: api.asModerator(loginToken), address: seriesAddress } : undefined;
+    listRef.current = seriesAddress ? { act: api.asModerator(loginToken), address: seriesAddress, reportId } : undefined;
     setStarting(true);
     try {
       const confirmed = { count: selectedCount ?? 0, complete: counts.complete, kind };

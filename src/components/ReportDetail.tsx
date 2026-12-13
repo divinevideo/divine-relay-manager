@@ -61,6 +61,7 @@ import { invalidateResolutionState } from "@/lib/queueInvalidation";
 import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
+import { AUDIT_NOT_RECORDED, withAuditNote } from "@/lib/auditToast";
 import { latestHandlingAcross, listNotMarkedToast, recordOnSeries, SERIES_NOT_MARKED_HANDLED } from "@/lib/seriesDecision";
 import { AccountHistoryCard } from "@/components/AccountHistory";
 import { DecisionList } from "@/components/DecisionList";
@@ -162,11 +163,6 @@ const ACCOUNT_HANDLED_BEFORE_PROMPT =
   "This account was handled before. Does this report, with the account's current state, change the call?";
 
 type ReviewToast = { title: string; description?: string; variant?: 'destructive'; duration?: number };
-const AUDIT_NOT_RECORDED = 'Action applied; audit log not recorded';
-const withAuditNote = (done: ReviewToast): ReviewToast => ({
-  ...done,
-  description: done.description ? `${done.description}; audit log not recorded` : 'Audit log not recorded',
-});
 
 // What Dismiss or Mark reviewed tells the moderator, from what the worker did.
 // Also what a failed audit or list write joins, rather than replaces.
@@ -282,9 +278,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // One toast shows at a time, so a list item that was not marked handled
   // carries what the action showed rather than replacing it.
   const withListNote = <T extends { title: string; description?: string }>(shown: T, notMarked: boolean): T =>
-    notMarked
-      ? { ...shown, title: SERIES_NOT_MARKED_HANDLED, description: [shown.title, shown.description].filter(Boolean).join('. ') }
-      : shown;
+    notMarked ? listNotMarkedToast(shown) : shown;
 
   const { config } = useAppContext();
   const navigate = useNavigate();

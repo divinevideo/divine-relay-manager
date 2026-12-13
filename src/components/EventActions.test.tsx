@@ -2302,7 +2302,11 @@ describe('EventActions inside a list item', () => {
     expect(toast).toHaveBeenCalledTimes(1);
   });
 
-  it('says both when the audit write and the address write fail, in one toast', async () => {
+  // The app shows one toast at a time and only changes one in place when it is a
+  // warning (Ban's "review state not recorded"), so that is the toast that can
+  // still be open when both audit writes fail.
+  it('says both when the audit write and the address write fail, in the warning toast', async () => {
+    api.hideEvent.mockResolvedValue({ success: true, recorded: false });
     api.logDecision.mockImplementation(slowFailure);
     const shown = openToast();
     toast.mockReturnValueOnce(shown);
@@ -2310,12 +2314,15 @@ describe('EventActions inside a list item', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Ban Event/i }));
 
-    // The audit failure replaced the plain toast first, so the last word is the
-    // address failure, which says the audit log failed too.
-    await waitFor(() => expect(shown.update).toHaveBeenLastCalledWith(expect.objectContaining({
+    // The audit failure changed the warning first; the last word is the address
+    // failure, which keeps the warning, its severity and the audit failure.
+    await waitFor(() => expect(shown.update).toHaveBeenLastCalledWith({
+      id: 'action-toast',
       title: "Action applied; the list's report item was not marked handled",
-      description: expect.stringMatching(/audit log not recorded/i),
-    })));
+      description: 'Event banned; review state not recorded. Audit log not recorded',
+      variant: 'destructive',
+    }));
+    expect(toast).toHaveBeenCalledTimes(1);
   });
 
   it('says both on a toast of its own once the action toast is closed', async () => {

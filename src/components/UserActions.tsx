@@ -11,6 +11,7 @@ import { suspendBannedEventReads, useBannedEventApiUrl } from '@/lib/bannedEvent
 import { markRestored, resetAccountContentReads, runHidingAction, useRestoreEnvironment } from '@/lib/userStatsCache';
 import { banFailureToast, banSuccessNote, refreshAfterUnconfirmedBan } from '@/lib/banFeedback';
 import { invalidateResolutionState } from '@/lib/queueInvalidation';
+import { AUDIT_NOT_RECORDED } from '@/lib/auditToast';
 import { bulkJobChangedNothing, listNotMarkedToast, recordOnSeries } from '@/lib/seriesDecision';
 import { isTerminal, useBulkModerateJob } from '@/hooks/useBulkModerateJob';
 import { useBulkJobNotes } from '@/hooks/useBulkJobNotes';
@@ -32,7 +33,6 @@ import { UserX, UserCheck, ShieldAlert, Trash2, Pause, Play, ArrowRight, Calenda
 // Approved wording; BulkDeleteByKind keeps its own dialog-specific variant on purpose.
 const LOST_TRACK_TITLE = 'Lost track of the bulk action';
 const LOST_TRACK_BODY = 'It may still be running on the server. Wait a minute and check again before running it again.';
-const AUDIT_NOT_RECORDED = 'Action applied; audit log not recorded';
 
 // One toast for a suspend (the app shows one at a time), most important first:
 // a timer record that was not written, then a missing decision row, then plain
