@@ -5,6 +5,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
+import { nip19 } from 'nostr-tools';
 import TestApp from '@/test/TestApp';
 import { EMPTY_RESOLVED_PAGE } from '@/test/resolvedHistory';
 import { useIsMobile } from '@/hooks/useIsMobile';
@@ -135,6 +136,15 @@ describe('the queue groups list reports by address', () => {
 
     await screen.findByText('Video List');
     expect(rowKeys()).toEqual([ROW_KEY]);
+  });
+
+  it("shows a series row's address as its naddr encoding", async () => {
+    // Fails if TargetId encodes an address target as a note or leaves it as the raw coordinate.
+    stubWorker([R1]);
+    renderQueue();
+
+    const naddr = nip19.naddrEncode({ kind: 30005, pubkey: AUTHOR, identifier: D });
+    expect((await screen.findAllByText(naddr)).length).toBeGreaterThan(0);
   });
 
   it('hides a series row once its address is handled, after both reports', async () => {

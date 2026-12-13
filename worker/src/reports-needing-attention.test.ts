@@ -360,6 +360,9 @@ describe('list reports (series)', () => {
 
   it('keeps a report whose tags are malformed', () => {
     const bad = { id: '3'.repeat(64), created_at: 5, tags: [null, ['a'], ['e', V1]] as unknown as string[][] };
-    expect(selectReportsNeedingAttention([bad], new Map(), new Set()).events).toHaveLength(1);
+    const good = r('4'.repeat(64), 6, V2);
+    // The valid report after the bad one is kept too: the loop goes on past it.
+    expect(selectReportsNeedingAttention([bad, good], new Map(), new Set()).events.map(e => e.id))
+      .toEqual(['3'.repeat(64), '4'.repeat(64)]);
   });
 });

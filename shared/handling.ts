@@ -12,6 +12,8 @@ export const REOPENED_ACTION = 'reopened';
 // Stands in for a resolution label in a target's history.
 const LABEL_ACTION = 'resolution_label';
 
+// target_type is 'event', 'pubkey' or 'address' (a list's `<kind>:<pubkey>:<d>`
+// coordinate); any other type is ignored.
 export interface HandlingRow {
   target_type: string;
   target_id: string;

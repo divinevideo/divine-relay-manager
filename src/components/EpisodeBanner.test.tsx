@@ -84,7 +84,7 @@ describe('EpisodeBanner', () => {
     render(<EpisodeBanner episode={episode()} />);
     // Fails if loading falls through to the not-found line.
     expect(screen.queryByText(/couldn't be found/)).not.toBeInTheDocument();
-    expect(screen.getByTestId('episode-banner-loading')).toBeInTheDocument();
+    expect(screen.getByTestId('episode-banner-loading')).toHaveTextContent('Looking up the series…');
   });
 
   it("doesn't link to a queue item the queue doesn't hold", () => {

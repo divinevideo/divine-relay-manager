@@ -6,6 +6,7 @@ import type { BulkJob, ModerationDecision } from '@/lib/adminApi';
 import { AUTO_HIDE_ACTION, AUTO_HIDE_ACTIONS } from '@/lib/constants';
 import { REOPENED_ACTION, isHumanHandling } from '../../shared/handling';
 import { toUtcIso } from '../../shared/age-review';
+import { withAuditNote } from '@/lib/auditToast';
 
 // Every auto-hide action except the three that leave the report waiting for a
 // moderator: a skipped, failed or pending hide records history without handling
@@ -64,6 +65,15 @@ export function listNotMarkedToast<T extends { title: string; description?: stri
     title: SERIES_NOT_MARKED_HANDLED,
     description: [shown.title, shown.description].filter(Boolean).join('. '),
   };
+}
+
+/**
+ * The toast for a list's report item that was not marked handled, when the
+ * action showed no toast of its own to carry it. Where the audit write also
+ * failed, the one toast says both.
+ */
+export function listNotMarkedAloneToast(auditFailed: boolean): { title: string; description?: string } {
+  return { title: SERIES_NOT_MARKED_HANDLED, ...(auditFailed && withAuditNote({})) };
 }
 
 /**

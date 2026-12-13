@@ -62,7 +62,7 @@ import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
 import { AUDIT_NOT_RECORDED, withAuditNote } from "@/lib/auditToast";
-import { latestHandlingAcross, listNotMarkedToast, recordOnSeries, SERIES_NOT_MARKED_HANDLED } from "@/lib/seriesDecision";
+import { latestHandlingAcross, listNotMarkedAloneToast, listNotMarkedToast, recordOnSeries } from "@/lib/seriesDecision";
 import { AccountHistoryCard } from "@/components/AccountHistory";
 import { DecisionList } from "@/components/DecisionList";
 import { HiveAIReport } from "@/components/HiveAIReport";
@@ -241,7 +241,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 // One toast, saying both where both writes failed.
                 toast(done
                   ? listNotMarkedToast(versionLogged ? done : withAuditNote(done))
-                  : { title: SERIES_NOT_MARKED_HANDLED, ...(!versionLogged && { description: 'Audit log not recorded' }) });
+                  : listNotMarkedAloneToast(!versionLogged));
               },
             },
           );
@@ -974,6 +974,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
     || classifyReport(report).csamSignal
     || hasCsamSignal(allReportsForTarget ?? []);
 
+  // The series the displayed video is an episode of, if it names one.
+  const displayedEpisodeSeries = displayEvent ? episodeSeriesAddress(displayEvent) : null;
+
   // Scroll the whole pane, not just an inner region. On a short viewport the
   // tall action footer used to starve the content area (it was a shrink-0 block
   // outside the scroll), squeezing the report context to a sliver and making it
@@ -1376,10 +1379,10 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                   <span className="text-xs text-red-600/70 dark:text-red-400/70">Content retrieved via admin API</span>
                 </div>
               )}
-              {displayEvent && episodeSeriesAddress(displayEvent) && (
+              {displayEvent && displayedEpisodeSeries && (
                 <EpisodeBanner
                   episode={displayEvent}
-                  seriesItem={seriesItems?.get(episodeSeriesAddress(displayEvent)!)}
+                  seriesItem={seriesItems?.get(displayedEpisodeSeries)}
                   onOpenSeriesItem={onOpenReport}
                 />
               )}

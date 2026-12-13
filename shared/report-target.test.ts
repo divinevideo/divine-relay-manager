@@ -64,7 +64,7 @@ describe('getGroupTarget', () => {
       .toEqual({ type: 'address', value: `30005:${PK}:show` });
   });
   it('groups an address-only report (no e or p) by the address', () => {
-    expect(getGroupTarget({ tags: [A] })?.type).toBe('address');
+    expect(getGroupTarget({ tags: [A] })).toEqual({ type: 'address', value: `30005:${PK}:show` });
   });
   it('falls back to getReportTarget when the a tag names no list', () => {
     expect(getGroupTarget({ tags: [['e', V1], ['a', `34236:${PK}:vid`]] })).toEqual({ type: 'event', value: V1 });

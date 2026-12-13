@@ -182,7 +182,7 @@ describe('reportStatus', () => {
 const ADDR = `30005:${'ab'.repeat(32)}:show`, AKEY = `address:${ADDR}`;
 const V1 = 'e1'.repeat(32), V2 = 'e2'.repeat(32);
 const arow = (action: string, at: number) => row(action, at, { target_type: 'address', target_id: ADDR });
-const vrow = (id: string, action: string, at: number) => row(action, at, { target_id: id });
+const vrow = (id: string, action: string, at: number | null) => row(action, at, { target_id: id });
 const pair = (v: string) => ({ groupKey: AKEY, versionKey: `event:${v}` });
 
 describe('address handling', () => {
@@ -204,6 +204,16 @@ describe('address handling', () => {
     });
     it('lets a reopen on the address cancel an older decision on the version', () => {
       const m = versionedHandling([vrow(V1, 'ban_event', 100), arow(REOPENED_ACTION, 200)], [], [pair(V1)]);
+      expect(m.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
+    });
+    it('lets a reopen on the version cancel an older decision on the address', () => {
+      const m = versionedHandling([arow('reviewed', 100), vrow(V1, REOPENED_ACTION, 200)], [], [pair(V1)]);
+      expect(m.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
+    });
+    it('lets a reopen on the address supersede an undated human row on the version', () => {
+      const undated = versionedHandling([vrow(V1, 'ban_event', null)], [], [pair(V1)]);
+      expect(undated.get(versionedHandlingKey(pair(V1)))?.handledAt).toBeNull();
+      const m = versionedHandling([vrow(V1, 'ban_event', null), arow(REOPENED_ACTION, 200)], [], [pair(V1)]);
       expect(m.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
     });
     it('counts a resolution label on the version', () => {

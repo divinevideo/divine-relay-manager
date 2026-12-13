@@ -31,7 +31,7 @@ export function EpisodeBanner({ episode, seriesItem, onOpenSeriesItem }: Episode
 
   // Quiet while the read settles: never claim the series is missing before we know.
   if (series.status === 'loading') {
-    return <p data-testid="episode-banner-loading" className="text-sm text-muted-foreground">Looking up the series</p>;
+    return <p data-testid="episode-banner-loading" className="text-sm text-muted-foreground">Looking up the series…</p>;
   }
 
   // The author check guards against a version not by the episode's author. The

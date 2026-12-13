@@ -22,9 +22,9 @@ const ROW_CHUNK_SIZE = 1000;
 
 // The decision rows the handled-before rule reads (#324): every event,
 // pubkey and list-address row except auto-hide actions, with automated and
-// `reopened` rows included, because handlingByTarget (shared/handling.ts) is the one place that
-// decides which of them count. The worker feed and the screen both pass these
-// rows to it, so the two cannot disagree on a target.
+// `reopened` rows included, because handlingByTarget (shared/handling.ts) is
+// the one place that decides which of them count. The worker feed and the
+// screen both pass these rows to it, so the two cannot disagree on a target.
 //
 // `at` is unix seconds, or null for a row with no created_at. Uncapped and
 // keyset-paged on id. The result grows with decision rows, but carries no

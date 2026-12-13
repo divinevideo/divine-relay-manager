@@ -3,13 +3,22 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import type { ModeratorApi } from '@/hooks/useAdminApi';
-import { recordOnSeries, latestHandlingAcross } from './seriesDecision';
+import { recordOnSeries, latestHandlingAcross, listNotMarkedAloneToast, SERIES_NOT_MARKED_HANDLED } from './seriesDecision';
 
 const ADDR = '30005:' + 'a1'.repeat(32) + ':faves';
 
 function api(logDecision: ReturnType<typeof vi.fn>) {
   return { logDecision } as unknown as ModeratorApi;
 }
+
+describe('listNotMarkedAloneToast', () => {
+  it('is the bare title when the audit write landed', () => {
+    expect(listNotMarkedAloneToast(false)).toEqual({ title: SERIES_NOT_MARKED_HANDLED });
+  });
+  it('adds the failed audit note when the audit write did not land', () => {
+    expect(listNotMarkedAloneToast(true)).toEqual({ title: SERIES_NOT_MARKED_HANDLED, description: 'Audit log not recorded' });
+  });
+});
 
 describe('recordOnSeries', () => {
   it('writes the same action on the address', async () => {

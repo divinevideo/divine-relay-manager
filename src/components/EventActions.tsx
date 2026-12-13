@@ -6,7 +6,7 @@ import { getToasts, useToast } from '@/hooks/useToast';
 import type { toast as showToast } from '@/hooks/useToast';
 import { useAdminApi, type ModeratorApi } from '@/hooks/useAdminApi';
 import { AUDIT_NOT_RECORDED, withAuditNote } from '@/lib/auditToast';
-import { listNotMarkedToast, recordOnSeries, SERIES_NOT_MARKED_HANDLED } from '@/lib/seriesDecision';
+import { listNotMarkedAloneToast, listNotMarkedToast, recordOnSeries } from '@/lib/seriesDecision';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import type { ExpectedMediaState, ModerationAction } from '@/lib/adminApi';
 import { describeStateRefusal, expectedStateOf } from '@/lib/mediaState';
@@ -429,7 +429,7 @@ export function EventActions({
     if (shown?.toast && handle && getToasts().some((t) => t.id === handle.id && t.open)) {
       handle.update({ ...listNotMarkedToast(auditFailed ? withAuditNote(shown.toast) : shown.toast), id: handle.id });
     } else {
-      toast({ title: SERIES_NOT_MARKED_HANDLED, ...(auditFailed && { description: 'Audit log not recorded' }) });
+      toast(listNotMarkedAloneToast(auditFailed));
     }
   };
 
@@ -444,7 +444,7 @@ export function EventActions({
     if (shown.toast) {
       shown.handle = toast(doneWithNotes(shown.toast, shown));
     } else if (shown.listNotMarked) {
-      toast({ title: SERIES_NOT_MARKED_HANDLED, ...(shown.auditFailed && { description: 'Audit log not recorded' }) });
+      toast(listNotMarkedAloneToast(!!shown.auditFailed));
     } else if (shown.auditFailed) {
       toast({ title: AUDIT_NOT_RECORDED });
     }

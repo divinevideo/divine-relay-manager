@@ -46,6 +46,12 @@ describe('getReportedList', () => {
     expect(getReportedList({ tags: [['a', `30005:${AUTHOR}`]] })).toBeNull();
   });
 
+  it('ignores a coordinate with no d separator even when its last character could be dropped', () => {
+    // Without the missing-separator guard, slice(first + 1, -1) would trim this
+    // 65-character pubkey field down to a valid 64-hex pubkey and parse it.
+    expect(parseListAddress(`30005:${AUTHOR}a`)).toBeNull();
+  });
+
   it('finds the list coordinate among other a tags', () => {
     expect(getReportedList({
       tags: [['a', `34236:${AUTHOR}:clip`], ['a', `30000:${AUTHOR}:crew`]],

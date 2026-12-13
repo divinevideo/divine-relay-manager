@@ -7,6 +7,7 @@ import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useToast } from '@/hooks/useToast';
 import { TIMED_SUSPENSIONS_KEY } from '@/hooks/useTimedSuspensions';
 import { ApiError } from '@/lib/adminApi';
+import { AUDIT_NOT_RECORDED } from '@/lib/auditToast';
 import { invalidateResolutionState } from '@/lib/queueInvalidation';
 import { listNotMarkedToast, recordOnSeries } from '@/lib/seriesDecision';
 import { formatSuspensionEnd, type SuspensionDuration } from '../../shared/suspension';
@@ -65,7 +66,7 @@ export function useChangeSuspensionEnd(): UseMutationResult<
       // was not marked handled leads, and carries the rest.
       const shown = decisionRecorded
         ? { title: changed }
-        : { title: 'Action applied; audit log not recorded', description: changed };
+        : { title: AUDIT_NOT_RECORDED, description: changed };
       toast(listNotMarked ? listNotMarkedToast(shown) : shown);
       // The worker's decision can change which reports count as handled.
       queryClient.invalidateQueries({ queryKey: ['decisions'] });

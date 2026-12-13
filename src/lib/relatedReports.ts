@@ -29,8 +29,7 @@ export function splitRelatedReports(
       // bare ["p"] tag gives a pubkey target with no value. Guard it here, or one
       // hostile report would crash the pane for its whole account.
       if (typeof target.value === 'string' && target.value.toLowerCase() === userPubkey) userReports.push(r);
-    } else {
-      // An event or a list address.
+    } else if (target.type === 'event' || target.type === 'address') {
       // The read is by `p` tag, so an event report here names this account in
       // its `p` tag; the check keeps the card to reports that say so. A list
       // report names its owner the same way.
