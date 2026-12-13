@@ -93,8 +93,21 @@ describe('useSeries', () => {
       { kinds: [34236], authors: [AUTHOR], '#d': ['x', 'w'] },
       { kinds: [34236], authors: [OTHER], '#d': ['y'] },
       { kinds: [34235], authors: [AUTHOR], '#d': ['z'] },
-      { ids: [E] },
+      { ids: [E], kinds: [21, 22, 34235, 34236] },
     ]);
+  });
+
+  it('never offers a non-video event a plain list names by id', async () => {
+    // Fails if the id read keeps a returned event whose kind is not a video kind
+    // (the panel would then give another creator's post a permanent-delete control).
+    const E = 'c3'.repeat(32);
+    const note = { id: E, pubkey: OTHER, created_at: 5, kind: 1, tags: [], content: 'a post', sig: '' };
+    relayReturns([listEvent([['e', E]])], [note]);
+    const { result } = render();
+    await waitFor(() => expect(result.current.status).toBe('ready'));
+    const s = result.current as Extract<typeof result.current, { status: 'ready' }>;
+    expect(s.items).toHaveLength(1);
+    expect(s.items[0].event).toBeNull();
   });
 
   it('gives event null for a video the relay did not return, and keeps the newest per address', async () => {

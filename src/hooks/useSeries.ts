@@ -8,6 +8,7 @@ import { useAppContext } from '@/hooks/useAppContext';
 import { queryStrict } from '@/lib/relayRead';
 import { listAddressValue, type ReportedList } from '../../shared/list-report';
 import { listVideoRefs, MAX_ITEMS, type ListVideoRef } from '@/lib/series';
+import { VIDEO_KINDS, isVideoKind } from '@/lib/kindNames';
 
 const READ_TIMEOUT_MS = 5000;
 
@@ -57,7 +58,9 @@ function filtersFor(refs: ListVideoRef[]): NostrFilter[] {
     authors: [g.author],
     '#d': g.ds,
   }));
-  if (ids.length > 0) filters.push({ ids });
+  // A plain list's `e` refs name any event by id. Only videos get a row (and its
+  // delete controls), so the read asks for video kinds alone.
+  if (ids.length > 0) filters.push({ ids, kinds: [...VIDEO_KINDS] });
   return filters;
 }
 
@@ -90,6 +93,8 @@ export function useSeries(list: ReportedList | null): SeriesState {
       const byAddress = new Map<string, NostrEvent>();
       const byId = new Map<string, NostrEvent>();
       for (const v of videos) {
+        // The relay is not trusted to have honoured the kinds filter.
+        if (!isVideoKind(v.kind)) continue;
         byId.set(v.id.toLowerCase(), v);
         const d = dTag(v);
         if (d === null) continue;
