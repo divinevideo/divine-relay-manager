@@ -326,6 +326,32 @@ describe('GET /api/reports needs-attention mode, against real D1', () => {
     expect(history.events.map(e => e.id)).toEqual([id(2)]);
   });
 
+  // A reopen the old frontend wrote on a version between the cutoff and the
+  // deploy still reopens what the item inherited from that version, and never
+  // the list's own address decisions.
+  it("reopens a list item on a version reopen after the cutoff, and keeps one the address handled", async () => {
+    const ADDR1 = `30005:${'ab'.repeat(32)}:show`;
+    const ADDR2 = `30005:${'ab'.repeat(32)}:other`;
+    const V1 = 'c1'.repeat(32);
+    const V2 = 'c2'.repeat(32);
+    const tags = (v: string, a: string) => [['e', v], ['p', 'ab'.repeat(32)], ['a', a]];
+    const LATER = new Date((VERSION_DECISIONS_COUNT_BEFORE + 3600) * 1000).toISOString().replace('T', ' ').slice(0, 19);
+    stubRelay([
+      report(1, DECIDED_AT_S - 100, tags(V1, ADDR1)),
+      report(2, DECIDED_AT_S - 100, tags(V2, ADDR2)),
+    ]);
+    await decide('event', V1, 'ban_event', 'f'.repeat(64)); // DECIDED_AT, before the cutoff
+    await decide('event', V1, 'reopened', 'f'.repeat(64), LATER);
+    await decide('address', ADDR2, 'reviewed', 'f'.repeat(64)); // DECIDED_AT
+    await decide('event', V2, 'reopened', 'f'.repeat(64), LATER);
+
+    const feed = await (await get('/api/reports?needs_attention=1')).json() as { events: RelayEvent[] };
+    const history = await (await get('/api/reports/resolved?limit=50')).json() as { events: RelayEvent[] };
+
+    expect(feed.events.map(e => e.id)).toEqual([id(1)]);
+    expect(history.events.map(e => e.id)).toEqual([id(2)]);
+  });
+
   // A version's label from before the cutoff still handles its list item when
   // a newer label on the same version lands after the cutoff.
   it('keeps a list item handled by an old label on its version once a newer label lands', async () => {

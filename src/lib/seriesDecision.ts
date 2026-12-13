@@ -34,10 +34,11 @@ export function latestHandlingSinceReopen<T extends { action: string; moderator_
 /**
  * What handled a list's report item, from the list address's decisions and the
  * version's own from before the address grouping began, as the queue reads
- * them (VERSION_DECISIONS_COUNT_BEFORE in shared/handling.ts): a version's own
- * action since then acts on that version only. A reopen on the address ends
- * the handling written before it, version rows included. Merged newest first
- * by time, then by id (one table, one sequence).
+ * them (versionedHandling in shared/handling.ts): a version's own action since
+ * then acts on that version only. A reopen on the address ends the handling
+ * written before it, version rows included. A reopen on the version, at any
+ * date, ends only the version's own older handling: the address's decisions
+ * stand. Merged newest first by time, then by id (one table, one sequence).
  */
 export function latestHandlingAcross(
   versionRows: readonly ModerationDecision[],
@@ -48,11 +49,16 @@ export function latestHandlingAcross(
     const ms = iso ? Date.parse(iso) : NaN;
     return Number.isNaN(ms) ? 0 : ms;
   };
+  const newestFirst = (list: readonly ModerationDecision[]) => [...list].sort((a, b) => at(b) - at(a) || b.id - a.id);
   // An unreadable date reads as 0, the oldest, as the worker reads an undated row.
   const before = VERSION_DECISIONS_COUNT_BEFORE * 1000;
-  const merged = [...versionRows.filter((row) => at(row) < before), ...addressRows]
-    .sort((a, b) => at(b) - at(a) || b.id - a.id);
-  return latestHandlingSinceReopen(merged);
+  const fromAddress = latestHandlingSinceReopen(newestFirst(addressRows));
+  const fromVersion = latestHandlingSinceReopen(newestFirst([
+    ...versionRows.filter((row) => row.action === REOPENED_ACTION || at(row) < before),
+    ...addressRows.filter((row) => row.action === REOPENED_ACTION),
+  ]));
+  if (!fromAddress || !fromVersion) return fromAddress ?? fromVersion;
+  return newestFirst([fromAddress, fromVersion])[0];
 }
 
 /** The one toast a failed address write shows. */

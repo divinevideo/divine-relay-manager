@@ -4,6 +4,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ModeratorApi } from '@/hooks/useAdminApi';
 import { recordOnSeries, latestHandlingAcross, listNotMarkedAloneToast, SERIES_NOT_MARKED_HANDLED, bulkJobLanded } from './seriesDecision';
+import { VERSION_DECISIONS_COUNT_BEFORE } from '../../shared/handling';
 
 const ADDR = '30005:' + 'a1'.repeat(32) + ':faves';
 
@@ -124,6 +125,43 @@ describe('latestHandlingAcross', () => {
     const v = [row(3, 'ban_event', '2026-10-04 10:00:00'), row(1, 'ban_event', '2026-10-02 10:00:00')];
     const a = [row(2, 'reopened', '2026-10-03 10:00:00')];
     expect(latestHandlingAcross(v, a)?.id).toBe(3);
+  });
+
+  // A version reopen fences only what the item inherits from the version, at
+  // any date (the old frontend wrote reopens there until the deploy); the
+  // address's own decisions stand.
+  const afterCutoff = new Date((VERSION_DECISIONS_COUNT_BEFORE + 86_400) * 1000).toISOString().replace('T', ' ').slice(0, 19);
+
+  it("lets a version reopen after the cutoff end the version's older handling", () => {
+    const v = [row(2, 'reopened', afterCutoff), row(1, 'ban_event', '2026-10-02 10:00:00')];
+    expect(latestHandlingAcross(v, [])).toBeUndefined();
+  });
+
+  it('does not let a version reopen end an older address decision', () => {
+    const v = [row(2, 'reopened', '2026-10-03 10:00:00'), row(1, 'ban_event', '2026-10-01 10:00:00')];
+    const a = [row(3, 'reviewed', '2026-10-02 10:00:00')];
+    expect(latestHandlingAcross(v, a)?.id).toBe(3);
+  });
+
+  it('does not let a version reopen after the cutoff end an older address decision', () => {
+    const v = [row(2, 'reopened', afterCutoff)];
+    const a = [row(3, 'reviewed', '2026-10-02 10:00:00')];
+    expect(latestHandlingAcross(v, a)?.id).toBe(3);
+  });
+
+  it('keeps the address reopen ending version handling older than it, after a version reopen', () => {
+    const v = [row(1, 'ban_event', '2026-10-02 10:00:00')];
+    const a = [row(3, 'reopened', '2026-10-04 10:00:00'), row(2, 'reviewed', '2026-10-01 10:00:00')];
+    expect(latestHandlingAcross(v, a)).toBeUndefined();
+  });
+
+  it.each([
+    ['the address', '2026-10-01 10:00:00', '2026-10-03 10:00:00', 3],
+    ['the version', '2026-10-04 10:00:00', '2026-10-03 10:00:00', 1],
+  ])('picks the newer handling when %s acted last', (_who, versionAt, addressAt, expected) => {
+    const v = [row(1, 'ban_event', versionAt)];
+    const a = [row(3, 'reviewed', addressAt)];
+    expect(latestHandlingAcross(v, a)?.id).toBe(expected);
   });
 
   it('does not count a skipped auto-hide as handling', () => {

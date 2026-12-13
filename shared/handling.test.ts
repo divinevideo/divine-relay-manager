@@ -207,8 +207,14 @@ describe('address handling', () => {
       const m = versionedHandling([vrow(V1, 'ban_event', 100), arow(REOPENED_ACTION, 200)], [], [pair(V1)]);
       expect(m.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
     });
-    it('lets a reopen on the version cancel an older decision on the address', () => {
+    // A reopen on a version fences only what the item inherits from that
+    // version; the address's own decisions are the list's, and stand.
+    it('leaves an older decision on the address standing after a reopen on the version', () => {
       const m = versionedHandling([arow('reviewed', 100), vrow(V1, REOPENED_ACTION, 200)], [], [pair(V1)]);
+      expect(m.get(versionedHandlingKey(pair(V1)))?.handledAt).toBe(100);
+    });
+    it("lets a reopen on the version end the version's own older decision", () => {
+      const m = versionedHandling([vrow(V1, 'ban_event', 100), vrow(V1, REOPENED_ACTION, 200)], [], [pair(V1)]);
       expect(m.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
     });
     it('lets a reopen on the address supersede an undated human row on the version', () => {
@@ -247,6 +253,39 @@ describe('address handling', () => {
       it('reads a plain event report by the newest label, not listAt', () => {
         const m = handlingByTarget([], [{ type: 'event', value: V1, at: LATER, listAt: 120 }]);
         expect(m.get(`event:${V1}`)?.handledAt).toBe(LATER);
+      });
+      // A reopen the old frontend wrote on the version between the cutoff and
+      // the deploy still ends the handling the item inherits from the version.
+      it("still counts a reopen on the version as ending the version's older handling", () => {
+        const m = versionedHandling([vrow(V1, 'ban_event', 100), vrow(V1, REOPENED_ACTION, LATER)], [], [pair(V1)]);
+        expect(m.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
+      });
+      it("still counts a reopen on the version as ending the version's older label", () => {
+        const m = versionedHandling([vrow(V1, REOPENED_ACTION, LATER)], [{ type: 'event', value: V1, at: 120 }], [pair(V1)]);
+        expect(m.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
+      });
+      it("still counts a reopen on the version as ending the version's undated handling", () => {
+        const m = versionedHandling([vrow(V1, 'ban_event', null), vrow(V1, REOPENED_ACTION, LATER)], [], [pair(V1)]);
+        expect(m.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
+      });
+      it('leaves the address decisions standing after a later reopen on the version', () => {
+        const m = versionedHandling(
+          [vrow(V1, 'ban_event', 50), arow('reviewed', 100), arow('dismissed', LATER + 5), vrow(V1, REOPENED_ACTION, LATER + 10)],
+          [],
+          [pair(V1)],
+        );
+        expect(m.get(versionedHandlingKey(pair(V1)))?.handledAt).toBe(LATER + 5);
+      });
+      it('leaves an undated address decision standing after a reopen on the version', () => {
+        const m = versionedHandling([arow('reviewed', null), vrow(V1, REOPENED_ACTION, LATER)], [], [pair(V1)]);
+        expect(m.get(versionedHandlingKey(pair(V1)))?.handledAt).toBeNull();
+      });
+      it('lists the reopen on the version in the history', () => {
+        const m = versionedHandling([arow('reviewed', 100), vrow(V1, REOPENED_ACTION, LATER)], [], [pair(V1)]);
+        expect(m.get(versionedHandlingKey(pair(V1)))?.history).toEqual([
+          { action: REOPENED_ACTION, at: LATER },
+          { action: 'reviewed', at: 100 },
+        ]);
       });
       it("does not count a later resolution label on the version", () => {
         const m = versionedHandling([], [{ type: 'event', value: V1, at: LATER }], [pair(V1)]);

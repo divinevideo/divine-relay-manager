@@ -96,14 +96,37 @@ function addLabel(p: Pending, at: number): void {
   p.labelHistory.push({ action: LABEL_ACTION, at });
 }
 
+function latestReopen(p: Pending): number {
+  return p.reopenDated.length ? Math.max(...p.reopenDated) : -Infinity;
+}
+
+interface Standing {
+  dated: number[];
+  undated: boolean;
+}
+
+// The handling in `p` that the reopens in `fences` leave standing: the dated
+// handling after the latest of them, and the undated handling if none of them
+// has a reopen. A reopen supersedes undated rows, which predate every dated row.
+function standing(p: Pending, fences: readonly Pending[]): Standing {
+  const reopenedAt = Math.max(...fences.map(latestReopen));
+  return {
+    dated: p.humanDated.filter(at => at > reopenedAt),
+    undated: p.hasUndatedHuman && !fences.some(f => f.hasReopen),
+  };
+}
+
 function entryOf(p: Pending): HandlingEntry | null {
-  // Only handling after the latest reopen counts. A reopen also supersedes
-  // undated rows, which predate every dated row.
-  const reopenedAt = p.reopenDated.length ? Math.max(...p.reopenDated) : -Infinity;
-  const after = p.humanDated.filter(at => at > reopenedAt);
+  return entryFrom([standing(p, [p])], p);
+}
+
+// The entry for what `parts` leave standing, listing the rows and labels in
+// `listed`.
+function entryFrom(parts: readonly Standing[], listed: Pending): HandlingEntry | null {
+  const after = parts.flatMap(part => part.dated);
   let handledAt: number | null;
   if (after.length) handledAt = Math.max(...after);
-  else if (p.hasUndatedHuman && !p.hasReopen) handledAt = null;
+  else if (parts.some(part => part.undated)) handledAt = null;
   else return null;
 
   // Rows arrive in the order they were written, and decisions are dated to
@@ -111,7 +134,7 @@ function entryOf(p: Pending): HandlingEntry | null {
   // first, the stable sort lists them newest first. A label goes after the
   // rows, so in the same second it lists as the older entry: dismissing a
   // report publishes its label first, then logs the decision.
-  const history = [...p.rowHistory].reverse().concat(p.labelHistory).sort((a, b) => {
+  const history = [...listed.rowHistory].reverse().concat(listed.labelHistory).sort((a, b) => {
     if (a.at === null) return b.at === null ? 0 : 1;
     if (b.at === null) return -1;
     return b.at - a.at;
@@ -160,9 +183,14 @@ export function handlingByTarget(
 // report had when it was its own item, and keeps the worker's resolved-history
 // page, which sees only one page of reports, consistent with the feed.
 //
-// The merge is by row, in written order, not by merging two finished entries:
-// a reopen on either key cancels what was written before it on both, so a
+// The merge is by row, in written order, not by merging two finished entries.
+// A reopen on the address ends what was written before it on both keys, so a
 // Reopen on the address brings back a report an old version decision handled.
+// A reopen on the version ends only what the item inherits from the version:
+// the address's own decisions are the list's, and stand. A version reopen
+// counts at any date, unlike the version's handling: the old frontend wrote
+// its reopens on the version until the deploy, and one written after the
+// cutoff must still end what the version handled before it.
 export interface VersionPair {
   groupKey: string;
   versionKey: string;
@@ -208,33 +236,44 @@ export function versionedHandlingKey(pair: VersionPair): string {
   return JSON.stringify([pair.groupKey, pair.versionKey]);
 }
 
+interface VersionedSlot {
+  address: Pending;
+  version: Pending;
+  // Every row and label either one counts, for the history.
+  listed: Pending;
+}
+
 export function versionedHandling(
   rows: readonly HandlingRow[],
   labels: readonly HandlingLabel[],
   pairs: Iterable<VersionPair>,
 ): Map<string, HandlingEntry> {
-  const slots = new Map<string, Pending>();
-  const byKey = new Map<string, Pending[]>();
-  const index = (key: string, p: Pending) => {
+  const slots = new Map<string, VersionedSlot>();
+  const byKey = new Map<string, VersionedSlot[]>();
+  const index = (key: string, slot: VersionedSlot) => {
     const list = byKey.get(key);
-    if (list) list.push(p);
-    else byKey.set(key, [p]);
+    if (list) list.push(slot);
+    else byKey.set(key, [slot]);
   };
   for (const pair of pairs) {
     const id = versionedHandlingKey(pair);
     if (slots.has(id)) continue;
-    const p = newSlot();
-    slots.set(id, p);
-    index(pair.groupKey, p);
-    index(pair.versionKey, p);
+    const slot = { address: newSlot(), version: newSlot(), listed: newSlot() };
+    slots.set(id, slot);
+    index(pair.groupKey, slot);
+    index(pair.versionKey, slot);
   }
 
   for (const row of rows) {
     if (!isHandlingTarget(row.target_type)) continue;
     // The group key is always an address (versionPairOf), so any other row
     // reached a slot through its version key.
-    if (row.target_type !== 'address' && !countsForList(row.at)) continue;
-    for (const p of byKey.get(rowKey(row)) ?? []) addRow(p, row);
+    const onAddress = row.target_type === 'address';
+    if (!onAddress && row.action !== REOPENED_ACTION && !countsForList(row.at)) continue;
+    for (const slot of byKey.get(rowKey(row)) ?? []) {
+      addRow(onAddress ? slot.address : slot.version, row);
+      addRow(slot.listed, row);
+    }
   }
   // An address never carries a label: labels name an event or a pubkey, so
   // every label here is on a version. Its newest label from before the cutoff
@@ -242,12 +281,18 @@ export function versionedHandling(
   for (const label of labels) {
     const at = countsForList(label.at) ? label.at : label.listAt;
     if (at === undefined) continue;
-    for (const p of byKey.get(`${label.type}:${label.value}`) ?? []) addLabel(p, at);
+    for (const slot of byKey.get(`${label.type}:${label.value}`) ?? []) {
+      addLabel(slot.version, at);
+      addLabel(slot.listed, at);
+    }
   }
 
   const result = new Map<string, HandlingEntry>();
-  for (const [id, p] of slots) {
-    const entry = entryOf(p);
+  for (const [id, slot] of slots) {
+    const entry = entryFrom([
+      standing(slot.address, [slot.address]),
+      standing(slot.version, [slot.address, slot.version]),
+    ], slot.listed);
     if (entry) result.set(id, entry);
   }
   return result;
