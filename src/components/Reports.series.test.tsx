@@ -14,7 +14,8 @@ vi.mock('@/hooks/useIsMobile', () => ({ useIsMobile: vi.fn(() => false) }));
 
 // Renders which report the pane opened and the group target it was handed.
 vi.mock('@/components/ReportDetail', () => ({
-  ReportDetail: ({ report, groupTarget, seriesItems, handledBefore, queueHandled }: {
+  ReportDetail: ({ report, groupTarget, seriesItems, handledBefore, queueHandled, targetReportsMayBePartial }: {
+    targetReportsMayBePartial?: boolean;
     report: { id: string } | null;
     handledBefore?: unknown;
     queueHandled?: boolean;
@@ -28,6 +29,7 @@ vi.mock('@/components/ReportDetail', () => ({
         data-series-items={seriesItems?.size ?? 'none'}
         data-handled-before={handledBefore ? 'yes' : 'no'}
         data-queue-handled={queueHandled ? 'yes' : 'no'}
+        data-partial={targetReportsMayBePartial ? 'yes' : 'no'}
       >
         {report.id}
       </div>
@@ -77,14 +79,14 @@ function jsonResponse(body: unknown, status = 200) {
 
 type HandlingRow = { target_type: string; target_id: string; action: string; moderator_pubkey: string; at: number };
 
-function stubWorker(events: unknown[], handlingRows: HandlingRow[] = []) {
+function stubWorker(events: unknown[], handlingRows: HandlingRow[] = [], lookupEvents: unknown[] = []) {
   const lookups = { count: 0 };
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input instanceof Request ? input.url : input);
     if (url.includes('/api/reports/resolved')) return jsonResponse(EMPTY_RESOLVED_PAGE);
     if (url.includes('/api/reports?event=') || url.includes('/api/reports?pubkey=')) {
       lookups.count += 1;
-      return jsonResponse({ success: true, events: [] });
+      return jsonResponse({ success: true, events: lookupEvents });
     }
     if (url.includes('/api/reports')) return jsonResponse({ success: true, events, truncated: false });
     if (url.includes('/api/resolution-label-targets')) {
@@ -231,5 +233,20 @@ describe('the queue groups list reports by address', () => {
     // report's handling key.
     const detail = await openHandledBeforeSeriesReport();
     await waitFor(() => expect(detail).toHaveAttribute('data-queue-handled', 'yes'));
+  });
+
+  it('a deep link read by one version never counts as the series\' whole history', async () => {
+    // The lookup by one version's e tag returns that version's reports only,
+    // so the open series group stays partial. Fails if the targeted history is
+    // marked exact for an address group: the pane would then show every
+    // report as read and start media unhidden.
+    const { lookups } = stubWorker([PLAIN], [], [R1]);
+    window.history.pushState({}, '', `/reports?event=${V1}`);
+    renderQueue();
+
+    const detail = await screen.findByTestId('report-detail');
+    expect(lookups.count).toBe(1);
+    expect(detail).toHaveAttribute('data-group-type', 'address');
+    expect(detail).toHaveAttribute('data-partial', 'yes');
   });
 });

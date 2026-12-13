@@ -1894,6 +1894,8 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     // target is selected from them without the targeted lookup, so no floor mark.
     // A list's row is keyed by its address, not by the version a link names, so
     // an address group also matches when one of its reports names that event.
+    // A report that carries an `a` tag always groups by address, so a plain
+    // report on the same version cannot share the event: order does not matter.
     const inBulk = allConsolidated.find(
       c => (c.target.type === target.type && c.target.value === target.value)
         || (c.target.type === 'address' && c.reports.some(r => {
