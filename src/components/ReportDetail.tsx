@@ -83,7 +83,7 @@ import { RelatedReportsCard } from "@/components/RelatedReportsCard";
 import { ReportedListCard } from "@/components/ReportedListCard";
 import { SeriesPanel } from "@/components/SeriesPanel";
 import { EpisodeBanner } from "@/components/EpisodeBanner";
-import { episodeSeriesAddress } from "@/lib/series";
+import { episodeSeriesAddress, isSeriesList } from "@/lib/series";
 import { LIST_KIND, LIST_KIND_LABEL, isListKind, isVersionOf, parseListAddress } from "../../shared/list-report";
 import { canonicalHex64 } from "../../shared/hex-id";
 import type { ReportTarget } from "../../shared/report-target";
@@ -1967,7 +1967,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 // Only a version of the list counts for its item, and that
                 // version's Ban Event and Delete Event still do not (listVersion).
                 seriesAddress={eventSeriesAddress}
-                listVersion={!displayIsVersion ? undefined : seriesList?.kind === LIST_KIND.videos ? 'series' : 'list'}
+                // The note calls the list a series only when the shown version
+                // carries the series marker: the version the buttons act on.
+                listVersion={!displayIsVersion || !displayEvent ? undefined : isSeriesList(displayEvent) ? 'series' : 'list'}
               />
             )}
 

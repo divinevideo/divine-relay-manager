@@ -555,6 +555,13 @@ describe('ReportDetail: the list item is the address, not the report\'s own even
 
   it("gives the pane's post actions the address, as a version of the list", () => {
     renderDetail();
+    // LIST_EVENT is a plain video list: no series marker.
+    expect(mainEventActions()).toMatchObject({ seriesAddress: ADDR, listVersion: 'list' });
+  });
+
+  it('calls a marked series version a version of a series', () => {
+    reportCtx.event = { ...LIST_EVENT, tags: [...LIST_EVENT.tags, ['series', 'true']] };
+    renderDetail();
     expect(mainEventActions()).toMatchObject({ seriesAddress: ADDR, listVersion: 'series' });
   });
 
