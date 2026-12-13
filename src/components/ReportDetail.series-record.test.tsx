@@ -718,6 +718,26 @@ describe('ReportDetail: an address-only report', () => {
     expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ description: 'No target' }));
   });
 
+  // An e or p whose value is not an id still makes a target object; it names
+  // nothing a label can go on, so the address is the whole Dismiss.
+  it.each([
+    ['an e that is not 64-hex', { type: 'event', value: 'not-an-id' }],
+    ['a p that is not 64-hex', { type: 'pubkey', value: 'npub1notanid' }],
+    ['an e of 63 hex', { type: 'event', value: 'a'.repeat(63) }],
+  ])('takes the address-only Dismiss for a report with %s', async (_why, target) => {
+    reportCtx.target = target;
+    const onDismiss = vi.fn();
+    renderDetail({ report: ADDRESS_ONLY, onDismiss });
+
+    dismiss();
+
+    await waitFor(() => expect(onDismiss).toHaveBeenCalled());
+    expect(api.markAsReviewed).not.toHaveBeenCalled();
+    expect(lastCalls(api.logDecision)).toEqual([
+      expect.objectContaining({ targetType: 'address', targetId: ADDR, action: 'dismissed' }),
+    ]);
+  });
+
   it('a failed address write fails the Dismiss, and the report stays', async () => {
     api.logDecision.mockRejectedValue(new Error('down'));
     const onDismiss = vi.fn();
