@@ -81,7 +81,7 @@ import { RelatedReportsCard } from "@/components/RelatedReportsCard";
 import { ReportedListCard } from "@/components/ReportedListCard";
 import { LIST_KIND_LABEL, isListKind } from "../../shared/list-report";
 import { canonicalHex64 } from "../../shared/hex-id";
-import type { ReportTarget } from "../../shared/report-target";
+import type { VersionTarget } from "../../shared/report-target";
 import { toUtcIso } from "../../shared/age-review";
 import { handledBeforeBanText, type HandledBeforeView } from "@/lib/reportResolution";
 import type { NostrEvent } from "@nostrify/nostrify";
@@ -526,7 +526,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // flight cannot send it at another report.
   // Likewise the promise its toast makes, which depends on what was known
   // about the author's ban at the click.
-  type ReopenRequest = { target: ReportTarget | null; promise: string };
+  type ReopenRequest = { target: VersionTarget | null; promise: string };
 
   const reopenMutation = useMutation({
     mutationFn: async ({ target }: ReopenRequest) => {

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { getReportedList, LIST_KIND } from './list-report';
+import { getReportedList, LIST_KIND, parseListAddress, listAddressValue } from './list-report';
 
 // Full-length 64-char hex pubkey, never truncated.
 const AUTHOR = 'a'.repeat(64);
@@ -55,4 +55,18 @@ describe('getReportedList', () => {
   it('is null when the report carries no a tag', () => {
     expect(getReportedList({ tags: [['e', 'e'.repeat(64)], ['p', AUTHOR]] })).toBeNull();
   });
+});
+
+describe('parseListAddress', () => {
+  it('parses a series coordinate and lowercases the pubkey', () => {
+    expect(parseListAddress(`30005:${'AB'.repeat(32)}:my:show`))
+      .toEqual({ kind: 30005, pubkey: 'ab'.repeat(32), d: 'my:show' });
+  });
+  it.each(['30001:' + 'a'.repeat(64) + ':x', '3e4:' + 'a'.repeat(64) + ':x', '30005:zz:x', '30005'])(
+    'rejects %s', c => expect(parseListAddress(c)).toBeNull());
+});
+
+it('listAddressValue round-trips a parsed coordinate', () => {
+  const c = `30000:${'c'.repeat(64)}:a/b?c#d %e`;
+  expect(listAddressValue(parseListAddress(c)!)).toBe(c);
 });

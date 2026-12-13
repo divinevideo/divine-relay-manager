@@ -3,10 +3,10 @@
 
 import type { NostrEvent } from '@nostrify/nostrify';
 import { getReportCategory, getReportTargetIds } from '@/lib/constants';
-import { getReportTarget, reportTargetKey, type ReportTarget } from '../../shared/report-target';
+import { getReportTarget, reportTargetKey, type VersionTarget } from '../../shared/report-target';
 
 export interface ConsolidatedReport {
-  target: ReportTarget;
+  target: VersionTarget;
   reports: NostrEvent[];
   categories: string[];
   reporters: string[];
