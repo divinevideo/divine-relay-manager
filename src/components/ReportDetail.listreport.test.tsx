@@ -1,10 +1,10 @@
 // ABOUTME: Pins how a report against a Divine list reads to a moderator: the
 // ABOUTME: heading names the list type and a card shows its title and description.
 
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, within, fireEvent } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReportDetail } from './ReportDetail';
 import type { NostrEvent } from '@nostrify/nostrify';
 import type { ModerationStatus } from '@/hooks/useModerationStatus';
@@ -89,7 +89,8 @@ vi.mock('@/components/SeriesPanel', async (orig) => {
     },
   };
 });
-vi.mock('@/hooks/useSeries', () => ({ useSeries: () => ({ status: 'error' }) }));
+const seriesRead = vi.hoisted(() => ({ value: { status: 'error' } as { status: string } }));
+vi.mock('@/hooks/useSeries', () => ({ useSeries: () => seriesRead.value }));
 vi.mock('@/hooks/useRelayBanLists', async (orig) => ({
   ...(await orig<typeof import('@/hooks/useRelayBanLists')>()),
   useBannedEvents: () => ({ isError: false, data: [] }),
@@ -136,14 +137,17 @@ const REPORT: NostrEvent = {
   sig: 'b'.repeat(128),
 };
 
-function renderDetail(groupTarget?: React.ComponentProps<typeof ReportDetail>['groupTarget']) {
+function renderDetail(
+  groupTarget?: React.ComponentProps<typeof ReportDetail>['groupTarget'],
+  extra: Partial<React.ComponentProps<typeof ReportDetail>> = {},
+) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   return render(
     <QueryClientProvider client={qc}>
       <TooltipProvider>
-        <ReportDetail report={REPORT} groupTarget={groupTarget} />
+        <ReportDetail report={REPORT} groupTarget={groupTarget} {...extra} />
       </TooltipProvider>
     </QueryClientProvider>,
   );
@@ -252,5 +256,47 @@ describe('ReportDetail for a reported list', () => {
     } finally {
       LIST_EVENT.value = original;
     }
+  });
+
+  describe('episode banner', () => {
+    const SERIES_ADDRESS = `30005:${REPORTED_PUBKEY}:show`;
+    const withVideo = (tags: string[][]) => {
+      LIST_EVENT.value = { ...LIST_EVENT.value, kind: 34236, tags };
+    };
+    let original: NostrEvent;
+    beforeEach(() => {
+      original = LIST_EVENT.value;
+      seriesRead.value = { status: 'error' };
+    });
+    afterEach(() => {
+      LIST_EVENT.value = original;
+    });
+
+    it('shows no banner for a video with no series marker', () => {
+      // Fails if the banner renders on every video.
+      withVideo([['d', 'vid-1']]);
+      renderDetail();
+      expect(screen.queryByText(/episode of/i)).not.toBeInTheDocument();
+    });
+
+    it('shows the banner for a video marked as an episode', () => {
+      withVideo([['d', 'vid-1'], ['a', SERIES_ADDRESS, '', 'series']]);
+      renderDetail();
+      expect(screen.getByText(/episode of a series that couldn't be found/)).toBeInTheDocument();
+    });
+
+    it("opens the series' queue item through the queue's map", () => {
+      // Fails if ReportDetail drops seriesItems / onOpenReport or looks the item up by another key.
+      withVideo([['d', 'vid-1'], ['a', SERIES_ADDRESS, '', 'series']]);
+      seriesRead.value = {
+        status: 'ready', items: [], moreCount: 0,
+        version: { id: 'e'.repeat(64), pubkey: REPORTED_PUBKEY, created_at: 2, kind: 30005, content: '', sig: 'b'.repeat(128), tags: [['d', 'show'], ['title', 'My Show'], ['series', 'true']] },
+      } as unknown as { status: string };
+      const queueItem = { ...REPORT, id: '7'.repeat(64) };
+      const onOpenReport = vi.fn();
+      renderDetail(undefined, { seriesItems: new Map([[SERIES_ADDRESS, queueItem]]), onOpenReport });
+      fireEvent.click(screen.getByRole('button', { name: 'Open series item' }));
+      expect(onOpenReport).toHaveBeenCalledWith(queueItem);
+    });
   });
 });

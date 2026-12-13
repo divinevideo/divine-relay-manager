@@ -82,6 +82,8 @@ import { CopyableId, CopyableTags } from "@/components/CopyableId";
 import { RelatedReportsCard } from "@/components/RelatedReportsCard";
 import { ReportedListCard } from "@/components/ReportedListCard";
 import { SeriesPanel } from "@/components/SeriesPanel";
+import { EpisodeBanner } from "@/components/EpisodeBanner";
+import { episodeSeriesAddress } from "@/lib/series";
 import { LIST_KIND, LIST_KIND_LABEL, isListKind } from "../../shared/list-report";
 import { canonicalHex64 } from "../../shared/hex-id";
 import type { ReportTarget } from "../../shared/report-target";
@@ -187,7 +189,7 @@ function reviewToast(
   };
 }
 
-export function ReportDetail({ report, allReportsForTarget, allReportsForTargetTruncated = false, targetReportsMayBePartial = false, targetLeftList = false, onDismiss, switchState, handledBefore, queueHandled = false, authorBanned = null, groupTarget }: ReportDetailProps) {
+export function ReportDetail({ report, allReportsForTarget, allReportsForTargetTruncated = false, targetReportsMayBePartial = false, targetLeftList = false, onDismiss, switchState, handledBefore, queueHandled = false, authorBanned = null, groupTarget, seriesItems, onOpenReport }: ReportDetailProps) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const api = useAdminApi();
@@ -1373,6 +1375,13 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                   <span className="text-sm font-medium text-red-700 dark:text-red-400">Event is banned on relay</span>
                   <span className="text-xs text-red-600/70 dark:text-red-400/70">Content retrieved via admin API</span>
                 </div>
+              )}
+              {displayEvent && episodeSeriesAddress(displayEvent) && (
+                <EpisodeBanner
+                  episode={displayEvent}
+                  seriesItem={seriesItems?.get(episodeSeriesAddress(displayEvent)!)}
+                  onOpenSeriesItem={onOpenReport}
+                />
               )}
               <ThreadContext
                 ancestors={context.thread?.ancestors || []}
