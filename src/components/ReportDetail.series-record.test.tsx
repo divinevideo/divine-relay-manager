@@ -327,16 +327,34 @@ describe('ReportDetail auto-hide and undo inside a list item', () => {
       api.logDecision.mockImplementation(() => new Promise<void>((resolve) => { settle = resolve; }));
       const { invalidate } = renderDetail();
       // Look at the refreshes after the action has finished and its address write is out.
-      const pending = click();
+      // A button's click starts the mutation, whose first state update (the
+      // button showing it is working) lands right after the click, so the click
+      // is made inside act(). The Undo is a toast action that waits on the held
+      // write, so it is not awaited here.
+      const pending = name === 'Undo delete'
+        ? click()
+        : (async () => {
+          const button = await screen.findByRole('button', { name });
+          await act(async () => { fireEvent.click(button); });
+        })();
+      // The mutation tells React it is running a tick after the click; waiting for
+      // the button to say so keeps that update inside act().
+      if (name !== 'Undo delete') {
+        await pending;
+        await screen.findByRole('button', { name: /Confirming|Restoring/ });
+      }
       await waitFor(() => expect(called()).toHaveBeenCalled());
       await waitFor(() => expect(api.logDecision.mock.calls.some(([p]) => p.targetType === 'address')).toBe(true));
       const before = invalidate.mock.calls.filter(isQueueRefresh).length;
+      await waitFor(() => expect(invalidate.mock.calls.filter(isQueueRefresh).length).toBe(before));
       await new Promise((r) => setTimeout(r, 20));
       expect(invalidate.mock.calls.filter(isQueueRefresh).length).toBe(before);
       expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Auto-hide confirmed' }));
 
       // The Undo handler runs inside its own act(); the buttons need one here.
-      if (name === 'Undo delete') { settle(); await pending; } else { await act(async () => { settle(); await pending; }); }
+      if (name === 'Undo delete') { settle(); await pending; } else { // The mutation finishes after the held write settles, so stay inside act()
+        // until its success handling has run.
+        await act(async () => { settle(); await pending; await new Promise((r) => setTimeout(r, 20)); }); }
 
       await waitFor(() => expect(invalidate.mock.calls.filter(isQueueRefresh).length).toBeGreaterThan(before));
     });
