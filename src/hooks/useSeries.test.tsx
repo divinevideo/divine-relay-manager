@@ -9,6 +9,12 @@ vi.mock('@/hooks/useAppContext', () => ({
   useAppContext: () => ({ config: { relayUrl: 'wss://relay.test' } }),
 }));
 
+vi.mock('@/lib/relayRead', async (orig) => {
+  const m = await orig<typeof import('@/lib/relayRead')>();
+  return { ...m, queryStrict: vi.fn(m.queryStrict) };
+});
+
+import { queryStrict } from '@/lib/relayRead';
 import { useSeries } from './useSeries';
 
 const AUTHOR = 'a1'.repeat(32);
@@ -30,13 +36,20 @@ const video = (pubkey: string, d: string, kind = 34236, id = 'e0'.repeat(32)) =>
   id, pubkey, created_at: 5, kind, tags: [['d', d]], content: '', sig: '',
 });
 
-function wrapper({ children }: { children: ReactNode }) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+function makeClient(retry: number | false = false) {
+  return new QueryClient({ defaultOptions: { queries: { retry, retryDelay: 0 } } });
 }
-const render = () => renderHook(() => useSeries(LIST), { wrapper });
+function render(list: Parameters<typeof useSeries>[0] = LIST, client = makeClient()) {
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  return { client, ...renderHook(() => useSeries(list), { wrapper }) };
+}
 
-beforeEach(() => req.mockReset());
+beforeEach(() => {
+  req.mockReset();
+  vi.mocked(queryStrict).mockClear();
+});
 
 describe('useSeries', () => {
   it('uses the newest version at the address', async () => {
@@ -122,5 +135,66 @@ describe('useSeries', () => {
     });
     const { result } = render();
     await waitFor(() => expect(result.current.status).toBe('error'));
+  });
+
+  it('reads only the list for a people list (non-30005), without a second read', async () => {
+    // Fails if the kind-30005 gate on read 2 is removed.
+    const people = { kind: 30000 as const, pubkey: AUTHOR, d: 'friends' };
+    relayReturns([{ ...listEvent([['p', OTHER]]), kind: 30000, tags: [['d', 'friends'], ['a', `34236:${AUTHOR}:x`]] }]);
+    const { result } = render(people);
+    await waitFor(() => expect(result.current.status).toBe('ready'));
+    expect(req).toHaveBeenCalledTimes(1);
+    expect(result.current).toMatchObject({ status: 'ready', items: [], moreCount: 0 });
+  });
+
+  it('skips read 2 for a series with no episodes', async () => {
+    // Fails if the empty-refs early return is removed.
+    relayReturns([listEvent([['series', 'true'], ['a', `34236:${OTHER}:theirs`]])]);
+    const { result } = render();
+    await waitFor(() => expect(result.current.status).toBe('ready'));
+    expect(req).toHaveBeenCalledTimes(1);
+    expect(result.current).toMatchObject({ items: [], moreCount: 0 });
+  });
+
+  it('is loading, and reads nothing, with no list', async () => {
+    // Fails if the query is enabled without a list.
+    const { result } = render(null);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(result.current.status).toBe('loading');
+    expect(req).not.toHaveBeenCalled();
+  });
+
+  it('keys the query by relay and list address and keeps it fresh for 60 s', async () => {
+    // Fails if the relay or address leaves the key, or staleTime changes.
+    relayReturns([listEvent([['series', 'true']])]);
+    const { result, client } = render();
+    await waitFor(() => expect(result.current.status).toBe('ready'));
+    const query = client.getQueryCache().getAll()[0];
+    expect(query.queryKey).toEqual(['series', 'wss://relay.test', `30005:${AUTHOR}:show`]);
+    expect(query.observers[0].options.staleTime).toBe(60_000);
+  });
+
+  it('passes a 5000 ms timeout to every read', async () => {
+    // Fails if either read drops or changes the timeout.
+    relayReturns([listEvent([['series', 'true'], ['a', `34236:${AUTHOR}:x`]])], []);
+    const { result } = render();
+    await waitFor(() => expect(result.current.status).toBe('ready'));
+    const calls = vi.mocked(queryStrict).mock.calls;
+    expect(calls).toHaveLength(2);
+    for (const c of calls) expect(c[2]).toMatchObject({ timeoutMs: 5000 });
+  });
+
+  it('does not cache "no version" as a success, so a later read can find it', async () => {
+    // Fails if read 1 finding nothing is returned as data instead of thrown.
+    relayReturns([]);
+    const first = render(LIST, makeClient(false));
+    await waitFor(() => expect(first.result.current.status).toBe('error'));
+    const state = first.client.getQueryCache().getAll()[0].state;
+    expect(state.status).toBe('error');
+    expect(state.data).toBeUndefined();
+
+    relayReturns([], [listEvent([['series', 'true']])]);
+    const retried = render(LIST, makeClient(1));
+    await waitFor(() => expect(retried.result.current.status).toBe('ready'));
   });
 });

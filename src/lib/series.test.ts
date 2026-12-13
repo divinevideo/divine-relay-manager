@@ -40,7 +40,7 @@ describe('series rules', () => {
   });
 
   it('counts everything a series leaves out, including other creators and non-videos', () => {
-    // Fails if the series branch counts only non-video kinds (other creator's video, e ref, 34235, bare prefix, kind 1 = 5).
+    // Pins the series count at 5: the other creator's 34236, the e ref, the 34235, the bare-prefix value and the kind-1 ref.
     expect(otherItemCount(series)).toBe(5);
   });
 
@@ -61,6 +61,10 @@ describe('series rules', () => {
     expect(listVideoRefs({ kind: 30005, pubkey: AUTHOR, tags: 'nope' as never })).toEqual([]);
     expect(isSeriesList({ kind: 30005, tags: undefined as never })).toBe(false);
     expect(episodeSeriesAddress({ pubkey: AUTHOR, tags: undefined as never })).toBeNull();
+    // Fails if a non-string pubkey reaches toLowerCase.
+    expect(episodeSeriesAddress({ pubkey: undefined as never, tags: [] })).toBeNull();
+    expect(seriesEpisodeAddresses({ pubkey: 5 as never, tags: [] })).toEqual([]);
+    expect(listVideoRefs({ kind: 30005, pubkey: undefined as never, tags: [['series', 'true']] })).toEqual([]);
   });
 
   it("reads the episode marker only when it names the video author's own 30005 list", () => {

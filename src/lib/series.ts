@@ -13,7 +13,6 @@ export type ListVideoRef =
   | { kind: 'address'; address: string; videoKind: 34235 | 34236; pubkey: string; d: string }
   | { kind: 'id'; id: string };
 
-
 /** Tags are untrusted relay data: skip anything that is not an array of strings at [0] and [1]. */
 function validTags(event: { tags: unknown }): string[][] {
   if (!Array.isArray(event.tags)) return [];
@@ -29,6 +28,7 @@ export function isSeriesList(event: { kind: number; tags: string[][] }): boolean
 
 /** The list author's own kind-34236 addresses, in tag order, first occurrence kept. */
 export function seriesEpisodeAddresses(list: { pubkey: string; tags: string[][] }): string[] {
+  if (typeof list.pubkey !== 'string') return [];
   const prefix = `${SERIES_VIDEO_KIND}:${list.pubkey.toLowerCase()}:`;
   const seen = new Set<string>();
   for (const t of validTags(list)) {
@@ -99,7 +99,8 @@ export function otherItemCount(list: { pubkey: string; kind: number; tags: strin
   const left = new Set<string>();
   for (const t of validTags(list)) {
     if (t[0] === 'a') {
-      if (!shown.has(`a:${parseVideoAddress(t[1])?.address}`)) left.add(`a:${t[1]}`);
+      const video = parseVideoAddress(t[1]);
+      if (!video || !shown.has(`a:${video.address}`)) left.add(`a:${t[1]}`);
     } else if (t[0] === 'e' && series) {
       left.add(`e:${t[1].toLowerCase()}`);
     }
@@ -109,6 +110,7 @@ export function otherItemCount(list: { pubkey: string; kind: number; tags: strin
 
 /** The series list a video says it belongs to, when the marker names its own author's 30005 list. */
 export function episodeSeriesAddress(video: { pubkey: string; tags: string[][] }): string | null {
+  if (typeof video.pubkey !== 'string') return null;
   const author = video.pubkey.toLowerCase();
   for (const t of Array.isArray(video.tags) ? video.tags : []) {
     if (!Array.isArray(t) || t[0] !== 'a' || t[3] !== 'series' || typeof t[1] !== 'string') continue;

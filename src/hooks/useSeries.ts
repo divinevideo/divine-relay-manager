@@ -13,17 +13,19 @@ const READ_TIMEOUT_MS = 5000;
 
 export type SeriesItem = { ref: ListVideoRef; event: NostrEvent | null };
 
+/** Read 1 found no version. Thrown, not returned, so the query is not cached as a success and is retried. */
+class NoVersionError extends Error {}
+
 /**
  * `loading` while reading (and while there is no list). `error` when a read
  * fails and also when the relay holds no version of the list: the caller shows
  * the reported version with a "couldn't be read" line, never an empty series.
- * `ready.version` is therefore always the list event; it is typed nullable only
- * to match the agreed contract.
+ * `ready.version` is therefore always the list event.
  */
 export type SeriesState =
   | { status: 'loading' }
   | { status: 'error' }
-  | { status: 'ready'; version: NostrEvent | null; items: SeriesItem[]; moreCount: number };
+  | { status: 'ready'; version: NostrEvent; items: SeriesItem[]; moreCount: number };
 
 /** Newest by created_at; on a tie the lowest id (NIP-01). */
 function isNewer(a: NostrEvent, b: NostrEvent): boolean {
@@ -59,7 +61,7 @@ function filtersFor(refs: ListVideoRef[]): NostrFilter[] {
   return filters;
 }
 
-type Loaded = { version: NostrEvent; items: SeriesItem[]; moreCount: number } | null;
+type Loaded = { version: NostrEvent; items: SeriesItem[]; moreCount: number };
 
 export function useSeries(list: ReportedList | null): SeriesState {
   const { nostr } = useNostr();
@@ -76,7 +78,7 @@ export function useSeries(list: ReportedList | null): SeriesState {
       );
       let version: NostrEvent | null = null;
       for (const e of found) if (!version || isNewer(e, version)) version = e;
-      if (!version) return null;
+      if (!version) throw new NoVersionError('The relay holds no version of this list');
       if (list!.kind !== 30005) return { version, items: [], moreCount: 0 };
 
       const all = listVideoRefs(version);
@@ -105,7 +107,7 @@ export function useSeries(list: ReportedList | null): SeriesState {
     staleTime: 60_000,
   });
 
-  if (query.isError || (query.isSuccess && query.data === null)) return { status: 'error' };
+  if (query.isError) return { status: 'error' };
   if (!query.isSuccess) return { status: 'loading' };
-  return { status: 'ready', ...query.data! };
+  return { status: 'ready', ...query.data };
 }
