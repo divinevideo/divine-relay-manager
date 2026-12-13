@@ -3,6 +3,10 @@ import { AUTO_HIDE_ACTIONS } from './autohide';
 import {
   REOPENED_ACTION,
   handlingByTarget,
+  handlingKeyOf,
+  versionPairsOf,
+  versionedHandling,
+  versionedHandlingKey,
   isHumanHandling,
   reportStatus,
   reportTime,
@@ -172,5 +176,50 @@ describe('reportStatus', () => {
 
   it('is handled_before when the report arrived after handling', () => {
     expect(reportStatus(101, { handledAt: 100, history: [] })).toBe('handled_before');
+  });
+});
+
+const ADDR = `30005:${'ab'.repeat(32)}:show`, AKEY = `address:${ADDR}`;
+const V1 = 'e1'.repeat(32), V2 = 'e2'.repeat(32);
+const arow = (action: string, at: number) => row(action, at, { target_type: 'address', target_id: ADDR });
+const vrow = (id: string, action: string, at: number) => row(action, at, { target_id: id });
+const pair = (v: string) => ({ groupKey: AKEY, versionKey: `event:${v}` });
+
+describe('address handling', () => {
+  it('handlingByTarget keys a decision on a list address', () => {
+    expect(handlingByTarget([arow('reviewed', 100)], []).get(AKEY)?.handledAt).toBe(100);
+  });
+  describe('versionedHandling', () => {
+    it("counts the address's decisions and the version's own, newest wins", () => {
+      const m = versionedHandling([vrow(V1, 'ban_event', 100), arow('reviewed', 150)], [], [pair(V1)]);
+      expect(m.get(versionedHandlingKey(pair(V1)))?.handledAt).toBe(150);
+    });
+    it("counts the version's own decision alone", () => {
+      const m = versionedHandling([vrow(V1, 'ban_event', 100)], [], [pair(V1)]);
+      expect(m.get(versionedHandlingKey(pair(V1)))?.handledAt).toBe(100);
+    });
+    it("does not count another version's decision", () => {
+      const m = versionedHandling([vrow(V1, 'ban_event', 100)], [], [pair(V2)]);
+      expect(m.get(versionedHandlingKey(pair(V2)))).toBeUndefined();
+    });
+    it('lets a reopen on the address cancel an older decision on the version', () => {
+      const m = versionedHandling([vrow(V1, 'ban_event', 100), arow(REOPENED_ACTION, 200)], [], [pair(V1)]);
+      expect(m.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
+    });
+    it('counts a resolution label on the version', () => {
+      const m = versionedHandling([], [{ type: 'event', value: V1, at: 120 }], [pair(V1)]);
+      expect(m.get(versionedHandlingKey(pair(V1)))?.handledAt).toBe(120);
+    });
+  });
+  it('handlingKeyOf picks the versioned key, the address key, or the event key', () => {
+    const a = ['a', ADDR];
+    expect(handlingKeyOf({ tags: [['e', V1], a] })).toBe(versionedHandlingKey(pair(V1)));
+    expect(handlingKeyOf({ tags: [a] })).toBe(AKEY);
+    expect(handlingKeyOf({ tags: [['e', V1]] })).toBe(`event:${V1}`);
+  });
+  it('versionPairsOf deduplicates and skips reports with no pair', () => {
+    const a = ['a', ADDR];
+    const pairs = versionPairsOf([{ tags: [['e', V1], a] }, { tags: [a, ['e', V1]] }, { tags: [['e', V2]] }, { tags: [a] }]);
+    expect(pairs).toEqual([pair(V1)]);
   });
 });
