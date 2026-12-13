@@ -14,8 +14,10 @@ vi.mock('@/hooks/useIsMobile', () => ({ useIsMobile: vi.fn(() => false) }));
 
 // Renders which report the pane opened and the group target it was handed.
 vi.mock('@/components/ReportDetail', () => ({
-  ReportDetail: ({ report, groupTarget, seriesItems }: {
+  ReportDetail: ({ report, groupTarget, seriesItems, handledBefore, queueHandled }: {
     report: { id: string } | null;
+    handledBefore?: unknown;
+    queueHandled?: boolean;
     groupTarget?: { type: string; value: string } | null;
     seriesItems?: ReadonlyMap<string, unknown>;
   }) =>
@@ -24,6 +26,8 @@ vi.mock('@/components/ReportDetail', () => ({
         data-testid="report-detail"
         data-group-type={groupTarget?.type ?? 'none'}
         data-series-items={seriesItems?.size ?? 'none'}
+        data-handled-before={handledBefore ? 'yes' : 'no'}
+        data-queue-handled={queueHandled ? 'yes' : 'no'}
       >
         {report.id}
       </div>
@@ -201,5 +205,31 @@ describe('the queue groups list reports by address', () => {
     await waitFor(() => expect(window.location.pathname).toMatch(/^\/reports\/[0-9a-f]{64}$/));
     expect(lookups.count).toBe(0);
     expect(await screen.findByTestId('report-detail')).toBeInTheDocument();
+  });
+
+  // A series whose one report came after a decision on its own version. The
+  // decision is keyed on the version event, never on the address, so only the
+  // report's versioned handling key finds it.
+  async function openHandledBeforeSeriesReport() {
+    const solo = listReport('55'.repeat(32), V1, 1751000000, 'handled-before-series');
+    stubWorker([solo], [handledAt('event', V1, 1750999990)]);
+    // Opened by a link: the handled-before section is folded in the list.
+    window.history.pushState({}, '', `/reports?event=${V1}`);
+    renderQueue();
+    return screen.findByTestId('report-detail');
+  }
+
+  it('the pane gets the handled-before history of an open series report', async () => {
+    // Fails if selectedHandledBefore does not pass handlingKey: it would read
+    // the address key, find no decision, and show no history.
+    const detail = await openHandledBeforeSeriesReport();
+    await waitFor(() => expect(detail).toHaveAttribute('data-handled-before', 'yes'));
+  });
+
+  it('the pane offers Reopen on a series report its own version handled', async () => {
+    // Fails if selectedQueueHandled looks up the address key instead of the
+    // report's handling key.
+    const detail = await openHandledBeforeSeriesReport();
+    await waitFor(() => expect(detail).toHaveAttribute('data-queue-handled', 'yes'));
   });
 });
