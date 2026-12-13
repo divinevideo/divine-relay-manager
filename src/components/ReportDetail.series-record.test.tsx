@@ -40,7 +40,16 @@ vi.mock('react-router-dom', async (orig) => ({
 vi.mock('@/hooks/useAdminApi', () => ({ useAdminApi: () => withAsModerator(api) }));
 // What the toast store reports on screen; empty unless a test puts a toast there.
 const toastsOnScreen = vi.hoisted(() => ({ value: [] as Array<{ id: string; open: boolean }> }));
-vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ toast }), getToasts: () => toastsOnScreen.value }));
+// Warnings waiting for the open toast to close (whenNoToastOpen); a test runs them.
+const waitingForToasts = vi.hoisted(() => ({ value: [] as Array<() => void> }));
+vi.mock('@/hooks/useToast', () => ({
+  useToast: () => ({ toast }),
+  getToasts: () => toastsOnScreen.value,
+  whenNoToastOpen: (run: () => void) => {
+    if (toastsOnScreen.value.some((t) => t.open)) waitingForToasts.value.push(run);
+    else run();
+  },
+}));
 vi.mock('@/hooks/useCurrentUser', () => ({
   useCurrentUser: () => ({ user: { pubkey: MOD_PUBKEY }, getModeratorToken: () => 'moderator-login-token' }),
 }));
@@ -179,6 +188,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   resetContext();
   toastsOnScreen.value = [];
+  waitingForToasts.value = [];
   seriesRead.value = { status: 'error' };
   panelProps.calls.length = 0;
   seen.eventActions.length = 0;
@@ -793,7 +803,9 @@ describe("ReportDetail: a delete from the account's card keeps its Undo", () => 
     expect(toast.mock.calls.map(([arg]) => (arg as { title: string }).title)).toEqual(['Event deleted']);
   });
 
-  it('says it on a toast of its own once the delete toast is closed', async () => {
+  // Once the delete toast is gone, the delete's copy is out of date (an Undo
+  // may have run), so a late failure says only what failed, on its own toast.
+  it('says it on a toast of its own, without the delete copy, once the delete toast is closed', async () => {
     api.logDecision.mockResolvedValueOnce(undefined).mockImplementationOnce(slowFailure);
     shownDelete();
     toastsOnScreen.value = [{ id: 'delete-toast', open: false }];
@@ -803,8 +815,38 @@ describe("ReportDetail: a delete from the account's card keeps its Undo", () => 
 
     await waitFor(() => expect(toast).toHaveBeenLastCalledWith({
       title: "Action applied; the list's report item was not marked handled",
-      description: 'Event deleted. The event has been removed from the relay.',
     }));
+  });
+
+  it("waits for Undo's toast rather than replacing it when the failure lands after the restore", async () => {
+    let failAddress!: () => void;
+    api.logDecision
+      .mockResolvedValueOnce(undefined) // the delete's event row
+      .mockImplementationOnce(() => new Promise((_, reject) => { failAddress = () => reject(new Error('down')); }))
+      .mockResolvedValue(undefined); // the Undo's address row
+    shownDelete();
+    renderDetail();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    const { action } = toast.mock.calls.find(([arg]) => arg.title === 'Event deleted')![0] as {
+      action: React.ReactElement<{ onClick: () => Promise<void> }>;
+    };
+    // Undo runs and its toast replaces the delete's.
+    await act(action.props.onClick);
+    await waitFor(() => expect(toast).toHaveBeenLastCalledWith({ title: 'Event restored' }));
+    toastsOnScreen.value = [{ id: 'delete-toast', open: false }, { id: 'restored', open: true }];
+    const shownBefore = toast.mock.calls.length;
+
+    await act(async () => { failAddress(); await new Promise((r) => setTimeout(r, 20)); });
+
+    // Nothing replaces "Event restored", and the delete copy never comes back.
+    expect(toast.mock.calls.length).toBe(shownBefore);
+    expect(toast.mock.calls.filter(([arg]) => (arg as { title: string }).title === 'Event deleted')).toHaveLength(1);
+
+    toastsOnScreen.value = [{ id: 'restored', open: false }];
+    act(() => waitingForToasts.value.splice(0).forEach((run) => run()));
+    expect(toast).toHaveBeenLastCalledWith({ title: "Action applied; the list's report item was not marked handled" });
   });
 });
 

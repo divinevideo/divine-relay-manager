@@ -21,7 +21,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useToast, getToasts } from "@/hooks/useToast";
+import { useToast, getToasts, whenNoToastOpen } from "@/hooks/useToast";
 import { ToastAction } from "@/components/ui/toast";
 import { useReportContext } from "@/hooks/useReportContext";
 import { isRepostKind, looksLikeEventCopy, verifiedRepostedEvent } from "@/lib/nip18";
@@ -204,13 +204,18 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // also recorded on the address, which is what moves the item out of the queue.
   const seriesAddress = groupTarget?.type === 'address' ? groupTarget.value : undefined;
 
-  // A toast for a failed write: in place on `handle` while that toast is still
-  // open, so what it carries stays; otherwise a toast of its own.
-  const showOn = (handle: ReturnType<typeof toast> | undefined, shown: ReviewToast) => {
-    if (handle && getToasts().some((t) => t.id === handle.id && t.open)) {
+  // A toast for a failed write. Without a handle, a toast of its own. With one:
+  // in place on that toast while it is open, so what it carries stays (the
+  // delete's Undo); once it has closed its copy may be out of date (an Undo may
+  // have run), so `alone` says only what failed, on a toast of its own that
+  // waits for whatever is on screen rather than replacing it.
+  const showOn = (handle: ReturnType<typeof toast> | undefined, shown: ReviewToast, alone: ReviewToast) => {
+    if (!handle) {
+      toast(shown);
+    } else if (getToasts().some((t) => t.id === handle.id && t.open)) {
       handle.update({ ...shown, id: handle.id });
     } else {
-      toast(shown);
+      whenNoToastOpen(() => toast(alone));
     }
   };
 
@@ -244,7 +249,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
     void Promise.resolve().then(() => act.logDecision(params))
       .then(() => true, (e) => {
         console.warn('[ReportDetail] audit log failed', e);
-        showOn(shownHandle, done ? withAuditNote(done) : { title: AUDIT_NOT_RECORDED });
+        showOn(shownHandle, done ? withAuditNote(done) : { title: AUDIT_NOT_RECORDED }, { title: AUDIT_NOT_RECORDED });
         return false;
       })
       .then(async (versionLogged) => {
@@ -261,7 +266,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 // One toast, saying both where both writes failed.
                 showOn(shownHandle, done
                   ? listNotMarkedToast(versionLogged ? done : withAuditNote(done))
-                  : listNotMarkedAloneToast(!versionLogged));
+                  : listNotMarkedAloneToast(!versionLogged), listNotMarkedAloneToast(!versionLogged));
               },
             },
           );
