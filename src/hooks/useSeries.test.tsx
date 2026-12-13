@@ -66,6 +66,31 @@ describe('useSeries', () => {
     expect(s.items.map((i) => i.ref.kind === 'address' && i.ref.d)).toEqual(['tie']);
   });
 
+  // A #d filter matches any d tag, so the relay can return another list by the
+  // same author that carries this d as a second d tag, or one of another kind or
+  // author. Only an event whose own coordinate is the requested one is a version.
+  it.each([
+    ['a second d tag', { id: '44'.repeat(32), pubkey: AUTHOR, kind: 30005, tags: [['d', 'other'], ['d', 'show'], ['series', 'true'], ['a', `34236:${AUTHOR}:wrong`]] }],
+    ['another kind', { id: '55'.repeat(32), pubkey: AUTHOR, kind: 30000, tags: [['d', 'show'], ['a', `34236:${AUTHOR}:wrong`]] }],
+    ['another author', { id: '66'.repeat(32), pubkey: OTHER, kind: 30005, tags: [['d', 'show'], ['series', 'true'], ['a', `34236:${AUTHOR}:wrong`]] }],
+  ])('ignores a newer list matching only by %s', async (_why, impostor) => {
+    relayReturns([
+      listEvent([['series', 'true'], ['a', `34236:${AUTHOR}:right`]], 1, '11'.repeat(32)),
+      { created_at: 99, content: '', sig: '', ...impostor },
+    ], []);
+    const { result } = render();
+    await waitFor(() => expect(result.current.status).toBe('ready'));
+    const s = result.current as Extract<typeof result.current, { status: 'ready' }>;
+    expect(s.version?.id).toBe('11'.repeat(32));
+    expect(s.items.map((i) => i.ref.kind === 'address' && i.ref.d)).toEqual(['right']);
+  });
+
+  it('reads no version when the relay returns only impostors', async () => {
+    relayReturns([{ id: '44'.repeat(32), pubkey: AUTHOR, created_at: 9, kind: 30005, tags: [['d', 'other'], ['d', 'show']], content: '', sig: '' }]);
+    const { result } = render();
+    await waitFor(() => expect(result.current.status).toBe('error'));
+  });
+
   it('caps the read at 100 items and reports the rest', async () => {
     // Fails if the cap is removed.
     const tags = [['series', 'true'], ...Array.from({ length: 105 }, (_, i) => ['a', `34236:${AUTHOR}:ep${i}`])];

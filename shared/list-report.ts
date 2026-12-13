@@ -46,6 +46,24 @@ export function isListKind(kind: number): kind is ListKind {
  * Divine list coordinate. Only the first two colons separate fields; a `d` tag
  * may contain more.
  */
+/**
+ * Whether an event is a version of a list: the same kind, author (any case)
+ * and first d tag, raw (a missing d tag is ''). A report names a list in its
+ * `a` tag and a version in its `e` tag, and nothing makes the two agree; a
+ * relay's `#d` filter matches any d tag, not the first. So this, not a tag
+ * match, decides whether an event belongs to a list.
+ */
+export function isVersionOf(
+  event: { kind: number; pubkey: string; tags?: unknown },
+  list: ReportedList,
+): boolean {
+  if (event.kind !== list.kind || typeof event.pubkey !== 'string' || event.pubkey.toLowerCase() !== list.pubkey) return false;
+  const tags = Array.isArray(event.tags) ? event.tags : [];
+  const d = tags.find((t): t is unknown[] => Array.isArray(t) && t[0] === 'd');
+  const value = d === undefined ? '' : d[1];
+  return typeof value === 'string' && value === list.d;
+}
+
 export function parseListAddress(coordinate: string): ReportedList | null {
   const first = coordinate.indexOf(':');
   const second = first < 0 ? -1 : coordinate.indexOf(':', first + 1);

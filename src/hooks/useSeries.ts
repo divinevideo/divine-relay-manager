@@ -6,7 +6,7 @@ import type { NostrEvent, NostrFilter } from '@nostrify/nostrify';
 import { useNostr } from '@/hooks/useNostr';
 import { useAppContext } from '@/hooks/useAppContext';
 import { queryStrict } from '@/lib/relayRead';
-import { listAddressValue, type ReportedList } from '../../shared/list-report';
+import { isVersionOf, listAddressValue, type ReportedList } from '../../shared/list-report';
 import { listVideoRefs, MAX_ITEMS, type ListVideoRef } from '@/lib/series';
 import { VIDEO_KINDS, isVideoKind } from '@/lib/kindNames';
 
@@ -80,7 +80,12 @@ export function useSeries(list: ReportedList | null): SeriesState {
         { signal, timeoutMs: READ_TIMEOUT_MS },
       );
       let version: NostrEvent | null = null;
-      for (const e of found) if (!version || isNewer(e, version)) version = e;
+      for (const e of found) {
+        // The `#d` filter matches any d tag, and the relay is not trusted to have
+        // honoured kind or author: only the exact coordinate is this list.
+        if (!isVersionOf(e, list!)) continue;
+        if (!version || isNewer(e, version)) version = e;
+      }
       if (!version) throw new NoVersionError('The relay holds no version of this list');
       if (list!.kind !== 30005) return { version, items: [], moreCount: 0 };
 

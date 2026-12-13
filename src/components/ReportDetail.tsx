@@ -84,7 +84,7 @@ import { ReportedListCard } from "@/components/ReportedListCard";
 import { SeriesPanel } from "@/components/SeriesPanel";
 import { EpisodeBanner } from "@/components/EpisodeBanner";
 import { episodeSeriesAddress } from "@/lib/series";
-import { LIST_KIND, LIST_KIND_LABEL, isListKind, parseListAddress, type ReportedList } from "../../shared/list-report";
+import { LIST_KIND, LIST_KIND_LABEL, isListKind, isVersionOf, parseListAddress } from "../../shared/list-report";
 import { canonicalHex64 } from "../../shared/hex-id";
 import type { ReportTarget } from "../../shared/report-target";
 import { toUtcIso } from "../../shared/age-review";
@@ -166,15 +166,6 @@ const ACCOUNT_HANDLED_BEFORE_PROMPT =
   "This account was handled before. Does this report, with the account's current state, change the call?";
 
 type ReviewToast = { title: string; description?: string; variant?: 'destructive'; duration?: number };
-
-// Whether an event is a version of a list: same kind, author and d tag. A report
-// names a list in its `a` tag and a version in its `e` tag, and nothing makes the
-// two agree.
-function isVersionOf(event: NostrEvent, list: ReportedList): boolean {
-  return event.kind === list.kind
-    && event.pubkey.toLowerCase() === list.pubkey
-    && (event.tags.find((t) => t[0] === 'd')?.[1] ?? '') === list.d;
-}
 
 // The pane's warning when the opened report's own event is not a version of the
 // list the report is grouped under.
