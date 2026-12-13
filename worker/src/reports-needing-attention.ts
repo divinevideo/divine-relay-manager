@@ -1,12 +1,13 @@
 // ABOUTME: Selects the reports a moderator still needs to see, at any age.
 // ABOUTME: The worker's half of resolution: decisions and labels. Bans stay client-side.
 
-import { getReportTarget, reportTargetKey } from '../../shared/report-target';
+import { getGroupTarget, reportTargetKey } from '../../shared/report-target';
 import { relayPageFetcher } from './relay-profile';
 import { pageByUntil } from '../../shared/relay-pager';
 import { pendingReviewTargetKeys } from '../../shared/autohide';
 import {
-  handlingByTarget, reportStatus, reportTime, REOPENED_ACTION, type HandlingEntry, type ReportStatus,
+  handlingByTarget, handlingKeyOf, reportStatus, reportTime, versionedHandling, versionPairsOf, REOPENED_ACTION,
+  type HandlingEntry, type HandlingLabel, type HandlingRow, type ReportStatus,
 } from '../../shared/handling';
 import { getAutoHideStates, getHandlingRows } from './resolution-state';
 import { readResolutionLabelTargets, SIGNER_UNAVAILABLE } from './resolution-labels';
@@ -34,20 +35,24 @@ export function isResolvedForReview(
 
 // A report's standing against its target's handling, by arrival time when the
 // watcher saw it arrive and by created_at otherwise. `key` is
-// reportTargetKey(getReportTarget(report)), and the handling map is keyed as
-// stored, exactly as the old resolved set was (PR #365).
+// reportTargetKey(getGroupTarget(report)), and the handling map is keyed as
+// stored, exactly as the old resolved set was (PR #365). The entry is read at
+// handlingKeyOf(report): for a list report that is its versioned key, which
+// merges the address's decisions with its own version's (handlingFor).
 function statusOf(
   report: RelayReport,
-  key: string,
   handling: ReadonlyMap<string, HandlingEntry>,
   arrivals: ReadonlyMap<string, number>,
 ): ReportStatus {
-  return reportStatus(reportTime(report, arrivals), handling.get(key));
+  return reportStatus(reportTime(report, arrivals), handling.get(handlingKeyOf(report) ?? ''));
 }
 
 // Needing attention = not handled OR pending review. The union is load-bearing:
 // a target can be both handled and pending review, and dropping it would leave
 // the pending-review view with a badge and no rows.
+//
+// Targets here are GROUP targets: a report on a Divine list groups by the
+// list's address, so two versions of one list are one target (getGroupTarget).
 //
 // A report is handled only when a person handled its target after the report
 // arrived (shared/handling.ts). A newer one is 'handled_before': it is kept, and
@@ -82,13 +87,13 @@ export function selectReportsNeedingAttention<T extends RelayReport>(
   const handledBefore = new Set<string>();
 
   for (const report of reports) {
-    const target = getReportTarget(report);
+    const target = getGroupTarget(report);
     if (!target) {
       events.push(report);
       continue;
     }
     const key = reportTargetKey(target);
-    const status = statusOf(report, key, handling, arrivals);
+    const status = statusOf(report, handling, arrivals);
     if (isResolvedForReview(status, key, pendingReview)) {
       droppedTargets.add(key);
       continue;
@@ -112,6 +117,11 @@ export function selectReportsNeedingAttention<T extends RelayReport>(
 // action that last handled them -- the newest history entry that is not a
 // reopen -- so a run of items coming back after "no violation" calls shows up
 // in the logs. Keys sorted, so log lines compare across builds.
+//
+// `handledBefore` holds group keys, and the lookup is by group key. For an
+// address group whose handling came only from an old decision on one version
+// (a versioned entry), that lookup misses, so the count can be low. Accepted:
+// this feeds a log line only, never a moderator's queue.
 export function handledBeforeByLastAction(
   handledBefore: readonly string[],
   handling: ReadonlyMap<string, HandlingEntry>,
@@ -129,6 +139,10 @@ export interface ResolutionKeys {
   // When a person last handled each target, and the history behind it: the
   // dated rule's input (#324). Keyed `${type}:${id}` as stored.
   handling: Map<string, HandlingEntry>;
+  // The raw inputs behind `handling`, kept so handlingFor can merge a list
+  // report's own version decisions per page of reports.
+  handlingRows: HandlingRow[];
+  labelTargets: HandlingLabel[];
   pendingReview: Set<string>;
   labelsTruncated: boolean;
 }
@@ -161,9 +175,27 @@ export async function readResolutionKeys(
   ]);
   return {
     handling: handlingByTarget(handlingRows, labels.targets),
+    handlingRows,
+    labelTargets: labels.targets,
     pendingReview: pendingReviewTargetKeys(autoHideStates),
     labelsTruncated: labels.truncated,
   };
+}
+
+// The handling map for the reports in hand: keys.handling plus, for each list
+// report, an entry under its versioned key. That entry counts the address's
+// decisions and only that report's own version's old decisions, never another
+// version's. Both endpoints build it from the page they filter, so a
+// report is in exactly one of the feed and resolved history.
+export function handlingFor(
+  keys: ResolutionKeys,
+  reports: readonly RelayReport[],
+): Map<string, HandlingEntry> {
+  const merged = new Map(keys.handling);
+  for (const [key, entry] of versionedHandling(keys.handlingRows, keys.labelTargets, versionPairsOf(reports))) {
+    merged.set(key, entry);
+  }
+  return merged;
 }
 
 // First-seen times for the reports in hand, and only those: a lookup bounded by
@@ -226,15 +258,16 @@ export async function getReportsNeedingAttention(
       ).then(async paged => ({ reports: paged, arrivals: await readArrivalsFor(db, paged.events) })),
       readResolutionKeys(db, relayUrl, labelSigner, opts?.labelsPaging),
     ]);
+    const handling = handlingFor(keys, reports.events);
     const { events, counts, handledBefore } = selectReportsNeedingAttention(
-      reports.events, keys.handling, keys.pendingReview, arrivals,
+      reports.events, handling, keys.pendingReview, arrivals,
     );
     // One line per build, counts only: no target or report ids. An upper
     // bound: the worker leaves relay bans and the banned-author rule to the
     // screen, so some of these targets the screen still hides.
     console.log(
       `[needs-attention] handled before (upper bound, before relay bans): ${handledBefore.length} targets, by last handling ${
-        JSON.stringify(handledBeforeByLastAction(handledBefore, keys.handling))}`,
+        JSON.stringify(handledBeforeByLastAction(handledBefore, handling))}`,
     );
     const reportArrivals = arrivalsOf(events, arrivals);
     return {
@@ -354,11 +387,12 @@ export async function getResolvedReportsPage(
       readResolutionKeys(db, relayUrl, labelSigner, labelsPaging),
     ]);
 
+    const handling = handlingFor(keys, page);
     const events = page.filter(report => {
-      const target = getReportTarget(report);
+      const target = getGroupTarget(report);
       if (!target) return false;
       const key = reportTargetKey(target);
-      return isResolvedForReview(statusOf(report, key, keys.handling, arrivals), key, keys.pendingReview);
+      return isResolvedForReview(statusOf(report, handling, arrivals), key, keys.pendingReview);
     });
 
     // Only a whole, non-negative second anchors a cursor: it is sent back

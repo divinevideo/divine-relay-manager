@@ -281,6 +281,28 @@ describe('GET /api/reports needs-attention mode, against real D1', () => {
     });
   });
 
+  it('puts a series report in exactly one of the feed and resolved history after an address decision', async () => {
+    const ADDR = `30005:${'ab'.repeat(32)}:show`;
+    const V1 = 'c1'.repeat(32);
+    const V2 = 'c2'.repeat(32);
+    const tags = (v: string) => [['e', v], ['p', 'ab'.repeat(32)], ['a', ADDR]];
+    stubRelay([
+      report(1, DECIDED_AT_S - 100, tags(V1)),
+      report(2, DECIDED_AT_S - 50, tags(V2)),
+      report(3, DECIDED_AT_S + 100, tags(V2)),  // after the handling: handled before, stays in the feed
+    ]);
+    await decide('address', ADDR, 'reviewed', 'f'.repeat(64));
+
+    const feed = await (await get('/api/reports?needs_attention=1')).json() as { events: RelayEvent[] };
+    const history = await (await get('/api/reports/resolved?limit=50')).json() as { events: RelayEvent[] };
+
+    const feedIds = feed.events.map(e => e.id).sort();
+    const historyIds = history.events.map(e => e.id).sort();
+    expect(feedIds).toEqual([id(3)]);
+    expect(historyIds).toEqual([id(1), id(2)].sort());
+    expect(feedIds.filter(i => historyIds.includes(i))).toEqual([]);
+  });
+
   // No person has handled a target only the worker has decided on, so the
   // sensitive switch must still be able to take it: the read keeps it (#332).
   it('keeps a target only the worker has decided on', async () => {
