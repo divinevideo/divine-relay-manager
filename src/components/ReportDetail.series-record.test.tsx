@@ -326,6 +326,28 @@ describe('ReportDetail inside a list item', () => {
     expect(screen.getByText(/Last action: ban event/)).toBeInTheDocument();
   });
 
+  // Option B: the version's own actions, written once the address grouping
+  // began, do not handle the list's item; older ones still do.
+  it.each(['ban_event', 'delete_event_permanent', 'delete_event_and_media', 'restore_event'])(
+    'does not read %s on the version, written after the cutoff, as handling the item',
+    async (action) => {
+      rows.version = [{ id: 1, action, created_at: '2026-12-20 10:00:00', target_type: 'event', target_id: VERSION_ID, moderator_pubkey: MOD_PUBKEY }];
+      renderDetail();
+
+      await waitFor(() => expect(api.getDecisions).toHaveBeenCalledWith(ADDR, 'address'));
+      expect(await screen.findByText(/Decision History/)).toBeInTheDocument();
+      expect(screen.queryByText(/Already Handled/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/Last action:/)).not.toBeInTheDocument();
+    },
+  );
+
+  it('still reads a version ban from before the cutoff as handling the item', async () => {
+    rows.version = [{ id: 1, action: 'ban_event', created_at: '2026-12-12 10:00:00', target_type: 'event', target_id: VERSION_ID, moderator_pubkey: MOD_PUBKEY }];
+    renderDetail();
+
+    expect(await screen.findByText(/Already Handled/)).toBeInTheDocument();
+  });
+
   it('does not offer Reopen once the address was reopened after the version was handled', async () => {
     rows.version = [{ id: 1, action: 'ban_event', created_at: '2026-10-02 10:00:00', target_type: 'event', target_id: VERSION_ID, moderator_pubkey: MOD_PUBKEY }];
     rows.address = [{ id: 2, action: 'reopened', created_at: '2026-10-03 10:00:00', target_type: 'address', target_id: ADDR, moderator_pubkey: MOD_PUBKEY }];

@@ -2410,13 +2410,51 @@ describe('EventActions inside a list item', () => {
       expect(addressWrites()).toEqual([]);
     });
 
-    it('Restore Event still records on the address', async () => {
+    // Ruling F21: every post action on a list version is version-only.
+    it('Restore Event writes no address row', async () => {
       renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} listVersion="series" isEventBanned />);
 
       fireEvent.click(screen.getByRole('button', { name: /Restore Event/i }));
 
-      await waitFor(() => expect(addressWrites()).toHaveLength(1));
-      expect(addressWrites()[0]).toMatchObject({ targetId: ADDR, action: 'restore_event' });
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(api.logDecision.mock.calls[0][0]).toMatchObject({ targetType: 'event', action: 'restore_event' });
+      expect(addressWrites()).toEqual([]);
+    });
+
+    it('Delete Event & Media writes its event rows and no address row', async () => {
+      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} mediaHashes={['video']} seriesAddress={ADDR} listVersion="series" />);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Delete Event & Media' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Confirm Delete' }));
+
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(api.logDecision.mock.calls.map(([p]) => [p.targetType, p.action])).toEqual([
+        ['event', 'delete_event'], ['event', 'delete_event_and_media'],
+      ]);
+    });
+
+    it('Delete Event & Media whose media step fails writes no address row', async () => {
+      api.deleteMedia.mockRejectedValue(new Error('moderation down'));
+      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} mediaHashes={['video']} seriesAddress={ADDR} listVersion="series" />);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Delete Event & Media' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Confirm Delete' }));
+
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(addressWrites()).toEqual([]);
+    });
+
+    it('a media action writes no address row', async () => {
+      renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} mediaHashes={['video']} seriesAddress={ADDR} listVersion="series" />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Block Media/i }));
+
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(addressWrites()).toEqual([]);
     });
 
     it('says the version actions act on this version only, in the words Matt approved for a series', () => {

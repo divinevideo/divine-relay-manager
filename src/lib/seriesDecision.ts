@@ -4,7 +4,7 @@
 import type { ModeratorApi } from '@/hooks/useAdminApi';
 import type { BulkJob, ModerationDecision } from '@/lib/adminApi';
 import { AUTO_HIDE_ACTION, AUTO_HIDE_ACTIONS } from '@/lib/constants';
-import { REOPENED_ACTION, isHumanHandling } from '../../shared/handling';
+import { REOPENED_ACTION, VERSION_DECISIONS_COUNT_BEFORE, isHumanHandling } from '../../shared/handling';
 import { toUtcIso } from '../../shared/age-review';
 import { withAuditNote } from '@/lib/auditToast';
 
@@ -32,10 +32,12 @@ export function latestHandlingSinceReopen<T extends { action: string; moderator_
 }
 
 /**
- * What handled a list's report item, from the version's own decisions and the
- * list address's. An item is handled by an action in either place, and a reopen
- * on the address ends the handling written before it, version rows included.
- * Merged newest first by time, then by id (one table, one sequence).
+ * What handled a list's report item, from the list address's decisions and the
+ * version's own from before the address grouping began, as the queue reads
+ * them (VERSION_DECISIONS_COUNT_BEFORE in shared/handling.ts): a version's own
+ * action since then acts on that version only. A reopen on the address ends
+ * the handling written before it, version rows included. Merged newest first
+ * by time, then by id (one table, one sequence).
  */
 export function latestHandlingAcross(
   versionRows: readonly ModerationDecision[],
@@ -46,7 +48,10 @@ export function latestHandlingAcross(
     const ms = iso ? Date.parse(iso) : NaN;
     return Number.isNaN(ms) ? 0 : ms;
   };
-  const merged = [...versionRows, ...addressRows].sort((a, b) => at(b) - at(a) || b.id - a.id);
+  // An unreadable date reads as 0, the oldest, as the worker reads an undated row.
+  const before = VERSION_DECISIONS_COUNT_BEFORE * 1000;
+  const merged = [...versionRows.filter((row) => at(row) < before), ...addressRows]
+    .sort((a, b) => at(b) - at(a) || b.id - a.id);
   return latestHandlingSinceReopen(merged);
 }
 

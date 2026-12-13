@@ -150,8 +150,9 @@ export function handlingByTarget(
 // Reports on one list address are grouped by that address, but each report
 // still names the one version (event) it was filed against. A decision made
 // before the address grouping existed is keyed on the version, so a report's
-// handling is the address's decisions plus its own version's, and no other
-// version's. Counting only its own version reproduces the handled state the
+// handling is the address's decisions plus its own version's from before then
+// (VERSION_DECISIONS_COUNT_BEFORE), and no other version's. Counting only its
+// own version reproduces the handled state the
 // report had when it was its own item, and keeps the worker's resolved-history
 // page, which sees only one page of reports, consistent with the feed.
 //
@@ -161,6 +162,25 @@ export function handlingByTarget(
 export interface VersionPair {
   groupKey: string;
   versionKey: string;
+}
+
+// Unix seconds. A decision on a list version counts toward the list's item only
+// if it was written before this moment (or undated, which is older still): it
+// was made when the report was its own item. From then on, inside a list item
+// a version's own actions act on that version alone (option B): the relay
+// shows the previous version and the list stays up, so they are event history
+// and never handle the item. What handles it is written on the address.
+//
+// A fixed moment, not a per-row marker: an old version row and a new one are
+// the same row (same action, reason, target), so time is the one thing that
+// tells them apart. It must not be later than the deploy that starts the
+// address grouping, or version actions taken in between would still handle
+// items. Earlier is safe: a version decision written in the gap stops counting
+// and its report shows as new again. Set it to the deploy day when this ships.
+export const VERSION_DECISIONS_COUNT_BEFORE = 1_797_120_000; // 2026-12-13T00:00:00Z
+
+function countsForList(at: number | null): boolean {
+  return at === null || at < VERSION_DECISIONS_COUNT_BEFORE;
 }
 
 export function versionPairOf(report: { tags?: unknown }): VersionPair | null {
@@ -207,10 +227,15 @@ export function versionedHandling(
 
   for (const row of rows) {
     if (!isHandlingTarget(row.target_type)) continue;
+    // The group key is always an address (versionPairOf), so any other row
+    // reached a slot through its version key.
+    if (row.target_type !== 'address' && !countsForList(row.at)) continue;
     for (const p of byKey.get(rowKey(row)) ?? []) addRow(p, row);
   }
-  // An address never carries a label: labels name an event or a pubkey.
+  // An address never carries a label: labels name an event or a pubkey, so
+  // every label here is on a version.
   for (const label of labels) {
+    if (!countsForList(label.at)) continue;
     for (const p of byKey.get(`${label.type}:${label.value}`) ?? []) addLabel(p, label);
   }
 

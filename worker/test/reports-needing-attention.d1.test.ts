@@ -303,6 +303,28 @@ describe('GET /api/reports needs-attention mode, against real D1', () => {
     expect(feedIds.filter(i => historyIds.includes(i))).toEqual([]);
   });
 
+  // Option B: once the address grouping began, a version's own ban leaves the
+  // list's item in the feed; one from before it still handles the report.
+  it("keeps a list item in the feed after a ban on its version, and drops one an older version ban handled", async () => {
+    const ADDR = `30005:${'ab'.repeat(32)}:show`;
+    const V1 = 'c1'.repeat(32);
+    const V2 = 'c2'.repeat(32);
+    const tags = (v: string) => [['e', v], ['p', 'ab'.repeat(32)], ['a', ADDR]];
+    const LATER_S = 1_797_120_000 + 3600; // after VERSION_DECISIONS_COUNT_BEFORE
+    stubRelay([
+      report(1, LATER_S - 60, tags(V1)),
+      report(2, DECIDED_AT_S - 100, tags(V2)),
+    ]);
+    await decide('event', V1, 'ban_event', 'f'.repeat(64), new Date(LATER_S * 1000).toISOString().replace('T', ' ').slice(0, 19));
+    await decide('event', V2, 'ban_event', 'f'.repeat(64)); // DECIDED_AT, before the cutoff
+
+    const feed = await (await get('/api/reports?needs_attention=1')).json() as { events: RelayEvent[] };
+    const history = await (await get('/api/reports/resolved?limit=50')).json() as { events: RelayEvent[] };
+
+    expect(feed.events.map(e => e.id)).toEqual([id(1)]);
+    expect(history.events.map(e => e.id)).toEqual([id(2)]);
+  });
+
   it('does not hold a handled list in the feed for an unrelated auto-hidden event a report names as its version', async () => {
     // The e tag is the reporter's word, and nothing in D1 says the hidden event
     // is a version of this list, so its pending review must not hold the list.

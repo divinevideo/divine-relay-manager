@@ -3,7 +3,7 @@ import {
   getReportsForTarget, handledBeforeByLastAction, handlingFor, isResolvedForReview, selectReportsNeedingAttention,
   type RelayReport, type ResolutionKeys,
 } from './reports-needing-attention';
-import { handlingByTarget, type HandlingEntry, type HandlingRow } from '../../shared/handling';
+import { VERSION_DECISIONS_COUNT_BEFORE, handlingByTarget, type HandlingEntry, type HandlingRow } from '../../shared/handling';
 
 const report = (id: string, tags: string[][], createdAt = 1): RelayReport => ({ id, created_at: createdAt, tags });
 const E1 = '1'.repeat(64);
@@ -347,6 +347,20 @@ describe('list reports (series)', () => {
     const reports = [r('1'.repeat(64), 10, V1), r('2'.repeat(64), 20, V2)];
     expect(selectReportsNeedingAttention(reports, handlingFor(keys, reports), new Set()).events).toEqual([]);
   });
+
+  // Option B: a version's own action, written once the address grouping
+  // began, leaves the list's item in the feed. Fails if the version merge
+  // counts it.
+  it.each([['ban_event'], ['delete_event_permanent'], ['delete_event', 'delete_event_and_media'], ['restore_event']])(
+    'keeps the item in the feed after %s on its version',
+    (...actions) => {
+      const at = VERSION_DECISIONS_COUNT_BEFORE + 100;
+      const keys = keysFrom(actions.map(action => ({ target_type: 'event', target_id: V1, action, moderator_pubkey: MOD, at })));
+      const reports = [r('1'.repeat(64), VERSION_DECISIONS_COUNT_BEFORE + 10, V1)];
+      expect(selectReportsNeedingAttention(reports, handlingFor(keys, reports), new Set()).events.map(e => e.id))
+        .toEqual(['1'.repeat(64)]);
+    },
+  );
 
   it('drops only the report whose own version an old decision handled', () => {
     const keys = keysFrom([{ target_type: 'event', target_id: V1, action: 'ban_event', moderator_pubkey: MOD, at: 100 }]);

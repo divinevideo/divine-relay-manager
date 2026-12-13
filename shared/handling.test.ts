@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { AUTO_HIDE_ACTIONS } from './autohide';
 import {
   REOPENED_ACTION,
+  VERSION_DECISIONS_COUNT_BEFORE,
   handlingByTarget,
   handlingKeyOf,
   versionPairsOf,
@@ -216,6 +217,41 @@ describe('address handling', () => {
       const m = versionedHandling([vrow(V1, 'ban_event', null), arow(REOPENED_ACTION, 200)], [], [pair(V1)]);
       expect(m.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
     });
+    // Option B: inside a list item a version's own actions act on that version
+    // only. Version rows from before the address grouping keep their effect;
+    // later ones are event history and never handle the list's item.
+    describe('a version decision written once the address grouping began', () => {
+      const LATER = VERSION_DECISIONS_COUNT_BEFORE + 100;
+      it.each(['ban_event', 'delete_event', 'delete_event_permanent', 'delete_event_and_media', 'delete_event_and_media_partial', 'restore_event', 'block_media'])(
+        'does not count %s on the version',
+        (action) => {
+          const m = versionedHandling([vrow(V1, action, LATER)], [], [pair(V1)]);
+          expect(m.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
+        },
+      );
+      it('does not count one written at the cutoff itself', () => {
+        const m = versionedHandling([vrow(V1, 'ban_event', VERSION_DECISIONS_COUNT_BEFORE)], [], [pair(V1)]);
+        expect(m.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
+      });
+      it('still counts one written just before it', () => {
+        const at = VERSION_DECISIONS_COUNT_BEFORE - 1;
+        const m = versionedHandling([vrow(V1, 'ban_event', at)], [], [pair(V1)]);
+        expect(m.get(versionedHandlingKey(pair(V1)))?.handledAt).toBe(at);
+      });
+      it("does not count a later resolution label on the version", () => {
+        const m = versionedHandling([], [{ type: 'event', value: V1, at: LATER }], [pair(V1)]);
+        expect(m.get(versionedHandlingKey(pair(V1)))).toBeUndefined();
+      });
+      it("still counts the address's own decision", () => {
+        const m = versionedHandling([vrow(V1, 'ban_event', LATER), arow('reviewed', LATER + 5)], [], [pair(V1)]);
+        expect(m.get(versionedHandlingKey(pair(V1)))?.handledAt).toBe(LATER + 5);
+      });
+      it('leaves a plain event report on the same event handled by it', () => {
+        const m = handlingByTarget([vrow(V1, 'ban_event', LATER)], []);
+        expect(m.get(`event:${V1}`)?.handledAt).toBe(LATER);
+      });
+    });
+
     it('counts a resolution label on the version', () => {
       const m = versionedHandling([], [{ type: 'event', value: V1, at: 120 }], [pair(V1)]);
       expect(m.get(versionedHandlingKey(pair(V1)))?.handledAt).toBe(120);
