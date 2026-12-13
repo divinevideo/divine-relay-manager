@@ -1,11 +1,12 @@
 // ABOUTME: Bulk delete all events of a specific kind from a user
 // ABOUTME: Runs as the worker's async bulk-moderate job; counts come from a full relay listing
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useAdminApi } from "@/hooks/useAdminApi";
+import { useAdminApi, type ModeratorApi } from "@/hooks/useAdminApi";
 import { isTerminal, useBulkModerateJob } from "@/hooks/useBulkModerateJob";
 import { useAgeReviewGuardRedirect } from "@/hooks/useAgeReviewGuardRedirect";
+import { bulkJobChangedNothing, listNotMarkedToast, recordOnSeries } from "@/lib/seriesDecision";
 import { useToast } from "@/hooks/useToast";
 import { getKindName } from "@/lib/kindNames";
 import { ApiError, type BulkJob } from "@/lib/adminApi";
@@ -78,6 +79,10 @@ interface BulkDeleteByKindProps {
   /** Hide the button and close the dialog: the host hasn't confirmed this is the
    *  right account. Kept mounted meanwhile, so a running job is still followed. */
   withheld?: boolean;
+  /** The address of the list whose report item this is taken from. A job that
+   *  changed something is then recorded on the address too, so the item leaves
+   *  the queue. Omitted everywhere else. */
+  seriesAddress?: string;
 }
 
 // What the moderator confirmed when the job started: the count and the kind.
@@ -151,7 +156,7 @@ function describeOutcome(job: BulkJob, expected: ExpectedCount | undefined, cont
   };
 }
 
-export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorToken, isBanned, isSuspended, withheld = false }: BulkDeleteByKindProps) {
+export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorToken, isBanned, isSuspended, withheld = false, seriesAddress }: BulkDeleteByKindProps) {
   const api = useAdminApi();
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -189,13 +194,37 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     refetchOnWindowFocus: false,
   });
 
+  // The login and the list the job was started from, taken at the click: the
+  // job finishes later, and the pane may be on another report by then.
+  const listRef = useRef<{ act: ModeratorApi; address: string }>();
+
   const bulkJob = useBulkModerateJob({
     pubkey,
-    onComplete: (job) => {
+    onComplete: async (job) => {
       const outcome = describeOutcome(job, expected, contentHidden);
-      toast(outcome.clean || outcome.neutral
+      const outcomeToast = outcome.clean || outcome.neutral
         ? { title: outcome.title, description: outcome.description }
-        : { title: outcome.title, description: outcome.description, variant: "destructive", className: WRAP_IDS });
+        : { title: outcome.title, description: outcome.description, variant: "destructive" as const, className: WRAP_IDS };
+      // Inside a list's report item, a job that changed something is recorded on
+      // the list's address, awaited (it never rejects) so the queue is refreshed
+      // only once it has landed. A job that failed before touching anything
+      // changed nothing, so it marks nothing handled.
+      const list = listRef.current;
+      let listNotMarked = false;
+      if (list && !bulkJobChangedNothing(job)) {
+        await recordOnSeries(list.act, list.address, {
+          action: "bulk_delete_kind",
+          reason: `Bulk delete: kind ${job.kind ?? expected?.kind}, ${job.eventsProcessed} event(s)`,
+          reportId,
+        }, {
+          onRecorded: () => {},
+          onFailed: (e) => {
+            console.warn("[BulkDeleteByKind] list audit log failed", e);
+            listNotMarked = true;
+          },
+        });
+      }
+      toast(listNotMarked ? listNotMarkedToast(outcomeToast) : outcomeToast);
       queryClient.invalidateQueries({ queryKey: ["bulk-kind-counts", pubkey] });
       queryClient.invalidateQueries({ queryKey: ["user-stats"] });
       queryClient.invalidateQueries({ queryKey: ["relay-events"] });
@@ -242,6 +271,7 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     if (!counts) return;
     const loginToken = getModeratorToken(); // take the login at the click
     const kind = Number(selectedKind);
+    listRef.current = seriesAddress ? { act: api.asModerator(loginToken), address: seriesAddress } : undefined;
     setStarting(true);
     try {
       const confirmed = { count: selectedCount ?? 0, complete: counts.complete, kind };

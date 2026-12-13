@@ -11,7 +11,7 @@ import { suspendBannedEventReads, useBannedEventApiUrl } from '@/lib/bannedEvent
 import { markRestored, resetAccountContentReads, runHidingAction, useRestoreEnvironment } from '@/lib/userStatsCache';
 import { banFailureToast, banSuccessNote, refreshAfterUnconfirmedBan } from '@/lib/banFeedback';
 import { invalidateResolutionState } from '@/lib/queueInvalidation';
-import { recordOnSeries, SERIES_NOT_MARKED_HANDLED } from '@/lib/seriesDecision';
+import { bulkJobChangedNothing, listNotMarkedToast, recordOnSeries } from '@/lib/seriesDecision';
 import { isTerminal, useBulkModerateJob } from '@/hooks/useBulkModerateJob';
 import { useBulkJobNotes } from '@/hooks/useBulkJobNotes';
 import { countIssues } from '../../shared/bulk-moderation';
@@ -203,7 +203,8 @@ export function UserActions({
   });
   const hasActiveAgeCase = isUnderageReport || !!activeAgeCase?.case;
 
-  // Audit logging is a non-critical side effect. Fire-and-forget so a slow or
+  // Audit logging is a non-critical side effect. It runs in its own caught chain,
+  // never awaited by the action, so a slow or
   // hung /api/decisions write can never stall the moderation action or leave the
   // confirm dialog stuck on "Banning…". The relay action is the source of truth;
   // on failure we surface a non-blocking toast so the moderator knows the decision
@@ -236,7 +237,11 @@ export function UserActions({
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
-    failToast: { title: string; description?: string; variant?: 'destructive' } = { title: AUDIT_NOT_RECORDED },
+    failToast: { title: string; description?: string; variant?: 'destructive' },
+    // What the action itself told the moderator, for a list item that was not
+    // marked handled to carry. Where the audit write failed too, `failToast`
+    // already carries it, and says so.
+    done: { title: string; description?: string; variant?: 'destructive' },
   ) =>
     // Started from a resolved promise so that even a synchronous throw lands in
     // the handler below rather than failing the action.
@@ -257,7 +262,8 @@ export function UserActions({
               onRecorded: () => { addressRecorded = true; },
               onFailed: (e) => {
                 console.warn('[UserActions] list audit log failed', e);
-                toast({ title: SERIES_NOT_MARKED_HANDLED });
+                // One toast, saying both where both writes failed.
+                toast(listNotMarkedToast(accountLogged ? done : failToast));
               },
             },
           );
@@ -316,9 +322,7 @@ export function UserActions({
       const shown = variables.message?.note !== undefined && outcome.messageRecorded !== true ? withNoteNotSaved(done) : done;
       // One toast shows at a time, so a list item that was not marked handled
       // carries what the suspend showed rather than replacing it.
-      toast(listNotMarked
-        ? { ...shown, title: SERIES_NOT_MARKED_HANDLED, description: [shown.title, shown.description].filter(Boolean).join('. ') }
-        : shown);
+      toast(listNotMarked ? listNotMarkedToast(shown) : shown);
       onActionComplete?.({ ...accountOf(variables), accountStatusChanged: true, action: 'suspend' });
       // A banned-event read cached before this Suspend must not show the
       // author's post outside the audited viewer, in any host (#445). The report
@@ -349,7 +353,7 @@ export function UserActions({
         targetId: target,
         action: 'unsuspend_user',
         reason: 'Unsuspended by moderator',
-      });
+      }, { title: AUDIT_NOT_RECORDED }, { title: 'User unsuspended' });
     },
     onSuccess: (_data, target) => {
       // A manual unsuspend also cancels the account's timer. Reset, not
@@ -374,7 +378,8 @@ export function UserActions({
         targetId: target,
         action: 'ban_user',
         reason: 'Banned by moderator',
-      }, { title: AUDIT_NOT_RECORDED, description: banSuccessNote(outcome) });
+      }, { title: AUDIT_NOT_RECORDED, description: banSuccessNote(outcome) },
+      { title: 'User banned from relay', description: banSuccessNote(outcome) });
       return outcome;
     },
     onSuccess: (outcome, target) => {
@@ -413,7 +418,7 @@ export function UserActions({
         targetId: target,
         action: 'unban_user',
         reason: 'Unbanned by moderator',
-      }, unbanAuditFailedToast(outcome, toastOpts));
+      }, unbanAuditFailedToast(outcome, toastOpts), outcomeToast);
       // The unban ended the suspension too (not when the choice was skipped or the
       // suspension continues): hosts that kept a post from a Suspend drop it.
       return { outcomeToast, suspensionEnded: !outcome.choiceSkipped && outcome.suspension.state === 'ended' };
@@ -460,22 +465,24 @@ export function UserActions({
         job.noteCount ? `${job.noteCount} file(s) to check` : null,
       ].filter(Boolean);
       const pointer = listed.length ? `${listed.join(' and ')} are listed below.` : undefined;
+      let bulkToast: { title: string; description?: string; variant?: 'destructive' };
       if (partial) {
         const counts = `${job.mediaProcessed} media across ${job.eventsProcessed} events.`;
         const detail = [counts, job.failures.length ? null : 'The job did not complete cleanly.', pointer, leftAlone]
           .filter(Boolean).join(' ');
         // A failed job did not finish: its panel says it stopped, and so does this.
         const ending = job.status === 'failed' ? 'stopped before it finished' : 'finished with issues';
-        toast({
+        bulkToast = {
           title: `Bulk ${job.action === 'delete-all' ? 'delete' : 'age-restrict'} ${ending}`,
           description: detail,
           variant: 'destructive',
-        });
+        };
       } else {
         const verb = job.action === 'delete-all' ? 'Deleted' : 'Age-restricted';
         const extra = [pointer, leftAlone].filter(Boolean).join(' ') || undefined;
-        toast({ title: `${verb} ${job.mediaProcessed} media file(s) across ${job.eventsProcessed} events`, description: extra });
+        bulkToast = { title: `${verb} ${job.mediaProcessed} media file(s) across ${job.eventsProcessed} events`, description: extra };
       }
+      toast(bulkToast);
       // Non-critical audit log; never block the action. Attribute to the
       // login taken at job START (not now), so a mid-job logout/switch can't
       // retarget it. With no start on record, the write carries no login rather
@@ -493,7 +500,9 @@ export function UserActions({
         .then(async () => {
           // Inside a list's report item, then on the list's address, after the
           // account write settles. The queue is refreshed only once it lands.
-          if (!listAddress) return;
+          // A job that failed before it touched anything changed nothing, so it
+          // marks nothing handled; one that processed anything did act.
+          if (!listAddress || bulkJobChangedNothing(job)) return;
           await recordOnSeries(act, listAddress, { action: bulkAction, reason: bulkReason }, {
             onRecorded: () => {
               queryClient.invalidateQueries({ queryKey: ['decisions'] });
@@ -501,7 +510,7 @@ export function UserActions({
             },
             onFailed: (e) => {
               console.warn('[UserActions] list audit log failed', e);
-              toast({ title: SERIES_NOT_MARKED_HANDLED });
+              toast(listNotMarkedToast(bulkToast));
             },
           });
         })
@@ -718,7 +727,7 @@ export function UserActions({
               const target = accountTarget;
               if (dialogMode === 'change') {
                 if (duration === null) return; // change mode has no "No end date"
-                await changeEnd.mutateAsync({ pubkey: target.pubkey, duration }).catch((error: unknown) => {
+                await changeEnd.mutateAsync({ pubkey: target.pubkey, duration, seriesAddress }).catch((error: unknown) => {
                   // The worker found the account banned or no longer suspended,
                   // so the status on screen is out of date: have the host re-read
                   // it, as after any action here. Nothing changed, hence false.

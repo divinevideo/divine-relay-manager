@@ -61,7 +61,7 @@ import { invalidateResolutionState } from "@/lib/queueInvalidation";
 import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
-import { latestHandlingAcross, recordOnSeries, SERIES_NOT_MARKED_HANDLED } from "@/lib/seriesDecision";
+import { latestHandlingAcross, listNotMarkedToast, recordOnSeries, SERIES_NOT_MARKED_HANDLED } from "@/lib/seriesDecision";
 import { AccountHistoryCard } from "@/components/AccountHistory";
 import { DecisionList } from "@/components/DecisionList";
 import { HiveAIReport } from "@/components/HiveAIReport";
@@ -161,6 +161,35 @@ const REOPEN_PROMISE_AUTHOR_UNKNOWN =
 const ACCOUNT_HANDLED_BEFORE_PROMPT =
   "This account was handled before. Does this report, with the account's current state, change the call?";
 
+type ReviewToast = { title: string; description?: string; variant?: 'destructive'; duration?: number };
+const AUDIT_NOT_RECORDED = 'Action applied; audit log not recorded';
+const withAuditNote = (done: ReviewToast): ReviewToast => ({
+  ...done,
+  description: done.description ? `${done.description}; audit log not recorded` : 'Audit log not recorded',
+});
+
+// What Dismiss or Mark reviewed tells the moderator, from what the worker did.
+// Also what a failed audit or list write joins, rather than replaces.
+function reviewToast(
+  result: { recorded?: boolean; reconciled?: boolean },
+  status: ResolutionStatus,
+): ReviewToast {
+  if (result.recorded !== true || result.reconciled === false) {
+    return {
+      title: 'Resolution saved; visibility needs attention',
+      description: result.recorded
+        ? 'The review was recorded, but auto-hidden content could not be restored. Use Restore content before closing this report.'
+        : 'The resolution label was published, but visibility and review state could not be reconciled.',
+      variant: 'destructive',
+      duration: Infinity,
+    };
+  }
+  return {
+    title: status === 'reviewed' ? "Marked as reviewed" : "Marked as false positive",
+    description: "A resolution label has been created",
+  };
+}
+
 export function ReportDetail({ report, allReportsForTarget, allReportsForTargetTruncated = false, targetReportsMayBePartial = false, targetLeftList = false, onDismiss, switchState, handledBefore, queueHandled = false, authorBanned = null, groupTarget }: ReportDetailProps) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -187,13 +216,16 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
+    // What the action itself told the moderator, where it has a toast the audit
+    // warning must not replace: a failure is then added to it.
+    done?: ReviewToast,
   ) =>
     // Started from a resolved promise so that even a synchronous throw lands in
     // the handler below rather than failing the action.
     void Promise.resolve().then(() => act.logDecision(params))
       .then(() => true, (e) => {
         console.warn('[ReportDetail] audit log failed', e);
-        toast({ title: 'Action applied; audit log not recorded' });
+        toast(done ? withAuditNote(done) : { title: AUDIT_NOT_RECORDED });
         return false;
       })
       .then(async (versionLogged) => {
@@ -207,7 +239,10 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               onRecorded: () => { addressRecorded = true; },
               onFailed: (e) => {
                 console.warn('[ReportDetail] list audit log failed', e);
-                toast({ title: SERIES_NOT_MARKED_HANDLED });
+                // One toast, saying both where both writes failed.
+                toast(done
+                  ? listNotMarkedToast(versionLogged ? done : withAuditNote(done))
+                  : { title: SERIES_NOT_MARKED_HANDLED, ...(!versionLogged && { description: 'Audit log not recorded' }) });
               },
             },
           );
@@ -557,7 +592,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
         action: status,
         reason: comment,
         reportId: report?.id,
-      });
+      }, reviewToast(result, status));
       return result;
     },
     onSuccess: (result, variables) => {
@@ -569,21 +604,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       invalidateResolutionState(queryClient);
       queryClient.invalidateQueries({ queryKey: ['decisions'] });
       decisionLog.refetch();
-      if (result.recorded !== true || result.reconciled === false) {
-        toast({
-          title: 'Resolution saved; visibility needs attention',
-          description: result.recorded
-            ? 'The review was recorded, but auto-hidden content could not be restored. Use Restore content before closing this report.'
-            : 'The resolution label was published, but visibility and review state could not be reconciled.',
-          variant: 'destructive',
-          duration: Infinity,
-        });
-        return;
-      }
-      toast({
-        title: variables.status === 'reviewed' ? "Marked as reviewed" : "Marked as false positive",
-        description: "A resolution label has been created",
-      });
+      const shown = reviewToast(result, variables.status);
+      toast(shown);
+      if (shown.variant === 'destructive') return;
       onDismiss?.();
     },
     onError: (error: Error) => {
@@ -1890,6 +1913,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         isBanned={isUserBanned}
                         isSuspended={moderationStatus.isUserSuspendedFromList}
                         onComplete={() => { markAllBannedEventsStale(); handleActionComplete(); }}
+                        seriesAddress={seriesAddress}
                       />
                     </div>
                   </TooltipTrigger>

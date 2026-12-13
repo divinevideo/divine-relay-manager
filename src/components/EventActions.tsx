@@ -5,7 +5,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { getToasts, useToast } from '@/hooks/useToast';
 import type { toast as showToast } from '@/hooks/useToast';
 import { useAdminApi, type ModeratorApi } from '@/hooks/useAdminApi';
-import { recordOnSeries, SERIES_NOT_MARKED_HANDLED } from '@/lib/seriesDecision';
+import { listNotMarkedToast, recordOnSeries, SERIES_NOT_MARKED_HANDLED } from '@/lib/seriesDecision';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import type { ExpectedMediaState, ModerationAction } from '@/lib/adminApi';
 import { describeStateRefusal, expectedStateOf } from '@/lib/mediaState';
@@ -49,6 +49,14 @@ interface ShownToast {
   toast?: DoneToast;
   handle?: ReturnType<typeof showToast>;
   auditFailed?: boolean;
+  /** The list's report item was not marked handled (the address write failed). */
+  listNotMarked?: boolean;
+  /**
+   * An audit failure before the toast shows gets a toast of its own, as it does
+   * for an action with no holder, instead of going onto this one. Set by the
+   * actions whose toast is shown by their own handler.
+   */
+  auditSeparate?: boolean;
 }
 
 interface EventActionsProps {
@@ -356,17 +364,21 @@ export function EventActions({
   // usual toast, and an out-of-date warning never comes back. A failure before
   // the action's toast shows goes on that toast. The toasts are read from the
   // store when the write settles, so this holds after the panel unmounts too.
+  // `recordOnList: false` leaves the address write to a later write of the same
+  // click: Delete Event & Media logs the delete and then the whole action, and
+  // the list's item is marked handled once, by the whole action.
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
     shown?: ShownToast,
+    { recordOnList = true }: { recordOnList?: boolean } = {},
   ) =>
     // Started from a resolved promise so that even a synchronous throw lands in
     // the handler below rather than failing the action.
     void Promise.resolve().then(() => act.logDecision(params))
       .then(() => true, (e) => {
         console.warn('[EventActions] audit log failed', e);
-        if (shown && !shown.handle) {
+        if (shown && !shown.handle && !shown.auditSeparate) {
           shown.auditFailed = true;
           return false;
         }
@@ -381,7 +393,7 @@ export function EventActions({
       })
       .then(async (eventLogged) => {
         let addressRecorded = false;
-        if (seriesAddress) {
+        if (seriesAddress && recordOnList) {
           await recordOnSeries(
             act,
             seriesAddress,
@@ -390,7 +402,7 @@ export function EventActions({
               onRecorded: () => { addressRecorded = true; },
               onFailed: (e) => {
                 console.warn('[EventActions] list audit log failed', e);
-                toast({ title: SERIES_NOT_MARKED_HANDLED });
+                reportListFailure(shown, !eventLogged);
               },
             },
           );
@@ -402,17 +414,48 @@ export function EventActions({
       })
       .catch((e) => console.warn('[EventActions] audit refresh failed', e));
 
+  // The address write failed. The app shows one toast at a time, so this joins
+  // what the action showed rather than replacing it: before the action's toast
+  // shows it goes on that toast; while it is open the toast is changed in place;
+  // otherwise it has a toast of its own. Where the audit write also failed, the
+  // one toast says both.
+  const reportListFailure = (shown: ShownToast | undefined, auditFailed: boolean) => {
+    if (shown && !shown.handle) {
+      shown.listNotMarked = true;
+      return;
+    }
+    const handle = shown?.handle;
+    if (shown?.toast && handle && getToasts().some((t) => t.id === handle.id && t.open)) {
+      handle.update({ ...listNotMarkedToast(auditFailed ? withAuditNote(shown.toast) : shown.toast), id: handle.id });
+    } else {
+      toast({ title: SERIES_NOT_MARKED_HANDLED, ...(auditFailed && { description: 'Audit log not recorded' }) });
+    }
+  };
+
   const withAuditNote = (done: DoneToast): DoneToast => ({
     ...done,
     description: done.description ? `${done.description}; audit log not recorded` : 'Audit log not recorded',
   });
 
-  const showDone = (shown: ShownToast) => {
+  // What an action's toast says, with whatever failed to be recorded before it
+  // showed. A list item that was not marked handled leads, and carries the rest.
+  const doneWithNotes = (done: DoneToast, shown: ShownToast): DoneToast => {
+    const audited = shown.auditFailed ? withAuditNote(done) : done;
+    return shown.listNotMarked ? listNotMarkedToast(audited) : audited;
+  };
+
+  const showToastFor = (shown: ShownToast) => {
     if (shown.toast) {
-      shown.handle = toast(shown.auditFailed ? withAuditNote(shown.toast) : shown.toast);
+      shown.handle = toast(doneWithNotes(shown.toast, shown));
+    } else if (shown.listNotMarked) {
+      toast({ title: SERIES_NOT_MARKED_HANDLED, ...(shown.auditFailed && { description: 'Audit log not recorded' }) });
     } else if (shown.auditFailed) {
       toast({ title: 'Action applied; audit log not recorded' });
     }
+  };
+
+  const showDone = (shown: ShownToast) => {
+    showToastFor(shown);
     onActionComplete?.();
   };
 
@@ -422,18 +465,23 @@ export function EventActions({
     mutationFn: async (bannedId: string) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       const result = await act.hideEvent(bannedId, 'Banned by moderator');
+      const shown: ShownToast = {
+        auditSeparate: true,
+        toast: result.recorded === true
+          ? { title: 'Event banned from relay' }
+          : { title: 'Event banned; review state not recorded', variant: 'destructive' },
+      };
       logAudit(act, {
         targetType: 'event',
         targetId: bannedId,
         action: 'ban_event',
         reason: 'Banned by moderator',
-      });
-      return result;
+      }, shown);
+      return shown;
     },
-    onSuccess: (result, bannedId) => {
-      toast(result.recorded === true
-        ? { title: 'Event banned from relay' }
-        : { title: 'Event banned; review state not recorded', variant: 'destructive' });
+    onSuccess: (shown, bannedId) => {
+      // A failure of the list write before this shows goes on this toast.
+      showToastFor(shown);
       onEventBanned?.(bannedId);
       onActionComplete?.();
     },
@@ -448,23 +496,27 @@ export function EventActions({
     mutationFn: async (restoredId: string) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       const result = await act.restoreEvent(restoredId, 'Restored by moderator');
+      const shown: ShownToast = {
+        auditSeparate: true,
+        toast: result.recorded === true && result.reconciled !== false
+          ? { title: 'Event restored' }
+          : {
+              title: result.recorded === true
+                ? 'Restore recorded; final relay state uncertain'
+                : 'Restore applied but not recorded',
+              variant: 'destructive',
+            },
+      };
       logAudit(act, {
         targetType: 'event',
         targetId: restoredId,
         action: 'restore_event',
         reason: 'Restored by moderator',
-      });
-      return result;
+      }, shown);
+      return shown;
     },
-    onSuccess: (result, restoredId) => {
-      toast(result.recorded === true && result.reconciled !== false
-        ? { title: 'Event restored' }
-        : {
-            title: result.recorded === true
-              ? 'Restore recorded; final relay state uncertain'
-              : 'Restore applied but not recorded',
-            variant: 'destructive',
-          });
+    onSuccess: (shown, restoredId) => {
+      showToastFor(shown);
       onEventRestored?.(restoredId);
       onActionComplete?.();
     },
@@ -477,15 +529,20 @@ export function EventActions({
     mutationFn: async (bannedId: string) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       await act.deleteEvent(bannedId, 'Permanently deleted by moderator', pubkey);
+      const shown: ShownToast = {
+        auditSeparate: true,
+        toast: { title: 'Event permanently deleted', description: 'Banned from relay' },
+      };
       logAudit(act, {
         targetType: 'event',
         targetId: bannedId,
         action: 'delete_event_permanent',
         reason: 'Permanently deleted (banevent)',
-      });
+      }, shown);
+      return shown;
     },
-    onSuccess: (_, bannedId) => {
-      toast({ title: 'Event permanently deleted', description: 'Banned from relay' });
+    onSuccess: (shown, bannedId) => {
+      showToastFor(shown);
       onEventBanned?.(bannedId);
       onActionComplete?.();
     },
@@ -662,7 +719,7 @@ export function EventActions({
       try {
         await act.deleteEvent(bannedId, 'Permanently deleted by moderator', pubkey);
         completed.push('event_deleted');
-        logAudit(act, { targetType: 'event', targetId: bannedId, action: 'delete_event', reason: 'Permanently deleted (combined)' }, shown);
+        logAudit(act, { targetType: 'event', targetId: bannedId, action: 'delete_event', reason: 'Permanently deleted (combined)' }, shown, { recordOnList: false });
 
         const result = await actOnFiles(allFiles, async (hash) => {
           await deleteFile(act, hash);
@@ -673,8 +730,8 @@ export function EventActions({
         return shown;
       } catch (error) {
         // Reached only when a real action (deleteEvent or a deleteMedia) failed —
-        // not the audit log, which is now fire-and-forget. So "media deletion failed"
-        // in onError is accurate.
+        // not the audit log, which runs in its own caught chain. So "media
+        // deletion failed" in onError is accurate.
         if (completed.length > 0) {
           logAudit(act, { targetType: 'event', targetId: bannedId, action: 'delete_event_and_media_partial', reason: `Partial delete (completed: ${completed.join(', ')}). Error: ${error instanceof Error ? error.message : 'unknown'}` }, shown);
         }
@@ -776,7 +833,7 @@ export function EventActions({
           }
           title="Delete Event"
           summary="This will permanently ban the event from the relay. This cannot be undone."
-          onConfirm={() => deleteEventMutation.mutateAsync(eventId)}
+          onConfirm={async () => { await deleteEventMutation.mutateAsync(eventId); }}
           isPending={deleteEventMutation.isPending}
         />
       )}

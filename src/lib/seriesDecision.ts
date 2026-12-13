@@ -2,7 +2,7 @@
 // ABOUTME: taken in, and reads the handling that results. The queue groups a list by address.
 
 import type { ModeratorApi } from '@/hooks/useAdminApi';
-import type { ModerationDecision } from '@/lib/adminApi';
+import type { BulkJob, ModerationDecision } from '@/lib/adminApi';
 import { AUTO_HIDE_ACTION, AUTO_HIDE_ACTIONS } from '@/lib/constants';
 import { REOPENED_ACTION, isHumanHandling } from '../../shared/handling';
 import { toUtcIso } from '../../shared/age-review';
@@ -51,6 +51,29 @@ export function latestHandlingAcross(
 
 /** The one toast a failed address write shows. */
 export const SERIES_NOT_MARKED_HANDLED = "Action applied; the list's report item was not marked handled";
+
+/**
+ * A toast saying the list's report item was not marked handled, carrying what
+ * the action itself showed. The app shows one toast at a time, so this stands in
+ * for the action's toast rather than replacing it: the action's title and
+ * description follow in the description, and its severity is kept.
+ */
+export function listNotMarkedToast<T extends { title: string; description?: string }>(shown: T): T {
+  return {
+    ...shown,
+    title: SERIES_NOT_MARKED_HANDLED,
+    description: [shown.title, shown.description].filter(Boolean).join('. '),
+  };
+}
+
+/**
+ * A bulk job that failed before it touched anything changed nothing, so there is
+ * nothing to mark the list's item handled for. One that processed anything,
+ * including a job that then failed, did act.
+ */
+export function bulkJobChangedNothing(job: Pick<BulkJob, 'status' | 'eventsProcessed' | 'mediaProcessed'>): boolean {
+  return job.status === 'failed' && job.eventsProcessed === 0 && job.mediaProcessed === 0;
+}
 
 /**
  * Writes the action a moderator just took on the address of the list the report

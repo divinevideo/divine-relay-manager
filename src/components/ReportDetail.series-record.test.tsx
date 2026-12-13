@@ -28,6 +28,7 @@ const toast = vi.hoisted(() => vi.fn());
 const seen = vi.hoisted(() => ({
   eventActions: [] as Record<string, unknown>[],
   userActions: [] as Record<string, unknown>[],
+  bulkDelete: [] as Record<string, unknown>[],
 }));
 
 vi.mock('@/components/AccountTypeBadge', () => ({ AccountTypeLabel: () => null }));
@@ -100,7 +101,9 @@ vi.mock('@/components/EventActions', () => ({
 vi.mock('@/components/UserActions', () => ({
   UserActions: (props: Record<string, unknown>) => { seen.userActions.push(props); return null; },
 }));
-vi.mock('@/components/BulkDeleteByKind', () => ({ BulkDeleteByKind: () => null }));
+vi.mock('@/components/BulkDeleteByKind', () => ({
+  BulkDeleteByKind: (props: Record<string, unknown>) => { seen.bulkDelete.push(props); return null; },
+}));
 vi.mock('@/components/ReporterCard', () => ({ ReporterInline: () => null }));
 vi.mock('@/components/UserIdentifier', () => ({ UserIdentifier: () => null }));
 vi.mock('@/components/RelatedReportsCard', () => ({
@@ -140,6 +143,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   seen.eventActions.length = 0;
   seen.userActions.length = 0;
+  seen.bulkDelete.length = 0;
   rows.version = [];
   rows.address = [];
   api.markAsReviewed.mockResolvedValue({ recorded: true, reconciled: true });
@@ -191,7 +195,7 @@ describe('ReportDetail inside a list item', () => {
       expect(invalidate.mock.calls.filter(([f]) => f?.queryKey?.[0] === 'resolution-state').length).toBeGreaterThan(before));
   });
 
-  it('shows one toast, naming the list item, when only the address write fails', async () => {
+  it("adds a failed address write to Dismiss's own toast instead of replacing it", async () => {
     api.logDecision.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('down'));
     renderDetail();
 
@@ -199,8 +203,47 @@ describe('ReportDetail inside a list item', () => {
 
     await waitFor(() => expect(toast).toHaveBeenCalledWith({
       title: "Action applied; the list's report item was not marked handled",
+      description: 'Marked as false positive. A resolution label has been created',
     }));
     expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Action applied; audit log not recorded' }));
+  });
+
+  it("keeps Dismiss's visibility warning, and its severity, when the address write fails", async () => {
+    api.markAsReviewed.mockResolvedValue({ recorded: false, reconciled: false });
+    api.logDecision.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('down'));
+    renderDetail();
+
+    dismiss();
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Action applied; the list's report item was not marked handled",
+      description: expect.stringContaining('Resolution saved; visibility needs attention'),
+      variant: 'destructive',
+    })));
+  });
+
+  it("says both, in one toast carrying Dismiss's own, when the version and address writes fail", async () => {
+    api.logDecision.mockRejectedValue(new Error('down'));
+    renderDetail();
+
+    dismiss();
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith({
+      title: "Action applied; the list's report item was not marked handled",
+      description: 'Marked as false positive. A resolution label has been created; audit log not recorded',
+    }));
+  });
+
+  it("keeps Dismiss's own toast when only the version write fails", async () => {
+    api.logDecision.mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce(undefined);
+    renderDetail();
+
+    dismiss();
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith({
+      title: 'Marked as false positive',
+      description: 'A resolution label has been created; audit log not recorded',
+    }));
   });
 
   it('without a list address, Dismiss writes only the version decision', async () => {
@@ -219,12 +262,14 @@ describe('ReportDetail inside a list item', () => {
     renderDetail();
     expect(seen.eventActions.at(-1)).toMatchObject({ seriesAddress: ADDR });
     expect(seen.userActions.at(-1)).toMatchObject({ seriesAddress: ADDR });
+    expect(seen.bulkDelete.at(-1)).toMatchObject({ seriesAddress: ADDR });
   });
 
   it('hands no address to the actions outside a list item', () => {
     renderDetail({ groupTarget: { type: 'event', value: VERSION_ID } });
     expect(seen.eventActions.at(-1)?.seriesAddress).toBeUndefined();
     expect(seen.userActions.at(-1)?.seriesAddress).toBeUndefined();
+    expect(seen.bulkDelete.at(-1)?.seriesAddress).toBeUndefined();
   });
 
   it('Reopen on a list item reopens the address, not the version', async () => {
@@ -346,15 +391,23 @@ describe('ReportDetail auto-hide and undo inside a list item', () => {
       await waitFor(() => expect(called()).toHaveBeenCalled());
       await waitFor(() => expect(api.logDecision.mock.calls.some(([p]) => p.targetType === 'address')).toBe(true));
       const before = invalidate.mock.calls.filter(isQueueRefresh).length;
-      await waitFor(() => expect(invalidate.mock.calls.filter(isQueueRefresh).length).toBe(before));
       await new Promise((r) => setTimeout(r, 20));
       expect(invalidate.mock.calls.filter(isQueueRefresh).length).toBe(before);
       expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Auto-hide confirmed' }));
 
       // The Undo handler runs inside its own act(); the buttons need one here.
-      if (name === 'Undo delete') { settle(); await pending; } else { // The mutation finishes after the held write settles, so stay inside act()
-        // until its success handling has run.
-        await act(async () => { settle(); await pending; await new Promise((r) => setTimeout(r, 20)); }); }
+      // The mutation finishes after the held write settles, so stay inside act()
+      // until its success handling has run.
+      if (name === 'Undo delete') {
+        settle();
+        await pending;
+      } else {
+        await act(async () => {
+          settle();
+          await pending;
+          await new Promise((r) => setTimeout(r, 20));
+        });
+      }
 
       await waitFor(() => expect(invalidate.mock.calls.filter(isQueueRefresh).length).toBeGreaterThan(before));
     });

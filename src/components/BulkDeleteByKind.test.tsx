@@ -9,6 +9,7 @@ const api = vi.hoisted(() => ({
   bulkModerate: vi.fn(),
   getBulkJobStatus: vi.fn(),
   getBulkKindCounts: vi.fn(),
+  logDecision: vi.fn(),
 }));
 const toast = vi.hoisted(() => vi.fn());
 const navigate = vi.hoisted(() => vi.fn());
@@ -40,6 +41,7 @@ beforeEach(() => {
   api.getBulkKindCounts.mockResolvedValue({ counts: { 1: 800, 7: 3 }, complete: true });
   api.bulkModerate.mockResolvedValue({ success: true, jobId: 'job-1' });
   api.getBulkJobStatus.mockResolvedValue(job());
+  api.logDecision.mockResolvedValue(undefined);
 });
 
 function renderDialog(
@@ -861,3 +863,87 @@ describe('BulkDeleteByKind withheld', () => {
     await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Bulk delete complete' })), { timeout: 4000 });
   });
 });
+
+// Inside a list's report item, a delete that changed something is recorded on the
+// list's address too, so the item leaves the queue.
+describe('BulkDeleteByKind inside a list item', () => {
+  const ADDR = '30005:' + 'a1'.repeat(32) + ':faves';
+  const SERIES = "Action applied; the list's report item was not marked handled";
+  const addressWrites = () => api.logDecision.mock.calls.map(([p]) => p);
+  // A clean job closes the dialog after its outcome; wait for that, so the state
+  // updates it causes land inside act().
+  const closed = () => waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+
+  async function run(jobOver: Partial<Record<string, unknown>> = {}, props: Partial<React.ComponentProps<typeof BulkDeleteByKind>> = {}) {
+    api.getBulkJobStatus.mockResolvedValue(job(jobOver));
+    const view = renderDialog({ seriesAddress: ADDR, reportId: REPORT_ID, ...props });
+    await openAndPickReactions();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete 3 Reaction events' }));
+    // The enqueue's pending state reaches React a tick after the click; waiting
+    // for the job to be polled keeps that update inside act().
+    await waitFor(() => expect(api.getBulkJobStatus).toHaveBeenCalled());
+    return view;
+  }
+
+  it('records bulk_delete_kind on the address once, with the login taken at the click', async () => {
+    await run();
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    expect(addressWrites()[0]).toMatchObject({ targetType: 'address', targetId: ADDR, action: 'bulk_delete_kind', reportId: REPORT_ID });
+    expect(tokensFor(moderatorApi, 'logDecision')).toEqual([MOD_TOKEN]);
+    await closed();
+  });
+
+  it('shows the outcome and refreshes the host only after the address write has landed', async () => {
+    let settle!: () => void;
+    api.logDecision.mockImplementation(() => new Promise<void>((resolve) => { settle = resolve; }));
+    const onComplete = vi.fn();
+    await run({}, { onComplete });
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onComplete).not.toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalled();
+
+    await act(async () => { settle(); });
+    await waitFor(() => expect(onComplete).toHaveBeenCalledTimes(1));
+    await closed();
+  });
+
+  it('keeps the outcome, and its severity, when the address write fails', async () => {
+    api.logDecision.mockRejectedValue(new Error('down'));
+    await run({ failures: ['event:' + EVENT_ID + ':boom'] });
+
+    await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
+    expect(lastToast()).toMatchObject({ title: SERIES, variant: 'destructive' });
+    expect(lastToast().description).toContain('Bulk delete finished with issues');
+    await waitFor(() => expect(api.getBulkKindCounts).toHaveBeenCalledTimes(2));
+  });
+
+  it('records a job that failed after it deleted something', async () => {
+    await run({ status: 'failed', eventsProcessed: 2, failures: ['job:boom'] });
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(api.getBulkKindCounts).toHaveBeenCalledTimes(2));
+  });
+
+  it('records nothing for a job that failed before it deleted anything', async () => {
+    await run({ status: 'failed', eventsProcessed: 0, mediaProcessed: 0, failures: ['job:boom'] });
+
+    await waitFor(() => expect(toast).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(api.logDecision).not.toHaveBeenCalled();
+    await waitFor(() => expect(api.getBulkKindCounts).toHaveBeenCalledTimes(2));
+  });
+
+  it('without a seriesAddress, records nothing on an address', async () => {
+    api.getBulkJobStatus.mockResolvedValue(job());
+    renderDialog();
+    await openAndPickReactions();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete 3 Reaction events' }));
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Bulk delete complete' })));
+    expect(api.logDecision).not.toHaveBeenCalled();
+  });
+});
+
