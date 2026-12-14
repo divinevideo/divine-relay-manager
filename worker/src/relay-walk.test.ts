@@ -255,6 +255,23 @@ describe('walkRelayEvents', () => {
       expect(result.offFilter).toBe(1);
     });
 
+    // The review's repro: an altered copy of C keeps C's id, author and
+    // namespace, so it passes the matcher; skipped as a seen id, it took D's
+    // slot unrefused and E moved the cursor below D. It is verified, and
+    // refused, like any other frame.
+    it('verifies a frame with an already-seen id, and refuses an altered copy', async () => {
+      const [a, b, c, e] = [signed(400), signed(300), signed(200), signed(100)];
+      const altered = { ...JSON.parse(JSON.stringify(c)), content: 'altered' } as NostrEvent;
+      const fetchPage = async (filter: Record<string, unknown>) => {
+        const until = filter.until as number | undefined;
+        if (until === undefined) return [a, b, c];
+        return until === 200 ? [c, altered, e] : [e];
+      };
+      const { result } = await collect(opts(fetchPage, { pageSize: 3, matches: mine }));
+      expect(result.rejected).toBe(1);
+      expect(result.offFilter).toBe(0);
+    });
+
     it('passes onPage the off-filter frames a matcher refused', async () => {
       const corpus = own();
       const stray = finalizeEvent({ kind: 1984, created_at: 250, tags: [], content: 'stray' }, generateSecretKey());
@@ -269,6 +286,19 @@ describe('walkRelayEvents', () => {
       });
       expect(counts[0]).toEqual({ rejected: 0, offFilter: 1 });
     });
+  });
+
+  // Without a matcher a seen id is skipped unverified, as before.
+  it('without a matcher, an altered copy of a seen id is skipped as before', async () => {
+    const [a, b, c, e] = [signed(400), signed(300), signed(200), signed(100)];
+    const altered = { ...JSON.parse(JSON.stringify(c)), content: 'altered' } as NostrEvent;
+    const fetchPage = async (filter: Record<string, unknown>) => {
+      const until = filter.until as number | undefined;
+      if (until === undefined) return [a, b, c];
+      return until === 200 ? [c, altered, e] : [e];
+    };
+    const { result } = await collect(opts(fetchPage, { pageSize: 3 }));
+    expect(result.rejected).toBe(0);
   });
 
   // Other callers pass no matcher and keep the walk as it was.

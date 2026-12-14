@@ -199,7 +199,10 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
           continue;
         }
       }
-      if (typeof id === 'string' && seen.has(id)) continue;
+      // With a matcher, a seen id is skipped only for a copy that verifies:
+      // an altered copy keeping the id, author and namespace would otherwise
+      // fill a page slot unrefused. It is refused below like any other frame.
+      if (typeof id === 'string' && seen.has(id) && (!opts.matches || isCandidate(raw, opts.kind))) continue;
       const badKey = frameKey ?? JSON.stringify(raw) ?? String(raw);
       if (seenBad.has(badKey)) continue;
       newIds += 1;

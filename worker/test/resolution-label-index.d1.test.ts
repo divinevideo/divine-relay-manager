@@ -962,6 +962,26 @@ describe('label backfill and reconcile', () => {
     expect(line).toContain('stopReason=stuck_page');
   });
 
+  // The review's repro: an altered copy of C, with C's id, author and
+  // namespace, took D's slot as a seen id, so the walk certified without D.
+  it('an altered copy of a seen label is refused and blocks certification', async () => {
+    const [a, b, c, e] = [signed(1, 4000), signed(2, 3000), signed(3, 2000), signed(5, 1000)];
+    const altered = { ...JSON.parse(JSON.stringify(c)), content: 'altered' } as SignedLabel;
+    const fetchPage = async (filter: Record<string, unknown>) => {
+      const until = filter.until as number | undefined;
+      if (until === undefined) return [a, b, c];
+      return until === 2000 ? [c, altered, e] : [e];
+    };
+
+    const result = await runLabelReconcile(env, NOW, { fetchPage, pageSize: 3 });
+
+    expect(result.certifiedNow).toBe(false);
+    expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+    const line = vi.mocked(console.log).mock.calls.map(c2 => c2.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toMatch(/rejected=1 .*certifyBlocked=rejected/);
+  });
+
   // The reviewer's repros for a certified copy: a label of the walking key
   // newer than the page's `until` (it moved the cursor back up, past labels
   // never read), and a frame reusing a seen id from another key (it filled a
