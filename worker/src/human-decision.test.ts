@@ -751,10 +751,8 @@ describe('human decision persistence', () => {
     });
 
     // What those checks still let through is published as sent: an expiration
-    // on a label outside the resolution namespace, an integer created_at, and a
-    // resolution label's e tag with no value, which is kept as sent rather than
-    // given an undefined value that signing cannot serialize.
-    it('publishes an expiring label outside the resolution namespace, an integer created_at, and a valueless e tag', async () => {
+    // on a label outside the resolution namespace, and an integer created_at.
+    it('publishes an expiring label outside the resolution namespace, and an integer created_at', async () => {
       const sent: string[] = [];
       const originalSend = MockWebSocket.prototype.send;
       vi.spyOn(MockWebSocket.prototype, 'send').mockImplementation(function (this: MockWebSocket, data: string) {
@@ -765,7 +763,6 @@ describe('human decision persistence', () => {
       for (const body of [
         { kind: 1985, content: '', tags: [['L', 'other/namespace'], ['l', 'x', 'other/namespace'], ['expiration', '1900000000']] },
         { kind: 1985, content: '', tags: [...label, ['e', 'ab'.repeat(32)]], created_at: 1800000000 },
-        { kind: 1985, content: '', tags: [...label, ['e']] },
       ]) {
         sent.length = 0;
         const { db } = createMockDB();
@@ -786,8 +783,9 @@ describe('human decision persistence', () => {
     // any work: tags must be an array of non-empty string arrays (when sent at
     // all), content a string, and created_at (when sent) an integer. A
     // resolution label may not expire (NIP-40): the relay would stop returning
-    // it while the copy kept counting it. The kind checks are unchanged.
-    it('answers 400 to a publish body whose tags, content or created_at have the wrong shape, or a resolution label that expires', async () => {
+    // it while the copy kept counting it; and its e and p tags must carry a
+    // value. The kind checks are unchanged.
+    it('answers 400 to a publish body whose tags, content or created_at have the wrong shape, or a resolution label that expires or has a valueless e or p tag', async () => {
       const opened = vi.fn();
       vi.stubGlobal('WebSocket', class extends MockWebSocket {
         constructor(url: string) { super(url); opened(); }
@@ -804,6 +802,10 @@ describe('human decision persistence', () => {
         [{ kind: 1985, content: '', tags: label, created_at: 1800000000.5 }, 'created_at must be an integer'],
         [{ kind: 1985, content: '', tags: label, created_at: null }, 'created_at must be an integer'],
         [{ kind: 1985, content: '', tags: [...label, ['expiration', '1900000000']] }, 'a resolution label cannot carry an expiration tag'],
+        // The review's repro: follow-up would take the target type from the
+        // valueless e and the id from the p, and record the wrong target.
+        [{ kind: 1985, content: '', tags: [...label, ['e'], ['p', 'cd'.repeat(32)]] }, "a resolution label's e and p tags must each carry a value"],
+        [{ kind: 1985, content: '', tags: [...label, ['p']] }, "a resolution label's e and p tags must each carry a value"],
       ] as const) {
         const { db, sqlLog } = createMockDB();
         const response = await worker.fetch(new Request('http://localhost/api/publish', {

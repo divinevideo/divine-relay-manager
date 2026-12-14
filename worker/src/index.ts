@@ -1600,21 +1600,25 @@ async function handlePublish(
     return jsonResponse({ success: false, error: 'created_at must be an integer' }, 400, corsHeaders);
   }
   // A resolution label may not expire (NIP-40): the relay would stop returning
-  // it while the copy (resolution_labels) kept counting it. Nothing in the app
-  // sends one.
-  if (body.kind === 1985 && body.tags?.some(tag => tag[0] === 'L' && tag[1] === 'moderation/resolution')
-    && body.tags.some(tag => tag[0] === 'expiration')) {
-    return jsonResponse({ success: false, error: 'a resolution label cannot carry an expiration tag' }, 400, corsHeaders);
+  // it while the copy (resolution_labels) kept counting it. Nor may its e or p
+  // tag lack a value: follow-up would take the target type from one tag and
+  // the id from another. Nothing in the app sends either.
+  if (body.kind === 1985 && body.tags?.some(tag => tag[0] === 'L' && tag[1] === 'moderation/resolution')) {
+    if (body.tags.some(tag => tag[0] === 'expiration')) {
+      return jsonResponse({ success: false, error: 'a resolution label cannot carry an expiration tag' }, 400, corsHeaders);
+    }
+    if (body.tags.some(tag => (tag[0] === 'e' || tag[0] === 'p') && tag.length < 2)) {
+      return jsonResponse({ success: false, error: "a resolution label's e and p tags must each carry a value" }, 400, corsHeaders);
+    }
   }
 
   const secretKey = await getSecretKey(env);
 
   // A resolution label names its target by the lowercase id every reader keys
   // it by (#313, #315): an older frontend can still send a report's tag as
-  // written. Only the label's e and p values change, before it is signed; a
-  // tag with no value is kept as sent (an undefined value cannot be signed).
+  // written. Only the label's e and p values change, before it is signed.
   if (body.kind === 1985 && body.tags?.some(tag => tag[0] === 'L' && tag[1] === 'moderation/resolution')) {
-    body.tags = body.tags.map(tag => (tag[0] === 'e' || tag[0] === 'p') && tag.length > 1
+    body.tags = body.tags.map(tag => (tag[0] === 'e' || tag[0] === 'p')
       ? [tag[0], canonicalHex64(tag[1]) ?? tag[1], ...tag.slice(2)]
       : tag);
   }
