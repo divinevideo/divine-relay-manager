@@ -4,10 +4,13 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vites
 import { ensureSchema } from '../src/db';
 import { runStatements } from '../src/report-index';
 import { reduceLabelsToTargets, SIGNER_UNAVAILABLE, type LabelTarget } from '../src/resolution-labels';
+import { metaStatement } from '../src/report-index';
 import {
+  labelIndexReadsEnabled,
   readLabelTargetsFromIndex,
   recordResolutionLabel,
   resolutionLabelStatements,
+  resolveLabelSource,
   type SignedLabel,
 } from '../src/resolution-label-index';
 
@@ -167,5 +170,37 @@ describe('readLabelTargetsFromIndex', () => {
   it('rethrows a D1 failure', async () => {
     const db = { prepare: () => { throw new Error('d1 down'); } } as unknown as D1Database;
     await expect(readLabelTargetsFromIndex(db, SIGNER)).rejects.toThrow('d1 down');
+  });
+});
+
+// Only the exact string 'true' switches the index on. A certified copy is present
+// throughout, so each case below is decided by the flag or the db alone.
+describe('resolveLabelSource flag edges', () => {
+  beforeEach(async () => {
+    await DB.exec('DELETE FROM report_index_meta');
+    await runStatements(DB, [metaStatement(DB, 'labels_certified_at', 1_700_000_000)]);
+  });
+
+  it('labelIndexReadsEnabled is true only for the exact string true', () => {
+    expect(labelIndexReadsEnabled('true')).toBe(true);
+    for (const flag of [undefined, '', 'false', 'TRUE', 'True', '1', ' true']) {
+      expect(labelIndexReadsEnabled(flag), String(flag)).toBe(false);
+    }
+  });
+
+  it('reads the relay when the flag is undefined', async () => {
+    expect(await resolveLabelSource(DB, undefined)).toBe('relay');
+  });
+
+  it("reads the relay for 'TRUE', which is not the exact string", async () => {
+    expect(await resolveLabelSource(DB, 'TRUE')).toBe('relay');
+  });
+
+  it("reads the relay with no db, even when the flag is 'true'", async () => {
+    expect(await resolveLabelSource(undefined, 'true')).toBe('relay');
+  });
+
+  it("selects the index for 'true' on a certified copy", async () => {
+    expect(await resolveLabelSource(DB, 'true')).toBe('index');
   });
 });

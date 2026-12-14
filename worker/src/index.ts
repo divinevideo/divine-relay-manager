@@ -78,7 +78,7 @@ import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
 import { secretsMatch } from './secret-compare';
 import {
-  isResolutionLabel as isResolutionLabelEvent, readLabelTargets, recordResolutionLabel, resolveLabelSource,
+  isResolutionLabel as isResolutionLabelEvent, labelIndexReadsEnabled, readLabelTargets, recordResolutionLabel, resolveLabelSource,
   type LabelSource,
 } from './resolution-label-index';
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
@@ -2940,7 +2940,7 @@ async function handleGetResolutionLabelTargets(
     // Signer first: a missing key answers as before, ahead of any D1 work.
     if (!labelSigner) throw new Error(SIGNER_UNAVAILABLE);
     // Flag off: this route stays a pure relay read, as before, with no D1 step.
-    if (env.DB && env.LABEL_INDEX_READS === 'true') await ensureSchemaOnce(env.DB);
+    if (env.DB && labelIndexReadsEnabled(env.LABEL_INDEX_READS)) await ensureSchemaOnce(env.DB);
     const labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS);
     const { targets, truncated, oldestCovered } = await readLabelTargets(labelSource, env.DB, env.RELAY_URL, labelSigner);
 

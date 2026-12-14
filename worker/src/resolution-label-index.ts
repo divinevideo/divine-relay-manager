@@ -130,6 +130,11 @@ export async function readLabelTargetsFromIndex(
 
 export type LabelSource = 'relay' | 'index';
 
+/** The one flag predicate: only the exact string 'true' switches the index on. */
+export function labelIndexReadsEnabled(flag: string | undefined): boolean {
+  return flag === 'true';
+}
+
 /**
  * Picks the label source for one request, once. The index is chosen only with the
  * flag exactly 'true' AND labels_certified_at set (the backfill finished): until
@@ -141,7 +146,7 @@ export async function resolveLabelSource(
   db: D1Database | undefined,
   flag: string | undefined,
 ): Promise<LabelSource> {
-  if (flag !== 'true' || !db) return 'relay';
+  if (!labelIndexReadsEnabled(flag) || !db) return 'relay';
   const meta = await readMeta(db);
   return typeof meta.labels_certified_at === 'number' ? 'index' : 'relay';
 }

@@ -797,8 +797,11 @@ export async function fetchReportsByTarget(
 // page bound, so older reports may be missing. The response's `counts` are
 // deliberately not read: every number the queue shows is counted from the
 // rows it renders. Nor is `resolution_truncated`: the queue's own label read
-// (/api/resolution-label-targets) walks the same labels with the same pager
-// and cap, so it is truncated exactly when this is, and already says so.
+// (/api/resolution-label-targets) reads the same label source, the relay walk or
+// Relay Manager's copy, and already says so. Under the copy both report
+// truncated:false. Each request picks its source on its own, so the two can
+// briefly differ around a switch-on. That fails safe: both sets hold only
+// worker-signed labels.
 export interface ReportsNeedingAttention {
   events: NostrEvent[];
   truncated: boolean;
