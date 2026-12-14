@@ -464,11 +464,6 @@ export async function readLabelTargets(
 // request-path walk allows; a slow page then fails the run (walkRelayEvents never
 // retries) and the next hour tries again.
 export const LABEL_RECONCILE_PAGE_TIMEOUT_MS = 60000;
-// Caps the label text one reconcile page holds (WalkOptions.pageByteBudget),
-// the same 8 MiB the report catch-up uses (CATCHUP_PAGE_BYTE_BUDGET, which says
-// why). A page of large labels is cut short and the walk reads on from where it
-// was cut, rather than holding LABEL_PAGE_SIZE labels of any size at once.
-export const LABEL_RECONCILE_PAGE_BYTE_BUDGET = 8 * 1024 * 1024;
 export const LABEL_RECONCILE_INTERVAL_SECONDS = 3600;
 // How old the last complete walk may be for the copy to be read: two hourly
 // runs, so one failed or doubted run does not send reads to the relay, and a
@@ -504,7 +499,11 @@ export function labelReconcileWalkOptions(relayUrl: string, signer: string): Wal
     pageSize: LABEL_PAGE_SIZE,
     maxPages: LABEL_MAX_PAGES,
     pageTimeoutMs: LABEL_RECONCILE_PAGE_TIMEOUT_MS,
-    pageByteBudget: LABEL_RECONCILE_PAGE_BYTE_BUDGET,
+    // No pageByteBudget, deliberately: queryRelay cuts a page at the frame that
+    // crosses the budget before any check sees it, and the walk takes that
+    // frame's created_at as its next cursor, so a frame outside the filter
+    // could skip labels unrefused. A page is bounded by rows (LABEL_PAGE_SIZE),
+    // not bytes; see the plan's accepted gaps.
     // The filter's author and namespace, checked again on every frame, so a
     // relay that does not apply them can neither put another key's label in
     // the copy nor steer the walk with one.

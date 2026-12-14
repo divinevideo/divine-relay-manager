@@ -15,7 +15,6 @@ import {
   LABEL_COPY_SHORT,
   LABEL_COPY_UNREADABLE,
   LABEL_RECONCILE_INTERVAL_SECONDS,
-  LABEL_RECONCILE_PAGE_BYTE_BUDGET,
   LABEL_RECONCILE_PAGE_TIMEOUT_MS,
   labelIndexReadsEnabled,
   labelReconcileWalkOptions,
@@ -1451,6 +1450,49 @@ describe('label backfill and reconcile', () => {
     return filters;
   }
 
+  // The final review's repro for a page byte budget: a valid label at 3000, an
+  // oversized frame outside the filter at 1000, then a valid label at 2000. A
+  // budget cut at the oversized frame, before any check saw it, took its
+  // created_at as the cursor, skipped the label at 2000 and certified with no
+  // refusal. Without a budget the walk sees the frame, keeps the label and
+  // blocks certification.
+  it('an oversized frame outside the filter neither skips a label nor lets the walk certify', async () => {
+    const newest = signed(1, 3000);
+    const middle = signed(2, 2000);
+    const oversized = { ...signed(9, 1000, otherKey), content: 'x'.repeat(9 * 1024 * 1024) };
+    class ScriptedRelay {
+      private listeners = new Map<string, Array<(event: unknown) => void>>();
+      constructor(_url: string) { setTimeout(() => this.emit('open', {}), 0); }
+      addEventListener(type: string, listener: (event: unknown) => void) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type)!.push(listener);
+      }
+      send(raw: string) {
+        const [verb, subId, filter] = JSON.parse(raw) as [string, string, Record<string, unknown>];
+        if (verb !== 'REQ') return;
+        const until = filter.until as number | undefined;
+        const page = until === undefined
+          ? [newest, oversized, middle]
+          : [newest, middle].filter(e => e.created_at <= until);
+        setTimeout(() => {
+          for (const ev of page) this.emit('message', { data: JSON.stringify(['EVENT', subId, ev]) });
+          this.emit('message', { data: JSON.stringify(['EOSE', subId]) });
+        }, 0);
+      }
+      close() { /* no-op */ }
+      private emit(type: string, event: unknown) {
+        for (const handler of this.listeners.get(type) || []) handler(event);
+      }
+    }
+    vi.stubGlobal('WebSocket', ScriptedRelay as never);
+
+    const result = await runLabelReconcile(env, NOW);
+
+    expect(result.certifiedNow).toBe(false);
+    expect((await rows()).map(r => r.label_id).sort()).toEqual([newest.id, middle.id].sort());
+    expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+  });
+
   it('does nothing while the sync switch is off', async () => {
     const filters = stubRelay([signed(1, 3001)]);
     for (const flag of [undefined, 'false', 'TRUE']) {
@@ -1477,7 +1519,7 @@ describe('label backfill and reconcile', () => {
     expect((await readMeta(DB)).labels_last_attempt_at).toBe(NOW);
   });
 
-  it('uses a 60 s page timeout and an 8 MiB page byte budget', async () => {
+  it('uses a 60 s page timeout and no page byte budget', async () => {
     const opts = labelReconcileWalkOptions(RELAY_URL, WORKER_SIGNER);
     expect(opts).toEqual({
       relayUrl: RELAY_URL,
@@ -1486,11 +1528,9 @@ describe('label backfill and reconcile', () => {
       pageSize: LABEL_PAGE_SIZE,
       maxPages: LABEL_MAX_PAGES,
       pageTimeoutMs: 60000,
-      pageByteBudget: LABEL_RECONCILE_PAGE_BYTE_BUDGET,
       matches: expect.any(Function),
     });
     expect(LABEL_RECONCILE_PAGE_TIMEOUT_MS).toBe(60000);
-    expect(LABEL_RECONCILE_PAGE_BYTE_BUDGET).toBe(8 * 1024 * 1024);
 
     // The walk's own check of the filter: this key, the namespace, any shape.
     const mine = signed(1, 3001);
@@ -1511,7 +1551,7 @@ describe('label backfill and reconcile', () => {
 
   // The path scheduled() takes: no test seam, so the walk opens its own relay
   // pages with the page timeout it is given here.
-  it('the hourly entry point walks with the 60 s page timeout, the byte budget and no test seam', async () => {
+  it('the hourly entry point walks with the 60 s page timeout and no test seam', async () => {
     const walk = vi.spyOn(relayWalk, 'walkRelayEvents')
       .mockResolvedValue({ complete: false, truncated: false, pages: 0, rejected: 0 });
 
@@ -1525,7 +1565,6 @@ describe('label backfill and reconcile', () => {
       pageSize: LABEL_PAGE_SIZE,
       maxPages: LABEL_MAX_PAGES,
       pageTimeoutMs: 60000,
-      pageByteBudget: LABEL_RECONCILE_PAGE_BYTE_BUDGET,
       matches: expect.any(Function),
     });
   });
