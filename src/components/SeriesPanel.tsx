@@ -9,13 +9,14 @@ import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
 import { EventActions } from '@/components/EventActions';
+import { ReportedListCard } from '@/components/ReportedListCard';
 import { useSeries, type SeriesItem } from '@/hooks/useSeries';
 import { useBannedEvents, listMembership } from '@/hooks/useRelayBanLists';
 import { useMediaStatus } from '@/hooks/useMediaStatus';
 import { extractMediaFiles } from '@/lib/adminApi';
 import { extractEventTitle } from '@/lib/eventTitles';
 import { episodeNumber, isSeriesList, otherItemCount } from '@/lib/series';
-import type { ReportedList } from '../../shared/list-report';
+import { LIST_KIND, type ReportedList } from '../../shared/list-report';
 
 function firstTagValue(event: NostrEvent, name: string): string | undefined {
   return event.tags.find((tag) => tag[0] === name)?.[1]?.trim() || undefined;
@@ -46,6 +47,19 @@ export function SeriesPanel({ list, reportedVersion, seriesAddress, seriesAction
   useEffect(() => {
     onShownVersion?.(shown);
   }, [shown, onShownVersion]);
+
+  const readError = reportedVersion
+    ? "Showing the reported version; the newest version couldn't be read"
+    : "The newest version couldn't be read";
+  if (list.kind === LIST_KIND.people) {
+    return (
+      <>
+        {shown && <ReportedListCard event={shown} />}
+        {series.status === 'loading' && !shown && <p role="status">Loading people list…</p>}
+        {series.status === 'error' && <p className="text-sm text-muted-foreground">{readError}</p>}
+      </>
+    );
+  }
 
   return (
     <Card
@@ -78,7 +92,7 @@ export function SeriesPanel({ list, reportedVersion, seriesAddress, seriesAction
 
         {series.status === 'error' && (
           <p className="text-sm text-muted-foreground">
-            Showing the reported version; the newest version couldn&apos;t be read
+            {readError}
           </p>
         )}
 

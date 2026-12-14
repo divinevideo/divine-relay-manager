@@ -1491,7 +1491,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
           )}
 
           {seriesAddress && addressDecisions.length > 0 && (
-            <Card>
+            <Card role="region" aria-label="List actions">
               <CardHeader className="py-3">
                 <CardTitle className="text-sm flex items-center gap-2 text-muted-foreground">
                   <History className="h-4 w-4" />
@@ -1596,7 +1596,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               Inside a list's item the panel is read from the group address, even
               when no version can be read, and is handed the reported version only
               when it is one. */}
-          {seriesList?.kind === LIST_KIND.videos ? (
+          {seriesList ? (
             <SeriesPanel
               list={seriesList}
               reportedVersion={displayIsVersion ? displayEvent : null}

@@ -397,7 +397,7 @@ describe('ReportDetail inside a list item', () => {
 
     expect(await screen.findByRole('button', { name: /reopen/i })).toBeInTheDocument();
     expect(screen.getByText(/Last action: ban event/)).toBeInTheDocument();
-    expect(screen.getByText('List actions').closest('.rounded-lg')).toHaveTextContent('ban event');
+    expect(screen.getByRole('region', { name: 'List actions' })).toHaveTextContent('ban event');
   });
 
   it('reopens an address even when the reported version is gone', async () => {
@@ -781,6 +781,18 @@ describe('ReportDetail: an address-only report', () => {
     renderDetail({ report: ADDRESS_ONLY });
     expect(panelProps.calls.at(-1)!.list).toEqual({ kind: 30005, pubkey: REPORTED_PUBKEY, d: 'faves' });
     expect(screen.getByRole('region', { name: 'Reported list' })).toBeInTheDocument();
+  });
+
+  it('loads the people list card from an address-only report', () => {
+    const address = `30000:${REPORTED_PUBKEY}:crew`;
+    const version = { ...LIST_EVENT, kind: 30000, tags: [['d', 'crew'], ['title', 'Crew']] };
+    seriesRead.value = { status: 'ready', version, items: [], moreCount: 0 };
+    renderDetail({
+      report: { ...ADDRESS_ONLY, tags: [['a', address]] },
+      groupTarget: { type: 'address', value: address },
+    });
+
+    expect(screen.getByRole('region', { name: 'Reported list' })).toHaveTextContent('Crew');
   });
 
   it('Dismiss writes only the address decision, with no resolution label, and leaves the queue', async () => {
