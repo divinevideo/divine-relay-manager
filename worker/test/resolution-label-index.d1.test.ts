@@ -471,6 +471,22 @@ describe('label backfill and reconcile', () => {
       expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
     });
 
+    // Two doubts can be stamped out of order (different isolates, a slow
+    // request). The stamp keeps the latest, so a delayed older stamp cannot
+    // reopen a window a newer doubt closed.
+    it('a delayed, older doubt stamp never moves the stamp backwards', async () => {
+      vi.setSystemTime((T0 + 80) * 1000);
+      await decertifyLabelIndex(DB);
+      vi.setSystemTime(T0 * 1000);
+      await decertifyLabelIndex(DB);
+      expect((await readMeta(DB)).labels_doubt_at).toBe(T0 + 80);
+
+      vi.setSystemTime((T0 + 70) * 1000);
+      const result = await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([signed(1, 3001)]).fetchPage });
+      expect(result.certifiedNow).toBe(false);
+      expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+    });
+
     it('records when the copy was doubted', async () => {
       await decertifyLabelIndex(DB);
       expect((await readMeta(DB)).labels_doubt_at).toBe(T0);

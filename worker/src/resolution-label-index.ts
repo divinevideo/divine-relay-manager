@@ -5,7 +5,7 @@ import { canonicalHex64 } from '../../shared/hex-id';
 import { errorNameOnly } from './error-name';
 import type { Nip86Env } from './nip86';
 import { walkRelayEvents, type WalkOptions } from './relay-walk';
-import { metaStatement, readMeta, runStatements, runStatementsCountingChanges } from './report-index';
+import { readMeta, runStatements, runStatementsCountingChanges } from './report-index';
 import type { PagingOptions } from './reports-needing-attention';
 import {
   LABEL_MAX_PAGES,
@@ -198,7 +198,12 @@ export async function decertifyLabelIndex(db: D1Database): Promise<void> {
     // again by the walk that recertifies.
     await db.batch([
       db.prepare(`DELETE FROM report_index_meta WHERE key IN ('labels_certified_at', 'labels_certified_count')`),
-      metaStatement(db, 'labels_doubt_at', Math.floor(Date.now() / 1000)),
+      // Never moves backwards: a delayed, older stamp must not reopen a window
+      // a newer doubt closed (runLabelReconcile compares against the latest).
+      db.prepare(
+        `INSERT INTO report_index_meta (key, value) VALUES ('labels_doubt_at', ?)
+         ON CONFLICT(key) DO UPDATE SET value = MAX(report_index_meta.value, excluded.value)`,
+      ).bind(Math.floor(Date.now() / 1000)),
     ]);
   } catch (error) {
     console.error('[label-index] decertify failed:', errorNameOnly(error));
@@ -291,8 +296,11 @@ export async function readLabelTargets(
 export const LABEL_RECONCILE_PAGE_TIMEOUT_MS = 60000;
 export const LABEL_RECONCILE_INTERVAL_SECONDS = 3600;
 // A doubt stamped this long before a walk started still stops that walk
-// certifying. Doubts and walks run in different isolates, whose clocks can differ
-// a little; erring early only delays certification to the next hour.
+// certifying. It covers two lags: doubts and walks run in different isolates,
+// whose clocks can differ a little; and the relay may not yet return a label it
+// accepted moments before the walk read it (read-after-write lag), so a walk
+// starting just after a doubt may still miss the label behind it. Erring early
+// only delays certification to the next hour.
 export const LABEL_DOUBT_MARGIN_SECONDS = 60;
 
 // True when no doubt (labels_doubt_at) is stamped at or after the bound passed.

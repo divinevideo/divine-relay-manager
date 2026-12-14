@@ -376,6 +376,75 @@ describe('human decision persistence', () => {
         expect(labelInserts(sqlLog)).toHaveLength(0);
       });
 
+      // A relay that answers "not OK", times out or closes the socket may still
+      // have stored the label. The copy may then lack a label the relay holds,
+      // so it is decertified. The publish answer is unchanged.
+      describe('when the relay publish fails', () => {
+        class RejectingWebSocket extends MockWebSocket {
+          send(data: string): void {
+            const parsed = JSON.parse(data);
+            if (parsed[0] === 'EVENT') {
+              (this as unknown as { emit: (t: string, e: unknown) => void })
+                .emit('message', { data: JSON.stringify(['OK', parsed[1]?.id, false, 'blocked: no']) });
+            } else super.send(data);
+          }
+        }
+        const isDecertify = (sql: string) => /DELETE FROM report_index_meta/.test(sql) && sql.includes('labels_certified_at');
+        const publishWith = async (db: ReturnType<typeof createMockDB>['db'], body: unknown = resolutionBody) => {
+          vi.stubGlobal('WebSocket', RejectingWebSocket);
+          return worker.fetch(new Request('http://localhost/api/publish', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
+            body: JSON.stringify(body),
+          }), createEnv(db) as never, mockCtx);
+        };
+
+        it('decertifies the copy for a resolution label, and answers as before', async () => {
+          const { db } = createMockDB();
+          const realPrepare = db.prepare.getMockImplementation()!;
+          const decertifies: string[] = [];
+          db.prepare.mockImplementation((sql: string) => {
+            if (isDecertify(sql)) decertifies.push(sql);
+            return realPrepare(sql);
+          });
+          const response = await publishWith(db);
+          expect(response.status).toBe(500);
+          expect(await response.json()).toEqual({ success: false, error: 'blocked: no', recorded: true, reconciled: true });
+          expect(decertifies).toHaveLength(1);
+        });
+
+        it('answers exactly the same when the decertify itself fails', async () => {
+          const { db } = createMockDB();
+          const realPrepare = db.prepare.getMockImplementation()!;
+          db.prepare.mockImplementation((sql: string) => {
+            if (isDecertify(sql)) throw new Error('decertify detail');
+            return realPrepare(sql);
+          });
+          const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+          const response = await publishWith(db);
+          expect(response.status).toBe(500);
+          expect(await response.json()).toEqual({ success: false, error: 'blocked: no', recorded: true, reconciled: true });
+          const logged = errors.mock.calls.flat().map(a => (a instanceof Error ? `${a.name} ${a.message}` : String(a))).join(' ');
+          expect(logged).toContain('decertify failed');
+          expect(logged).not.toContain('decertify detail');
+        });
+
+        it('leaves the copy alone for a label outside moderation/resolution', async () => {
+          const { db } = createMockDB();
+          const realPrepare = db.prepare.getMockImplementation()!;
+          const decertifies: string[] = [];
+          db.prepare.mockImplementation((sql: string) => {
+            if (isDecertify(sql)) decertifies.push(sql);
+            return realPrepare(sql);
+          });
+          const response = await publishWith(db, {
+            kind: 1985, content: '', tags: [['L', 'moderation/other'], ['l', 'x', 'moderation/other'], ['e', 'target_event_xyz']],
+          });
+          expect(response.status).toBe(500);
+          expect(decertifies).toHaveLength(0);
+        });
+      });
+
       it('still answers success when the label write throws', async () => {
         const { db, sqlLog } = createMockDB();
         const realPrepare = db.prepare.getMockImplementation()!;

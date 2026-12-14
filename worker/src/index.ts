@@ -1615,6 +1615,12 @@ async function handlePublish(
   const publishResult = await publishToRelay(event, env.RELAY_URL);
 
   if (!publishResult.success) {
+    // A failed publish (not OK, a timeout, a closed socket) may still have been
+    // stored by the relay, so the copy may now lack a label the relay holds:
+    // decertify it, as for a failed copy write below. decertifyLabelIndex is
+    // best effort with its own try/catch and never throws, so the answer below
+    // is unchanged.
+    if (env.DB && isResolutionLabelEvent(event)) await decertifyLabelIndex(env.DB);
     return jsonResponse({ success: false, error: publishResult.error,
       ...(resolutionVisibility ? { recorded: resolutionVisibility.recorded, reconciled: resolutionVisibility.success && resolutionVisibility.recorded === true } : {}),
     }, 500, corsHeaders);

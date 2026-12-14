@@ -737,13 +737,12 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     // switches (LABEL_INDEX_READS and LABEL_INDEX_SYNC, and a certified copy),
     // the worker either walks every page of resolution labels on the relay
     // (two today, and one more every few months) or reads Relay Manager's own
-    // copy of them. On the relay path a
-    // 15s poll opens a socket per page per tab per interval to re-derive a
-    // set that barely moves. A moderator's OWN action still clears
-    // instantly, because the action handlers (ReportDetail, UserActions,
-    // EventActions) invalidate ['resolution-state'] and, for label-writing
-    // actions, this query -- not because of either poll. Only another
-    // moderator's label-only resolution can lag, by at most a minute.
+    // copy of them. On the relay path a 15s poll opens a socket per page per
+    // tab per interval to re-derive a set that barely moves. A moderator's OWN
+    // action still clears instantly, because the action handlers (ReportDetail,
+    // UserActions, EventActions) invalidate ['resolution-state'] and, for
+    // label-writing actions, this query -- not because of either poll. Only
+    // another moderator's label-only resolution can lag, by at most a minute.
     refetchInterval: 60 * 1000,
     retry: false,
     // As for the feed: a full relay walk, so never on window focus.

@@ -51,6 +51,11 @@ type SeenFilter = { kinds?: number[]; authors?: string[]; limit?: number; until?
 function stubRelay(corpus: RelayEvent[], opts: { closeKind?: number } = {}) {
   const filters: SeenFilter[] = [];
   const sorted = [...corpus].sort((a, b) => b.created_at - a.created_at);
+  // A published event joins the corpus, as on a relay that stored it.
+  const store = (event: RelayEvent) => {
+    sorted.push(event);
+    sorted.sort((a, b) => b.created_at - a.created_at);
+  };
 
   class FakeWebSocket {
     private listeners = new Map<string, Array<(event: unknown) => void>>();
@@ -63,9 +68,10 @@ function stubRelay(corpus: RelayEvent[], opts: { closeKind?: number } = {}) {
     }
     send(raw: string) {
       const message = JSON.parse(raw) as unknown[];
-      // A publish: accept it, as the relay does.
+      // A publish: store and accept it, as the relay does.
       if (message[0] === 'EVENT') {
-        const published = message[1] as { id: string };
+        const published = message[1] as RelayEvent;
+        store(published);
         setTimeout(() => this.emit('message', { data: JSON.stringify(['OK', published.id, true, '']) }), 0);
         return;
       }
@@ -988,6 +994,10 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
     const body = await (await getWith('/api/reports?needs_attention=1', 'true')).json() as QueueBody;
     expect(body.label_source).toBe('relay');
     expect(labelReqs(filters).length).toBeGreaterThan(0);
+    // The fallback recovers the label the copy missed: the report on its
+    // target counts as handled, and the rest of the queue is unchanged.
+    expect(body.events.map(e => e.id)).not.toContain(id(6));
+    expect(body.events.map(e => e.id).sort()).toEqual([id(1), id(2)].sort());
   });
 
   // Schema setup runs inside the same 502 boundary as choosing the source: a
