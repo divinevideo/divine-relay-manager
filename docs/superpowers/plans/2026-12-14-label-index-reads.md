@@ -18,7 +18,6 @@ The task steps below record the build as first planned. Where they differ from t
 - With the index selected, a failed label read answers 502 as today. It never falls back to the relay walk.
 - The backfill and reconcile walk waits 60 s per page and certifies only after a complete walk.
 - The flags default to `"false"` in all three wrangler files. Turning on either one is a separate go from Matt.
-- Production on 2026-12-14 (read-only count): `resolution_labels` holds 236 rows, all `source = 'publish'`, created 2026-11-30 to 2026-12-14. No `labels_*` meta keys are set.
 
 ## Global Constraints
 
