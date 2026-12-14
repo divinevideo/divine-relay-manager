@@ -1601,13 +1601,13 @@ async function handlePublish(
   }
   // A resolution label may not expire (NIP-40): the relay would stop returning
   // it while the copy (resolution_labels) kept counting it. Nor may its e or p
-  // tag lack a value: follow-up would take the target type from one tag and
-  // the id from another. Nothing in the app sends either.
+  // tag lack a value, or carry an empty one: follow-up would take the target
+  // type from one tag and the id from another. Nothing in the app sends either.
   if (body.kind === 1985 && body.tags?.some(tag => tag[0] === 'L' && tag[1] === 'moderation/resolution')) {
     if (body.tags.some(tag => tag[0] === 'expiration')) {
       return jsonResponse({ success: false, error: 'a resolution label cannot carry an expiration tag' }, 400, corsHeaders);
     }
-    if (body.tags.some(tag => (tag[0] === 'e' || tag[0] === 'p') && tag.length < 2)) {
+    if (body.tags.some(tag => (tag[0] === 'e' || tag[0] === 'p') && !tag[1])) {
       return jsonResponse({ success: false, error: "a resolution label's e and p tags must each carry a value" }, 400, corsHeaders);
     }
   }

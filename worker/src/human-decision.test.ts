@@ -806,6 +806,7 @@ describe('human decision persistence', () => {
         // valueless e and the id from the p, and record the wrong target.
         [{ kind: 1985, content: '', tags: [...label, ['e'], ['p', 'cd'.repeat(32)]] }, "a resolution label's e and p tags must each carry a value"],
         [{ kind: 1985, content: '', tags: [...label, ['p']] }, "a resolution label's e and p tags must each carry a value"],
+        [{ kind: 1985, content: '', tags: [...label, ['e', ''], ['p', 'cd'.repeat(32)]] }, "a resolution label's e and p tags must each carry a value"],
       ] as const) {
         const { db, sqlLog } = createMockDB();
         const response = await worker.fetch(new Request('http://localhost/api/publish', {
