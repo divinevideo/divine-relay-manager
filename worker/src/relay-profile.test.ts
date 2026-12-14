@@ -319,20 +319,36 @@ describe('queryRelay partial reads and late frames', () => {
   });
 
   // NIP-01 frames are arrays. An object with the same numeric keys is not one,
-  // so it cannot end the read: taken as EOSE, it would end it before the real
-  // events arrive, and a walk would read that as a confirmed empty page. The
-  // check is of the outer shape only.
-  it('ignores objects posing as EOSE or CLOSED frames', async () => {
+  // so it cannot end the read successfully: taken as EOSE, it would end it
+  // before the real events arrive, and a walk would read that as a confirmed
+  // empty page. The check is of the outer shape only.
+  it('ignores an object posing as EOSE', async () => {
     const relay = scriptedRelay();
     const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test');
     await relay.ready;
-    relay.message({ 0: 'CLOSED', 1: relay.subId, 2: 'error: fake' });
     relay.message({ 0: 'EOSE', 1: relay.subId });
     relay.message(['EVENT', relay.subId, EVENT_A]);
     relay.message(['EOSE', relay.subId]);
 
     const res = await pending;
     expect(res).toMatchObject({ success: true, complete: true });
+    expect(res.events).toEqual([EVENT_A]);
+  });
+
+  // A CLOSED for this subscription fails the read in either shape, and at
+  // once: ignoring an object CLOSED let a later EOSE confirm a page the relay
+  // had said it could not complete.
+  it('fails at once on an object CLOSED, and a later EOSE cannot confirm the read', async () => {
+    const relay = scriptedRelay();
+    const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test');
+    await relay.ready;
+    relay.message(['EVENT', relay.subId, EVENT_A]);
+    relay.message({ 0: 'CLOSED', 1: relay.subId, 2: 'error: could not complete query' });
+    relay.message(['EOSE', relay.subId]);
+
+    const res = await pending;
+    expect(res.success).toBe(false);
+    expect(res.error).toMatch(/could not complete query/);
     expect(res.events).toEqual([EVENT_A]);
   });
 

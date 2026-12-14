@@ -1495,6 +1495,44 @@ describe('label backfill and reconcile', () => {
     expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
   });
 
+  // The review's repro: page one returns label A; the continuation fails with
+  // an object CLOSED, then sends an array EOSE. The CLOSED fails that page, so
+  // the walk does not certify a copy holding only A.
+  it('a continuation the relay closes, in object shape, fails the walk even if an EOSE follows', async () => {
+    const only = signed(1, 3000);
+    class ClosingRelay {
+      private listeners = new Map<string, Array<(event: unknown) => void>>();
+      constructor(_url: string) { setTimeout(() => this.emit('open', {}), 0); }
+      addEventListener(type: string, listener: (event: unknown) => void) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type)!.push(listener);
+      }
+      send(raw: string) {
+        const [verb, subId, filter] = JSON.parse(raw) as [string, string, Record<string, unknown>];
+        if (verb !== 'REQ') return;
+        setTimeout(() => {
+          if (filter.until === undefined) {
+            this.emit('message', { data: JSON.stringify(['EVENT', subId, only]) });
+          } else {
+            this.emit('message', { data: JSON.stringify({ 0: 'CLOSED', 1: subId, 2: 'error: could not complete query' }) });
+          }
+          this.emit('message', { data: JSON.stringify(['EOSE', subId]) });
+        }, 0);
+      }
+      close() { /* no-op */ }
+      private emit(type: string, event: unknown) {
+        for (const handler of this.listeners.get(type) || []) handler(event);
+      }
+    }
+    vi.stubGlobal('WebSocket', ClosingRelay as never);
+
+    const result = await runLabelReconcile(env, NOW);
+
+    expect(result.complete).toBe(false);
+    expect(result.certifiedNow).toBe(false);
+    expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+  });
+
   it('does nothing while the sync switch is off', async () => {
     const filters = stubRelay([signed(1, 3001)]);
     for (const flag of [undefined, 'false', 'TRUE']) {
