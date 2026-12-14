@@ -250,6 +250,8 @@ export const LABEL_COPY_OTHER_SIGNER =
  * the relay. It reduces the stored event_json with the same reduceLabelsToTargets
  * the relay path uses; it does not reduce the target_event/target_pubkey columns,
  * which are lowercased and first-tag only and would drift from the relay path.
+ * Older labels may carry NIP-40 expiration tags. They remain in the copy for
+ * the certified count and stop contributing to targets or coverage at expiry.
  *
  * Throws SIGNER_UNAVAILABLE for a null signer before any query. A D1 error
  * fails the read as LABEL_COPY_READ_FAILED, logging the error's name only, so
@@ -291,14 +293,14 @@ export async function readLabelTargetsFromIndex(
       db.prepare(
         `SELECT key, value FROM report_index_meta WHERE key IN ('labels_certified_count', 'labels_certified_signer')`,
       ),
-      db.prepare('SELECT label_id, event_json, created_at FROM resolution_labels WHERE signer_pubkey = ?').bind(signerHex),
+      db.prepare('SELECT label_id, event_json FROM resolution_labels WHERE signer_pubkey = ?').bind(signerHex),
     ]);
   } catch (error) {
     console.error('[label-index] reading the copy failed:', errorNameOnly(error));
     throw new Error(LABEL_COPY_READ_FAILED);
   }
   const meta = new Map((metaResult.results as Array<{ key: string; value: number }>).map(r => [r.key, r.value]));
-  const results = rowsResult.results as Array<{ label_id: string; event_json: string; created_at: number }>;
+  const results = rowsResult.results as Array<{ label_id: string; event_json: string }>;
 
   if (meta.get('labels_certified_signer') !== signerFingerprint(signer)) {
     console.error('[label-index] the copy is now certified for another signing key; failing the read');
@@ -319,11 +321,16 @@ export async function readLabelTargetsFromIndex(
   const events: ResolutionLabelEvent[] = [];
   let unreadable = 0;
   let oldestCovered: number | null = null;
+  const nowSec = BigInt(Math.floor(Date.now() / 1000));
   for (const row of results) {
-    if (oldestCovered === null || row.created_at < oldestCovered) oldestCovered = row.created_at;
     const event = readStoredLabel(row, signerHex);
-    if (event) events.push(event);
-    else unreadable++;
+    if (!event) {
+      unreadable++;
+      continue;
+    }
+    if (labelExpired(event, nowSec)) continue;
+    if (oldestCovered === null || event.created_at < oldestCovered) oldestCovered = event.created_at;
+    events.push(event);
   }
   if (unreadable > 0) {
     console.error(`[label-index] ${unreadable} unreadable row(s) in the copy; decertifying`);
@@ -332,6 +339,15 @@ export async function readLabelTargetsFromIndex(
   }
 
   return { targets: reduceLabelsToTargets(events, signer), truncated: false, oldestCovered };
+}
+
+// Funnelcake reads the first expiration tag with a value as a signed 64-bit
+// integer. JavaScript's Number parser would also accept spaces and exponents.
+function labelExpired(event: ResolutionLabelEvent, nowSec: bigint): boolean {
+  const value = event.tags.find(tag => tag[0] === 'expiration' && tag.length >= 2)?.[1];
+  if (value === undefined || value.trim() !== value || !/^[+-]?\d+$/.test(value)) return false;
+  const expiresAt = BigInt(value);
+  return BigInt.asIntN(64, expiresAt) === expiresAt && expiresAt <= nowSec;
 }
 
 /**

@@ -592,6 +592,40 @@ describe('label backfill and reconcile', () => {
     expect(line).toMatch(/added=0 repaired=0/);
   });
 
+  it('stops counting older resolution labels at expiration without removing their stored rows', async () => {
+    const expiresAt = Math.floor(Date.now() / 1000) + 60;
+    const legacyLabel = (target: number, expirationTags: string[][]) => finalizeEvent({
+      kind: 1985, created_at: expiresAt - 120, content: '',
+      tags: [['L', 'moderation/resolution'], ['e', hex(target)], ...expirationTags],
+    }, signerKey);
+    const published = legacyLabel(1, [['expiration', String(expiresAt)]]);
+    const backfilled = legacyLabel(2, [['expiration'], ['expiration', `+${expiresAt}`]]);
+    const permanent = signed(3, expiresAt - 90);
+    await recordResolutionLabel(DB, published, expiresAt - 60);
+    await runLabelReconcile(env, expiresAt - 60, {
+      fetchPage: corpusFetch([published, backfilled, permanent]).fetchPage,
+    });
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime((expiresAt - 1) * 1000);
+      const before = await readLabelTargetsFromIndex(DB, WORKER_SIGNER);
+      expect(before.targets.map(t => t.value).sort()).toEqual([hex(1), hex(2), hex(300003)]);
+      expect(before.oldestCovered).toBe(expiresAt - 120);
+
+      vi.setSystemTime(expiresAt * 1000);
+      expect(await readLabelTargetsFromIndex(DB, WORKER_SIGNER)).toEqual({
+        targets: [{ type: 'event', value: hex(300003), at: permanent.created_at }],
+        truncated: false,
+        oldestCovered: permanent.created_at,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await rows()).toHaveLength(3);
+    expect((await readMeta(DB)).labels_certified_count).toBe(3);
+  });
+
   // A doubt (a missed publish-time write, or a read that found the copy short)
   // can land while a walk is running. The walk may already be past the newest
   // labels, so it cannot prove the copy whole: it must not certify. The next
