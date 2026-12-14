@@ -1892,17 +1892,17 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
 
     // In the history view, loaded history rows count as already listed: the
     // target is selected from them without the targeted lookup, so no floor mark.
-    // A list's row is keyed by its address, not by the version a link names, so
-    // an address group also matches when one of its reports names that event.
-    // A report that carries an `a` tag always groups by address, so a plain
-    // report on the same version cannot share the event: order does not matter.
-    const inBulk = allConsolidated.find(
-      c => (c.target.type === target.type && c.target.value === target.value)
-        || (c.target.type === 'address' && c.reports.some(r => {
-          const version = getReportTarget(r);
-          return version?.type === target.type && version.value === target.value;
-        }))
+    // The exact event or account group takes precedence. A list group can
+    // also open an event link when one of its reports names that version.
+    const directGroup = allConsolidated.find(
+      c => c.target.type === target.type && c.target.value === target.value,
     );
+    const inBulk = directGroup ?? (target.type === 'event' ? allConsolidated.find(
+      c => c.target.type === 'address' && c.reports.some(r => {
+        const version = getReportTarget(r);
+        return version?.type === 'event' && version.value === target.value;
+      }),
+    ) : undefined);
 
     if (inBulk) {
       // If the target is out of the main list (handled, or handled before a
@@ -1969,11 +1969,10 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
         // The target is canonical where it is built (a hex id lowercased, any
         // other value as written), as getReportTarget keys a report, so an
         // uppercase link opens the same report its lowercase twin does.
-        const matching = reportsMatchingTarget(
-          events,
-          target,
-          (e: NostrEvent) => getReportTarget(e),
-        );
+        const matching = reportsMatchingTarget<NostrEvent>(events, target, getGroupTarget);
+        const matchingVersion = target.type === 'event' && matching.length === 0
+          ? reportsMatchingTarget<NostrEvent>(events, target, getReportTarget)
+          : [];
         if (truncated && events.length === 0) {
           setDeepLinkStatus('unavailable');
           return;
@@ -1982,7 +1981,8 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
         if (verdict === 'found') {
           // Prefer a report whose resolved target IS the deep-link target for display;
           // fall back to any returned report (all of them tag the target).
-          const pool = matching.length > 0 ? matching : events;
+          const pool = matching.length > 0 ? matching
+            : matchingVersion.length > 0 ? matchingVersion : events;
           // Held beside the feed so the detail pane has full context and the
           // row survives polls (see deepLinked above),
           setDeepLinked({ relayUrl, events: pool, reportArrivals: lookupArrivals });

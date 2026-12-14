@@ -219,6 +219,20 @@ describe('the queue groups list reports by address', () => {
     expect(await screen.findByTestId('report-detail')).toBeInTheDocument();
   });
 
+  it.each(['feed', 'targeted lookup'])('opens a direct event report in the %s before a list report naming that event', async (source) => {
+    const direct = { ...PLAIN, created_at: R1.created_at - 1, tags: [['e', V1, 'spam']] };
+    const reports = [R1, direct];
+    if (source === 'feed') stubWorker(reports);
+    else stubWorker([], [], reports);
+
+    window.history.pushState({}, '', `/reports?event=${V1}`);
+    renderQueue();
+
+    const detail = await screen.findByTestId('report-detail');
+    expect(detail).toHaveTextContent(direct.id);
+    expect(detail).toHaveAttribute('data-group-type', 'event');
+  });
+
   // A series whose one report came after a decision on its own version. The
   // decision is keyed on the version event, never on the address, so only the
   // report's versioned handling key finds it.
