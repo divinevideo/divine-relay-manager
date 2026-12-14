@@ -733,10 +733,13 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   } = useQuery({
     queryKey: ['resolution-label-targets', relayUrl],
     queryFn: () => fetchResolutionLabelTargets({ timeoutMs: RESOLUTION_LABEL_READ_TIMEOUT_MS }),
-    // 60s, not the 15s resolution-state uses. This one walks every page of
-    // resolution labels on the relay (two today, and one more every few
-    // months), so a 15s poll opens a socket per page per tab per interval to
-    // re-derive a set that barely moves. A moderator's OWN action still clears
+    // 60s, not the 15s resolution-state uses. Depending on the worker's label
+    // switches (LABEL_INDEX_READS and LABEL_INDEX_SYNC, and a certified copy),
+    // the worker either walks every page of resolution labels on the relay
+    // (two today, and one more every few months) or reads Relay Manager's own
+    // copy of them. On the relay path a
+    // 15s poll opens a socket per page per tab per interval to re-derive a
+    // set that barely moves. A moderator's OWN action still clears
     // instantly, because the action handlers (ReportDetail, UserActions,
     // EventActions) invalidate ['resolution-state'] and, for label-writing
     // actions, this query -- not because of either poll. Only another

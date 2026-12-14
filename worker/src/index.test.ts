@@ -3161,13 +3161,23 @@ describe('scheduled cron — restart catch-up', () => {
       order.push('labels');
       return null;
     });
-    const { paths, binding } = watcherCalls(async () => Response.json({ ran: false }), order);
+    // The catch-up answers only when the test says so: the label reconcile must
+    // wait for it to settle, not merely start after it was sent.
+    let settleCatchUp!: (response: Response) => void;
+    const catchUpResponse = new Promise<Response>(resolve => { settleCatchUp = resolve; });
+    const { paths, binding } = watcherCalls(() => catchUpResponse, order);
     const env = {
       ALLOWED_ORIGINS: 'https://app.divine.video', RELAY_URL: 'wss://relay.divine.video', ENVIRONMENT: 'test',
-      DB: tolerantDb(), REPORT_WATCHER: binding,
+      DB: tolerantDb(), REPORT_WATCHER: binding, LABEL_INDEX_SYNC: 'true',
     } as never;
 
-    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx);
+    const run = worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx);
+    await vi.waitFor(() => expect(order).toContain('/internal/report-catchup'));
+    for (let i = 0; i < 20; i++) await new Promise(resolve => setTimeout(resolve, 0));
+    expect(order).not.toContain('labels');
+
+    settleCatchUp(Response.json({ ran: false }));
+    await run;
 
     expect(order).toEqual(['/internal/sexual-quarantine-maintenance', 'tick', 'cleanup', '/internal/report-catchup', 'labels']);
     expect(paths).toEqual(['POST /internal/sexual-quarantine-maintenance', 'POST /internal/report-catchup']);
@@ -3245,9 +3255,10 @@ describe('scheduled cron — label reconcile', () => {
     });
     return { prepare: statement };
   };
+  // The sync switch on, so the reconcile is reached, unless a test turns it off.
   const env = (overrides: Record<string, unknown> = {}) => ({
     ALLOWED_ORIGINS: 'https://app.divine.video', RELAY_URL: 'wss://relay.divine.video', ENVIRONMENT: 'test',
-    DB: tolerantDb(), ...overrides,
+    DB: tolerantDb(), LABEL_INDEX_SYNC: 'true', ...overrides,
   }) as never;
 
   beforeEach(() => {
@@ -3294,6 +3305,31 @@ describe('scheduled cron — label reconcile', () => {
     expect(calls.some(c => String(c[0]).includes('Label reconcile failed'))).toBe(true);
     const logged = calls.flat().map(a => (a instanceof Error ? `${a.name} ${a.message}` : String(a))).join(' ');
     expect(logged).not.toContain('secret detail');
+  });
+
+  // With the sync switch off the label block must not touch D1 at all. The
+  // schema step is the observable one: it fails here, so a label block entered
+  // with the switch off would log a reconcile failure.
+  it('with the sync switch off, runs no label schema step and logs nothing', async () => {
+    // A fresh module: ensureSchemaOnce remembers success per isolate, and an
+    // earlier test has already run it.
+    vi.resetModules();
+    const fresh = (await import('./index')).default;
+    const base = tolerantDb();
+    const db = {
+      prepare: (sql: string) => {
+        if (/CREATE TABLE/i.test(sql)) throw new Error('schema down');
+        return base.prepare();
+      },
+    };
+
+    for (const sync of [undefined, 'false']) {
+      vi.mocked(console.error).mockClear();
+      await fresh.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent,
+        env({ DB: db, LABEL_INDEX_SYNC: sync }), ctx);
+      const lines = vi.mocked(console.error).mock.calls.map(c => String(c[0]));
+      expect(lines.some(l => l.includes('Label reconcile')), String(sync)).toBe(false);
+    }
   });
 
   it('is skipped without a D1 binding', async () => {

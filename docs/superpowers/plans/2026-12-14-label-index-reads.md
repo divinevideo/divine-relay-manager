@@ -21,7 +21,8 @@
 ## Global Constraints
 
 - Every read that decides which targets are handled uses one label source per request. With the source set to `index`, no relay label query runs on that request.
-- The index is selected only when `LABEL_INDEX_READS === "true"` AND `labels_certified_at` is set in `report_index_meta`. Otherwise the request uses today's relay walk (`readResolutionLabelTargets`), unchanged.
+- The index is selected only when `LABEL_INDEX_READS === "true"` AND `LABEL_INDEX_SYNC === "true"` AND `labels_certified_at` is set in `report_index_meta`. Otherwise the request uses today's relay walk (`readResolutionLabelTargets`), unchanged. Without sync, nothing repairs a missed publish-time write, so the copy cannot stay trusted.
+- Doubt about the copy means a loud failure now, the relay next, and a repair within the hour. When the copy cannot be trusted, the request that was reading it answers 502. The copy is marked uncertified (`decertifyLabelIndex`: deletes `labels_certified_at` and `labels_certified_count`, best effort, logs the error name only), so later requests read the relay exactly as today. The next complete hourly walk repairs the copy and certifies it again.
 - Resolution sets are subtractive: a source that cannot be read fails the request (502). It never reads as empty (#221).
 - Only labels whose signer is the resolved worker key count (`reduceLabelsToTargets(events, signer)`). A null signer fails as today (`SIGNER_UNAVAILABLE`).
 - The D1 read reduces the stored `event_json` with the same `reduceLabelsToTargets` the relay path uses. It does not reduce the `target_event`/`target_pubkey` columns: those are lowercased and first-tag only, and would drift from the relay path.
@@ -36,9 +37,13 @@
 
 1. **The index read fails while selected** (a D1 error, or the meta read throws): the request answers 502, and the fake relay records zero label REQs. Pinned in Task 2.
 2. **The flag is on but the copy is uncertified** (the first hour after the switch-on): the request walks the relay exactly as today. Pinned in Task 2.
-3. **A stored row whose `event_json` does not parse:** the read skips it, logs one line with the count and no ids, and still returns the rest. Ruling: one corrupt row must not block the whole queue. A skipped label fails toward review (that target reappears), the opposite of the hiding the subtractive rule guards against. Pinned in Task 1.
+3. **A stored row the read cannot use** (`event_json` that does not parse, or tags that are not an array of arrays): the read fails (502), logs the count with no ids, and decertifies the copy. The walk replaces such a row with the verified relay copy (an upsert whose update runs only for an unreadable stored row) and certifies again. This reverses the earlier skip ruling: a skipped label makes the resolved set short, which puts a handled report back in the queue.
 4. **A row signed by another key** (rotation or another environment's copy): it doesn't count, matching the relay path's `authors:[signer]`. Pinned in Task 1.
-5. **A reconcile page fails partway through:** labels from completed pages stay inserted (harmless, since they're immutable), but `labels_last_ok_at` and `labels_certified_at` are left unset. Pinned in Task 3.
+5. **A reconcile page fails partway through:** labels from completed pages stay inserted (harmless, since they're immutable), but `labels_last_ok_at`, `labels_certified_at` and `labels_certified_count` are left unset. Pinned in Task 3.
+6. **The publish-time write fails after the relay accepted the label:** the publish still answers success, and the copy is decertified, so the next read walks the relay until the hourly walk adds the missed label.
+7. **The copy holds fewer rows than it was certified with:** every complete walk records the signer's row count (`labels_certified_count`, written in the same batch as the certification). Rows are never deleted, so a read that finds fewer rows for the current signer fails (502) and decertifies. A missing count does the same. This catches a table recreated empty and a rotated key whose labels the walk has not copied yet.
+8. **The read flag is on but the sync switch is off:** the request reads the relay (`labelIndexReadsActive`, the one place the two switches are combined).
+9. **Schema setup fails on the queue or resolved read:** it answers 502 with the error, inside the same boundary as choosing the source, not a 500. With sync off, the hourly cron runs no label schema step and logs nothing.
 
 ---
 
@@ -142,7 +147,14 @@
 
 - The reports cutover (`REPORT_INDEX_READS`), the hidden-reason marking, NIP-77 reconcile.
 - The legacy `/api/resolution-labels` raw endpoint, which no current screen calls, stays on the relay.
-- Surfacing reconcile health in the UI. The log line carries `added` and the absent count; a nonzero `added` after certification means publish-time writes were missed.
+- Surfacing reconcile health in the UI. The log line carries `added` (rows inserted or repaired) and the absent count; a nonzero `added` after certification means publish-time writes were missed or rows were repaired.
+
+Accepted gaps, each with what it would cost if the call is wrong:
+
+- **A relay that caps a page below the walk's page size** (ruling R3): the walk's checks for a page cut off inside one second are measured against the 2000-label page size, so a relay that returns fewer per page could let a walk that missed labels count as complete. The deployed relay's configured limit is above 2000, and the existing relay read path relies on the same assumption. Cost if wrong: a relay reconfigured with a maximum below 2000 could certify an incomplete copy.
+- **Browser and worker reading different sources while the switch flips** (ruling R4): for one 60 s poll after reads turn on, the browser's label query and the worker's queue can come from different sources. This only moves reports between New and Handled before; it hides nothing. Cost if wrong: one poll shows a section labelled wrongly at switch-on.
+- **Cron time budget** (ruling R5): the walk is two pages today (about 3 s of CPU). A run that overruns fails safe: it does not certify. Cost if wrong: the copy never certifies. The fix then is a separate hourly cron with a resume cursor.
+- **Unreadable rows** (ruling R6, reversing the earlier skip ruling): an unreadable row now blocks the copy (502 once, then the relay) until the hourly walk repairs it. Cost if wrong: up to an hour of the relay path for a corruption that should not happen.
 
 ## Interaction with open PR #492
 
@@ -153,4 +165,4 @@ PR #492 adds `listAt` to `LabelTarget` inside `reduceLabelsToTargets`. The index
 1. Deploy with both switches off. Nothing changes.
 2. Turn on sync. Within an hour, the backfill certifies the copy. Then check, read-only: the row count by source, `labels_certified_at`, and the log line.
 3. Turn on reads. Confirm `label_source: 'index'` in the browser and no label REQs in the worker logs.
-4. Roll back: set reads to `"false"` and redeploy. The copy stays and keeps reconciling.
+4. Roll back: set reads to `"false"` and redeploy. The copy stays and keeps reconciling. (Setting sync to `"false"` also sends reads back to the relay.)

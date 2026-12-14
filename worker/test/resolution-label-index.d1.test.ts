@@ -584,4 +584,23 @@ describe('label backfill and reconcile', () => {
     expect(walk).toHaveBeenCalledTimes(1);
     expect(walk.mock.calls[0][0]).toEqual({ ...opts, fetchPage });
   });
+
+  // The path scheduled() takes: no test seam, so the walk opens its own relay
+  // pages with the page timeout it is given here.
+  it('the hourly entry point walks with the 60 s page timeout and no test seam', async () => {
+    const walk = vi.spyOn(relayWalk, 'walkRelayEvents')
+      .mockResolvedValue({ complete: false, truncated: false, pages: 0, rejected: 0 });
+
+    await maybeRunLabelReconcile({ ...env, LABEL_INDEX_SYNC: 'true' }, NOW);
+
+    expect(walk).toHaveBeenCalledTimes(1);
+    expect(walk.mock.calls[0][0]).toEqual({
+      relayUrl: RELAY_URL,
+      filter: { authors: [WORKER_SIGNER], '#L': ['moderation/resolution'] },
+      kind: 1985,
+      pageSize: LABEL_PAGE_SIZE,
+      maxPages: LABEL_MAX_PAGES,
+      pageTimeoutMs: 60000,
+    });
+  });
 });

@@ -78,7 +78,7 @@ import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
 import { secretsMatch } from './secret-compare';
 import {
-  isResolutionLabel as isResolutionLabelEvent, labelIndexReadsActive, maybeRunLabelReconcile, readLabelTargets,
+  isResolutionLabel as isResolutionLabelEvent, labelIndexReadsActive, labelIndexSyncEnabled, maybeRunLabelReconcile, readLabelTargets,
   decertifyLabelIndex, recordResolutionLabel, resolveLabelSource, type LabelSource,
 } from './resolution-label-index';
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
@@ -1450,11 +1450,12 @@ export default {
     }
 
     // Hourly backfill and reconcile of the resolution label copy, behind
-    // LABEL_INDEX_SYNC (checked inside maybeRunLabelReconcile, before the claim).
+    // LABEL_INDEX_SYNC, checked here before any D1 work (schema included), so
+    // with the switch off this block touches nothing and logs nothing.
     // After the catch-up: it can read up to LABEL_MAX_PAGES relay pages, and no
     // other cron job may wait on it. Claimed at the cron's scheduled time, like the
     // report cleanup. Own try/catch; logs the error name only, never ids.
-    if (env.DB) {
+    if (env.DB && labelIndexSyncEnabled(env.LABEL_INDEX_SYNC)) {
       try {
         await ensureSchemaOnce(env.DB);
         await maybeRunLabelReconcile({
