@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-11-24-report-index-design.md` (goal 6, "Labels", "Phases"). Decisions made 2026-12-14 (Matt, relayed by the Reviews session) override it where they differ, listed below.
 
+The task steps below record the build as first planned. Where they differ from the Decisions and Review Focus sections (an unreadable row, `resolveLabelSource`'s arguments, the sync switch, the certificate's count and signer), those sections and the code are current.
+
 ## Decisions (2026-12-14)
 
 - Labels ship alone, ahead of the reports cutover.
@@ -64,7 +66,7 @@
   - `label targets from D1 equal the relay reduction for the same events`: seed six labels (event-only, pubkey-only, both, two on one target with different `created_at`, mixed-case tag value). Expect `readLabelTargetsFromIndex(db, signer).targets` toEqual `reduceLabelsToTargets(sameEvents, signer)`, compared order-insensitively.
   - `counts only the signer's labels`: seed one row from `signer` and one from `otherKey`. Expect only the signer's target.
   - `reports complete coverage and the oldest label`: expect `truncated === false` and `oldestCovered === min(created_at)`. With an empty table, expect `targets: []` and `oldestCovered: null`.
-  - `skips an unparseable row and logs a count without ids`: insert one row directly with `event_json = '{'`. Expect the other targets returned, and one `console.error` call whose text contains `1` and none of the row's ids.
+  - (Superseded by Review Focus 3: an unreadable row now fails the read and decertifies the copy.) `skips an unparseable row and logs a count without ids`: insert one row directly with `event_json = '{'`. Expect the other targets returned, and one `console.error` call whose text contains `1` and none of the row's ids.
   - `throws without a signer and does not query`: `await expect(readLabelTargetsFromIndex(db, null)).rejects.toThrow(SIGNER_UNAVAILABLE)`.
   - `rethrows a D1 failure`: use a db whose `prepare` throws. Expect a rejection.
 - [ ] **Step 2: Run them and confirm they fail.** `cd worker && npx vitest run --config vitest.d1.config.ts test/resolution-label-index.d1.test.ts` (use the D1 config the `test:d1` script names). Expect FAIL: `readLabelTargetsFromIndex` is not exported.
@@ -126,7 +128,7 @@
     - It logs one line with counts only, plus how many D1 rows are absent from the relay.
   - `maybeRunLabelReconcile(env, nowSec)`: returns null unless the sync switch is on (see the fork below) and `claimLabelReconcile` wins; otherwise it runs `runLabelReconcile`.
   - `scheduled()` calls `maybeRunLabelReconcile(env, Math.floor(event.scheduledTime / 1000))` last, after the restart catch-up, inside its own try/catch that logs `errorNameOnly`. It runs off the request path, and must not delay the age-review, retention, suspension, cleanup or catch-up jobs.
-  - **Sync switch (fork open with Matt, see the ledger):** the conservative default until it's ratified is a separate `LABEL_INDEX_SYNC = "false"` in all three wrangler files, so deploying this PR runs no backfill. With it on, the hourly run backfills, then certifies, then reconciles.
+  - **Sync switch (decided 2026-12-14):** a separate `LABEL_INDEX_SYNC = "false"` in all three wrangler files, so deploying this PR runs no backfill. With it on, the hourly run backfills, then certifies, then reconciles.
 
 - [ ] **Step 1: Write the failing tests.**
   - `backfills every label and certifies on a complete walk`: the fake walk returns two pages of signer labels. Expect every row with source `'backfill'`, `certifiedNow === true`, and `labels_certified_at` and `labels_last_ok_at` set to `nowSec`.
