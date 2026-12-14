@@ -7,7 +7,7 @@ import { ChevronDown, ChevronRight, List } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { SeriesPanel } from '@/components/SeriesPanel';
 import { useSeries } from '@/hooks/useSeries';
-import { episodeNumber, episodeSeriesAddress } from '@/lib/series';
+import { episodeNumber, episodeSeriesAddress, isSeriesList } from '@/lib/series';
 import { firstValuedD, parseListAddress } from '../../shared/list-report';
 
 interface EpisodeBannerProps {
@@ -36,9 +36,9 @@ export function EpisodeBanner({ episode, seriesItem, onOpenSeriesItem, onActionC
     return <p data-testid="episode-banner-loading" className="text-sm text-muted-foreground">Looking up the series…</p>;
   }
 
-  // The author check guards against a version not by the episode's author. The
-  // relay read filters by author, so this is defensive against the hook's contract.
-  if (series.status === 'error' || series.version.pubkey.toLowerCase() !== episode.pubkey.toLowerCase()) {
+  // The resolved list must still be a series by this episode's author.
+  if (series.status === 'error' || !isSeriesList(series.version)
+    || series.version.pubkey.toLowerCase() !== episode.pubkey.toLowerCase()) {
     return (
       <p className="text-sm text-muted-foreground">
         Marked as an episode of a series that couldn&apos;t be found

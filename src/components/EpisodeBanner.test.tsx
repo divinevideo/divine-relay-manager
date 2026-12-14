@@ -79,6 +79,15 @@ describe('EpisodeBanner', () => {
     expect(screen.queryByText(/My Show/)).not.toBeInTheDocument();
   });
 
+  it('does not open a plain list as a series', () => {
+    const plain = version();
+    seriesState.value = ready({ ...plain, tags: plain.tags.filter(tag => tag[0] !== 'series') });
+    render(<EpisodeBanner episode={episode()} seriesItem={queueReport()} onOpenSeriesItem={vi.fn()} />);
+
+    expect(screen.getByText("Marked as an episode of a series that couldn't be found")).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Open series item' })).not.toBeInTheDocument();
+  });
+
   it('does not claim the series is missing while the read is loading', () => {
     seriesState.value = { status: 'loading' };
     render(<EpisodeBanner episode={episode()} />);
