@@ -78,7 +78,7 @@ import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
 import { secretsMatch } from './secret-compare';
 import {
-  isResolutionLabel as isResolutionLabelEvent, labelIndexReadsEnabled, maybeRunLabelReconcile, readLabelTargets,
+  isResolutionLabel as isResolutionLabelEvent, labelIndexReadsActive, maybeRunLabelReconcile, readLabelTargets,
   decertifyLabelIndex, recordResolutionLabel, resolveLabelSource, type LabelSource,
 } from './resolution-label-index';
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
@@ -129,7 +129,8 @@ export { ReportWatcher } from './ReportWatcher';
 interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLoginEnv {
   NOSTR_NSEC: string | SecretStoreSecret;
   RELAY_URL: string;
-  // 'true' reads resolution labels from D1 instead of the relay, once labels_certified_at is set.
+  // 'true' reads resolution labels from D1 instead of the relay, once labels_certified_at is set,
+  // and only while LABEL_INDEX_SYNC is also 'true' (labelIndexReadsActive).
   LABEL_INDEX_READS?: string;
   // 'true' runs the hourly label backfill/reconcile that fills and certifies that copy.
   LABEL_INDEX_SYNC?: string;
@@ -1094,10 +1095,12 @@ export default {
           if (!labelSigner) {
             return jsonResponse({ success: false, error: SIGNER_UNAVAILABLE }, 502, corsHeaders);
           }
-          if (env.DB) await ensureSchemaOnce(env.DB);
           let labelSource: LabelSource;
+          // Schema setup inside the same 502 boundary: a setup failure is a
+          // label source that cannot be read, not a 500.
           try {
-            labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS);
+            if (env.DB) await ensureSchemaOnce(env.DB);
+            labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC);
           } catch (error) {
             return labelSourceFailure(error, corsHeaders);
           }
@@ -1129,10 +1132,11 @@ export default {
         if (!labelSigner) {
           return jsonResponse({ success: false, error: SIGNER_UNAVAILABLE }, 502, corsHeaders);
         }
-        if (env.DB) await ensureSchemaOnce(env.DB);
         let labelSource: LabelSource;
+        // Schema setup inside the 502 boundary, as on the needs-attention read.
         try {
-          labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS);
+          if (env.DB) await ensureSchemaOnce(env.DB);
+          labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC);
         } catch (error) {
           return labelSourceFailure(error, corsHeaders);
         }
@@ -2962,8 +2966,8 @@ async function handleGetResolutionLabelTargets(
     // Signer first: a missing key answers as before, ahead of any D1 work.
     if (!labelSigner) throw new Error(SIGNER_UNAVAILABLE);
     // Flag off: this route stays a pure relay read, as before, with no D1 step.
-    if (env.DB && labelIndexReadsEnabled(env.LABEL_INDEX_READS)) await ensureSchemaOnce(env.DB);
-    const labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS);
+    if (env.DB && labelIndexReadsActive(env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC)) await ensureSchemaOnce(env.DB);
+    const labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC);
     const { targets, truncated, oldestCovered } = await readLabelTargets(labelSource, env.DB, env.RELAY_URL, labelSigner);
 
     return proxyJsonResponse({

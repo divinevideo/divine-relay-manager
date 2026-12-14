@@ -788,11 +788,23 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
   async function seedLabels(...events: RelayEvent[]) {
     await runStatements(DB, resolutionLabelStatements(DB, events.map(toSigned), 'backfill', 1_700_000_000));
   }
-  async function certify(on: boolean) {
-    if (on) await runStatements(DB, [metaStatement(DB, 'labels_certified_at', 1_700_000_000)]);
+  // Certified, with the row count the last complete walk recorded.
+  async function certify(on: boolean, count = 0) {
+    if (on) {
+      await runStatements(DB, [
+        metaStatement(DB, 'labels_certified_at', 1_700_000_000),
+        metaStatement(DB, 'labels_certified_count', count),
+      ]);
+    }
   }
-  async function getWith(path: string, flag: string | undefined, db: D1Database = DB) {
-    const e = { ...(env() as object), DB: db, ...(flag === undefined ? {} : { LABEL_INDEX_READS: flag }) } as never;
+  // The read flag as given; the sync switch on unless a test turns it off
+  // (null leaves it unset).
+  async function getWith(path: string, flag: string | undefined, db: D1Database = DB, sync: string | null = 'true') {
+    const e = {
+      ...(env() as object), DB: db,
+      ...(flag === undefined ? {} : { LABEL_INDEX_READS: flag }),
+      ...(sync === null ? {} : { LABEL_INDEX_SYNC: sync }),
+    } as never;
     return worker.fetch(new Request(`https://api.example${path}`, { headers: { 'X-Admin-Key': 'test-admin-key' } }), e, ctx);
   }
   // A db whose reads of one table throw, leaving schema creation alone.
@@ -866,6 +878,21 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
 
     expect(body.label_source).toBe('relay');
     expect(labelReqs(filters).length).toBeGreaterThan(0);
+  });
+
+  it('with the read flag on but the sync switch off, every label route reads the relay', async () => {
+    const filters = stubRelay(corpus());
+    await seedLabels(label(1, 150, ['e', E(3)]));
+    await certify(true);
+
+    for (const sync of [null, 'false']) {
+      for (const path of ['/api/reports?needs_attention=1', '/api/reports/resolved', '/api/resolution-label-targets']) {
+        const before = labelReqs(filters).length;
+        const body = await (await getWith(path, 'true', DB, sync)).json() as QueueBody;
+        expect(body.label_source, `${path} sync=${sync}`).toBe('relay');
+        expect(labelReqs(filters).length, `${path} sync=${sync}`).toBeGreaterThan(before);
+      }
+    }
   });
 
   it('with the flag on and certified, the queue makes no relay label request', async () => {
@@ -943,6 +970,74 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
     expect(body.label_source).toBe('relay');
     expect(labelReqs(filters).length).toBeGreaterThan(0);
   });
+
+  // Schema setup runs inside the same 502 boundary as choosing the source: a
+  // setup failure is a label source that cannot be read, not a 500.
+  it('a failed schema step answers 502 with the error on the queue and resolved reads', async () => {
+    stubRelay(corpus());
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    // A fresh module: ensureSchemaOnce remembers success per isolate, and an
+    // earlier test in this file has already run it.
+    vi.resetModules();
+    const fresh = (await import('../src/index')).default;
+    const brokenSchema = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            if (/CREATE TABLE/i.test(sql)) throw new Error('schema setup failed');
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const e = { ...(env() as object), DB: brokenSchema, LABEL_INDEX_READS: 'true', LABEL_INDEX_SYNC: 'true' } as never;
+
+    for (const path of ['/api/reports?needs_attention=1', '/api/reports/resolved']) {
+      const res = await fresh.fetch(new Request(`https://api.example${path}`, { headers: { 'X-Admin-Key': 'test-admin-key' } }), e, ctx);
+      const body = await res.json() as QueueBody;
+      expect(res.status, path).toBe(502);
+      expect(body, path).toEqual({ success: false, error: 'schema setup failed' });
+    }
+  });
+
+  // A copy that holds fewer rows than its last complete walk counted, or a row
+  // the read cannot use, would give a short resolved set. The read fails loudly,
+  // the copy is decertified, and the next read walks the relay.
+  for (const [name, setUp] of [
+    ['a copy emptied after certification (table recreated)', async () => {
+      await seedLabels(label(1, 150, ['e', E(3)]));
+      await certify(true, 1);
+      await DB.exec('DELETE FROM resolution_labels');
+    }],
+    ["a rotated signer with fewer rows than the old key's count", async () => {
+      await seedLabels(label(1, 150, ['e', E(3)], 'c'.repeat(64)), label(2, 151, ['e', E(2)], 'c'.repeat(64)));
+      await certify(true, 2);
+    }],
+    ['a stored row that cannot be read', async () => {
+      await seedLabels(label(1, 150, ['e', E(3)]));
+      await certify(true, 1);
+      await DB.exec("UPDATE resolution_labels SET event_json = '{'");
+    }],
+  ] as const) {
+    it(`${name} answers 502, decertifies, and the next read walks the relay`, async () => {
+      const filters = stubRelay(corpus());
+      await setUp();
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const res = await getWith('/api/reports?needs_attention=1', 'true');
+      expect(res.status).toBe(502);
+      expect(((await res.json()) as QueueBody).success).toBe(false);
+      expect(labelReqs(filters)).toEqual([]);
+      expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+
+      const next = await (await getWith('/api/reports?needs_attention=1', 'true')).json() as QueueBody;
+      expect(next.success).toBe(true);
+      expect(next.label_source).toBe('relay');
+      expect(labelReqs(filters).length).toBeGreaterThan(0);
+    });
+  }
 
   it('label targets route serves the index under the flag with no relay request', async () => {
     const filters = stubRelay(corpus());

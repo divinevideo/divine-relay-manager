@@ -342,7 +342,7 @@ describe('human decision persistence', () => {
         headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
         body: JSON.stringify(resolutionBody),
       }), env as never, mockCtx);
-      const labelInserts = (log: { sql: string; bindings: unknown[] }[]) => log.filter(s => s.sql.includes('INSERT OR IGNORE INTO resolution_labels'));
+      const labelInserts = (log: { sql: string; bindings: unknown[] }[]) => log.filter(s => s.sql.includes('INSERT INTO resolution_labels'));
 
       it('records the label after the relay accepts it', async () => {
         const { db, sqlLog } = createMockDB();
@@ -380,7 +380,7 @@ describe('human decision persistence', () => {
         const { db, sqlLog } = createMockDB();
         const realPrepare = db.prepare.getMockImplementation()!;
         db.prepare.mockImplementation((sql: string) => {
-          if (sql.includes('INSERT OR IGNORE INTO resolution_labels')) throw new Error('d1 down');
+          if (sql.includes('INSERT INTO resolution_labels')) throw new Error('d1 down');
           return realPrepare(sql);
         });
         const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -398,7 +398,7 @@ describe('human decision persistence', () => {
         vi.spyOn(console, 'error').mockImplementation(() => {});
         const decertifies: string[] = [];
         db.prepare.mockImplementation((sql: string) => {
-          if (sql.includes('INSERT OR IGNORE INTO resolution_labels')) throw new Error('d1 down');
+          if (sql.includes('INSERT INTO resolution_labels')) throw new Error('d1 down');
           if (/DELETE FROM report_index_meta/.test(sql) && sql.includes('labels_certified_at')) decertifies.push(sql);
           return realPrepare(sql);
         });
@@ -412,7 +412,7 @@ describe('human decision persistence', () => {
         const { db } = createMockDB();
         const realPrepare = db.prepare.getMockImplementation()!;
         db.prepare.mockImplementation((sql: string) => {
-          if (sql.includes('INSERT OR IGNORE INTO resolution_labels')) throw new Error('d1 down');
+          if (sql.includes('INSERT INTO resolution_labels')) throw new Error('d1 down');
           if (/DELETE FROM report_index_meta/.test(sql)) throw new Error('decertify detail');
           return realPrepare(sql);
         });

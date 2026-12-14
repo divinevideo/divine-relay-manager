@@ -40,10 +40,21 @@ export function isResolutionLabel(event: { kind: number; tags: string[][] }): bo
   return event.kind === 1985 && event.tags.some(t => t[0] === 'L' && t[1] === NAMESPACE);
 }
 
+// A stored row readLabelTargetsFromIndex cannot use: event_json that does not
+// parse, or whose tags are not an array of arrays. Kept in step with the checks
+// in that read. CASE, not OR, so json_type never sees invalid JSON.
+const UNREADABLE_STORED_ROW = `CASE WHEN json_valid(resolution_labels.event_json)
+  THEN json_type(resolution_labels.event_json, '$.tags') IS NOT 'array'
+    OR EXISTS (SELECT 1 FROM json_each(resolution_labels.event_json, '$.tags') WHERE json_each.type <> 'array')
+  ELSE 1 END`;
+
 /**
- * INSERT OR IGNORE: a label is immutable, so the first write keeps its source and
- * recorded_at. One statement per 11 labels. Labels outside moderation/resolution are
- * skipped. target_event and target_pubkey come from the first e and p tag.
+ * A label is immutable, so the first write keeps its row (and its source and
+ * recorded_at): a later write of the same label changes nothing. The one
+ * exception is a stored row the read cannot use, which is replaced by this
+ * write's copy, so the reconcile (whose copies are verified relay events)
+ * repairs it. One statement per 11 labels. Labels outside moderation/resolution
+ * are skipped. target_event and target_pubkey come from the first e and p tag.
  */
 export function resolutionLabelStatements(
   db: D1Database,
@@ -74,9 +85,14 @@ export function resolutionLabelStatements(
     }
     const rows = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
     statements.push(db.prepare(
-      `INSERT OR IGNORE INTO resolution_labels
+      `INSERT INTO resolution_labels
          (label_id, created_at, signer_pubkey, target_event, target_pubkey, status, event_json, source, recorded_at)
-       VALUES ${rows}`,
+       VALUES ${rows}
+       ON CONFLICT(label_id) DO UPDATE SET
+         created_at = excluded.created_at, signer_pubkey = excluded.signer_pubkey,
+         target_event = excluded.target_event, target_pubkey = excluded.target_pubkey,
+         status = excluded.status, event_json = excluded.event_json
+       WHERE ${UNREADABLE_STORED_ROW}`,
     ).bind(...params));
   }
   return statements;
@@ -86,6 +102,11 @@ export async function recordResolutionLabel(db: D1Database, event: SignedLabel, 
   await runStatements(db, resolutionLabelStatements(db, [event], 'publish', nowSec));
 }
 
+export const LABEL_COPY_SHORT =
+  'Resolution label copy holds fewer labels than its last complete walk; reads use the relay until the next reconcile';
+export const LABEL_COPY_UNREADABLE =
+  'Resolution label copy has a row that cannot be read; reads use the relay until the next reconcile';
+
 /**
  * Reads the signer's resolution-label targets from this table instead of walking
  * the relay. It reduces the stored event_json with the same reduceLabelsToTargets
@@ -94,10 +115,19 @@ export async function recordResolutionLabel(db: D1Database, event: SignedLabel, 
  *
  * Throws SIGNER_UNAVAILABLE for a null signer before any query, and lets a D1
  * error propagate: a label source that cannot be read must fail the request, never
- * read as empty (#221). A row whose event_json does not parse is skipped and
- * counted in one log line (no ids: relay-manager is public). One corrupt row must
- * not block the whole queue, and a skipped label fails toward review (its target
- * reappears) rather than toward hiding.
+ * read as empty (#221).
+ *
+ * A resolved set read from the copy must never be short: each missing label puts
+ * a handled report back in front of moderators. So any doubt about the copy fails
+ * the read (the route answers 502) and decertifies the copy, so the next request
+ * reads the relay and the next complete reconcile walk repairs and recertifies it:
+ *  - fewer rows for this signer than labels_certified_count, the signer's row
+ *    count at the last complete walk (rows are never deleted, so it only grows).
+ *    Catches a table emptied or recreated, and a rotated key whose rows the walk
+ *    has not yet copied. A missing count is a doubt too.
+ *  - a row whose event_json does not parse or whose tags are not an array of
+ *    arrays (the row's label would be dropped from the set).
+ * The log lines carry counts only (no ids: relay-manager is public).
  */
 export async function readLabelTargetsFromIndex(
   db: D1Database,
@@ -105,30 +135,43 @@ export async function readLabelTargetsFromIndex(
 ): Promise<PagedLabelTargets> {
   if (!signer) throw new Error(SIGNER_UNAVAILABLE);
 
-  const { results } = await db
-    .prepare('SELECT event_json, created_at FROM resolution_labels WHERE signer_pubkey = ?')
-    .bind(lower(signer))
-    .all<{ event_json: string; created_at: number }>();
+  // One batch, so the count and the rows are read from the same state.
+  const [countResult, rowsResult] = await db.batch([
+    db.prepare(`SELECT value FROM report_index_meta WHERE key = 'labels_certified_count'`),
+    db.prepare('SELECT event_json, created_at FROM resolution_labels WHERE signer_pubkey = ?').bind(lower(signer)),
+  ]);
+  const certifiedCount = (countResult.results as Array<{ value: number }>)[0]?.value;
+  const results = rowsResult.results as Array<{ event_json: string; created_at: number }>;
+
+  if (typeof certifiedCount !== 'number' || results.length < certifiedCount) {
+    console.error(
+      `[label-index] copy holds ${results.length} row(s) for the signer, below its certified count`
+      + ` ${typeof certifiedCount === 'number' ? certifiedCount : 'unknown'}; decertifying`,
+    );
+    await decertifyLabelIndex(db);
+    throw new Error(LABEL_COPY_SHORT);
+  }
 
   const events: ResolutionLabelEvent[] = [];
-  let skipped = 0;
-  // Minimum created_at over every row read, whether or not it parsed.
+  let unreadable = 0;
   let oldestCovered: number | null = null;
   for (const row of results) {
     if (oldestCovered === null || row.created_at < oldestCovered) oldestCovered = row.created_at;
     try {
       const parsed = JSON.parse(row.event_json);
-      // reduceLabelsToTargets reads t[0] of every tag and would throw on a malformed
-      // one, failing the whole queue; treat such a row as unparseable instead.
+      // reduceLabelsToTargets reads t[0] of every tag. Kept in step with
+      // UNREADABLE_STORED_ROW, the reconcile's repair condition.
       if (parsed === null || typeof parsed !== 'object') throw new Error('not an object');
       if (!Array.isArray(parsed.tags) || !parsed.tags.every(Array.isArray)) throw new Error('malformed tags');
       events.push(parsed as ResolutionLabelEvent);
     } catch {
-      skipped++;
+      unreadable++;
     }
   }
-  if (skipped > 0) {
-    console.error(`resolution_labels: skipped ${skipped} row(s) with unparseable event_json`);
+  if (unreadable > 0) {
+    console.error(`[label-index] ${unreadable} unreadable row(s) in the copy; decertifying`);
+    await decertifyLabelIndex(db);
+    throw new Error(LABEL_COPY_UNREADABLE);
   }
 
   return { targets: reduceLabelsToTargets(events, signer), truncated: false, oldestCovered };
@@ -146,7 +189,9 @@ export async function readLabelTargetsFromIndex(
  */
 export async function decertifyLabelIndex(db: D1Database): Promise<void> {
   try {
-    await db.prepare(`DELETE FROM report_index_meta WHERE key = 'labels_certified_at'`).run();
+    // The count goes with it: it describes the certified copy, and is written
+    // again by the walk that recertifies.
+    await db.prepare(`DELETE FROM report_index_meta WHERE key IN ('labels_certified_at', 'labels_certified_count')`).run();
   } catch (error) {
     console.error('[label-index] decertify failed:', errorNameOnly(error));
   }
@@ -154,30 +199,44 @@ export async function decertifyLabelIndex(db: D1Database): Promise<void> {
 
 export type LabelSource = 'relay' | 'index';
 
-/** The one flag predicate: only the exact string 'true' switches the index on. */
+/** The read flag (LABEL_INDEX_READS): only the exact string 'true' switches it on. */
 export function labelIndexReadsEnabled(flag: string | undefined): boolean {
   return flag === 'true';
 }
 
 /**
- * Picks the label source for one request, once. The index is chosen only with the
- * flag exactly 'true' AND labels_certified_at set (the backfill finished): until
- * then the copy may be missing labels, and a missing label un-hides handled work.
- * With the flag off, D1 is not touched. A meta read error propagates so the route
- * answers 502: a source that cannot be read must not quietly become the other one.
+ * The one place the switches are combined: reads may come from the copy only
+ * with BOTH the read flag and the sync switch on. With sync off nothing keeps the
+ * copy current (no hourly walk repairs a missed publish-time write), so it cannot
+ * stay trusted, whatever the read flag says.
+ */
+export function labelIndexReadsActive(readsFlag: string | undefined, syncFlag: string | undefined): boolean {
+  return labelIndexReadsEnabled(readsFlag) && labelIndexSyncEnabled(syncFlag);
+}
+
+/**
+ * Picks the label source for one request, once. The index is chosen only with
+ * both switches exactly 'true' (labelIndexReadsActive) AND labels_certified_at
+ * set (the backfill finished): until then the copy may be missing labels, and a
+ * missing label un-hides handled work. With either switch off, D1 is not touched.
+ * A meta read error propagates so the route answers 502: a source that cannot be
+ * read must not quietly become the other one.
  *
  * Signer rotation: labels_certified_at is not tied to a signer (report_index_meta
  * values are integers, so a pubkey cannot be stored beside it). After a NOSTR_NSEC
- * rotation the copy still counts as certified for the new key, though no walk has
- * yet proven it holds that key's labels, until the next hourly reconcile walks
- * them. That is on top of the existing rule (see resolveLabelSigner) that a
- * rotation needs a re-label: the old key's labels stop counting on either source.
+ * rotation this still picks the index, but the read compares the new key's rows
+ * with labels_certified_count (the old key's count at the last walk). Fewer rows
+ * fail the read and decertify the copy until the next complete walk copies the
+ * new key's labels (see readLabelTargetsFromIndex). That is on top of the existing
+ * rule (see resolveLabelSigner) that a rotation needs a re-label: the old key's
+ * labels stop counting on either source.
  */
 export async function resolveLabelSource(
   db: D1Database | undefined,
-  flag: string | undefined,
+  readsFlag: string | undefined,
+  syncFlag: string | undefined,
 ): Promise<LabelSource> {
-  if (!labelIndexReadsEnabled(flag) || !db) return 'relay';
+  if (!labelIndexReadsActive(readsFlag, syncFlag) || !db) return 'relay';
   const meta = await readMeta(db);
   return typeof meta.labels_certified_at === 'number' ? 'index' : 'relay';
 }
@@ -261,14 +320,16 @@ export interface LabelReconcileEnv {
 
 /**
  * Walks every resolution label the worker's key published and inserts the ones
- * the copy lacks (INSERT OR IGNORE: labels are immutable). Before certification
+ * the copy lacks (labels are immutable, so a stored row is kept), and replaces any
+ * stored row the read cannot use with the verified relay copy. Before certification
  * this is the backfill (source 'backfill'); after it, the reconcile that repairs
  * labels whose publish-time write failed (source 'reconcile').
  *
  * Only a complete walk proves the copy holds every label, so only a complete walk
- * writes labels_last_ok_at, and certifies the copy (labels_certified_at) if it is
- * not yet certified. A failed or truncated walk keeps the rows its finished pages
- * inserted (harmless: each is a real, signed label) and writes neither.
+ * writes labels_last_ok_at and labels_certified_count, and certifies the copy
+ * (labels_certified_at) if it is not yet certified. A failed or truncated walk
+ * keeps the rows its finished pages inserted (harmless: each is a real, signed
+ * label) and writes none of the three.
  *
  * Rows the relay no longer returns are counted, never deleted: a label the relay
  * lost still records a moderator's decision. The one log line carries counts only,
@@ -304,6 +365,7 @@ export async function runLabelReconcile(
         // relay that ignores `authors` cannot put another key's label in the copy.
         const mine = events.filter(e => e.pubkey === signer && isResolutionLabel(e));
         stored += mine.length;
+        // Counts rows inserted and stored rows repaired.
         added += await runStatementsCountingChanges(env.DB, resolutionLabelStatements(env.DB, mine, source, nowSec));
       },
     );
@@ -324,6 +386,17 @@ export async function runLabelReconcile(
       env.DB
         .prepare(`INSERT INTO report_index_meta (key, value) VALUES ('labels_certified_at', ?) ON CONFLICT(key) DO NOTHING`)
         .bind(nowSec),
+      // The signer's row count now that the copy is proven whole. Every complete
+      // walk rewrites it; readLabelTargetsFromIndex fails any read that finds
+      // fewer rows. In the same batch, so the count is never newer or older than
+      // the certification it goes with.
+      env.DB
+        .prepare(
+          `INSERT INTO report_index_meta (key, value)
+             SELECT 'labels_certified_count', COUNT(*) FROM resolution_labels WHERE signer_pubkey = ?
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        )
+        .bind(lower(signer)),
     ]);
     certifiedNow = certify.meta?.changes === 1;
     // Every label this walk stored is now in the table, so the signer's rows

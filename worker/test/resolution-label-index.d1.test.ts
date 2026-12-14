@@ -10,6 +10,8 @@ import {
 } from '../src/resolution-labels';
 import {
   claimLabelReconcile,
+  LABEL_COPY_SHORT,
+  LABEL_COPY_UNREADABLE,
   LABEL_RECONCILE_PAGE_TIMEOUT_MS,
   labelIndexReadsEnabled,
   labelReconcileWalkOptions,
@@ -96,6 +98,17 @@ describe('readLabelTargetsFromIndex', () => {
     [...ts].sort((a, b) => `${a.type}:${a.value}`.localeCompare(`${b.type}:${b.value}`));
   const seed = (labels: SignedLabel[]) =>
     runStatements(DB, resolutionLabelStatements(DB, labels, 'publish', 5000));
+  const certifyWith = (count: number) => runStatements(DB, [
+    metaStatement(DB, 'labels_certified_at', 1_700_000_000),
+    metaStatement(DB, 'labels_certified_count', count),
+  ]);
+
+  // A certified copy whose last complete walk counted no rows, so each case
+  // below is decided by the rows it seeds.
+  beforeEach(async () => {
+    await DB.exec('DELETE FROM report_index_meta');
+    await certifyWith(0);
+  });
 
   it('label targets from D1 equal the relay reduction for the same events', async () => {
     const shared = hex(777);
@@ -131,41 +144,67 @@ describe('readLabelTargetsFromIndex', () => {
     expect(got.oldestCovered).toBe(2001);
   });
 
-  it('skips an unparseable row and logs a count without ids', async () => {
+  const insertRaw = (labelId: string, eventJson: string, signer = SIGNER) => DB.prepare(
+    `INSERT INTO resolution_labels (label_id, created_at, signer_pubkey, event_json, source, recorded_at)
+     VALUES (?, 1500, ?, ?, 'publish', 5000)`,
+  ).bind(labelId, signer, eventJson).run();
+
+  // A row the read cannot use leaves the set short by its label: a doubt about
+  // the copy, so the read fails loudly and the copy stops counting as certified.
+  for (const [name, eventJson] of [
+    ['event_json that does not parse', '{'],
+    ['tags that are not an array', JSON.stringify({ id: hex(998), pubkey: SIGNER, created_at: 1600, kind: 1985, tags: 'x', content: '', sig: '' })],
+    ['a tag that is not an array', JSON.stringify({ id: hex(998), pubkey: SIGNER, created_at: 1600, kind: 1985, tags: [null], content: '', sig: '' })],
+  ] as const) {
+    it(`a row with ${name} fails the read and decertifies the copy, logging no ids`, async () => {
+      await seed([label(1)]);
+      await insertRaw(hex(998), eventJson);
+      const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        await expect(readLabelTargetsFromIndex(DB, SIGNER)).rejects.toThrow(LABEL_COPY_UNREADABLE);
+        expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+        const text = spy.mock.calls.flat().map(String).join(' ');
+        expect(text).toMatch(/1 unreadable row/);
+        expect(text).not.toContain(hex(998));
+        expect(text).not.toContain(SIGNER);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  }
+
+  it('fewer rows than the certified count fails the read and decertifies the copy', async () => {
     await seed([label(1)]);
-    await DB.prepare(
-      `INSERT INTO resolution_labels (label_id, created_at, signer_pubkey, event_json, source, recorded_at)
-       VALUES (?, 1500, ?, '{', 'publish', 5000)`,
-    ).bind(hex(999), SIGNER).run();
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    try {
-      const got = await readLabelTargetsFromIndex(DB, SIGNER);
-      expect(got.targets).toHaveLength(2);
-      expect(spy).toHaveBeenCalledTimes(1);
-      const text = spy.mock.calls[0].map(String).join(' ');
-      expect(text).toMatch(/skipped 1 row\(s\)/);
-      expect(text).not.toContain(hex(999));
-      expect(text).not.toContain(SIGNER);
-    } finally {
-      spy.mockRestore();
-    }
+    await certifyWith(2);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(readLabelTargetsFromIndex(DB, SIGNER)).rejects.toThrow(LABEL_COPY_SHORT);
+    const meta = await readMeta(DB);
+    expect(meta.labels_certified_at).toBeUndefined();
+    expect(meta.labels_certified_count).toBeUndefined();
   });
 
-  it('skips a row whose stored tags are malformed and still returns the rest', async () => {
-    await seed([label(1)]);
-    const bad = JSON.stringify({ id: hex(998), pubkey: SIGNER, created_at: 1600, kind: 1985, tags: [null], content: '', sig: '' });
-    await DB.prepare(
-      `INSERT INTO resolution_labels (label_id, created_at, signer_pubkey, event_json, source, recorded_at)
-       VALUES (?, 1600, ?, ?, 'publish', 5000)`,
-    ).bind(hex(998), SIGNER, bad).run();
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    try {
-      const got = await readLabelTargetsFromIndex(DB, SIGNER);
-      expect(got.targets).toHaveLength(2);
-      expect(spy.mock.calls[0].map(String).join(' ')).toMatch(/skipped 1 row\(s\)/);
-    } finally {
-      spy.mockRestore();
-    }
+  it('reads a copy holding exactly the certified count, or more', async () => {
+    await seed([label(1), label(2)]);
+    await certifyWith(2);
+    expect((await readLabelTargetsFromIndex(DB, SIGNER)).targets).toHaveLength(4);
+    await certifyWith(1);
+    expect((await readLabelTargetsFromIndex(DB, SIGNER)).targets).toHaveLength(4);
+  });
+
+  // After a key rotation the new key has none of the old key's rows.
+  it("counts only the current signer's rows against the certified count", async () => {
+    await seed([label(1), { ...label(2), pubkey: OTHER }, { ...label(3), pubkey: OTHER }]);
+    await certifyWith(2);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(readLabelTargetsFromIndex(DB, SIGNER)).rejects.toThrow(LABEL_COPY_SHORT);
+    expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+  });
+
+  it('a certified copy with no recorded count fails the read and decertifies', async () => {
+    await DB.exec("DELETE FROM report_index_meta WHERE key = 'labels_certified_count'");
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(readLabelTargetsFromIndex(DB, SIGNER)).rejects.toThrow(LABEL_COPY_SHORT);
+    expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
   });
 
   it('throws without a signer and does not query', async () => {
@@ -197,19 +236,27 @@ describe('resolveLabelSource flag edges', () => {
   });
 
   it('reads the relay when the flag is undefined', async () => {
-    expect(await resolveLabelSource(DB, undefined)).toBe('relay');
+    expect(await resolveLabelSource(DB, undefined, 'true')).toBe('relay');
   });
 
   it("reads the relay for 'TRUE', which is not the exact string", async () => {
-    expect(await resolveLabelSource(DB, 'TRUE')).toBe('relay');
+    expect(await resolveLabelSource(DB, 'TRUE', 'true')).toBe('relay');
   });
 
   it("reads the relay with no db, even when the flag is 'true'", async () => {
-    expect(await resolveLabelSource(undefined, 'true')).toBe('relay');
+    expect(await resolveLabelSource(undefined, 'true', 'true')).toBe('relay');
+  });
+
+  // With sync off, nothing keeps the copy current: no hourly walk repairs a
+  // missed publish-time write, so the copy cannot stay trusted.
+  it('reads the relay with the read flag on but the sync switch off', async () => {
+    for (const sync of [undefined, 'false', 'TRUE']) {
+      expect(await resolveLabelSource(DB, 'true', sync), String(sync)).toBe('relay');
+    }
   });
 
   it("selects the index for 'true' on a certified copy", async () => {
-    expect(await resolveLabelSource(DB, 'true')).toBe('index');
+    expect(await resolveLabelSource(DB, 'true', 'true')).toBe('index');
   });
 });
 
@@ -274,6 +321,48 @@ describe('label backfill and reconcile', () => {
     expect(meta.labels_last_ok_at).toBe(NOW);
   });
 
+  it("a complete walk records the signer's row count as the certified count, and each later one updates it", async () => {
+    // Recorded at publish time but no longer returned by the relay: still a row.
+    await recordResolutionLabel(DB, signed(9, 2009), NOW - 7200);
+    // Another key's row is not counted.
+    await recordResolutionLabel(DB, signed(8, 2008, otherKey), NOW - 7200);
+
+    await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([signed(1, 3001)]).fetchPage });
+    expect((await readMeta(DB)).labels_certified_count).toBe(2);
+
+    await runLabelReconcile(env, NOW + 3600, { fetchPage: corpusFetch([signed(1, 3001), signed(2, 3002)]).fetchPage });
+    const meta = await readMeta(DB);
+    expect(meta.labels_certified_count).toBe(3);
+    expect(meta.labels_certified_at).toBe(NOW);
+  });
+
+  // The walk's verified relay copy replaces a stored row the read cannot use,
+  // and the walk then certifies the copy again.
+  for (const [name, eventJson] of [
+    ['event_json that does not parse', '{'],
+    ['tags that are not an array', '{"tags":"x"}'],
+    ['a tag that is not an array', '{"tags":[null]}'],
+    ['a top level that is not an object', 'null'],
+  ] as const) {
+    it(`repairs a row with ${name} from the relay copy and recertifies`, async () => {
+      const good = signed(1, 3001);
+      await DB.prepare(
+        `INSERT INTO resolution_labels (label_id, created_at, signer_pubkey, event_json, source, recorded_at)
+         VALUES (?, 3001, ?, ?, 'publish', 5000)`,
+      ).bind(good.id, WORKER_SIGNER, eventJson).run();
+
+      const result = await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([good]).fetchPage });
+
+      expect(result.complete).toBe(true);
+      expect(result.certifiedNow).toBe(true);
+      const row = await DB.prepare('SELECT event_json FROM resolution_labels WHERE label_id = ?')
+        .bind(good.id).first<{ event_json: string }>();
+      expect(JSON.parse(row!.event_json)).toEqual(JSON.parse(JSON.stringify(good)));
+      const read = await readLabelTargetsFromIndex(DB, WORKER_SIGNER);
+      expect(read.targets.map(t => t.value)).toEqual([hex(300001)]);
+    });
+  }
+
   it('adds a label whose publish-time write failed', async () => {
     const recorded = signed(1, 3001);
     const missed = signed(2, 3002);
@@ -315,6 +404,7 @@ describe('label backfill and reconcile', () => {
     expect(result).toEqual({ complete: false, seen: 2, added: 2, certifiedNow: false });
     const meta = await readMeta(DB);
     expect(meta.labels_certified_at).toBeUndefined();
+    expect(meta.labels_certified_count).toBeUndefined();
     expect(meta.labels_last_ok_at).toBeUndefined();
   });
 
