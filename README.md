@@ -125,10 +125,10 @@ and has no asset binding.
 Deploy the Worker first, then the frontend back-to-back, because the two version independently
 and there is no version negotiation between them:
 
-1. Deploy and verify the staging Worker:
+1. Install the Worker lockfile's Wrangler, then deploy and verify the staging Worker:
 
 ```bash
-(cd worker && npx wrangler deploy --config wrangler.staging.toml)
+(cd worker && npm ci --legacy-peer-deps && npx --no-install wrangler deploy --config wrangler.staging.toml)
 ```
 
 2. Once staging is verified, deploy the production Worker, build the frontend from the repo root
@@ -136,9 +136,9 @@ and there is no version negotiation between them:
    sequence):
 
 ```bash
-(cd worker && npx wrangler deploy --config wrangler.prod.toml) && \
+(cd worker && npx --no-install wrangler deploy --config wrangler.prod.toml) && \
   VITE_RELAY_URL= VITE_WORKER_URL= VITE_LOCAL_RELAY_URL= VITE_LOCAL_API_URL= VITE_ADMIN_API_KEY= npm run build && \
-  npx wrangler pages deploy dist --project-name divine-relay-admin --branch main
+  (cd worker && npx --no-install wrangler pages deploy ../dist --project-name divine-relay-admin --branch main)
 ```
 
 Bulk moderation depends on a Cloudflare Queue that must exist before the first Worker deploy —

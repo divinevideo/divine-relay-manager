@@ -65,8 +65,8 @@ Before enabling the workflow, Platform must confirm the following.
   (`*.divine-relay-admin.pages.dev`). The workflow checks that unauthenticated
   requests to all three redirect to Cloudflare Access before uploading.
 - Confirm that live staging, production, and Pages match `main` (or that any
-  undeployed commits on `main` are intended to ship), because the first push to
-  `main` after merge deploys everything on `main`.
+  undeployed commits on `main` are intended to ship). The merge itself pushes
+  to `main` and triggers the first deployment.
 
 ### Manual Pages deploy
 
@@ -77,9 +77,13 @@ Set the dedicated frontend build variables (`VITE_CF_ACCESS_CLIENT_ID` and
 those overrides and chain the upload to a successful build:
 
 ```bash
-VITE_RELAY_URL= VITE_WORKER_URL= VITE_LOCAL_RELAY_URL= VITE_LOCAL_API_URL= VITE_ADMIN_API_KEY= npm run build && \
-  npx wrangler pages deploy dist --project-name divine-relay-admin --branch main
+(cd worker && npm ci --legacy-peer-deps) && \
+  VITE_RELAY_URL= VITE_WORKER_URL= VITE_LOCAL_RELAY_URL= VITE_LOCAL_API_URL= VITE_ADMIN_API_KEY= npm run build && \
+  (cd worker && npx --no-install wrangler pages deploy ../dist --project-name divine-relay-admin --branch main)
 ```
+
+The Worker lockfile supplies Wrangler. Install it before building the Pages
+bundle, which contains the frontend Access credential.
 
 ### Frontend artifact path
 
