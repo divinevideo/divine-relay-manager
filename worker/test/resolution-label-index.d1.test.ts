@@ -278,9 +278,21 @@ describe('readLabelTargetsFromIndex', () => {
     expect(prepare).not.toHaveBeenCalled();
   });
 
-  it('rethrows a D1 failure', async () => {
-    const db = { prepare: () => { throw new Error('d1 down'); } } as unknown as D1Database;
-    await expect(readLabelTargetsFromIndex(db, SIGNER)).rejects.toThrow('d1 down');
+  // A D1 failure still fails the read, but its text never reaches a response:
+  // a generic error, with the error's name in the log.
+  it('fails a D1 failure with a generic error, logging the name only', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    for (const db of [
+      { prepare: () => { throw new Error('d1 down detail'); } },
+      { prepare: DB.prepare.bind(DB), batch: () => Promise.reject(new Error('d1 down detail')) },
+    ] as unknown as D1Database[]) {
+      await expect(readLabelTargetsFromIndex(db, SIGNER)).rejects.toThrow(/^Resolution label copy could not be read$/);
+    }
+    const logged = errors.mock.calls.flat().map(a => (a instanceof Error ? `${a.name} ${a.message}` : String(a))).join(' ');
+    expect(logged).toContain('Error');
+    expect(logged).not.toContain('d1 down detail');
+    // Not a doubt about the copy: it stays certified.
+    expect((await readMeta(DB)).labels_certified_at).toBe(1_700_000_000);
   });
 });
 

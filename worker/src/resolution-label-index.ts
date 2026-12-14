@@ -196,6 +196,7 @@ export const LABEL_COPY_SHORT =
   'Resolution label copy holds fewer labels than its last complete walk; reads use the relay until the next reconcile';
 export const LABEL_COPY_UNREADABLE =
   'Resolution label copy has a row that cannot be read; reads use the relay until the next reconcile';
+export const LABEL_COPY_READ_FAILED = 'Resolution label copy could not be read';
 export const LABEL_COPY_OTHER_SIGNER =
   'Resolution label copy is now certified for another signing key; reads use the relay';
 
@@ -205,9 +206,11 @@ export const LABEL_COPY_OTHER_SIGNER =
  * the relay path uses; it does not reduce the target_event/target_pubkey columns,
  * which are lowercased and first-tag only and would drift from the relay path.
  *
- * Throws SIGNER_UNAVAILABLE for a null signer before any query, and lets a D1
- * error propagate: a label source that cannot be read must fail the request, never
- * read as empty (#221).
+ * Throws SIGNER_UNAVAILABLE for a null signer before any query. A D1 error
+ * fails the read as LABEL_COPY_READ_FAILED, logging the error's name only, so
+ * no D1 text reaches a response: a label source that cannot be read must fail
+ * the request, never read as empty (#221). It does not decertify: a failed read
+ * says nothing about what the copy holds.
  *
  * A resolved set read from the copy must never be short: each missing label puts
  * a handled report back in front of moderators. So any doubt about the copy fails
@@ -236,12 +239,19 @@ export async function readLabelTargetsFromIndex(
   // One batch, so the certificate's signer, its count and the rows are read
   // from the same state.
   const signerHex = lower(signer);
-  const [metaResult, rowsResult] = await db.batch([
-    db.prepare(
-      `SELECT key, value FROM report_index_meta WHERE key IN ('labels_certified_count', 'labels_certified_signer')`,
-    ),
-    db.prepare('SELECT label_id, event_json, created_at FROM resolution_labels WHERE signer_pubkey = ?').bind(signerHex),
-  ]);
+  let metaResult: D1Result;
+  let rowsResult: D1Result;
+  try {
+    [metaResult, rowsResult] = await db.batch([
+      db.prepare(
+        `SELECT key, value FROM report_index_meta WHERE key IN ('labels_certified_count', 'labels_certified_signer')`,
+      ),
+      db.prepare('SELECT label_id, event_json, created_at FROM resolution_labels WHERE signer_pubkey = ?').bind(signerHex),
+    ]);
+  } catch (error) {
+    console.error('[label-index] reading the copy failed:', errorNameOnly(error));
+    throw new Error(LABEL_COPY_READ_FAILED);
+  }
   const meta = new Map((metaResult.results as Array<{ key: string; value: number }>).map(r => [r.key, r.value]));
   const results = rowsResult.results as Array<{ label_id: string; event_json: string; created_at: number }>;
 

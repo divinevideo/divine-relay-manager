@@ -971,15 +971,19 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
     expect(viaIndex.counts).toEqual(viaRelay.counts);
   });
 
-  it('a failed index read answers 502 and does not walk the relay', async () => {
+  // The D1 error's text stays in no response, on any of the three routes.
+  it('a failed index read answers 502 without the D1 error, and does not walk the relay', async () => {
     const filters = stubRelay(corpus());
     await certify(true);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
 
-    const res = await getWith('/api/reports?needs_attention=1', 'true', failingReads('resolution_labels'));
-    const body = await res.json() as QueueBody;
-
-    expect(res.status).toBe(502);
-    expect(body.success).toBe(false);
+    for (const path of ['/api/reports?needs_attention=1', '/api/reports/resolved', '/api/resolution-label-targets']) {
+      const res = await getWith(path, 'true', failingReads('resolution_labels'));
+      const body = await res.json() as QueueBody;
+      expect(res.status, path).toBe(502);
+      expect(body.success, path).toBe(false);
+      expect(body.error, path).toBe('Resolution label copy could not be read');
+    }
     expect(labelReqs(filters)).toEqual([]);
   });
 
@@ -1002,6 +1006,22 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
 
   // Bad input is a 400 whatever the state of D1: the cursor is checked before
   // the label source is chosen.
+  // A cursor of digits too large for an exact number would reach the relay as
+  // `until: null` (Infinity in JSON).
+  it('a resolved-history cursor beyond a safe integer answers 400 with no relay request', async () => {
+    const filters = stubRelay(corpus());
+    for (const flag of ['false', 'true']) {
+      const res = await getWith(`/api/reports/resolved?cursor=${'9'.repeat(310)}`, flag);
+      expect(res.status, flag).toBe(400);
+      expect(await res.json(), flag).toEqual({ success: false, error: 'cursor must be a unix timestamp in seconds' });
+    }
+    const atLimit = await getResolvedReportsPage(
+      new URLSearchParams({ cursor: String(Number.MAX_SAFE_INTEGER + 1) }), DB, 'wss://relay.divine.video', LABEL_SIGNER,
+    );
+    expect(atLimit.status).toBe(400);
+    expect(filters).toEqual([]);
+  });
+
   it('a bad resolved-history cursor answers 400 even when the label source cannot be read', async () => {
     stubRelay(corpus());
     vi.spyOn(console, 'error').mockImplementation(() => {});

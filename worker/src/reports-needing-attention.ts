@@ -310,13 +310,14 @@ export const RESOLVED_PAGE_DEFAULT = 200;
 export const RESOLVED_PAGE_MAX = 500;
 
 /**
- * The resolved page's 400: a cursor that is not whole unix seconds. The route
+ * The resolved page's 400: a cursor that is not whole unix seconds, or is too
+ * large to be one exactly (it would reach the relay as `until: null`). The route
  * checks it before choosing the label source, so bad input answers 400 whatever
  * the state of D1; getResolvedReportsPage checks it again for direct callers.
  */
 export function resolvedPageInputError(params: URLSearchParams): { status: number; body: Record<string, unknown> } | null {
   const cursorParam = params.get('cursor');
-  if (cursorParam !== null && !/^\d+$/.test(cursorParam)) {
+  if (cursorParam !== null && (!/^\d+$/.test(cursorParam) || !Number.isSafeInteger(Number(cursorParam)))) {
     return failure(400, 'cursor must be a unix timestamp in seconds');
   }
   return null;
