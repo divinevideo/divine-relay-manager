@@ -16,6 +16,9 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Deploy runs this job inside its deploy-main queue, so a hang here would
+    # hold every later deploy. The suite normally takes under 10 minutes.
+    timeout-minutes: 30
     
     steps:
       - name: Checkout repository
