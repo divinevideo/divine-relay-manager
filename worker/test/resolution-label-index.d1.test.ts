@@ -1520,6 +1520,7 @@ describe('label backfill and reconcile', () => {
   // the walk does not certify a copy holding only A.
   it('a continuation the relay closes, in object shape, fails the walk even if an EOSE follows', async () => {
     const only = signed(1, 3000);
+    const filters: Array<Record<string, unknown>> = [];
     class ClosingRelay {
       private listeners = new Map<string, Array<(event: unknown) => void>>();
       constructor(_url: string) { setTimeout(() => this.emit('open', {}), 0); }
@@ -1530,6 +1531,7 @@ describe('label backfill and reconcile', () => {
       send(raw: string) {
         const [verb, subId, filter] = JSON.parse(raw) as [string, string, Record<string, unknown>];
         if (verb !== 'REQ') return;
+        filters.push(filter);
         setTimeout(() => {
           if (filter.until === undefined) {
             this.emit('message', { data: JSON.stringify(['EVENT', subId, only]) });
@@ -1548,6 +1550,10 @@ describe('label backfill and reconcile', () => {
 
     const result = await runLabelReconcile(env, NOW);
 
+    // The first page succeeded (A is stored) and the walk asked for the
+    // continuation, so the failure is the CLOSED on the second page.
+    expect((await rows()).map(r => r.label_id)).toEqual([only.id]);
+    expect(filters.map(f => f.until)).toEqual([undefined, 3000]);
     expect(result.complete).toBe(false);
     expect(result.certifiedNow).toBe(false);
     expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
