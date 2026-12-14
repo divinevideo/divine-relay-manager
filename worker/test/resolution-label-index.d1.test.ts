@@ -1,9 +1,11 @@
 // Real-D1 (Miniflare SQLite) validation of recording published resolution labels.
 import { Miniflare } from 'miniflare';
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import { ensureSchema } from '../src/db';
 import { runStatements } from '../src/report-index';
+import { reduceLabelsToTargets, SIGNER_UNAVAILABLE, type LabelTarget } from '../src/resolution-labels';
 import {
+  readLabelTargetsFromIndex,
   recordResolutionLabel,
   resolutionLabelStatements,
   type SignedLabel,
@@ -74,5 +76,79 @@ describe('resolution label index', () => {
     await runStatements(DB, statements);
     const count = await DB.prepare("SELECT COUNT(*) AS n FROM resolution_labels WHERE source = 'backfill'").first<{ n: number }>();
     expect(count?.n).toBe(30);
+  });
+});
+
+describe('readLabelTargetsFromIndex', () => {
+  const OTHER = 'c'.repeat(64);
+  const bySortKey = (ts: LabelTarget[]) =>
+    [...ts].sort((a, b) => `${a.type}:${a.value}`.localeCompare(`${b.type}:${b.value}`));
+  const seed = (labels: SignedLabel[]) =>
+    runStatements(DB, resolutionLabelStatements(DB, labels, 'publish', 5000));
+
+  it('label targets from D1 equal the relay reduction for the same events', async () => {
+    const shared = hex(777);
+    const labels: SignedLabel[] = [
+      label(1, [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['e', hex(11)]]),
+      label(2, [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['p', hex(12)]]),
+      label(3),
+      label(4, [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['e', shared]]),
+      { ...label(5, [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['e', shared]]), created_at: 9000 },
+      label(6, [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['e', 'ABCDEF' + 'a'.repeat(58)]]),
+    ];
+    await seed(labels);
+    const got = await readLabelTargetsFromIndex(DB, SIGNER);
+    expect(bySortKey(got.targets)).toEqual(bySortKey(reduceLabelsToTargets(labels, SIGNER)));
+  });
+
+  it("counts only the signer's labels", async () => {
+    // The other key's label is older, so a query that did not filter by signer
+    // would also pull oldestCovered down (the reduction alone drops its targets).
+    await seed([label(1), { ...label(2), pubkey: OTHER, created_at: 100 }]);
+    const got = await readLabelTargetsFromIndex(DB, SIGNER);
+    expect(got.oldestCovered).toBe(2001);
+    expect(bySortKey(got.targets).map(t => t.value)).toEqual([hex(100001), hex(200001)].sort());
+  });
+
+  it('reports complete coverage and the oldest label', async () => {
+    const empty = await readLabelTargetsFromIndex(DB, SIGNER);
+    expect(empty).toEqual({ targets: [], truncated: false, oldestCovered: null });
+
+    await seed([label(3), label(1), label(2)]);
+    const got = await readLabelTargetsFromIndex(DB, SIGNER);
+    expect(got.truncated).toBe(false);
+    expect(got.oldestCovered).toBe(2001);
+  });
+
+  it('skips an unparseable row and logs a count without ids', async () => {
+    await seed([label(1)]);
+    await DB.prepare(
+      `INSERT INTO resolution_labels (label_id, created_at, signer_pubkey, event_json, source, recorded_at)
+       VALUES (?, 1500, ?, '{', 'publish', 5000)`,
+    ).bind(hex(999), SIGNER).run();
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const got = await readLabelTargetsFromIndex(DB, SIGNER);
+      expect(got.targets).toHaveLength(2);
+      expect(spy).toHaveBeenCalledTimes(1);
+      const text = spy.mock.calls[0].map(String).join(' ');
+      expect(text).toContain('1');
+      expect(text).not.toContain(hex(999));
+      expect(text).not.toContain(SIGNER);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('throws without a signer and does not query', async () => {
+    const prepare = vi.fn();
+    await expect(readLabelTargetsFromIndex({ prepare } as unknown as D1Database, null))
+      .rejects.toThrow(SIGNER_UNAVAILABLE);
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+  it('rethrows a D1 failure', async () => {
+    const db = { prepare: () => { throw new Error('d1 down'); } } as unknown as D1Database;
+    await expect(readLabelTargetsFromIndex(db, SIGNER)).rejects.toThrow('d1 down');
   });
 });

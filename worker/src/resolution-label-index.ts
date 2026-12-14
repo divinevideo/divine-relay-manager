@@ -3,6 +3,12 @@
 
 import { canonicalHex64 } from '../../shared/hex-id';
 import { runStatements } from './report-index';
+import {
+  reduceLabelsToTargets,
+  SIGNER_UNAVAILABLE,
+  type PagedLabelTargets,
+  type ResolutionLabelEvent,
+} from './resolution-labels';
 
 export interface SignedLabel {
   id: string;
@@ -70,4 +76,48 @@ export function resolutionLabelStatements(
 
 export async function recordResolutionLabel(db: D1Database, event: SignedLabel, nowSec: number): Promise<void> {
   await runStatements(db, resolutionLabelStatements(db, [event], 'publish', nowSec));
+}
+
+/**
+ * Reads the signer's resolution-label targets from this table instead of walking
+ * the relay. It reduces the stored event_json with the same reduceLabelsToTargets
+ * the relay path uses; it does not reduce the target_event/target_pubkey columns,
+ * which are lowercased and first-tag only and would drift from the relay path.
+ *
+ * Throws SIGNER_UNAVAILABLE for a null signer before any query, and lets a D1
+ * error propagate: a label source that cannot be read must fail the request, never
+ * read as empty (#221). A row whose event_json does not parse is skipped and
+ * counted in one log line (no ids: relay-manager is public). One corrupt row must
+ * not block the whole queue, and a skipped label fails toward review (its target
+ * reappears) rather than toward hiding.
+ */
+export async function readLabelTargetsFromIndex(
+  db: D1Database,
+  signer: string | null,
+): Promise<PagedLabelTargets> {
+  if (!signer) throw new Error(SIGNER_UNAVAILABLE);
+
+  const { results } = await db
+    .prepare('SELECT event_json, created_at FROM resolution_labels WHERE signer_pubkey = ?')
+    .bind(lower(signer))
+    .all<{ event_json: string; created_at: number }>();
+
+  const events: ResolutionLabelEvent[] = [];
+  let skipped = 0;
+  let oldestCovered: number | null = null;
+  for (const row of results) {
+    if (oldestCovered === null || row.created_at < oldestCovered) oldestCovered = row.created_at;
+    try {
+      const parsed = JSON.parse(row.event_json);
+      if (parsed === null || typeof parsed !== 'object') throw new Error('not an object');
+      events.push(parsed as ResolutionLabelEvent);
+    } catch {
+      skipped++;
+    }
+  }
+  if (skipped > 0) {
+    console.error(`resolution_labels: skipped ${skipped} row(s) with unparseable event_json`);
+  }
+
+  return { targets: reduceLabelsToTargets(events, signer), truncated: false, oldestCovered };
 }
