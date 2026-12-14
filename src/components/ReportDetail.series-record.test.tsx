@@ -60,8 +60,11 @@ vi.mock('@/hooks/useAppContext', () => ({
   useAppContext: () => ({ config: { relayUrl: 'wss://relay.example' } }),
 }));
 const eventGone = vi.hoisted(() => ({ value: false }));
+// The live check's answer for the pane's account (not the list owner's ban,
+// which the queue hands over as authorBanned).
+const userBanned = vi.hoisted(() => ({ value: false }));
 vi.mock('@/hooks/useModerationStatus', () => ({
-  useModerationStatus: () => moderationStatusMock({ isUserBanned: false, isEventGone: eventGone.value }),
+  useModerationStatus: () => moderationStatusMock({ isUserBanned: userBanned.value, isEventGone: eventGone.value }),
 }));
 vi.mock('@/hooks/useBannedEvent', () => ({ useBannedEvent: () => ({ data: null, isLoading: false }) }));
 vi.mock('@/hooks/useUserSummary', () => ({ useUserSummary: () => ({ data: null, isLoading: false }) }));
@@ -111,26 +114,32 @@ const reportCtx = vi.hoisted(() => ({
   event: null as NostrEvent | null,
   pubkey: null as string | null,
   recentPosts: undefined as NostrEvent[] | undefined,
+  // The list owner the pane last handed the hook.
+  listOwner: undefined as string | undefined,
 }));
 function resetContext() {
   reportCtx.target = { type: 'event', value: VERSION_ID };
   reportCtx.event = LIST_EVENT;
   reportCtx.pubkey = REPORTED_PUBKEY;
   reportCtx.recentPosts = undefined;
+  reportCtx.listOwner = undefined;
 }
 vi.mock('@/hooks/useReportContext', () => ({
-  useReportContext: () => ({
-    target: reportCtx.target,
-    thread: reportCtx.event ? { event: reportCtx.event, ancestors: [], replies: [] } : null,
-    threadLoading: false,
-    accountCheck: 'confirmed',
-    reportedUser: { profile: undefined, pubkey: reportCtx.pubkey, isFunnelcakeUser: false },
-    userStats: reportCtx.recentPosts ? { recentPosts: reportCtx.recentPosts } : undefined,
-    isLoading: false,
-    error: null,
-    relayHint: undefined,
-    reportTags: REPORT.tags,
-  }),
+  useReportContext: (_report: unknown, listOwner?: string) => {
+    reportCtx.listOwner = listOwner;
+    return {
+      target: reportCtx.target,
+      thread: reportCtx.event ? { event: reportCtx.event, ancestors: [], replies: [] } : null,
+      threadLoading: false,
+      accountCheck: 'confirmed',
+      reportedUser: { profile: undefined, pubkey: reportCtx.pubkey, isFunnelcakeUser: false },
+      userStats: reportCtx.recentPosts ? { recentPosts: reportCtx.recentPosts } : undefined,
+      isLoading: false,
+      error: null,
+      relayHint: undefined,
+      reportTags: REPORT.tags,
+    };
+  },
 }));
 
 vi.mock('@/components/ThreadContext', () => ({
@@ -212,6 +221,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   resetContext();
   eventGone.value = false;
+  userBanned.value = false;
   toastsOnScreen.value = [];
   waitingForToasts.value = [];
   seriesRead.value = { status: 'error' };
@@ -420,6 +430,20 @@ describe('ReportDetail inside a list item', () => {
     expect(await screen.findByText(/Decision History/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /reopen/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/Last action:/)).not.toBeInTheDocument();
+  });
+
+  // The list stays handled by its owner's ban, not by a ban on another account
+  // a p-only report names.
+  it('offers Reopen on a p-only list report when only the named non-owner account is banned', async () => {
+    const OTHER = '9'.repeat(64);
+    userBanned.value = true;
+    reportCtx.target = { type: 'pubkey', value: OTHER };
+    reportCtx.pubkey = OTHER;
+    reportCtx.event = null;
+    rows.address = [{ id: 5, action: 'dismissed', created_at: daysFromCutoff(1), target_type: 'address', target_id: ADDR }];
+    renderDetail({ authorBanned: false });
+
+    expect(await screen.findByRole('button', { name: /reopen/i })).toBeInTheDocument();
   });
 
   // Option B: the version's own actions, written once the address grouping
@@ -705,6 +729,18 @@ describe('ReportDetail: the list item is the address, not the report\'s own even
       expect(mainEventActions()).toBeUndefined();
     });
 
+    // The owner's ban keeps the list handled, but the banner must not name the
+    // other account's history as what handled it.
+    it("does not show the other account's history as the list's last action", async () => {
+      rows.version = [{ id: 9, action: 'ban_user', created_at: daysFromCutoff(-1), target_type: 'pubkey', target_id: OTHER_AUTHOR, moderator_pubkey: MOD_PUBKEY }];
+      renderDetail({ authorBanned: true });
+
+      expect(await screen.findByText(MISMATCH)).toBeInTheDocument();
+      await waitFor(() => expect(api.getDecisions).toHaveBeenCalledWith(OTHER_AUTHOR));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.queryByText(/Last action:/)).not.toBeInTheDocument();
+    });
+
     it("a delete from the account's card writes nothing on the address", async () => {
       renderDetail();
 
@@ -781,6 +817,11 @@ describe('ReportDetail: an address-only report', () => {
     renderDetail({ report: ADDRESS_ONLY });
     expect(panelProps.calls.at(-1)!.list).toEqual({ kind: 30005, pubkey: REPORTED_PUBKEY, d: 'faves' });
     expect(screen.getByRole('region', { name: 'Reported list' })).toBeInTheDocument();
+  });
+
+  it("hands the list's owner to the report context, as the account to show", () => {
+    renderDetail({ report: ADDRESS_ONLY });
+    expect(reportCtx.listOwner).toBe(REPORTED_PUBKEY);
   });
 
   it('loads the people list card from an address-only report', () => {
