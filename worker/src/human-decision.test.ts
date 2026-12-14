@@ -710,7 +710,7 @@ describe('human decision persistence', () => {
         const { db } = createMockDB();
         const realPrepare = db.prepare.getMockImplementation()!;
         db.prepare.mockImplementation((sql: string) => {
-          if (sql.includes('INSERT INTO resolution_labels')) throw new Error('d1 down');
+          if (sql.includes('INSERT INTO resolution_labels')) throw new Error('copy write detail');
           if (/DELETE FROM report_index_meta/.test(sql)) throw new Error('decertify detail');
           return realPrepare(sql);
         });
@@ -723,6 +723,9 @@ describe('human decision persistence', () => {
         const decertifyLines = lines.filter(l => l.includes('decertify'));
         expect(decertifyLines).toHaveLength(1);
         expect(decertifyLines[0]).not.toContain('decertify detail');
+        const writeLines = lines.filter(l => l.includes('Failed to record resolution label'));
+        expect(writeLines).toHaveLength(1);
+        expect(writeLines[0]).not.toContain('copy write detail');
       });
     });
 

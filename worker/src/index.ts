@@ -1701,7 +1701,7 @@ async function publishAndFollowUp(
       await ensureSchemaOnce(env.DB);
       await recordResolutionLabel(env.DB, event, Math.floor(Date.now() / 1000));
     } catch (err) {
-      console.error('[handlePublish] Failed to record resolution label:', err);
+      console.error('[handlePublish] Failed to record resolution label:', errorNameOnly(err));
       await decertifyLabelIndex(env.DB);
     }
     return result;
