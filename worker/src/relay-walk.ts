@@ -27,8 +27,12 @@ export interface WalkOptions {
   // The caller's own check that a frame matches `filter`, for a relay that may
   // not apply it. A frame that fails is ignored: it is not new, does not move
   // the cursor and is not passed to onPage, so it cannot steer the walk past
-  // rows the filter does select. Counted as offFilter. Unset, every frame of
-  // `kind` is used, and the result has no offFilter.
+  // rows the filter does select. Counted as offFilter. A frame newer than the
+  // page's `until` is outside the filter too, and so is a frame reusing an id
+  // already seen that fails the check. With a matcher the walk also treats a
+  // full page that brings nothing new as stuck (`stuck_page`), not as the end,
+  // as shared/relay-pager.ts does. Unset, every frame of `kind` is used, the
+  // walk keeps its other rules unchanged, and the result has no offFilter.
   matches?: (frame: unknown) => boolean;
   // Test seam. The default asks the relay and throws on an unconfirmed read,
   // except one cut short by pageByteBudget, which it returns as a CutShortPage.
@@ -53,9 +57,10 @@ export interface CutShortPage {
  * Why a walk stopped truncated. Only `page_cap` can be resumed from its
  * cursor; the others mean the cursor cannot move below the second it ended on.
  * `byte_budget`: the events in that one second are more than one page's byte
- * budget holds.
+ * budget holds. `stuck_page` (only with a matcher): a full page brought nothing
+ * new.
  */
-export type WalkStopReason = 'page_cap' | 'saturated_second' | 'evidenced_cap' | 'no_cursor' | 'byte_budget';
+export type WalkStopReason = 'page_cap' | 'saturated_second' | 'evidenced_cap' | 'no_cursor' | 'byte_budget' | 'stuck_page';
 
 export interface WalkResult {
   complete: boolean;
@@ -180,13 +185,23 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
         batchNewest = Math.max(batchNewest, rawCreatedAt);
       }
       const id = raw && typeof raw === 'object' ? (raw as { id?: unknown }).id : undefined;
-      if (typeof id === 'string' && seen.has(id)) continue;
-      const badKey = JSON.stringify(raw) ?? String(raw);
-      if (seenBad.has(badKey) || seenOff.has(badKey)) continue;
-      if (opts.matches && !opts.matches(raw)) {
-        seenOff.add(badKey);
-        continue;
+      // With a matcher, every frame is checked before the seen-id skip, so a
+      // frame reusing a seen id cannot fill a page slot unchecked, and one
+      // newer than `until` (the relay ignored the filter) cannot become the
+      // cursor and move the walk back up past rows it has not read.
+      let frameKey: string | undefined;
+      if (opts.matches) {
+        frameKey = JSON.stringify(raw) ?? String(raw);
+        if (seenOff.has(frameKey)) continue;
+        const pastUntil = until !== undefined && typeof rawCreatedAt === 'number' && rawCreatedAt > until;
+        if (pastUntil || !opts.matches(raw)) {
+          seenOff.add(frameKey);
+          continue;
+        }
       }
+      if (typeof id === 'string' && seen.has(id)) continue;
+      const badKey = frameKey ?? JSON.stringify(raw) ?? String(raw);
+      if (seenBad.has(badKey)) continue;
       newIds += 1;
       const createdAt = raw && typeof raw === 'object' ? (raw as { created_at?: unknown }).created_at : undefined;
       if (typeof createdAt === 'number' && Number.isFinite(createdAt)) {
@@ -219,6 +234,9 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
           continue;
         }
         return done({ complete: false, truncated: true, pages, rejected, stopReason: 'byte_budget' });
+      }
+      if (opts.matches && batch.length >= opts.pageSize) {
+        return done({ complete: false, truncated: true, pages, rejected, stopReason: 'stuck_page' });
       }
       const lies = batch.length > 0 && until !== undefined && batch.every((e) => (e as { created_at?: unknown } | null)?.created_at === until);
       if (lies && evidencedCap > 0 && batch.length >= evidencedCap) {

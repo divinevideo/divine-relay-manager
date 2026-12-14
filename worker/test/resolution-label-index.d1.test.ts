@@ -15,6 +15,7 @@ import {
   LABEL_COPY_SHORT,
   LABEL_COPY_UNREADABLE,
   LABEL_RECONCILE_INTERVAL_SECONDS,
+  LABEL_RECONCILE_PAGE_BYTE_BUDGET,
   LABEL_RECONCILE_PAGE_TIMEOUT_MS,
   labelIndexReadsEnabled,
   labelReconcileWalkOptions,
@@ -934,13 +935,82 @@ describe('label backfill and reconcile', () => {
 
     const result = await runLabelReconcile(env, NOW, { fetchPage: strayFetch(own, stray), pageSize: 2 });
 
-    expect(result).toEqual({ complete: true, seen: 3, added: 3, certifiedNow: false });
+    // The last page is the seen 1500 plus the stray: a full page with nothing
+    // new, so the walk ends stuck rather than complete.
+    expect(result).toEqual({ complete: false, seen: 3, added: 3, certifiedNow: false });
     expect((await rows()).map(r => r.label_id).sort()).toEqual(own.map(e => e.id).sort());
     expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
     const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
       .find(l => l.startsWith('[label-reconcile]'));
-    expect(line).toMatch(/offFilter=1 .*certifyBlocked=off_filter/);
+    expect(line).toMatch(/offFilter=1 .*stopReason=stuck_page/);
   });
+
+  // The reviewer's repro: a relay stuck at the cursor sends a full page of
+  // labels already read. Nothing new, but older labels may not have fit.
+  it('a full page that brings nothing new ends the walk incomplete and never certifies', async () => {
+    const own = [signed(1, 3000), signed(2, 2000)];
+    const fetchPage = async (filter: Record<string, unknown>) =>
+      (filter.until === undefined ? own : [own[1], own[1]]);
+
+    const result = await runLabelReconcile(env, NOW, { fetchPage, pageSize: 2 });
+
+    expect(result).toEqual({ complete: false, seen: 2, added: 2, certifiedNow: false });
+    const meta = await readMeta(DB);
+    expect(meta.labels_certified_at).toBeUndefined();
+    expect(meta.labels_last_ok_at).toBeUndefined();
+    const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toContain('stopReason=stuck_page');
+  });
+
+  // The reviewer's repros for a certified copy: a label of the walking key
+  // newer than the page's `until` (it moved the cursor back up, past labels
+  // never read), and a frame reusing a seen id from another key (it filled a
+  // page slot with both refusal counts at zero). Each is off-filter, so it
+  // decertifies the copy and blocks certification.
+  for (const [name, fetchFor] of [
+    ['a label newer than the active until', (own: SignedLabel[]) => {
+      const later = signed(9, 3500);
+      return async (filter: Record<string, unknown>) => {
+        const until = filter.until as number | undefined;
+        if (until === undefined) return own.slice(0, 2);
+        return until === 2000 ? [later] : own.filter(e => e.created_at <= until).slice(0, 2);
+      };
+    }],
+    ['a frame reusing a seen id from another key', (own: SignedLabel[]) => {
+      const impostor = { ...JSON.parse(JSON.stringify(own[0])), pubkey: getPublicKey(otherKey) } as SignedLabel;
+      return async (filter: Record<string, unknown>) => {
+        const until = filter.until as number | undefined;
+        const honest = own.filter(e => until === undefined || e.created_at <= until).slice(0, 2);
+        return until === undefined ? honest : [impostor, ...honest];
+      };
+    }],
+  ] as const) {
+    it(`${name} is off-filter: it decertifies and never certifies`, async () => {
+      const own = [signed(1, 3000), signed(2, 2000), signed(3, 1500), signed(4, 1000)];
+      // The copy holds the first page, so nothing new is inserted before the
+      // off-filter frame arrives, and it alone decertifies.
+      await recordResolutionLabel(DB, own[0], NOW - 7200);
+      await recordResolutionLabel(DB, own[1], NOW - 7200);
+      await runStatements(DB, [
+        metaStatement(DB, 'labels_certified_at', NOW - 7200),
+        metaStatement(DB, 'labels_certified_count', 2),
+        metaStatement(DB, 'labels_certified_signer', signerFingerprint(WORKER_SIGNER)),
+        metaStatement(DB, 'labels_last_ok_at', NOW - 3600),
+      ]);
+
+      const result = await runLabelReconcile(env, NOW, { fetchPage: fetchFor(own), pageSize: 3 });
+
+      expect(result.certifiedNow).toBe(false);
+      const meta = await readMeta(DB);
+      expect(meta.labels_certified_at).toBeUndefined();
+      expect(meta.labels_last_ok_at).toBe(NOW - 3600);
+      const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+        .find(l => l.startsWith('[label-reconcile]'));
+      expect(line).toMatch(/offFilter=1 /);
+      expect(line).toContain('decertified=off_filter');
+    });
+  }
 
   // A relay ignoring the filter can fill a page with other frames: with nothing
   // new from the walking key, that page would end the walk as complete.
@@ -1280,7 +1350,7 @@ describe('label backfill and reconcile', () => {
     expect((await readMeta(DB)).labels_last_attempt_at).toBe(NOW);
   });
 
-  it('uses a 60 s page timeout', async () => {
+  it('uses a 60 s page timeout and an 8 MiB page byte budget', async () => {
     const opts = labelReconcileWalkOptions(RELAY_URL, WORKER_SIGNER);
     expect(opts).toEqual({
       relayUrl: RELAY_URL,
@@ -1289,9 +1359,11 @@ describe('label backfill and reconcile', () => {
       pageSize: LABEL_PAGE_SIZE,
       maxPages: LABEL_MAX_PAGES,
       pageTimeoutMs: 60000,
+      pageByteBudget: LABEL_RECONCILE_PAGE_BYTE_BUDGET,
       matches: expect.any(Function),
     });
     expect(LABEL_RECONCILE_PAGE_TIMEOUT_MS).toBe(60000);
+    expect(LABEL_RECONCILE_PAGE_BYTE_BUDGET).toBe(8 * 1024 * 1024);
 
     // The walk's own check of the filter: this key, the namespace, any shape.
     const mine = signed(1, 3001);
@@ -1312,7 +1384,7 @@ describe('label backfill and reconcile', () => {
 
   // The path scheduled() takes: no test seam, so the walk opens its own relay
   // pages with the page timeout it is given here.
-  it('the hourly entry point walks with the 60 s page timeout and no test seam', async () => {
+  it('the hourly entry point walks with the 60 s page timeout, the byte budget and no test seam', async () => {
     const walk = vi.spyOn(relayWalk, 'walkRelayEvents')
       .mockResolvedValue({ complete: false, truncated: false, pages: 0, rejected: 0 });
 
@@ -1326,6 +1398,7 @@ describe('label backfill and reconcile', () => {
       pageSize: LABEL_PAGE_SIZE,
       maxPages: LABEL_MAX_PAGES,
       pageTimeoutMs: 60000,
+      pageByteBudget: LABEL_RECONCILE_PAGE_BYTE_BUDGET,
       matches: expect.any(Function),
     });
   });

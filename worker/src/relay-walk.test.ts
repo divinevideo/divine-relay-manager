@@ -173,7 +173,9 @@ describe('walkRelayEvents', () => {
     const { got, result } = await collect(opts(fetchPage, { pageSize: 2, matches: (e) => (e as NostrEvent).pubkey === own[0].pubkey }));
     expect(got.map((e) => e.id).sort()).toEqual(own.map((e) => e.id).sort());
     expect(requests.map((r) => r.until)).not.toContain(1000);
-    expect(result).toEqual({ complete: true, truncated: false, pages: 3, rejected: 0, offFilter: 1 });
+    // The last page is the seen 1500 plus the stray: full, nothing new. The
+    // stray took a slot an older row could have had, so it is not the end.
+    expect(result).toEqual({ complete: false, truncated: true, pages: 3, rejected: 0, offFilter: 1, stopReason: 'stuck_page' });
   });
 
   it('without a matcher, every verified frame of the kind is used, as before', async () => {
@@ -197,6 +199,92 @@ describe('walkRelayEvents', () => {
       counts.push({ ...soFar });
     });
     expect(counts[0]).toEqual({ rejected: 1, offFilter: 0 });
+  });
+
+  // With a matcher (a caller that does not trust the relay to apply its
+  // filter), the walk is strict about continuation too.
+  describe('with a matcher', () => {
+    const own = () => [signed(300), signed(200), signed(100), signed(50)];
+    const mine = (e: unknown) => (e as NostrEvent).pubkey === own()[0].pubkey;
+
+    // A relay stuck at the cursor sends a full page of rows already read:
+    // nothing new, but the walk cannot have reached the end, since older rows
+    // could not fit. shared/relay-pager.ts calls a full page stuck at its
+    // cursor truncated; so does this.
+    it('ends truncated, not complete, on a full page that brings nothing new', async () => {
+      const corpus = own();
+      const fetchPage = async (filter: Record<string, unknown>) =>
+        (filter.until === undefined ? corpus.slice(0, 2) : [corpus[1], corpus[1]]);
+      const { result } = await collect(opts(fetchPage, { pageSize: 2, matches: mine }));
+      expect(result).toMatchObject({ complete: false, truncated: true, stopReason: 'stuck_page', offFilter: 0 });
+    });
+
+    // A frame newer than the page's `until` is outside the filter: taken as new,
+    // it would move the cursor back up and skip older rows.
+    // The reviewer's repro: the page after `until: 200` is one row from 350,
+    // which as the cursor moved the walk back up to 350, where it saw only rows
+    // it had read and ended complete with 100 and 50 unread.
+    it('counts a frame newer than the active until as off-filter, never as the cursor', async () => {
+      const corpus = own();
+      const later = signed(350);
+      const requests: Array<number | undefined> = [];
+      const fetchPage = async (filter: Record<string, unknown>) => {
+        const until = filter.until as number | undefined;
+        requests.push(until);
+        if (until === undefined) return corpus.slice(0, 2);
+        return until === 200 ? [later] : corpus.filter(e => e.created_at <= until).slice(0, 2);
+      };
+      const { result } = await collect(opts(fetchPage, { pageSize: 2, matches: mine }));
+      expect(requests.every(u => u === undefined || u <= 200)).toBe(true);
+      expect(result.offFilter).toBe(1);
+    });
+
+    // A frame reusing a seen id is still checked: one from another author is
+    // off-filter, not quietly skipped as a repeat.
+    it('checks a frame with an already-seen id against the matcher', async () => {
+      const corpus = own();
+      const impostor = { ...JSON.parse(JSON.stringify(corpus[0])), pubkey: 'f'.repeat(64) } as NostrEvent;
+      const fetchPage = async (filter: Record<string, unknown>) => {
+        const until = filter.until as number | undefined;
+        const honest = corpus.filter(e => until === undefined || e.created_at <= until).slice(0, 2);
+        return until === undefined ? honest : [impostor, ...honest];
+      };
+      const { result } = await collect(opts(fetchPage, { pageSize: 3, matches: mine }));
+      expect(result.offFilter).toBe(1);
+    });
+
+    it('passes onPage the off-filter frames a matcher refused', async () => {
+      const corpus = own();
+      const stray = finalizeEvent({ kind: 1984, created_at: 250, tags: [], content: 'stray' }, generateSecretKey());
+      const fetchPage = async (filter: Record<string, unknown>) => {
+        const until = filter.until as number | undefined;
+        return [...corpus, stray].filter(e => until === undefined || e.created_at <= until)
+          .sort((a, b) => b.created_at - a.created_at);
+      };
+      const counts: unknown[] = [];
+      await walkRelayEvents<NostrEvent>(opts(fetchPage, { pageSize: 10, matches: mine }), async (_events, _until, soFar) => {
+        counts.push({ ...soFar });
+      });
+      expect(counts[0]).toEqual({ rejected: 0, offFilter: 1 });
+    });
+  });
+
+  // Other callers pass no matcher and keep the walk as it was.
+  it('without a matcher, a repeated full page still ends the walk complete', async () => {
+    const page = series(2, 300);
+    const { result } = await collect(opts(async () => page, { pageSize: 2 }));
+    expect(result).toEqual({ complete: true, truncated: false, pages: 2, rejected: 0 });
+  });
+
+  // The default page fetch passes the page timeout through to queryRelay on
+  // both paths, with and without a byte budget.
+  it('passes the page timeout to queryRelay, with and without a byte budget', async () => {
+    const query = vi.spyOn(relayProfile, 'queryRelay').mockResolvedValue({ success: true, events: [] });
+    await walkRelayEvents<NostrEvent>({ relayUrl: 'wss://relay.invalid', filter: {}, kind: 1984, pageSize: 5, maxPages: 1, pageTimeoutMs: 12_345 }, async () => {});
+    expect(query.mock.calls[0][2]).toEqual({ timeoutMs: 12_345 });
+    await walkRelayEvents<NostrEvent>({ relayUrl: 'wss://relay.invalid', filter: {}, kind: 1984, pageSize: 5, maxPages: 1, pageTimeoutMs: 23_456, pageByteBudget: 1000 }, async () => {});
+    expect(query.mock.calls[1][2]).toEqual({ timeoutMs: 23_456, byteBudget: 1000 });
+    query.mockRestore();
   });
 
   it('ends complete when a same-second burst is split across the last page boundary', async () => {
