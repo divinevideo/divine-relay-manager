@@ -742,7 +742,10 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     // action still clears instantly, because the action handlers (ReportDetail,
     // UserActions, EventActions) invalidate ['resolution-state'] and, for
     // label-writing actions, this query -- not because of either poll. Only
-    // another moderator's label-only resolution can lag, by at most a minute.
+    // another moderator's label-only resolution can lag: by up to a minute in a
+    // visible tab. The poll pauses in a background tab (TanStack Query's
+    // default) and focus does not refetch, so a tab coming back can show older
+    // labels until its next poll.
     refetchInterval: 60 * 1000,
     retry: false,
     // As for the feed: a full relay walk, so never on window focus.
