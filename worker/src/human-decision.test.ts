@@ -468,6 +468,28 @@ describe('human decision persistence', () => {
           expect(labelInserts(sqlLog)).toHaveLength(1);
         });
 
+        it.each([
+          ['missing acceptance flag', []],
+          ['non-boolean acceptance flag', ['true']],
+          ['non-string message', [false, 42]],
+        ])('waits for a valid reply after an OK with a %s', async (_name, malformedFields) => {
+          class MalformedThenValidOkWebSocket extends MockWebSocket {
+            send(data: string): void {
+              const parsed = JSON.parse(data);
+              if (parsed[0] === 'EVENT') {
+                const emit = (this as unknown as { emit: (t: string, e: unknown) => void }).emit.bind(this);
+                emit('message', { data: JSON.stringify(['OK', parsed[1].id, ...malformedFields]) });
+                emit('message', { data: JSON.stringify(['OK', parsed[1].id, true]) });
+              } else super.send(data);
+            }
+          }
+          const { db, sqlLog, executed } = createMockDB();
+          const response = await publishWith(db, resolutionBody, MalformedThenValidOkWebSocket);
+          expect(response.status).toBe(200);
+          expect(labelInserts(sqlLog)).toHaveLength(1);
+          expect(executed.filter(isDecertify)).toHaveLength(0);
+        });
+
         // NIP-01: an OK is an array. An object with the same positions is not
         // one, so it is ignored like any other frame and the publish times out:
         // a failed publish, with no copy write.

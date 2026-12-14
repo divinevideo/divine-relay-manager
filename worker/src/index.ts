@@ -3988,13 +3988,14 @@ async function publishToRelay(
         } catch {
           return; // Not JSON: not an answer to this publish.
         }
-        // Only the OK for this event counts (NIP-01: ["OK", <event id>, <true|false>,
-        // <message>], an array). Any other frame is ignored, and the timeout
-        // still applies.
-        if (!Array.isArray(data) || data[0] !== 'OK' || data[1] !== event.id) return;
-        settle(data[2] === true
+        // NIP-01 sends ["OK", <event id>, <boolean>, <message>]. Accept an
+        // omitted message. Ignore malformed replies while waiting for the
+        // acknowledgment for this event.
+        if (!Array.isArray(data) || data[0] !== 'OK' || data[1] !== event.id
+          || typeof data[2] !== 'boolean' || (data[3] !== undefined && typeof data[3] !== 'string')) return;
+        settle(data[2]
           ? { success: true }
-          : { success: false, error: typeof data[3] === 'string' && data[3] ? data[3] : 'Relay rejected event' }, true);
+          : { success: false, error: data[3] || 'Relay rejected event' }, true);
       });
 
       ws.addEventListener('error', (_err) => {
