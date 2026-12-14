@@ -391,12 +391,13 @@ describe('ReportDetail inside a list item', () => {
     expect(api.deleteDecisions).toHaveBeenCalledTimes(1);
   });
 
-  it('offers Reopen for handling recorded only on the address', async () => {
+  it('shows the decision history and offers Reopen for handling recorded only on the address', async () => {
     rows.address = [{ id: 5, action: 'ban_event', created_at: '2026-10-02 10:00:00', target_type: 'address', target_id: ADDR, moderator_pubkey: MOD_PUBKEY }];
     renderDetail();
 
     expect(await screen.findByRole('button', { name: /reopen/i })).toBeInTheDocument();
     expect(screen.getByText(/Last action: ban event/)).toBeInTheDocument();
+    expect(screen.getByText('List actions').closest('.rounded-lg')).toHaveTextContent('ban event');
   });
 
   it('reopens an address even when the reported version is gone', async () => {

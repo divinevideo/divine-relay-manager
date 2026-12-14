@@ -536,10 +536,11 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // version log stays as it is: it also drives the deleted, auto-hidden and
   // pending-review flags, and shows decisions logged before the address existed.
   const addressLog = useDecisionLog(seriesAddress, 'address');
+  const addressDecisions = addressLog.decisions.filter(row => row.target_type === 'address');
   const seriesHandling = seriesAddress
     ? latestHandlingAcross(
       context.target?.type === 'event' ? decisionLog.decisions.filter(row => row.target_type === 'event') : [],
-      addressLog.decisions.filter(row => row.target_type === 'address'),
+      addressDecisions,
     )
     : undefined;
   const hasHandlingDecisions = seriesAddress ? seriesHandling !== undefined : decisionLog.hasHandlingDecisions;
@@ -1485,6 +1486,20 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               </CardHeader>
               <CardContent className="py-0 pb-3">
                 <DecisionList key={context.target?.value} decisions={decisionLog.decisions} />
+              </CardContent>
+            </Card>
+          )}
+
+          {seriesAddress && addressDecisions.length > 0 && (
+            <Card>
+              <CardHeader className="py-3">
+                <CardTitle className="text-sm flex items-center gap-2 text-muted-foreground">
+                  <History className="h-4 w-4" />
+                  List actions
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="py-0 pb-3">
+                <DecisionList key={seriesAddress} decisions={addressDecisions} />
               </CardContent>
             </Card>
           )}
