@@ -1,0 +1,156 @@
+# Label Index Reads Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Relay Manager reads its own resolution labels from D1 (`resolution_labels`) instead of walking them on the relay on every queue load, behind a flag, with a backfill and hourly reconcile that keep the copy complete.
+
+**Architecture:** Narrows the approved report-index plan (`docs/superpowers/plans/2026-11-24-report-index.md`) to its label slice: Task 2.5 (label backfill and hourly reconcile) and the label halves of Tasks 3.1 and 3.2. The publish path already records every label in D1 (#457). This adds the D1 read, a source switch that every label read goes through, and the scheduled walk that backfills, repairs and certifies the copy. The reports cutover (`REPORT_INDEX_READS`) is not in this PR.
+
+**Tech Stack:** Cloudflare Workers, D1, Vitest (`worker/src/*.test.ts`, `worker/test/*.d1.test.ts`).
+
+**Spec:** `docs/superpowers/specs/2026-11-24-report-index-design.md` (goal 6, "Labels", "Phases"). Decisions made 2026-12-14 (Matt, relayed by the Reviews session) override it where they differ, listed below.
+
+## Decisions (2026-12-14)
+
+- Labels ship alone, ahead of the reports cutover.
+- With the index selected, a failed label read answers 502 as today. It never falls back to the relay walk.
+- The backfill and reconcile walk waits 60 s per page and certifies only after a complete walk.
+- The flags default to `"false"` in all three wrangler files. Turning on either one is a separate go from Matt.
+- Production on 2026-12-14 (read-only count): `resolution_labels` holds 236 rows, all `source = 'publish'`, created 2026-11-30 to 2026-12-14. No `labels_*` meta keys are set.
+
+## Global Constraints
+
+- Every read that decides which targets are handled uses one label source per request. With the source set to `index`, no relay label query runs on that request.
+- The index is selected only when `LABEL_INDEX_READS === "true"` AND `labels_certified_at` is set in `report_index_meta`. Otherwise the request uses today's relay walk (`readResolutionLabelTargets`), unchanged.
+- Resolution sets are subtractive: a source that cannot be read fails the request (502). It never reads as empty (#221).
+- Only labels whose signer is the resolved worker key count (`reduceLabelsToTargets(events, signer)`). A null signer fails as today (`SIGNER_UNAVAILABLE`).
+- The D1 read reduces the stored `event_json` with the same `reduceLabelsToTargets` the relay path uses. It does not reduce the `target_event`/`target_pubkey` columns: those are lowercased and first-tag only, and would drift from the relay path.
+- Walk page timeout for the backfill and reconcile: `LABEL_RECONCILE_PAGE_TIMEOUT_MS = 60000`. Page size: `LABEL_PAGE_SIZE` (2000). Page cap: `LABEL_MAX_PAGES` (20).
+- Reconcile cadence: one run per hour, claimed atomically on `labels_last_attempt_at` before the run (the `claimCleanupRun` pattern in `report-cleanup.ts`). A failed run waits for the next hour.
+- No production relay, API or D1 access from tests or development. Tests use the D1 harness and fake relays already in `worker/test/`.
+- Gates before every commit: `cd worker && npx vitest run`, `cd worker && npm run test:d1` (run the touched `*.d1.test.ts` files by name on macOS; see the port-exhaustion note in AGENTS.md), `cd worker && npm run typecheck`, root `npm run test` (typecheck, eslint, vitest). Check every run for `Errors` lines and its exit code.
+- Conventional commits. No Co-Authored-By or Claude-Session trailers.
+- relay-manager is public: no production ids, pubkeys or outcomes in code, tests or docs.
+
+## Review Focus
+
+1. **The index read fails while selected** (a D1 error, or the meta read throws): the request answers 502, and the fake relay records zero label REQs. Pinned in Task 2.
+2. **The flag is on but the copy is uncertified** (the first hour after the switch-on): the request walks the relay exactly as today. Pinned in Task 2.
+3. **A stored row whose `event_json` does not parse:** the read skips it, logs one line with the count and no ids, and still returns the rest. Ruling: one corrupt row must not block the whole queue. A skipped label fails toward review (that target reappears), the opposite of the hiding the subtractive rule guards against. Pinned in Task 1.
+4. **A row signed by another key** (rotation or another environment's copy): it doesn't count, matching the relay path's `authors:[signer]`. Pinned in Task 1.
+5. **A reconcile page fails partway through:** labels from completed pages stay inserted (harmless, since they're immutable), but `labels_last_ok_at` and `labels_certified_at` are left unset. Pinned in Task 3.
+
+---
+
+### Task 1: Read label targets from D1
+
+**Files:**
+- Modify: `worker/src/resolution-label-index.ts`
+- Test: `worker/test/resolution-label-index.d1.test.ts` (extend)
+
+**Interfaces:**
+- Consumes: `reduceLabelsToTargets`, `PagedLabelTargets`, `ResolutionLabelEvent`, `SIGNER_UNAVAILABLE` from `resolution-labels.ts`; `resolutionLabelStatements` (existing) to seed fixtures.
+- Produces: `readLabelTargetsFromIndex(db: D1Database, signer: string | null): Promise<PagedLabelTargets>`. Selects `event_json, created_at` for `signer_pubkey = lower(signer)`, parses each row, reduces with `reduceLabelsToTargets(events, signer)`, and returns `{ targets, truncated: false, oldestCovered }`, where `oldestCovered` is the minimum `created_at` of the rows read, or `null` with none. Throws `SIGNER_UNAVAILABLE` for a null signer before any query, and rethrows a D1 error.
+
+- [ ] **Step 1: Write the failing tests.**
+  - `label targets from D1 equal the relay reduction for the same events`: seed six labels (event-only, pubkey-only, both, two on one target with different `created_at`, mixed-case tag value). Expect `readLabelTargetsFromIndex(db, signer).targets` toEqual `reduceLabelsToTargets(sameEvents, signer)`, compared order-insensitively.
+  - `counts only the signer's labels`: seed one row from `signer` and one from `otherKey`. Expect only the signer's target.
+  - `reports complete coverage and the oldest label`: expect `truncated === false` and `oldestCovered === min(created_at)`. With an empty table, expect `targets: []` and `oldestCovered: null`.
+  - `skips an unparseable row and logs a count without ids`: insert one row directly with `event_json = '{'`. Expect the other targets returned, and one `console.error` call whose text contains `1` and none of the row's ids.
+  - `throws without a signer and does not query`: `await expect(readLabelTargetsFromIndex(db, null)).rejects.toThrow(SIGNER_UNAVAILABLE)`.
+  - `rethrows a D1 failure`: use a db whose `prepare` throws. Expect a rejection.
+- [ ] **Step 2: Run them and confirm they fail.** `cd worker && npx vitest run --config vitest.d1.config.ts test/resolution-label-index.d1.test.ts` (use the D1 config the `test:d1` script names). Expect FAIL: `readLabelTargetsFromIndex` is not exported.
+- [ ] **Step 3: Implement `readLabelTargetsFromIndex`** in `resolution-label-index.ts`.
+- [ ] **Step 4: Run them and confirm they pass.** Mutation-check: remove the `signer_pubkey` condition and confirm `counts only the signer's labels` fails. Make the parse failure throw and confirm the skip test fails. Restore each from a `cp` backup, never with `git checkout`.
+- [ ] **Step 5: Run the gates, then commit** `feat(reports): read resolution label targets from Relay Manager's own copy`.
+
+### Task 2: One label source per request, behind `LABEL_INDEX_READS`
+
+**Files:**
+- Modify: `worker/src/resolution-label-index.ts`, `worker/src/reports-needing-attention.ts`, `worker/src/index.ts` (the `Env` type; the needs-attention and resolved routes at ~1086-1120; `handleGetResolutionLabelTargets` ~2889), `worker/wrangler.local.toml`, `worker/wrangler.staging.toml`, `worker/wrangler.prod.toml`
+- Test: `worker/test/reports-needing-attention.d1.test.ts` (extend), `worker/test/resolution-label-index.d1.test.ts` (extend)
+
+**Interfaces:**
+- Consumes: `readLabelTargetsFromIndex` (Task 1); `readMeta` from `report-index.ts`.
+- Produces:
+  - `type LabelSource = 'relay' | 'index'`.
+  - `resolveLabelSource(db: D1Database | undefined, flag: string | undefined): Promise<LabelSource>`. Returns `'relay'` without touching D1 unless `flag === 'true'`. With the flag on, it returns `'index'` only when `readMeta(db).labels_certified_at` is a number. A meta read error propagates (the route answers 502). With no db, it returns `'relay'`.
+  - `readLabelTargets(source: LabelSource, db: D1Database | undefined, relayUrl: string, signer: string | null, paging?: PagingOptions): Promise<PagedLabelTargets>`: dispatches to `readLabelTargetsFromIndex` or `readResolutionLabelTargets`. No fallback between them.
+  - `readResolutionKeys(db, relayUrl, labelSigner, labelsPaging?, labelSource: LabelSource = 'relay')`; `getReportsNeedingAttention(..., opts?: { reportsPaging?; labelsPaging?; labelSource?: LabelSource })`; `getResolvedReportsPage(params, db, relayUrl, labelSigner, labelsPaging?, labelSource?: LabelSource)`. Each passes the source through to `readResolutionKeys`.
+  - The three routes and `handleGetResolutionLabelTargets` call `resolveLabelSource(env.DB, env.LABEL_INDEX_READS)` once per request, after `ensureSchemaOnce`. A throw answers 502 with the existing error body.
+  - Responses from these three routes gain `label_source: 'relay' | 'index'`, so a switch-on can be confirmed from the browser. Nothing else in the response shape changes.
+  - `Env` gains `LABEL_INDEX_READS?: string`. All three wrangler files get `LABEL_INDEX_READS = "false"`, with a comment pointing at this plan and saying the switch-on needs certification first.
+
+- [ ] **Step 1: Write the failing tests.**
+  - `with the flag off, the queue walks the relay and never reads label meta`: the meta table is certified, but the flag is `'false'`. Expect the fake relay to record a label REQ and the body's `label_source` to be `'relay'`.
+  - `with the flag on but uncertified, the queue walks the relay`: same as above, with `labels_certified_at` unset.
+  - `with the flag on and certified, the queue makes no relay label request`: seed labels in D1. Expect zero label REQs (kind 1985) on the fake relay, the handled target removed from `events`, and `label_source: 'index'`.
+  - `queue from the index selects the same events as the relay path for the same corpus`: one fixture; run the relay source and the index source and compare `events` and `counts`.
+  - `a failed index read answers 502 and does not walk the relay`: certified with the flag on, `resolution_labels` dropped (or the db wrapped so its `prepare` throws on `resolution_labels`). Expect status 502 and zero label REQs.
+  - `a failed meta read with the flag on answers 502`: expect 502.
+  - `label targets route serves the index under the flag with no relay request`: `/api/resolution-label-targets` returns `{ success, targets, truncated: false, oldest_covered, label_source: 'index' }`.
+  - `resolved history uses the same source as the queue`: `getResolvedReportsPage` with `labelSource: 'index'` makes zero label REQs.
+- [ ] **Step 2: Run them and confirm they fail.** Expect FAIL on the missing `label_source` and a nonzero label REQ count.
+- [ ] **Step 3: Implement** the interfaces above.
+- [ ] **Step 4: Run them and confirm they pass.** Mutation-check each guard on its own, restoring from a `cp` backup after each one:
+  - Drop the certification check (return `'index'` on the flag alone) → the uncertified test fails.
+  - Ignore the flag → the flag-off test fails.
+  - Add a relay fallback in `readLabelTargets`'s catch → the 502 test fails.
+  - Swallow the meta error into `'relay'` → the meta-502 test fails.
+- [ ] **Step 5: Run the gates, then commit** `feat(reports): read resolution labels from Relay Manager's copy behind a flag`.
+
+### Task 3: Backfill and hourly reconcile of the label copy
+
+**Files:**
+- Modify: `worker/src/resolution-label-index.ts`, `worker/src/index.ts` (`scheduled()`; `Env`), `worker/wrangler.local.toml`, `worker/wrangler.staging.toml`, `worker/wrangler.prod.toml`
+- Test: `worker/test/resolution-label-index.d1.test.ts` (extend), `worker/src/index.test.ts` or the existing scheduled test (whichever already covers `scheduled()` ordering)
+
+**Interfaces:**
+- Consumes: `walkRelayEvents` (`relay-walk.ts`); `resolveLabelSigner`, `LABEL_PAGE_SIZE`, `LABEL_MAX_PAGES` (`resolution-labels.ts`); `resolutionLabelStatements`, `runStatements`; `readMeta`, `metaStatement` (`report-index.ts`).
+- Produces:
+  - `LABEL_RECONCILE_PAGE_TIMEOUT_MS = 60000`, `LABEL_RECONCILE_INTERVAL_SECONDS = 3600`.
+  - `claimLabelReconcile(db: D1Database, nowSec: number): Promise<boolean>`: one atomic upsert on `labels_last_attempt_at`, the same shape as `claimCleanupRun`.
+  - `runLabelReconcile(env: { DB: D1Database; RELAY_URL: string; NOSTR_NSEC: Nip86Env['NOSTR_NSEC'] }, nowSec: number, walkOpts?: Partial<WalkOptions>): Promise<{ complete: boolean; seen: number; added: number; certifiedNow: boolean }>`.
+    - It resolves the signer; with a null signer it logs and returns `{ complete: false, seen: 0, added: 0, certifiedNow: false }`.
+    - It walks `{ kinds: [1985], authors: [signer], '#L': ['moderation/resolution'] }` with `walkRelayEvents` (kind 1985, `LABEL_PAGE_SIZE`, `LABEL_MAX_PAGES`, `LABEL_RECONCILE_PAGE_TIMEOUT_MS`).
+    - Each page inserts the labels it found whose `pubkey === signer`, with source `'backfill'` before certification and `'reconcile'` after. `added` counts rows actually inserted (the `changes` of the INSERT OR IGNORE statements).
+    - On `complete`, it writes `labels_last_ok_at = nowSec`, and `labels_certified_at = nowSec` if that's unset. A failed or truncated walk writes neither.
+    - It logs one line with counts only, plus how many D1 rows are absent from the relay.
+  - `maybeRunLabelReconcile(env, nowSec)`: returns null unless the sync switch is on (see the fork below) and `claimLabelReconcile` wins; otherwise it runs `runLabelReconcile`.
+  - `scheduled()` calls `maybeRunLabelReconcile(env, Math.floor(event.scheduledTime / 1000))` last, after the restart catch-up, inside its own try/catch that logs `errorNameOnly`. It runs off the request path, and must not delay the age-review, retention, suspension, cleanup or catch-up jobs.
+  - **Sync switch (fork open with Matt, see the ledger):** the conservative default until it's ratified is a separate `LABEL_INDEX_SYNC = "false"` in all three wrangler files, so deploying this PR runs no backfill. With it on, the hourly run backfills, then certifies, then reconciles.
+
+- [ ] **Step 1: Write the failing tests.**
+  - `backfills every label and certifies on a complete walk`: the fake walk returns two pages of signer labels. Expect every row with source `'backfill'`, `certifiedNow === true`, and `labels_certified_at` and `labels_last_ok_at` set to `nowSec`.
+  - `adds a label whose publish-time write failed`: certified, one row already recorded, the relay has two. Expect `added === 1`, source `'reconcile'`, and `certifiedNow === false`.
+  - `does not certify when a page fails`: the second page throws. Expect the first page's rows inserted, `labels_certified_at` unset, `labels_last_ok_at` unchanged, and `complete === false`.
+  - `does not certify a truncated walk`: `maxPages: 1` with a full first page. Expect no certification.
+  - `skips labels from another signer`: an event with another pubkey (which verifies) is not inserted.
+  - `claims at most one run per hour`: `claimLabelReconcile(db, t)` is true; at `t + 3599` it's false; at `t + 3600` it's true.
+  - `does nothing while the sync switch is off`: `maybeRunLabelReconcile` returns null and the fake relay records no REQ.
+  - `uses a 60 s page timeout`: the walk receives `pageTimeoutMs === 60000`.
+- [ ] **Step 2: Run them and confirm they fail.**
+- [ ] **Step 3: Implement** the interfaces above.
+- [ ] **Step 4: Run them and confirm they pass.** Mutation-check each guard, restoring from a `cp` backup after each one:
+  - Certify on any walk → the page-fail and truncated tests fail.
+  - Drop the signer check → the other-signer test fails.
+  - Drop the claim condition → the hourly test fails.
+  - Ignore the switch → the switch-off test fails.
+- [ ] **Step 5: Run the gates, then commit** `feat(reports): backfill and reconcile the resolution label copy hourly`.
+
+## Not in this PR
+
+- The reports cutover (`REPORT_INDEX_READS`), the hidden-reason marking, NIP-77 reconcile.
+- The legacy `/api/resolution-labels` raw endpoint, which no current screen calls, stays on the relay.
+- Surfacing reconcile health in the UI. The log line carries `added` and the absent count; a nonzero `added` after certification means publish-time writes were missed.
+
+## Interaction with open PR #492
+
+PR #492 adds `listAt` to `LabelTarget` inside `reduceLabelsToTargets`. The index read reuses that reducer, so it picks `listAt` up unchanged. Whichever PR merges second rebases onto the other. No code here depends on `listAt`.
+
+## Rollout (each step a separate go from Matt)
+
+1. Deploy with both switches off. Nothing changes.
+2. Turn on sync. Within an hour, the backfill certifies the copy. Then check, read-only: the row count by source, `labels_certified_at`, and the log line.
+3. Turn on reads. Confirm `label_source: 'index'` in the browser and no label REQs in the worker logs.
+4. Roll back: set reads to `"false"` and redeploy. The copy stays and keeps reconciling.
