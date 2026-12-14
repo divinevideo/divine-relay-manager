@@ -1033,30 +1033,41 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
   // The copy now lacks a label the relay holds. Reading it would put that
   // label's target back in the queue, so the copy stops counting as whole until
   // the next complete reconcile walk proves it again.
-  it('a failed label write at publish decertifies the copy, so the next queue read walks the relay', async () => {
-    const filters = stubRelay(corpus());
-    await certify(true);
-    vi.spyOn(console, 'error').mockImplementation(() => {});
+  // Whatever the switches say at publish time: a certificate kept through a
+  // sync-off period that missed a label would be read again, short, as soon as
+  // both switches are back on (within the two-hour freshness bound).
+  for (const [name, switches] of [
+    ['with both switches on', { LABEL_INDEX_READS: 'true', LABEL_INDEX_SYNC: 'true' }],
+    ['with both switches off, then back on', {}],
+  ] as const) {
+    it(`a failed label write at publish decertifies the copy ${name}, so the next queue read walks the relay`, async () => {
+      const filters = stubRelay(corpus());
+      await certify(true);
+      vi.spyOn(console, 'error').mockImplementation(() => {});
 
-    const published = await worker.fetch(new Request('https://api.example/api/publish', {
-      method: 'POST',
-      headers: { 'X-Admin-Key': 'test-admin-key', 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        kind: 1985, content: '',
-        tags: [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['p', P1]],
-      }),
-    }), { ...(env() as object), DB: failingWrites('resolution_labels'), LABEL_INDEX_READS: 'true', LABEL_INDEX_SYNC: 'true' } as never, ctx);
+      const published = await worker.fetch(new Request('https://api.example/api/publish', {
+        method: 'POST',
+        headers: { 'X-Admin-Key': 'test-admin-key', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 1985, content: '',
+          tags: [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['p', P1]],
+        }),
+      }), { ...(env() as object), DB: failingWrites('resolution_labels'), ...switches } as never, ctx);
 
-    expect(published.status).toBe(200);
-    expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
-    const body = await (await getWith('/api/reports?needs_attention=1', 'true')).json() as QueueBody;
-    expect(body.label_source).toBe('relay');
-    expect(labelReqs(filters).length).toBeGreaterThan(0);
-    // The fallback recovers the label the copy missed: the report on its
-    // target counts as handled, and the rest of the queue is unchanged.
-    expect(body.events.map(e => e.id)).not.toContain(id(6));
-    expect(body.events.map(e => e.id).sort()).toEqual([id(1), id(2)].sort());
-  });
+      expect(published.status).toBe(200);
+      expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+      const targets = await (await getWith('/api/resolution-label-targets', 'true')).json() as QueueBody;
+      expect(targets.label_source).toBe('relay');
+      expect(targets.targets?.map(t => t.value)).toContain(P1);
+      const body = await (await getWith('/api/reports?needs_attention=1', 'true')).json() as QueueBody;
+      expect(body.label_source).toBe('relay');
+      expect(labelReqs(filters).length).toBeGreaterThan(0);
+      // The fallback recovers the label the copy missed: the report on its
+      // target counts as handled, and the rest of the queue is unchanged.
+      expect(body.events.map(e => e.id)).not.toContain(id(6));
+      expect(body.events.map(e => e.id).sort()).toEqual([id(1), id(2)].sort());
+    });
+  }
 
   // Schema setup runs inside the same 502 boundary as choosing the source: a
   // setup failure is a label source that cannot be read, not a 500.

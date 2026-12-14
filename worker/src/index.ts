@@ -1625,16 +1625,14 @@ async function handlePublish(
   const publishResult = await surviveDisconnect((async () => {
     const result = await publishToRelay(event, env.RELAY_URL);
     if (!env.DB || !isResolutionLabelEvent(event)) return result;
-    // Decertifying is sync's job. With sync off no request reads the copy, and a
-    // certificate left from before goes stale within two hours, since no walk
-    // refreshes labels_last_ok_at (resolveLabelSource). So a failure answers
-    // without waiting on a D1 meta write.
-    const syncOn = labelIndexSyncEnabled(env.LABEL_INDEX_SYNC);
+    // Both decertifies below run whatever the switches say: a certificate kept
+    // through a sync-off period that missed a label would be read again, short,
+    // as soon as both switches are back on (it is still fresh for two hours).
     if (!result.success) {
       // A failed publish (not OK, a timeout, a closed socket) may still have
       // been stored by the relay, so the copy may now lack a label the relay
       // holds: decertify it, as for a failed copy write below.
-      if (syncOn) await decertifyLabelIndex(env.DB);
+      await decertifyLabelIndex(env.DB);
       return result;
     }
     // After the relay accepted it. Non-critical: a failed write is logged and
@@ -1647,7 +1645,7 @@ async function handlePublish(
       await recordResolutionLabel(env.DB, event, Math.floor(Date.now() / 1000));
     } catch (err) {
       console.error('[handlePublish] Failed to record resolution label:', err);
-      if (syncOn) await decertifyLabelIndex(env.DB);
+      await decertifyLabelIndex(env.DB);
     }
     return result;
   })(), ctx);
