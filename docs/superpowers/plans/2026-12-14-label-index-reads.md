@@ -172,7 +172,7 @@ PR #492 adds `listAt` to `LabelTarget` inside `reduceLabelsToTargets`. The index
 
 ## Rollout (each step a separate go from Matt)
 
-1. Deploy with both switches off. Nothing changes.
+1. Deploy with both switches off. Moderators see no change. Two internal differences: a resolution-label publish whose copy write or relay send fails now also clears the copy's certificate (harmless while it is uncertified), and a schema failure on the queue or resolved-history read answers 502 instead of 500.
 2. Turn on sync. Within an hour, the backfill certifies the copy. Then check, read-only: the row count by source, `labels_certified_at`, and the log line.
 3. Turn on reads. Confirm `label_source: 'index'` in the browser and no label REQs in the worker logs.
 4. Roll back: set reads to `"false"` and redeploy. The copy stays and keeps reconciling. (Setting sync to `"false"` also sends reads back to the relay.)
