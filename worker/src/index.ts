@@ -899,7 +899,7 @@ export default {
       }
 
       if (path === '/api/publish' && request.method === 'POST') {
-        return handlePublish(request, env, corsHeaders, moderator, receivedAt);
+        return handlePublish(request, env, corsHeaders, moderator, receivedAt, ctx);
       }
 
       if (path === '/api/admin/protected-minors/backfill' && request.method === 'POST') {
@@ -1545,6 +1545,7 @@ async function handlePublish(
   corsHeaders: Record<string, string>,
   moderator: string | undefined,
   receivedAt: number,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   const body = (await request.json()) as UnsignedEvent & { moderatorPubkey?: unknown };
   // The moderator is the verified login, never a body field. A body claim is
@@ -1611,27 +1612,27 @@ async function handlePublish(
     }
   }
 
-  // Publish to relay
-  const publishResult = await publishToRelay(event, env.RELAY_URL);
-
-  if (!publishResult.success) {
-    // A failed publish (not OK, a timeout, a closed socket) may still have been
-    // stored by the relay, so the copy may now lack a label the relay holds:
-    // decertify it, as for a failed copy write below. decertifyLabelIndex is
-    // best effort with its own try/catch and never throws, so the answer below
-    // is unchanged.
-    if (env.DB && isResolutionLabelEvent(event)) await decertifyLabelIndex(env.DB);
-    return jsonResponse({ success: false, error: publishResult.error,
-      ...(resolutionVisibility ? { recorded: resolutionVisibility.recorded, reconciled: resolutionVisibility.success && resolutionVisibility.recorded === true } : {}),
-    }, 500, corsHeaders);
-  }
-
-  // Keep Relay Manager's own copy of the resolution label, after the relay accepted
-  // it. Non-critical: a failed write is logged and never changes the answer. A label
-  // missing here is repaired by the later backfill and reconcile writes. Until then
-  // the copy lacks a label the relay holds, so it is marked uncertified and reads
-  // go to the relay (decertifyLabelIndex is best effort and never throws).
-  if (env.DB && isResolutionLabelEvent(event)) {
+  // Publish to relay, then keep Relay Manager's copy of a resolution label in
+  // step with it. Once the relay may hold the label, the copy must record it or
+  // be decertified, so this whole step is kept alive past a client disconnect
+  // (surviveDisconnect), and still awaited: the answer below is unchanged.
+  const publishResult = await surviveDisconnect((async () => {
+    const result = await publishToRelay(event, env.RELAY_URL);
+    if (!env.DB || !isResolutionLabelEvent(event)) return result;
+    if (!result.success) {
+      // A failed publish (not OK, a timeout, a closed socket) may still have
+      // been stored by the relay, so the copy may now lack a label the relay
+      // holds: decertify it, as for a failed copy write below. Not gated on the
+      // switches: a certificate outlives sync being off, and must not come back
+      // trusted for a copy that missed labels meanwhile.
+      await decertifyLabelIndex(env.DB);
+      return result;
+    }
+    // After the relay accepted it. Non-critical: a failed write is logged and
+    // never changes the answer. A label missing here is repaired by the later
+    // reconcile walk. Until then the copy lacks a label the relay holds, so it
+    // is marked uncertified and reads go to the relay. decertifyLabelIndex is
+    // best effort with its own try/catch and never throws.
     try {
       await ensureSchemaOnce(env.DB);
       await recordResolutionLabel(env.DB, event, Math.floor(Date.now() / 1000));
@@ -1639,6 +1640,13 @@ async function handlePublish(
       console.error('[handlePublish] Failed to record resolution label:', err);
       await decertifyLabelIndex(env.DB);
     }
+    return result;
+  })(), ctx);
+
+  if (!publishResult.success) {
+    return jsonResponse({ success: false, error: publishResult.error,
+      ...(resolutionVisibility ? { recorded: resolutionVisibility.recorded, reconciled: resolutionVisibility.success && resolutionVisibility.recorded === true } : {}),
+    }, 500, corsHeaders);
   }
 
   // If this is a moderation/resolution label (kind 1985), sync to Zendesk
@@ -3870,7 +3878,7 @@ async function handleModerateMedia(
 }
 
 async function publishToRelay(
-  event: object,
+  event: { id: string },
   relayUrl: string
 ): Promise<{ success: boolean; error?: string }> {
   return new Promise((resolve) => {
@@ -3893,7 +3901,9 @@ async function publishToRelay(
       ws.addEventListener('message', (msg) => {
         try {
           const data = JSON.parse(msg.data as string);
-          if (data[0] === 'OK') {
+          // Only the OK for this event counts (NIP-01: ["OK", <event id>, ...]).
+          // Any other is ignored, and the timeout still applies.
+          if (data[0] === 'OK' && data[1] === event.id) {
             clearTimeout(timeout);
             resolved = true;
             ws.close();

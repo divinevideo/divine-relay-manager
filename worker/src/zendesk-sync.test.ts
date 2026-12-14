@@ -18,7 +18,8 @@ const WEBHOOK_SECRET = 'test-parse-report-secret';
 const TEST_NSEC = 'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5';
 const LINKED_TICKET_ID = 926;
 
-const ctx = {} as ExecutionContext;
+// A runtime ctx always has waitUntil (surviveDisconnect registers with it).
+const ctx = { waitUntil: () => {} } as unknown as ExecutionContext;
 
 class MockWebSocket {
   static CONNECTING = 0;

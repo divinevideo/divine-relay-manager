@@ -14,7 +14,8 @@ import { resolutionLabelStatements, signerFingerprint, type SignedLabel } from '
 
 let mf: Miniflare;
 let DB: D1Database;
-const ctx = {} as ExecutionContext;
+// A runtime ctx always has waitUntil (surviveDisconnect registers with it).
+const ctx = { waitUntil: () => {} } as unknown as ExecutionContext;
 
 beforeAll(async () => {
   mf = new Miniflare({
