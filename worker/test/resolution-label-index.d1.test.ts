@@ -996,6 +996,19 @@ describe('label backfill and reconcile', () => {
     expect(line).toContain('stopReason=stuck_page');
   });
 
+  it('a repeated label within a page blocks certification even when the cursor advances', async () => {
+    const newest = signed(1, 3000);
+    const oldest = signed(2, 1000);
+    const fetchPage = async (filter: Record<string, unknown>) =>
+      filter.until === undefined ? [newest, newest, oldest] : [oldest];
+
+    const result = await runLabelReconcile(env, NOW, { fetchPage, pageSize: 3 });
+
+    expect(result.seen).toBe(2);
+    expect(result.certifiedNow).toBe(false);
+    expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+  });
+
   // The review's repro: an altered copy of C, with C's id, author and
   // namespace, took D's slot as a seen id, so the walk certified without D.
   it('an altered copy of a seen label is refused and blocks certification', async () => {

@@ -570,7 +570,7 @@ export interface LabelReconcileEnv {
  * began (decertifyLabelIndex stamps labels_doubt_at): the walk may have passed
  * the label behind the doubt. It logs doubtedDuringWalk=true, and the next
  * hour's walk certifies. Nor does a walk that rejected any frame (one matching
- * the filter that failed verification, possibly a label the copy lacks): it logs
+ * the filter that failed verification, or a duplicate within one page): it logs
  * certifyBlocked=rejected. Nor does one that received any frame outside its
  * filter (another key, or not moderation/resolution): the walker ignores those
  * (WalkOptions.matches), so they cannot steer it, but a relay that does not

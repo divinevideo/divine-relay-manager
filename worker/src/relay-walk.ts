@@ -29,10 +29,10 @@ export interface WalkOptions {
   // the cursor and is not passed to onPage, so it cannot steer the walk past
   // rows the filter does select. Counted as offFilter. A frame newer than the
   // page's `until` is outside the filter too, and so is a frame reusing an id
-  // already seen that fails the check. With a matcher the walk also treats a
-  // full page that brings nothing new as stuck (`stuck_page`), not as the end,
-  // as shared/relay-pager.ts does. Unset, every frame of `kind` is used, the
-  // walk keeps its other rules unchanged, and the result has no offFilter.
+  // already seen that fails the check. With a matcher the walk also rejects
+  // repeated ids within a page and treats a full page with nothing new as
+  // stuck (`stuck_page`). Without a matcher the existing kind-only walk rules
+  // apply and the result has no offFilter.
   matches?: (frame: unknown) => boolean;
   // Test seam. The default asks the relay and throws on an unconfirmed read,
   // except one cut short by pageByteBudget, which it returns as a CutShortPage.
@@ -171,6 +171,7 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
     if (cutShort) assertNewestFirst(batch, cutAt);
 
     const fresh: T[] = [];
+    const pageIds = opts.matches ? new Set<string>() : undefined;
     let newIds = 0;
     // The cursor comes from the new rows; the saturation test needs every row.
     let oldest = Infinity;
@@ -199,21 +200,29 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
           continue;
         }
       }
-      // With a matcher, a seen id is skipped only for a copy that verifies:
-      // an altered copy keeping the id, author and namespace would otherwise
-      // fill a page slot unrefused. It is refused below like any other frame.
-      if (typeof id === 'string' && seen.has(id) && (!opts.matches || isCandidate(raw, opts.kind))) continue;
+      const alreadySeen = typeof id === 'string' && seen.has(id);
+      if (alreadySeen && !pageIds) continue;
       const badKey = frameKey ?? JSON.stringify(raw) ?? String(raw);
       if (seenBad.has(badKey)) continue;
-      newIds += 1;
-      const createdAt = raw && typeof raw === 'object' ? (raw as { created_at?: unknown }).created_at : undefined;
-      if (typeof createdAt === 'number' && Number.isFinite(createdAt)) {
-        oldest = Math.min(oldest, createdAt);
-        newest = Math.max(newest, createdAt);
-        if (prevShort && createdAt < prevShort.oldest) olderThanPrev = true;
+      const verified = isCandidate(raw, opts.kind);
+      if (verified && pageIds) {
+        // Inclusive paging repeats the last second across pages. A repeat
+        // within one page can displace a label before the cursor advances.
+        if (pageIds.has(raw.id)) {
+          rejected += 1;
+          continue;
+        }
+        pageIds.add(raw.id);
+        if (alreadySeen) continue;
       }
-      if (isCandidate(raw, opts.kind)) {
-        seen.add((raw as NostrEvent).id);
+      newIds += 1;
+      if (typeof rawCreatedAt === 'number' && Number.isFinite(rawCreatedAt)) {
+        oldest = Math.min(oldest, rawCreatedAt);
+        newest = Math.max(newest, rawCreatedAt);
+        if (prevShort && rawCreatedAt < prevShort.oldest) olderThanPrev = true;
+      }
+      if (verified) {
+        seen.add(raw.id);
         fresh.push(raw as unknown as T);
       } else {
         seenBad.add(badKey);
