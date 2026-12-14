@@ -14,6 +14,7 @@ import {
   LABEL_COPY_OTHER_SIGNER,
   LABEL_COPY_SHORT,
   LABEL_COPY_UNREADABLE,
+  LABEL_RECONCILE_INTERVAL_SECONDS,
   LABEL_RECONCILE_PAGE_TIMEOUT_MS,
   labelIndexReadsEnabled,
   labelReconcileWalkOptions,
@@ -286,12 +287,30 @@ describe('readLabelTargetsFromIndex', () => {
 // Only the exact string 'true' switches the index on. A certified copy is present
 // throughout, so each case below is decided by the flag or the db alone.
 describe('resolveLabelSource flag edges', () => {
+  const nowSec = () => Math.floor(Date.now() / 1000);
   beforeEach(async () => {
     await DB.exec('DELETE FROM report_index_meta');
     await runStatements(DB, [
       metaStatement(DB, 'labels_certified_at', 1_700_000_000),
       metaStatement(DB, 'labels_certified_signer', signerFingerprint(SIGNER)),
+      metaStatement(DB, 'labels_last_ok_at', nowSec()),
     ]);
+  });
+
+  // The copy is trusted only while a complete walk has run within two reconcile
+  // intervals: walks that keep failing (or sync turned off) cannot leave an old
+  // certificate in use. A minute either side of the bound, so the clock moving
+  // during the test cannot flip a case.
+  it('reads the copy while the last complete walk is within two hours', async () => {
+    await runStatements(DB, [metaStatement(DB, 'labels_last_ok_at', nowSec() - 2 * LABEL_RECONCILE_INTERVAL_SECONDS + 60)]);
+    expect(await resolveLabelSource(DB, 'true', 'true', SIGNER)).toBe('index');
+  });
+
+  it('reads the relay once the last complete walk is older than two hours, or never ran', async () => {
+    await runStatements(DB, [metaStatement(DB, 'labels_last_ok_at', nowSec() - 2 * LABEL_RECONCILE_INTERVAL_SECONDS - 60)]);
+    expect(await resolveLabelSource(DB, 'true', 'true', SIGNER)).toBe('relay');
+    await DB.exec("DELETE FROM report_index_meta WHERE key = 'labels_last_ok_at'");
+    expect(await resolveLabelSource(DB, 'true', 'true', SIGNER)).toBe('relay');
   });
 
   it('labelIndexReadsEnabled is true only for the exact string true', () => {

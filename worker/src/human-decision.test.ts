@@ -344,6 +344,10 @@ describe('human decision persistence', () => {
           ['e', 'target_event_xyz'],
         ],
       };
+      // The sync switch as a test needs it (null leaves it unset): decertifying
+      // the copy is sync's job.
+      const withSync = (env: object, sync: string | null = 'true') =>
+        (sync === null ? env : { ...env, LABEL_INDEX_SYNC: sync });
       const publish = (env: unknown) => worker.fetch(new Request('http://localhost/api/publish', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
@@ -401,14 +405,30 @@ describe('human decision persistence', () => {
           db: ReturnType<typeof createMockDB>['db'],
           body: unknown = resolutionBody,
           socket: typeof MockWebSocket = RejectingWebSocket,
+          sync: string | null = 'true',
         ) => {
           vi.stubGlobal('WebSocket', socket);
           return worker.fetch(new Request('http://localhost/api/publish', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
             body: JSON.stringify(body),
-          }), createEnv(db) as never, mockCtx);
+          }), withSync(createEnv(db), sync) as never, mockCtx);
         };
+
+        // With sync off no request reads the copy, and a certificate left from
+        // before goes stale (no walk refreshes it), so a refusal answers without
+        // waiting on D1.
+        it('with sync off, answers a relay refusal with no D1 meta write', async () => {
+          for (const sync of [null, 'false']) {
+            const { db, executed, sqlLog } = createMockDB();
+            const response = await publishWith(db, resolutionBody, RejectingWebSocket, sync);
+            expect(response.status, String(sync)).toBe(500);
+            expect(await response.json(), String(sync))
+              .toEqual({ success: false, error: 'blocked: no', recorded: true, reconciled: true });
+            expect([...executed, ...sqlLog.map(s => s.sql)].filter(sql => sql.includes('report_index_meta')), String(sync))
+              .toEqual([]);
+          }
+        });
 
         it('decertifies the copy for a resolution label, and answers as before', async () => {
           const { db, executed } = createMockDB();
@@ -515,11 +535,24 @@ describe('human decision persistence', () => {
           if (sql.includes('INSERT INTO resolution_labels')) throw new Error('d1 down');
           return realPrepare(sql);
         });
-        const response = await publish(createEnv(db));
+        const response = await publish(withSync(createEnv(db)));
         expect(response.status).toBe(200);
         expect(executed.filter(sql => /DELETE FROM report_index_meta/.test(sql) && sql.includes('labels_certified_at')))
           .toHaveLength(1);
         expect(labelInserts(sqlLog)).toHaveLength(0);
+      });
+
+      it('with sync off, a failed label write still answers success and writes no D1 meta', async () => {
+        const { db, sqlLog, executed } = createMockDB();
+        const realPrepare = db.prepare.getMockImplementation()!;
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        db.prepare.mockImplementation((sql: string) => {
+          if (sql.includes('INSERT INTO resolution_labels')) throw new Error('d1 down');
+          return realPrepare(sql);
+        });
+        const response = await publish(withSync(createEnv(db), null));
+        expect(response.status).toBe(200);
+        expect([...executed, ...sqlLog.map(s => s.sql)].filter(sql => sql.includes('report_index_meta'))).toEqual([]);
       });
 
       // Once the relay holds the label, the copy must record it or be
@@ -577,7 +610,7 @@ describe('human decision persistence', () => {
           return realPrepare(sql);
         });
         const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
-        const response = await publish(createEnv(db));
+        const response = await publish(withSync(createEnv(db)));
         const body = await response.json() as { success: boolean };
         expect(response.status).toBe(200);
         expect(body.success).toBe(true);

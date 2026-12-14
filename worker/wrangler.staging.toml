@@ -95,9 +95,10 @@ LABEL_INDEX_READS = "false"
 # Run the hourly label backfill/reconcile that fills this worker's D1 copy and,
 # after its first complete walk, certifies it (labels_certified_at). Off: no
 # hourly walk, and every request reads the relay whatever LABEL_INDEX_READS says.
-# Turning it off keeps an existing certificate (publish-time writes, and their
-# decertify on failure, still run), so turning it back on resumes copy reads
-# under that certificate at once. See docs/superpowers/plans/2026-12-14-label-index-reads.md.
+# Publish-time copy writes still run with it off, but a failed one no longer
+# decertifies. An existing certificate is kept, and with no walk to refresh it,
+# it goes stale within two hours (labels_last_ok_at); from then on reads use
+# the relay until a complete walk runs. See docs/superpowers/plans/2026-12-14-label-index-reads.md.
 LABEL_INDEX_SYNC = "false"
 RELAY_URL = "wss://relay.staging.divine.video"
 ENVIRONMENT = "staging"

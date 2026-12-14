@@ -803,6 +803,7 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
         metaStatement(DB, 'labels_certified_at', 1_700_000_000),
         metaStatement(DB, 'labels_certified_count', count),
         metaStatement(DB, 'labels_certified_signer', signerFingerprint(signer)),
+        metaStatement(DB, 'labels_last_ok_at', Math.floor(Date.now() / 1000)),
       ]);
     }
   }
@@ -927,6 +928,21 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
     }
   });
 
+  // A certificate whose last complete walk is over two hours old is not used.
+  it('a stale certificate: every label route reads the relay', async () => {
+    const filters = stubRelay(corpus());
+    await seedLabels(label(1, 150, ['e', E(3)]));
+    await certify(true, 1);
+    await runStatements(DB, [metaStatement(DB, 'labels_last_ok_at', Math.floor(Date.now() / 1000) - 3 * 3600)]);
+
+    for (const path of ['/api/reports?needs_attention=1', '/api/reports/resolved', '/api/resolution-label-targets']) {
+      const before = labelReqs(filters).length;
+      const body = await (await getWith(path, 'true')).json() as QueueBody;
+      expect(body.label_source, path).toBe('relay');
+      expect(labelReqs(filters).length, path).toBeGreaterThan(before);
+    }
+  });
+
   it('with the flag on and certified, the queue makes no relay label request', async () => {
     const filters = stubRelay(corpus());
     await seedLabels(label(1, 150, ['e', E(3)]));
@@ -1009,7 +1025,7 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
         kind: 1985, content: '',
         tags: [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['p', P1]],
       }),
-    }), { ...(env() as object), DB: failingWrites('resolution_labels'), LABEL_INDEX_READS: 'true' } as never, ctx);
+    }), { ...(env() as object), DB: failingWrites('resolution_labels'), LABEL_INDEX_READS: 'true', LABEL_INDEX_SYNC: 'true' } as never, ctx);
 
     expect(published.status).toBe(200);
     expect((await readMeta(DB)).labels_certified_at).toBeUndefined();

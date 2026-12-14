@@ -351,6 +351,13 @@ export function labelIndexReadsActive(readsFlag: string | undefined, syncFlag: s
  * both switches exactly 'true' (labelIndexReadsActive) AND labels_certified_at
  * set (the backfill finished): until then the copy may be missing labels, and a
  * missing label un-hides handled work. With either switch off, D1 is not touched.
+ *
+ * The certificate must also be fresh: labels_last_ok_at, the last complete
+ * walk, within LABEL_FRESHNESS_SECONDS of now. A doubt the worker failed to
+ * record (a publish whose copy write and decertify both failed) is repaired by
+ * the next complete walk; walks that keep failing, or sync turned off, would
+ * otherwise leave an old certificate in use indefinitely. Read in the same
+ * statement as the certificate and its signer (readMeta reads every key at once).
  * A meta read error propagates so the route answers 502: a source that cannot be
  * read must not quietly become the other one.
  *
@@ -371,8 +378,11 @@ export async function resolveLabelSource(
 ): Promise<LabelSource> {
   if (!labelIndexReadsActive(readsFlag, syncFlag) || !db || !signer) return 'relay';
   const meta = await readMeta(db);
+  const nowSec = Math.floor(Date.now() / 1000);
   return typeof meta.labels_certified_at === 'number'
     && meta.labels_certified_signer === signerFingerprint(signer)
+    && typeof meta.labels_last_ok_at === 'number'
+    && nowSec - meta.labels_last_ok_at <= LABEL_FRESHNESS_SECONDS
     ? 'index'
     : 'relay';
 }
@@ -403,6 +413,10 @@ export async function readLabelTargets(
 // retries) and the next hour tries again.
 export const LABEL_RECONCILE_PAGE_TIMEOUT_MS = 60000;
 export const LABEL_RECONCILE_INTERVAL_SECONDS = 3600;
+// How old the last complete walk may be for the copy to be read: two hourly
+// runs, so one failed or doubted run does not send reads to the relay, and a
+// short copy is used for about two hours at most.
+export const LABEL_FRESHNESS_SECONDS = 2 * LABEL_RECONCILE_INTERVAL_SECONDS;
 // A doubt stamped this long before a walk started still stops that walk
 // certifying. It covers two lags: doubts and walks run in different isolates,
 // whose clocks can differ a little; and the relay may not yet return a label it

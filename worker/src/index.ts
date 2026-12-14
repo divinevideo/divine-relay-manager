@@ -132,7 +132,8 @@ interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLo
   NOSTR_NSEC: string | SecretStoreSecret;
   RELAY_URL: string;
   // 'true' reads resolution labels from D1 instead of the relay, once labels_certified_at is set,
-  // and only while LABEL_INDEX_SYNC is also 'true' (labelIndexReadsActive).
+  // only while LABEL_INDEX_SYNC is also 'true' (labelIndexReadsActive), and only while the
+  // last complete walk is under two hours old (resolveLabelSource).
   LABEL_INDEX_READS?: string;
   // 'true' runs the hourly label backfill/reconcile that fills and certifies that copy.
   LABEL_INDEX_SYNC?: string;
@@ -1624,13 +1625,16 @@ async function handlePublish(
   const publishResult = await surviveDisconnect((async () => {
     const result = await publishToRelay(event, env.RELAY_URL);
     if (!env.DB || !isResolutionLabelEvent(event)) return result;
+    // Decertifying is sync's job. With sync off no request reads the copy, and a
+    // certificate left from before goes stale within two hours, since no walk
+    // refreshes labels_last_ok_at (resolveLabelSource). So a failure answers
+    // without waiting on a D1 meta write.
+    const syncOn = labelIndexSyncEnabled(env.LABEL_INDEX_SYNC);
     if (!result.success) {
       // A failed publish (not OK, a timeout, a closed socket) may still have
       // been stored by the relay, so the copy may now lack a label the relay
-      // holds: decertify it, as for a failed copy write below. Not gated on the
-      // switches: a certificate outlives sync being off, and must not come back
-      // trusted for a copy that missed labels meanwhile.
-      await decertifyLabelIndex(env.DB);
+      // holds: decertify it, as for a failed copy write below.
+      if (syncOn) await decertifyLabelIndex(env.DB);
       return result;
     }
     // After the relay accepted it. Non-critical: a failed write is logged and
@@ -1643,7 +1647,7 @@ async function handlePublish(
       await recordResolutionLabel(env.DB, event, Math.floor(Date.now() / 1000));
     } catch (err) {
       console.error('[handlePublish] Failed to record resolution label:', err);
-      await decertifyLabelIndex(env.DB);
+      if (syncOn) await decertifyLabelIndex(env.DB);
     }
     return result;
   })(), ctx);
