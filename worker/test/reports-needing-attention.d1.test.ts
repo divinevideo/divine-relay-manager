@@ -880,14 +880,15 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
     expect(metaSpy.mock.calls.some(([sql]) => String(sql).includes('report_index_meta') && /SELECT/i.test(String(sql)))).toBe(false);
   });
 
-  // Everything a certificate holds but labels_certified_at, so only that
-  // predicate keeps the queue off the copy.
+  // Everything a certificate holds but labels_certified_at (a fresh last
+  // complete walk included), so only that predicate keeps the queue off the copy.
   it('with the flag on but uncertified, the queue walks the relay', async () => {
     const filters = stubRelay(corpus());
     await seedLabels(label(1, 150, ['e', E(3)]));
     await runStatements(DB, [
       metaStatement(DB, 'labels_certified_count', 1),
       metaStatement(DB, 'labels_certified_signer', signerFingerprint(LABEL_SIGNER)),
+      metaStatement(DB, 'labels_last_ok_at', Math.floor(Date.now() / 1000)),
     ]);
 
     const body = await (await getWith('/api/reports?needs_attention=1', 'true')).json() as QueueBody;
