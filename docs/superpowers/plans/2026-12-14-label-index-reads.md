@@ -163,7 +163,7 @@ Accepted gaps, each with what it would cost if the call is wrong:
 - **Rows deleted mid-walk** (G4): the count is taken after the walk, so rows deleted during a walk could certify a short copy. No code deletes label rows.
 - **A warm isolate after a DROP TABLE** (G6): the isolate remembers its schema step and does not recreate the table, so every index read in that isolate fails with 502 until the isolate recycles or something decertifies the copy (a failed publish-time write does). Loud, never short.
 - **A label only the copy still holds** (G7): if the relay lost a label, a fallback to the relay no longer includes it, so its target can return to the queue; the browser keeps its last label answer for up to one 60 s poll. Falling back reads exactly what the relay path reads today.
-- **Publish-time write and decertify both fail (a D1 incident)**: the copy may be short until the next complete walk (up to an hour). Pending Matt.
+- **Publish-time write and decertify both fail (a D1 incident)**: the copy may be short until the next complete walk (up to an hour). A short set fails toward review: a just-resolved report reappears as needing attention; nothing unresolved is hidden. Accepted (Matt, 2026-12-14, ruling R10): a write-ahead marker on every publish is not worth it.
 - **Unreadable rows** (ruling R6, reversing the earlier skip ruling): an unreadable row now blocks the copy (502 once, then the relay) until the hourly walk repairs it. Cost if wrong: up to an hour of the relay path for a corruption that should not happen. An unreadable row the relay no longer has can't be repaired by the walk: it causes one loud 502 per hour until someone fixes the row by hand, and the resolved set is never short.
 
 ## Interaction with open PR #492
