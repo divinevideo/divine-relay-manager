@@ -977,7 +977,9 @@ describe('label backfill and reconcile', () => {
       };
     }],
     ['a frame reusing a seen id from another key', (own: SignedLabel[]) => {
-      const impostor = { ...JSON.parse(JSON.stringify(own[0])), pubkey: getPublicKey(otherKey) } as SignedLabel;
+      // A copy of the label at the cursor second (2000), so it is not newer
+      // than `until` and only the matcher can catch it.
+      const impostor = { ...JSON.parse(JSON.stringify(own[1])), pubkey: getPublicKey(otherKey) } as SignedLabel;
       return async (filter: Record<string, unknown>) => {
         const until = filter.until as number | undefined;
         const honest = own.filter(e => until === undefined || e.created_at <= until).slice(0, 2);

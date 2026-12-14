@@ -243,7 +243,9 @@ describe('walkRelayEvents', () => {
     // off-filter, not quietly skipped as a repeat.
     it('checks a frame with an already-seen id against the matcher', async () => {
       const corpus = own();
-      const impostor = { ...JSON.parse(JSON.stringify(corpus[0])), pubkey: 'f'.repeat(64) } as NostrEvent;
+      // A copy of the row at the cursor second (200), so it is not newer than
+      // `until` and only the matcher can catch it.
+      const impostor = { ...JSON.parse(JSON.stringify(corpus[1])), pubkey: 'f'.repeat(64) } as NostrEvent;
       const fetchPage = async (filter: Record<string, unknown>) => {
         const until = filter.until as number | undefined;
         const honest = corpus.filter(e => until === undefined || e.created_at <= until).slice(0, 2);
