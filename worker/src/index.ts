@@ -3897,13 +3897,23 @@ async function publishToRelay(
     try {
       const ws = new WebSocket(relayUrl);
       let resolved = false;
+      // Answers once, before closing the socket: closing is cleanup, and a
+      // close that throws must not leave the publish unanswered.
+      const settle = (result: { success: boolean; error?: string }, close: boolean) => {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(timeout);
+        resolve(result);
+        if (!close) return;
+        try {
+          ws.close();
+        } catch (error) {
+          console.error('[publishToRelay] closing the socket failed:', errorNameOnly(error));
+        }
+      };
 
       const timeout = setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
-          ws.close();
-          resolve({ success: false, error: 'Timeout connecting to relay' });
-        }
+        settle({ success: false, error: 'Timeout connecting to relay' }, true);
       }, 10000);
 
       ws.addEventListener('open', () => {
@@ -3911,39 +3921,27 @@ async function publishToRelay(
       });
 
       ws.addEventListener('message', (msg) => {
+        let data: unknown;
         try {
-          const data = JSON.parse(msg.data as string);
-          // Only the OK for this event counts (NIP-01: ["OK", <event id>, ...]).
-          // Any other is ignored, and the timeout still applies.
-          if (data[0] === 'OK' && data[1] === event.id) {
-            clearTimeout(timeout);
-            resolved = true;
-            ws.close();
-            if (data[2] === true) {
-              resolve({ success: true });
-            } else {
-              resolve({ success: false, error: data[3] || 'Relay rejected event' });
-            }
-          }
+          data = JSON.parse(msg.data as string);
         } catch {
-          // Ignore parse errors for other messages
+          return; // Not JSON: not an answer to this publish.
         }
+        // Only the OK for this event counts (NIP-01: ["OK", <event id>, <true|false>,
+        // <message>], an array). Any other frame is ignored, and the timeout
+        // still applies.
+        if (!Array.isArray(data) || data[0] !== 'OK' || data[1] !== event.id) return;
+        settle(data[2] === true
+          ? { success: true }
+          : { success: false, error: typeof data[3] === 'string' && data[3] ? data[3] : 'Relay rejected event' }, true);
       });
 
       ws.addEventListener('error', (_err) => {
-        if (!resolved) {
-          clearTimeout(timeout);
-          resolved = true;
-          resolve({ success: false, error: 'WebSocket error' });
-        }
+        settle({ success: false, error: 'WebSocket error' }, false);
       });
 
       ws.addEventListener('close', () => {
-        if (!resolved) {
-          clearTimeout(timeout);
-          resolved = true;
-          resolve({ success: false, error: 'Connection closed before OK received' });
-        }
+        settle({ success: false, error: 'Connection closed before OK received' }, false);
       });
     } catch (error) {
       resolve({ success: false, error: error instanceof Error ? error.message : 'Unknown error' });

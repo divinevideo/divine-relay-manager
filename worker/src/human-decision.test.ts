@@ -468,6 +468,63 @@ describe('human decision persistence', () => {
           expect(labelInserts(sqlLog)).toHaveLength(1);
         });
 
+        // NIP-01: an OK is an array. An object with the same positions is not
+        // one, so it is ignored like any other frame and the publish times out:
+        // a failed publish, with no copy write.
+        it('ignores an OK-shaped object that is not an array, timing out with no copy write', async () => {
+          class ObjectOkWebSocket extends MockWebSocket {
+            send(data: string): void {
+              const parsed = JSON.parse(data);
+              if (parsed[0] === 'EVENT') {
+                (this as unknown as { emit: (t: string, e: unknown) => void })
+                  .emit('message', { data: JSON.stringify({ 0: 'OK', 1: parsed[1].id, 2: true, 3: '' }) });
+              } else super.send(data);
+            }
+          }
+          const { db, sqlLog, executed } = createMockDB();
+          vi.useFakeTimers();
+          try {
+            const pending = publishWith(db, resolutionBody, ObjectOkWebSocket);
+            await vi.advanceTimersByTimeAsync(10_000);
+            const response = await pending;
+            expect(response.status).toBe(500);
+            expect(await response.json()).toMatchObject({ success: false, error: 'Timeout connecting to relay' });
+          } finally {
+            vi.useRealTimers();
+          }
+          expect(labelInserts(sqlLog)).toHaveLength(0);
+          expect(executed.filter(isDecertify)).toHaveLength(1);
+        });
+
+        // Closing the socket is cleanup. A close that throws after the relay's
+        // OK must not leave the publish unanswered (its timeout is already
+        // cleared): the OK still decides the result.
+        it('still answers after an OK when closing the socket throws', async () => {
+          class ThrowingCloseWebSocket extends MockWebSocket {
+            close(): void { throw new Error('close failed'); }
+          }
+          for (const [socket, status] of [
+            [ThrowingCloseWebSocket, 200],
+            [class extends ThrowingCloseWebSocket {
+              send(data: string): void {
+                const parsed = JSON.parse(data);
+                if (parsed[0] === 'EVENT') {
+                  (this as unknown as { emit: (t: string, e: unknown) => void })
+                    .emit('message', { data: JSON.stringify(['OK', parsed[1].id, false, 'blocked: no']) });
+                } else super.send(data);
+              }
+            }, 500],
+          ] as const) {
+            const { db, sqlLog } = createMockDB();
+            const answered = await Promise.race([
+              publishWith(db, resolutionBody, socket).then(r => r.status),
+              new Promise(resolve => setTimeout(() => resolve('no answer'), 200)),
+            ]);
+            expect(answered).toBe(status);
+            expect(labelInserts(sqlLog)).toHaveLength(status === 200 ? 1 : 0);
+          }
+        });
+
         it('answers exactly the same when the decertify itself fails', async () => {
           const { db } = createMockDB();
           const realPrepare = db.prepare.getMockImplementation()!;
