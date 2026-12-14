@@ -1000,6 +1000,78 @@ describe('label backfill and reconcile', () => {
     expect(line).toContain('decertified=off_filter');
   });
 
+  // Before certifying, the walk reads every stored row for its key with the
+  // reader's own check. A row the reader would refuse blocks certification, so
+  // the walk never certifies a copy whose next read fails with 502 (and the
+  // walk after that would certify it again).
+  for (const [name, damage] of [
+    // The relay no longer returns this label, so the walk cannot repair it.
+    ['a damaged row the relay no longer returns', (_good: SignedLabel) => ({ id: hex(4242), json: '{' })],
+    // SQLite reads the first of two `tags` keys, JSON.parse the last, so the
+    // repair condition sees a readable row and the reader does not.
+    ['a row with two tags keys, the last unreadable', (good: SignedLabel) => ({
+      id: good.id, json: JSON.stringify(good).replace(/}$/, ',"tags":"x"}'),
+    })],
+  ] as const) {
+    it(`${name} blocks certification and causes no 502 loop`, async () => {
+      const good = signed(1, 3001);
+      const { id: damagedId, json } = damage(good);
+      await DB.prepare(
+        `INSERT INTO resolution_labels (label_id, created_at, signer_pubkey, event_json, source, recorded_at)
+         VALUES (?, 3001, ?, ?, 'publish', 5000)`,
+      ).bind(damagedId, WORKER_SIGNER, json).run();
+      await runStatements(DB, [metaStatement(DB, 'labels_last_ok_at', NOW - 3600)]);
+
+      const result = await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([good]).fetchPage });
+
+      expect(result.complete).toBe(true);
+      expect(result.certifiedNow).toBe(false);
+      const meta = await readMeta(DB);
+      expect(meta.labels_certified_at).toBeUndefined();
+      expect(meta.labels_certified_count).toBeUndefined();
+      expect(meta.labels_last_ok_at).toBe(NOW - 3600);
+      expect(await resolveLabelSource(DB, 'true', 'true', WORKER_SIGNER)).toBe('relay');
+      const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+        .find(l => l.startsWith('[label-reconcile]'));
+      expect(line).toMatch(/unreadableRows=1 .*certifyBlocked=unreadable/);
+      expect(line).not.toContain(damagedId);
+    });
+  }
+
+  // An existing certificate is not refreshed either: its count and last_ok stay,
+  // so it goes stale rather than being renewed over a row the reader refuses.
+  it('a row the reader would refuse keeps an existing certificate from being refreshed', async () => {
+    const good = signed(1, 3001);
+    await recordResolutionLabel(DB, good, NOW - 7200);
+    await DB.prepare(
+      `INSERT INTO resolution_labels (label_id, created_at, signer_pubkey, event_json, source, recorded_at)
+       VALUES (?, 3001, ?, '{', 'publish', 5000)`,
+    ).bind(hex(4242), WORKER_SIGNER).run();
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_at', NOW - 7200),
+      metaStatement(DB, 'labels_certified_count', 1),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint(WORKER_SIGNER)),
+      metaStatement(DB, 'labels_last_ok_at', NOW - 3600),
+    ]);
+
+    await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([good]).fetchPage });
+
+    const meta = await readMeta(DB);
+    expect(meta.labels_certified_count).toBe(1);
+    expect(meta.labels_last_ok_at).toBe(NOW - 3600);
+  });
+
+  it('does not certify when the check of stored rows cannot read them', async () => {
+    const db = faultyDb({ failPrepare: sql => /SELECT label_id, event_json FROM resolution_labels/.test(sql) });
+    const result = await runLabelReconcile({ ...env, DB: db }, NOW, { fetchPage: corpusFetch([signed(1, 3001)]).fetchPage });
+    expect(result.certifiedNow).toBe(false);
+    expect((await readMeta(DB)).labels_last_ok_at).toBeUndefined();
+    const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toMatch(/certifyBlocked=row_check_failed/);
+    expect(line).not.toContain('count failed');
+  });
+
   it('does not certify when a page fails', async () => {
     await runStatements(DB, [metaStatement(DB, 'labels_last_ok_at', NOW - 3600)]);
     const corpus = [signed(1, 3001), signed(2, 3002), signed(3, 3003)];

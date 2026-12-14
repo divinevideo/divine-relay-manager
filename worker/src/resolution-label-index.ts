@@ -80,6 +80,22 @@ const UNREADABLE_STORED_ROW = `CASE WHEN json_valid(resolution_labels.event_json
  * never as a quiet gap. Signatures are not verified at read time (cost): each
  * row was verified, or signed by the worker, when it was written.
  */
+/**
+ * The stored row's label, or null when the reader cannot use it (see
+ * isReadableStoredLabel). The one check of a stored row: the index read and
+ * the reconcile's check before certifying both use it, so the walk never
+ * certifies a copy the read would refuse.
+ */
+function readStoredLabel(row: { label_id: string; event_json: string }, signerHex: string): ResolutionLabelEvent | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.event_json);
+  } catch {
+    return null;
+  }
+  return isReadableStoredLabel(parsed, row.label_id, signerHex) ? parsed as ResolutionLabelEvent : null;
+}
+
 function isReadableStoredLabel(parsed: unknown, labelId: string, signer: string): boolean {
   // No separate top-level check: null, a number or an array has no tags array,
   // so it fails here like any other malformed event.
@@ -305,16 +321,9 @@ export async function readLabelTargetsFromIndex(
   let oldestCovered: number | null = null;
   for (const row of results) {
     if (oldestCovered === null || row.created_at < oldestCovered) oldestCovered = row.created_at;
-    try {
-      const parsed: unknown = JSON.parse(row.event_json);
-      if (isReadableStoredLabel(parsed, row.label_id, signerHex)) {
-        events.push(parsed as ResolutionLabelEvent);
-        continue;
-      }
-    } catch {
-      // Does not parse: unreadable, counted below.
-    }
-    unreadable++;
+    const event = readStoredLabel(row, signerHex);
+    if (event) events.push(event);
+    else unreadable++;
   }
   if (unreadable > 0) {
     console.error(`[label-index] ${unreadable} unreadable row(s) in the copy; decertifying`);
@@ -546,7 +555,9 @@ export interface LabelReconcileEnv {
  * (WalkOptions.matches), so they cannot steer it, but a relay that does not
  * apply the filter cannot prove the copy whole (certifyBlocked=off_filter).
  * Either kind of frame also decertifies a copy certified for the walking key
- * (decertified=rejected or off_filter), on the page it arrives.
+ * (decertified=rejected or off_filter), on the page it arrives. Nor, last, does
+ * a walk that finds a stored row for its key the reader would refuse
+ * (readStoredLabel): it logs unreadableRows and certifyBlocked=unreadable.
  *
  * A failed or truncated walk keeps the rows its finished pages inserted
  * (harmless: each is a real, signed label) and writes none of them.
@@ -665,7 +676,29 @@ export async function runLabelReconcile(
     : rejected > 0 ? 'rejected'
     : offFilter > 0 ? 'off_filter'
     : undefined;
+  // Every stored row for this key, through the reader's own check: a row the
+  // reader would refuse (one the relay no longer returns, so the walk could not
+  // repair it, or one SQLite and JSON.parse read differently, such as two `tags`
+  // keys) means the next read fails with 502. Not certifying, or refreshing the
+  // count or labels_last_ok_at, ends that 502-then-recertify cycle: the copy
+  // stays on the relay path until someone fixes the row.
+  let unreadableRows: number | undefined;
+  let rowCheck: 'unreadable' | 'row_check_failed' | undefined;
   if (complete && !certifyBlocked) {
+    try {
+      const { results } = await env.DB
+        .prepare('SELECT label_id, event_json FROM resolution_labels WHERE signer_pubkey = ?')
+        .bind(lower(signer))
+        .all<{ label_id: string; event_json: string }>();
+      unreadableRows = (results ?? []).filter(row => !readStoredLabel(row, lower(signer))).length;
+      if (unreadableRows > 0) rowCheck = 'unreadable';
+    } catch (error) {
+      console.error('[label-reconcile] checking the stored rows failed:', errorNameOnly(error));
+      rowCheck = 'row_check_failed';
+    }
+  }
+
+  if (complete && !certifyBlocked && !rowCheck) {
     // Every write below holds only if no doubt was stamped since the walk began
     // (NO_DOUBT_SINCE, checked inside the same batch, so a doubt cannot land
     // between the check and the write).
@@ -734,8 +767,9 @@ export async function runLabelReconcile(
     + (stopReason ? ` stopReason=${stopReason}` : '')
     + (failure ? ` failed=${failure}` : '')
     + (absentCountFailure ? ` absentCountFailed=${absentCountFailure}` : '')
+    + (unreadableRows ? ` unreadableRows=${unreadableRows}` : '')
     + (doubtedDuringWalk ? ' doubtedDuringWalk=true' : '')
-    + (certifyBlocked ? ` certifyBlocked=${certifyBlocked}` : '')
+    + (certifyBlocked || rowCheck ? ` certifyBlocked=${certifyBlocked ?? rowCheck}` : '')
     + (decertified ? ` decertified=${decertified}` : '')
     + (decertifyFailed ? ' decertifyFailed=true' : ''),
   );
