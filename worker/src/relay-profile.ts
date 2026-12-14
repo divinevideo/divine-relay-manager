@@ -67,7 +67,10 @@ export async function queryRelay(
       ws.addEventListener('message', (msg) => {
         if (resolved) return;
         try {
-          const data = JSON.parse(msg.data as string);
+          const data: unknown = JSON.parse(msg.data as string);
+          // NIP-01 frames are arrays; an object with the same numeric keys is
+          // not one, and must not end the read (a false EOSE) or add an event.
+          if (!Array.isArray(data)) return;
           if (data[0] === 'EVENT' && data[1] === subId) {
             // A text frame: JSON.parse above has already read it as a string.
             const frameBytes = (msg.data as string).length;

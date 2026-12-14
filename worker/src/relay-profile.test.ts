@@ -318,6 +318,24 @@ describe('queryRelay partial reads and late frames', () => {
     expect(res.events).toEqual([EVENT_A]);
   });
 
+  // NIP-01 frames are arrays. An object with the same numeric keys is not one:
+  // taking it as EOSE would end the read before the real events arrive, and a
+  // walk would read that as a confirmed empty page.
+  it('ignores objects posing as EVENT, EOSE or CLOSED frames', async () => {
+    const relay = scriptedRelay();
+    const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test');
+    await relay.ready;
+    relay.message({ 0: 'EVENT', 1: relay.subId, 2: LATE });
+    relay.message({ 0: 'CLOSED', 1: relay.subId, 2: 'error: fake' });
+    relay.message({ 0: 'EOSE', 1: relay.subId });
+    relay.message(['EVENT', relay.subId, EVENT_A]);
+    relay.message(['EOSE', relay.subId]);
+
+    const res = await pending;
+    expect(res).toMatchObject({ success: true, complete: true });
+    expect(res.events).toEqual([EVENT_A]);
+  });
+
   it('hands back the events received before the read timed out', async () => {
     vi.useFakeTimers();
     const relay = scriptedRelay();
