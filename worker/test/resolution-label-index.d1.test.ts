@@ -10,6 +10,7 @@ import {
 } from '../src/resolution-labels';
 import {
   claimLabelReconcile,
+  decertifyLabelIndex,
   LABEL_COPY_SHORT,
   LABEL_COPY_UNREADABLE,
   LABEL_RECONCILE_PAGE_TIMEOUT_MS,
@@ -278,11 +279,15 @@ describe('label backfill and reconcile', () => {
     }, key) as SignedLabel;
 
   // A relay page over a fixed corpus: newest first, `until` inclusive, `limit` honoured.
-  function corpusFetch(corpus: SignedLabel[], opts: { failOnCall?: number } = {}) {
+  function corpusFetch(
+    corpus: SignedLabel[],
+    opts: { failOnCall?: number; beforeCall?: (call: number) => Promise<void> } = {},
+  ) {
     const sorted = [...corpus].sort((a, b) => b.created_at - a.created_at);
     const filters: Array<Record<string, unknown>> = [];
     const fetchPage = async (filter: Record<string, unknown>) => {
       filters.push(filter);
+      await opts.beforeCall?.(filters.length);
       if (opts.failOnCall === filters.length) throw new Error('page failed');
       const until = filter.until as number | undefined;
       const rows = sorted.filter(e => until === undefined || e.created_at <= until);
@@ -362,6 +367,85 @@ describe('label backfill and reconcile', () => {
       expect(read.targets.map(t => t.value)).toEqual([hex(300001)]);
     });
   }
+
+  // A doubt (a missed publish-time write, or a read that found the copy short)
+  // can land while a walk is running. The walk may already be past the newest
+  // labels, so it cannot prove the copy whole: it must not certify. The next
+  // walk, started after the doubt, can.
+  describe('a doubt during the walk', () => {
+    const T0 = 1_797_000_000;
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(T0 * 1000);
+    });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it('a walk that saw a decertify on its second page does not certify; a later clean walk does', async () => {
+      const corpus = [signed(1, 3001), signed(2, 3002), signed(3, 3003)];
+      await runStatements(DB, [metaStatement(DB, 'labels_last_ok_at', NOW - 3600)]);
+      // The clock moves during the walk: the doubt lands 10 s in, and the walk
+      // ends minutes later. Only a bound taken at the walk's start catches it.
+      const { fetchPage } = corpusFetch(corpus, {
+        beforeCall: async (call) => {
+          if (call !== 2) return;
+          vi.setSystemTime((T0 + 10) * 1000);
+          await decertifyLabelIndex(DB);
+          vi.setSystemTime((T0 + 300) * 1000);
+        },
+      });
+
+      const doubted = await runLabelReconcile(env, NOW, { fetchPage, pageSize: 2 });
+
+      expect(doubted.complete).toBe(true);
+      expect(doubted.certifiedNow).toBe(false);
+      const meta = await readMeta(DB);
+      expect(meta.labels_certified_at).toBeUndefined();
+      expect(meta.labels_certified_count).toBeUndefined();
+      expect(meta.labels_last_ok_at).toBe(NOW - 3600);
+      const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+        .find(l => l.startsWith('[label-reconcile]'));
+      expect(line).toMatch(/certifiedNow=false/);
+      expect(line).toMatch(/doubtedDuringWalk/);
+
+      vi.setSystemTime((T0 + 3600) * 1000);
+      const clean = await runLabelReconcile(env, NOW + 3600, { fetchPage: corpusFetch(corpus).fetchPage, pageSize: 2 });
+      expect(clean.certifiedNow).toBe(true);
+      const after = await readMeta(DB);
+      expect(after.labels_certified_at).toBe(NOW + 3600);
+      expect(after.labels_certified_count).toBe(3);
+      expect(after.labels_last_ok_at).toBe(NOW + 3600);
+    });
+
+    it('a doubt also undoes a certification the copy held when the walk began', async () => {
+      await runStatements(DB, [metaStatement(DB, 'labels_certified_at', NOW - 7200), metaStatement(DB, 'labels_certified_count', 0)]);
+      const { fetchPage } = corpusFetch([signed(1, 3001), signed(2, 3002), signed(3, 3003)], {
+        beforeCall: async (call) => { if (call === 2) await decertifyLabelIndex(DB); },
+      });
+
+      const result = await runLabelReconcile(env, NOW, { fetchPage, pageSize: 2 });
+
+      expect(result.complete).toBe(true);
+      expect(result.certifiedNow).toBe(false);
+      expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+    });
+
+    // Doubts and walks run in different isolates, whose clocks can differ by a
+    // little: a doubt stamped just before the walk's start still blocks it.
+    it('a doubt stamped up to a minute before the walk began still blocks certification', async () => {
+      await decertifyLabelIndex(DB);
+      vi.setSystemTime((T0 + 30) * 1000);
+
+      const result = await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([signed(1, 3001)]).fetchPage });
+
+      expect(result.certifiedNow).toBe(false);
+      expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+    });
+
+    it('records when the copy was doubted', async () => {
+      await decertifyLabelIndex(DB);
+      expect((await readMeta(DB)).labels_doubt_at).toBe(T0);
+    });
+  });
 
   it('adds a label whose publish-time write failed', async () => {
     const recorded = signed(1, 3001);

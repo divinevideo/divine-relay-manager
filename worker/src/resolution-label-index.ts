@@ -184,6 +184,10 @@ export async function readLabelTargetsFromIndex(
  * label set read from it would be short, and a short set puts handled reports
  * back in front of moderators.
  *
+ * Also stamps labels_doubt_at, in the same batch. A walk already running may be
+ * past the label behind the doubt, so runLabelReconcile does not certify when a
+ * doubt is stamped at or after its start (see LABEL_DOUBT_MARGIN_SECONDS).
+ *
  * Best effort and never throws: its callers are already answering (or failing)
  * for their own reason. A failure is logged with the error name only.
  */
@@ -191,7 +195,10 @@ export async function decertifyLabelIndex(db: D1Database): Promise<void> {
   try {
     // The count goes with it: it describes the certified copy, and is written
     // again by the walk that recertifies.
-    await db.prepare(`DELETE FROM report_index_meta WHERE key IN ('labels_certified_at', 'labels_certified_count')`).run();
+    await db.batch([
+      db.prepare(`DELETE FROM report_index_meta WHERE key IN ('labels_certified_at', 'labels_certified_count')`),
+      metaStatement(db, 'labels_doubt_at', Math.floor(Date.now() / 1000)),
+    ]);
   } catch (error) {
     console.error('[label-index] decertify failed:', errorNameOnly(error));
   }
@@ -267,6 +274,14 @@ export async function readLabelTargets(
 // retries) and the next hour tries again.
 export const LABEL_RECONCILE_PAGE_TIMEOUT_MS = 60000;
 export const LABEL_RECONCILE_INTERVAL_SECONDS = 3600;
+// A doubt stamped this long before a walk started still stops that walk
+// certifying. Doubts and walks run in different isolates, whose clocks can differ
+// a little; erring early only delays certification to the next hour.
+export const LABEL_DOUBT_MARGIN_SECONDS = 60;
+
+// True when no doubt (labels_doubt_at) is stamped at or after the bound passed.
+const NO_DOUBT_SINCE = `NOT EXISTS (
+  SELECT 1 FROM report_index_meta WHERE key = 'labels_doubt_at' AND value >= ?)`;
 
 /**
  * The sync switch (LABEL_INDEX_SYNC): only the exact string 'true' turns the
@@ -327,9 +342,12 @@ export interface LabelReconcileEnv {
  *
  * Only a complete walk proves the copy holds every label, so only a complete walk
  * writes labels_last_ok_at and labels_certified_count, and certifies the copy
- * (labels_certified_at) if it is not yet certified. A failed or truncated walk
- * keeps the rows its finished pages inserted (harmless: each is a real, signed
- * label) and writes none of the three.
+ * (labels_certified_at) if it is not yet certified. Even a complete walk writes
+ * none of them when the copy was doubted after the walk began (decertifyLabelIndex
+ * stamps labels_doubt_at): the walk may have passed the label behind the doubt.
+ * It logs doubtedDuringWalk=true, and the next hour's walk certifies. A failed
+ * or truncated walk keeps the rows its finished pages inserted (harmless: each is
+ * a real, signed label) and writes none of the three.
  *
  * Rows the relay no longer returns are counted, never deleted: a label the relay
  * lost still records a moderator's decision. The one log line carries counts only,
@@ -346,6 +364,10 @@ export async function runLabelReconcile(
     return { complete: false, seen: 0, added: 0, certifiedNow: false };
   }
 
+  // Before anything is read: a doubt stamped from here on (less the margin)
+  // means this walk cannot prove the copy whole.
+  const walkStartSec = Math.floor(Date.now() / 1000);
+  const doubtBound = walkStartSec - LABEL_DOUBT_MARGIN_SECONDS;
   const certified = typeof (await readMeta(env.DB)).labels_certified_at === 'number';
   const source: ResolutionLabelSource = certified ? 'reconcile' : 'backfill';
   let seen = 0;
@@ -377,28 +399,46 @@ export async function runLabelReconcile(
   }
 
   let certifiedNow = false;
+  let doubtedDuringWalk = false;
   let absent: number | 'unknown' = 'unknown';
   let absentCountFailure: string | undefined;
   if (complete) {
-    const [, certify] = await env.DB.batch([
-      metaStatement(env.DB, 'labels_last_ok_at', nowSec),
+    // Every write below holds only if no doubt was stamped since the walk began
+    // (NO_DOUBT_SINCE, checked inside the same batch, so a doubt cannot land
+    // between the check and the write).
+    const [, certify, , doubt] = await env.DB.batch([
+      env.DB
+        .prepare(
+          `INSERT INTO report_index_meta (key, value) SELECT 'labels_last_ok_at', ? WHERE ${NO_DOUBT_SINCE}
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        )
+        .bind(nowSec, doubtBound),
       // Set only if unset: certification records when the copy was first proven whole.
       env.DB
-        .prepare(`INSERT INTO report_index_meta (key, value) VALUES ('labels_certified_at', ?) ON CONFLICT(key) DO NOTHING`)
-        .bind(nowSec),
+        .prepare(
+          `INSERT INTO report_index_meta (key, value) SELECT 'labels_certified_at', ? WHERE ${NO_DOUBT_SINCE}
+           ON CONFLICT(key) DO NOTHING`,
+        )
+        .bind(nowSec, doubtBound),
       // The signer's row count now that the copy is proven whole. Every complete
       // walk rewrites it; readLabelTargetsFromIndex fails any read that finds
       // fewer rows. In the same batch, so the count is never newer or older than
-      // the certification it goes with.
+      // the certification it goes with. A subquery, not an aggregate over the
+      // WHERE, so a doubted walk writes no row at all (not a count of 0).
       env.DB
         .prepare(
           `INSERT INTO report_index_meta (key, value)
-             SELECT 'labels_certified_count', COUNT(*) FROM resolution_labels WHERE signer_pubkey = ?
+             SELECT 'labels_certified_count', (SELECT COUNT(*) FROM resolution_labels WHERE signer_pubkey = ?)
+             WHERE ${NO_DOUBT_SINCE}
            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
         )
-        .bind(lower(signer)),
+        .bind(lower(signer), doubtBound),
+      env.DB
+        .prepare(`SELECT 1 AS doubted FROM report_index_meta WHERE key = 'labels_doubt_at' AND value >= ?`)
+        .bind(doubtBound),
     ]);
     certifiedNow = certify.meta?.changes === 1;
+    doubtedDuringWalk = (doubt.results?.length ?? 0) > 0;
     // Every label this walk stored is now in the table, so the signer's rows
     // beyond those are the ones the relay did not return. Only a diagnostic, read
     // after certification is committed: a failed count leaves it unknown and must
@@ -419,7 +459,8 @@ export async function runLabelReconcile(
     + ` certifiedNow=${certifiedNow} absentFromRelay=${absent}`
     + (stopReason ? ` stopReason=${stopReason}` : '')
     + (failure ? ` failed=${failure}` : '')
-    + (absentCountFailure ? ` absentCountFailed=${absentCountFailure}` : ''),
+    + (absentCountFailure ? ` absentCountFailed=${absentCountFailure}` : '')
+    + (doubtedDuringWalk ? ' doubtedDuringWalk=true' : ''),
   );
   return { complete, seen, added, certifiedNow };
 }
