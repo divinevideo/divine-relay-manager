@@ -798,10 +798,16 @@ export async function fetchReportsByTarget(
 // come from the relay, so the label source does not change it. The response's
 // `counts` are deliberately not read: every number the queue shows is counted
 // from the rows it renders. Nor is `resolution_truncated`, which is about
-// labels: the queue's own label read (/api/resolution-label-targets) reads the
-// same label source, the relay walk or Relay Manager's copy, and its own
-// `truncated` already says so. The copy is read whole, so under it those two
-// label flags are false; the reports flag is not affected.
+// labels: the queue takes its label coverage from its own label poll
+// (/api/resolution-label-targets) and that poll's `truncated`. The feed and the
+// poll pick their label sources separately, per request, so around a source
+// change (a switch-on, a decertify, a recertify) they can differ for one cycle:
+// the feed built from Relay Manager's copy (never truncated) while the poll
+// walked a truncated relay, or the reverse. The reports flag is not affected.
+//
+// A label source that cannot be read answers 502. With nothing loaded yet the
+// queue shows its blocking error; on a later poll it keeps its last good data
+// and marks the source stale.
 //
 // Each request picks its label source on its own, so the queue and history can
 // differ whenever the source changes (a switch-on, a decertify, a recertify).
