@@ -188,6 +188,26 @@ async function writeReconcilePage(
   return { inserted, repaired };
 }
 
+// D1 binds at most 100 parameters to a statement.
+const IDS_PER_LOOKUP = 100;
+
+/** How many of `labels` (distinct ids) the copy does not hold. One batch. */
+async function countMissingLabels(db: D1Database, labels: readonly SignedLabel[]): Promise<number> {
+  const ids = [...new Set(labels.filter(isResolutionLabel).map(l => lower(l.id)))];
+  if (ids.length === 0) return 0;
+  const statements: D1PreparedStatement[] = [];
+  for (let i = 0; i < ids.length; i += IDS_PER_LOOKUP) {
+    const chunk = ids.slice(i, i + IDS_PER_LOOKUP);
+    statements.push(
+      db.prepare(`SELECT COUNT(*) AS held FROM resolution_labels WHERE label_id IN (${chunk.map(() => '?').join(', ')})`)
+        .bind(...chunk),
+    );
+  }
+  const results = await db.batch(statements);
+  const held = results.reduce((sum, r) => sum + ((r.results as Array<{ held: number }>)[0]?.held ?? 0), 0);
+  return ids.length - held;
+}
+
 export async function recordResolutionLabel(db: D1Database, event: SignedLabel, nowSec: number): Promise<void> {
   await runStatements(db, resolutionLabelStatements(db, [event], 'publish', nowSec));
 }
@@ -308,9 +328,11 @@ export async function readLabelTargetsFromIndex(
  * doubt is stamped at or after its start (see LABEL_DOUBT_MARGIN_SECONDS).
  *
  * Best effort and never throws: its callers are already answering (or failing)
- * for their own reason. A failure is logged with the error name only.
+ * for their own reason. A failure is logged with the error name only. Returns
+ * whether it took effect, for runLabelReconcile, which must not go on writing
+ * to a copy that still reads as whole.
  */
-export async function decertifyLabelIndex(db: D1Database): Promise<void> {
+export async function decertifyLabelIndex(db: D1Database): Promise<boolean> {
   try {
     // The count goes with it: it describes the certified copy, and is written
     // again by the walk that recertifies.
@@ -323,8 +345,10 @@ export async function decertifyLabelIndex(db: D1Database): Promise<void> {
          ON CONFLICT(key) DO UPDATE SET value = MAX(report_index_meta.value, excluded.value)`,
       ).bind(Math.floor(Date.now() / 1000)),
     ]);
+    return true;
   } catch (error) {
     console.error('[label-index] decertify failed:', errorNameOnly(error));
+    return false;
   }
 }
 
@@ -509,12 +533,16 @@ export interface LabelReconcileEnv {
  * them.
  *
  * The walk itself decertifies the copy (stamping a doubt, so it cannot certify
- * either) when the copy was certified for the walking key as it began and the
- * walk inserts a label
- * the copy lacked: the copy was short while certified (decertified=inserted).
- * Replacing an unreadable stored row is a repair, not a missing label, and does
- * not count. It also decertifies when a page's D1 write fails, since that page
- * may have held labels the copy lacks (decertified=write_failed).
+ * either) when the copy was certified for the walking key as it began and a
+ * page holds a label the copy lacks: the copy was short while certified
+ * (decertified=inserted). It finds those labels before writing the page and
+ * decertifies first, so no read sees the copy whole while the insert is in
+ * flight. If that decertify fails, the walk stops there, writing nothing more
+ * and certifying nothing (decertifyFailed=true): the certificate then goes
+ * stale on its own. Replacing an unreadable stored row is a repair, not a
+ * missing label, and does not count. It also decertifies when a page's D1 write
+ * fails, since that page may have held labels the copy lacks
+ * (decertified=write_failed).
  *
  * Rows the relay no longer returns are counted, never deleted: a label the relay
  * lost still records a moderator's decision. The one log line carries counts only,
@@ -546,6 +574,7 @@ export async function runLabelReconcile(
   let added = 0;
   let repaired = 0;
   let decertified: 'inserted' | 'write_failed' | undefined;
+  let decertifyFailed = false;
   let rejected = 0;
   let complete = false;
   let stopReason: string | undefined;
@@ -560,22 +589,36 @@ export async function runLabelReconcile(
         // relay that ignores `authors` cannot put another key's label in the copy.
         const mine = events.filter(e => e.pubkey === signer && isResolutionLabel(e));
         stored += mine.length;
+        // Decertifies, or stops the walk: a copy that still reads as whole must
+        // not go on taking writes.
+        const doubt = async (reason: 'inserted' | 'write_failed') => {
+          if (await decertifyLabelIndex(env.DB)) {
+            decertified = reason;
+            return;
+          }
+          decertifyFailed = true;
+          throw new Error('Label copy could not be decertified');
+        };
+        let missing = 0;
         let written: { inserted: number; repaired: number };
+        try {
+          if (certified && !decertified) missing = await countMissingLabels(env.DB, mine);
+        } catch (error) {
+          if (!decertified) await doubt('write_failed');
+          throw error;
+        }
+        if (missing > 0) await doubt('inserted');
         try {
           written = await writeReconcilePage(env.DB, mine, source, nowSec);
         } catch (error) {
-          if (!decertified) {
-            decertified = 'write_failed';
-            await decertifyLabelIndex(env.DB);
-          }
+          if (!decertified) await doubt('write_failed');
           throw error;
         }
         added += written.inserted;
         repaired += written.repaired;
-        if (certified && written.inserted > 0 && !decertified) {
-          decertified = 'inserted';
-          await decertifyLabelIndex(env.DB);
-        }
+        // A backstop: the check above found every label the page lacked, unless
+        // a row vanished between the two (no code deletes label rows).
+        if (certified && written.inserted > 0 && !decertified) await doubt('inserted');
       },
     );
     complete = result.complete;
@@ -661,7 +704,8 @@ export async function runLabelReconcile(
     + (absentCountFailure ? ` absentCountFailed=${absentCountFailure}` : '')
     + (doubtedDuringWalk ? ' doubtedDuringWalk=true' : '')
     + (certifyBlocked ? ' certifyBlocked=rejected' : '')
-    + (decertified ? ` decertified=${decertified}` : ''),
+    + (decertified ? ` decertified=${decertified}` : '')
+    + (decertifyFailed ? ' decertifyFailed=true' : ''),
   );
   return { complete, seen, added, certifiedNow };
 }

@@ -765,6 +765,86 @@ describe('label backfill and reconcile', () => {
     expect(await resolveLabelSource(DB, 'true', 'true', WORKER_SIGNER)).toBe('index');
   });
 
+  // The walk finds which of a page's labels the copy lacks before it writes
+  // any, and decertifies first: a read while the insert is still in flight
+  // already uses the relay, never the copy short of those labels.
+  it('decertifies a certified copy before inserting the labels it lacks', async () => {
+    const recorded = signed(1, 3001);
+    const missed = signed(2, 3002);
+    await recordResolutionLabel(DB, recorded, NOW - 7200);
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_at', NOW - 7200),
+      metaStatement(DB, 'labels_certified_count', 1),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint(WORKER_SIGNER)),
+      metaStatement(DB, 'labels_last_ok_at', Math.floor(Date.now() / 1000)),
+    ]);
+    let releaseInsert!: () => void;
+    const insertHeld = new Promise<void>(resolve => { releaseInsert = resolve; });
+    let insertReached!: () => void;
+    const reachedInsert = new Promise<void>(resolve => { insertReached = resolve; });
+    const sqlOf = new WeakMap<object, string>();
+    const db = {
+      prepare: (sql: string) => {
+        const stmt = DB.prepare(sql);
+        sqlOf.set(stmt, sql);
+        return new Proxy(stmt, {
+          get(target, prop) {
+            if (prop === 'bind') {
+              return (...args: unknown[]) => { const bound = target.bind(...args); sqlOf.set(bound, sql); return bound; };
+            }
+            const value = Reflect.get(target, prop, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      },
+      batch: async (statements: D1PreparedStatement[]) => {
+        if (statements.some(st => sqlOf.get(st)?.includes('INSERT INTO resolution_labels'))) {
+          insertReached();
+          await insertHeld;
+        }
+        return DB.batch(statements);
+      },
+    } as unknown as D1Database;
+
+    const walk = runLabelReconcile({ ...env, DB: db }, NOW, { fetchPage: corpusFetch([recorded, missed]).fetchPage });
+    await reachedInsert;
+    expect(await resolveLabelSource(DB, 'true', 'true', WORKER_SIGNER)).toBe('relay');
+    releaseInsert();
+    const result = await walk;
+
+    expect(result).toEqual({ complete: true, seen: 2, added: 1, certifiedNow: false });
+    const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toMatch(/decertified=inserted/);
+  });
+
+  // A copy that cannot be decertified must not take the missing labels while it
+  // still reads as whole: the walk stops, writes nothing more and certifies
+  // nothing. The certificate is left to go stale (labels_last_ok_at).
+  it('stops the walk when the decertify before an insert fails', async () => {
+    const recorded = signed(1, 3001);
+    const missed = signed(2, 3002);
+    await recordResolutionLabel(DB, recorded, NOW - 7200);
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_at', NOW - 7200),
+      metaStatement(DB, 'labels_certified_count', 1),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint(WORKER_SIGNER)),
+      metaStatement(DB, 'labels_last_ok_at', NOW - 3600),
+    ]);
+    const db = faultyDb({ failPrepare: sql => /DELETE FROM report_index_meta/.test(sql) });
+
+    const result = await runLabelReconcile({ ...env, DB: db }, NOW, { fetchPage: corpusFetch([recorded, missed]).fetchPage });
+
+    expect(result).toEqual({ complete: false, seen: 2, added: 0, certifiedNow: false });
+    expect((await rows()).map(r => r.label_id)).toEqual([recorded.id]);
+    const meta = await readMeta(DB);
+    expect(meta.labels_last_ok_at).toBe(NOW - 3600);
+    const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toMatch(/complete=false .*failed=Error.*decertifyFailed=true/);
+    expect(line).not.toMatch(/decertified=/);
+  });
+
   // A repair replaces a row the copy already held; the copy was not short of a
   // label, so the certificate stands.
   it('a repair on a certified copy keeps its certificate', async () => {
