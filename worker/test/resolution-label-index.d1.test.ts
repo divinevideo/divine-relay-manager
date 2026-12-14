@@ -132,9 +132,26 @@ describe('readLabelTargetsFromIndex', () => {
       expect(got.targets).toHaveLength(2);
       expect(spy).toHaveBeenCalledTimes(1);
       const text = spy.mock.calls[0].map(String).join(' ');
-      expect(text).toContain('1');
+      expect(text).toMatch(/skipped 1 row\(s\)/);
       expect(text).not.toContain(hex(999));
       expect(text).not.toContain(SIGNER);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('skips a row whose stored tags are malformed and still returns the rest', async () => {
+    await seed([label(1)]);
+    const bad = JSON.stringify({ id: hex(998), pubkey: SIGNER, created_at: 1600, kind: 1985, tags: [null], content: '', sig: '' });
+    await DB.prepare(
+      `INSERT INTO resolution_labels (label_id, created_at, signer_pubkey, event_json, source, recorded_at)
+       VALUES (?, 1600, ?, ?, 'publish', 5000)`,
+    ).bind(hex(998), SIGNER, bad).run();
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const got = await readLabelTargetsFromIndex(DB, SIGNER);
+      expect(got.targets).toHaveLength(2);
+      expect(spy.mock.calls[0].map(String).join(' ')).toMatch(/skipped 1 row\(s\)/);
     } finally {
       spy.mockRestore();
     }

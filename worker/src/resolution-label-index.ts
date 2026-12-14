@@ -104,12 +104,16 @@ export async function readLabelTargetsFromIndex(
 
   const events: ResolutionLabelEvent[] = [];
   let skipped = 0;
+  // Minimum created_at over every row read, whether or not it parsed.
   let oldestCovered: number | null = null;
   for (const row of results) {
     if (oldestCovered === null || row.created_at < oldestCovered) oldestCovered = row.created_at;
     try {
       const parsed = JSON.parse(row.event_json);
+      // reduceLabelsToTargets reads t[0] of every tag and would throw on a malformed
+      // one, failing the whole queue; treat such a row as unparseable instead.
       if (parsed === null || typeof parsed !== 'object') throw new Error('not an object');
+      if (!Array.isArray(parsed.tags) || !parsed.tags.every(Array.isArray)) throw new Error('malformed tags');
       events.push(parsed as ResolutionLabelEvent);
     } catch {
       skipped++;
