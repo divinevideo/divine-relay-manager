@@ -587,6 +587,8 @@ describe('human decision persistence', () => {
           body: JSON.stringify(resolutionBody),
         }), createEnv(db) as never, { waitUntil, passThroughOnException: vi.fn() } as unknown as ExecutionContext);
 
+        let responded = false;
+        void pending.then(() => { responded = true; });
         await reachedWrite;
         expect(waitUntil).toHaveBeenCalled();
         const registered = Promise.all(waitUntil.mock.calls.map(c => c[0]));
@@ -595,6 +597,9 @@ describe('human decision persistence', () => {
           new Promise(resolve => setTimeout(() => resolve(false), 20)),
         ]);
         expect(settledWithWriteHeld).toBe(false);
+        // The answer waits for the copy write too: it is not sent first and the
+        // write left to waitUntil alone.
+        expect(responded).toBe(false);
         releaseWrite();
         expect((await pending).status).toBe(200);
         await registered;

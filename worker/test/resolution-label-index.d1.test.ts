@@ -49,6 +49,43 @@ beforeEach(async () => {
 });
 
 const hex = (n: number) => n.toString(16).padStart(64, '0');
+
+// The real D1, recording the SQL of each batch (statements that ran together, in
+// one transaction) and of each statement run on its own. Lets a test pin which
+// reads and writes share a snapshot, which no single-request fixture can show.
+function recordingDb() {
+  const sqlOf = new WeakMap<object, string>();
+  const realOf = new WeakMap<object, D1PreparedStatement>();
+  const batches: string[][] = [];
+  const singles: string[] = [];
+  const wrap = (stmt: D1PreparedStatement, sql: string): D1PreparedStatement => {
+    const proxy = new Proxy(stmt, {
+      get(target, prop) {
+        if (prop === 'bind') return (...args: unknown[]) => wrap(target.bind(...args), sql);
+        if (prop === 'all' || prop === 'first' || prop === 'run' || prop === 'raw') {
+          return (...args: unknown[]) => {
+            singles.push(sql);
+            return (target[prop] as (...a: unknown[]) => unknown)(...args);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    sqlOf.set(proxy, sql);
+    realOf.set(proxy, stmt);
+    return proxy;
+  };
+  const db = {
+    prepare: (sql: string) => wrap(DB.prepare(sql), sql),
+    batch: (statements: D1PreparedStatement[]) => {
+      batches.push(statements.map(s => sqlOf.get(s) ?? '?'));
+      return DB.batch(statements.map(s => realOf.get(s) ?? s));
+    },
+    exec: (sql: string) => DB.exec(sql),
+  } as unknown as D1Database;
+  return { db, batches, singles };
+}
 const SIGNER = 'b'.repeat(64);
 
 function label(n: number, tags?: string[][]): SignedLabel {
@@ -269,6 +306,23 @@ describe('readLabelTargetsFromIndex', () => {
     const meta = await readMeta(DB);
     expect(meta.labels_certified_at).toBe(1_700_000_000);
     expect(meta.labels_doubt_at).toBeUndefined();
+  });
+
+  // The rotation check above holds only if the certificate's signer, its count
+  // and the rows come from one snapshot: one batch, nothing read on its own.
+  it('reads the signer, the count and the rows in one batch', async () => {
+    await seed([label(1)]);
+    await certifyWith(1);
+    const { db, batches, singles } = recordingDb();
+
+    await readLabelTargetsFromIndex(db, SIGNER);
+
+    expect(batches).toHaveLength(1);
+    const together = batches[0].join('\n');
+    expect(together).toContain('labels_certified_signer');
+    expect(together).toContain('labels_certified_count');
+    expect(together).toMatch(/FROM resolution_labels WHERE signer_pubkey/);
+    expect(singles).toEqual([]);
   });
 
   it('throws without a signer and does not query', async () => {
@@ -630,6 +684,24 @@ describe('label backfill and reconcile', () => {
       const result = await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([signed(1, 3001)]).fetchPage });
       expect(result.certifiedNow).toBe(false);
       expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+    });
+
+    // The doubt check must sit inside the same batch as the writes it guards:
+    // a check read on its own, just before, leaves a window for a doubt to land
+    // between them. Every certificate write carries it inline.
+    it('checks for a doubt inside each certificate write, in one batch', async () => {
+      const { db, batches, singles } = recordingDb();
+
+      await runLabelReconcile({ ...env, DB: db }, NOW, { fetchPage: corpusFetch([signed(1, 3001)]).fetchPage });
+
+      const certifying = batches.filter(b => b.some(sql => sql.includes("'labels_certified_at'")));
+      expect(certifying).toHaveLength(1);
+      const writes = certifying[0].filter(sql => /^\s*INSERT/i.test(sql));
+      expect(writes.map(sql => sql.match(/'labels_[a-z_]+'/)?.[0]).sort()).toEqual([
+        "'labels_certified_at'", "'labels_certified_count'", "'labels_certified_signer'", "'labels_last_ok_at'",
+      ]);
+      for (const sql of writes) expect(sql).toContain("key = 'labels_doubt_at'");
+      expect(singles.filter(sql => sql.includes('labels_doubt_at'))).toEqual([]);
     });
 
     it('records when the copy was doubted', async () => {
