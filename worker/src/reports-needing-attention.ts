@@ -309,6 +309,19 @@ export async function getReportsForTarget(
 export const RESOLVED_PAGE_DEFAULT = 200;
 export const RESOLVED_PAGE_MAX = 500;
 
+/**
+ * The resolved page's 400: a cursor that is not whole unix seconds. The route
+ * checks it before choosing the label source, so bad input answers 400 whatever
+ * the state of D1; getResolvedReportsPage checks it again for direct callers.
+ */
+export function resolvedPageInputError(params: URLSearchParams): { status: number; body: Record<string, unknown> } | null {
+  const cursorParam = params.get('cursor');
+  if (cursorParam !== null && !/^\d+$/.test(cursorParam)) {
+    return failure(400, 'cursor must be a unix timestamp in seconds');
+  }
+  return null;
+}
+
 // GET /api/reports/resolved?cursor=<unix seconds>&limit=<n>. One page of
 // resolved history, fetched only when a moderator asks for it.
 //
@@ -339,10 +352,9 @@ export async function getResolvedReportsPage(
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   if (!db) return failure(503, 'Database not configured');
 
+  const inputError = resolvedPageInputError(params);
+  if (inputError) return inputError;
   const cursorParam = params.get('cursor');
-  if (cursorParam !== null && !/^\d+$/.test(cursorParam)) {
-    return failure(400, 'cursor must be a unix timestamp in seconds');
-  }
   // As in getReportsNeedingAttention: fail before any relay walk or data read.
   // The route checks first; this is the backstop for direct callers.
   if (!labelSigner) return failure(502, SIGNER_UNAVAILABLE);

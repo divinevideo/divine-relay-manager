@@ -879,9 +879,15 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
     expect(metaSpy.mock.calls.some(([sql]) => String(sql).includes('report_index_meta') && /SELECT/i.test(String(sql)))).toBe(false);
   });
 
+  // Everything a certificate holds but labels_certified_at, so only that
+  // predicate keeps the queue off the copy.
   it('with the flag on but uncertified, the queue walks the relay', async () => {
     const filters = stubRelay(corpus());
     await seedLabels(label(1, 150, ['e', E(3)]));
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_count', 1),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint(LABEL_SIGNER)),
+    ]);
 
     const body = await (await getWith('/api/reports?needs_attention=1', 'true')).json() as QueueBody;
 
@@ -961,16 +967,31 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
     expect(labelReqs(filters)).toEqual([]);
   });
 
-  it('a failed meta read with the flag on answers 502', async () => {
+  // The answer names no D1 detail; the log carries the error's name only.
+  it('a failed meta read with the flag on answers a generic 502', async () => {
     const filters = stubRelay(corpus());
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     for (const path of ['/api/reports?needs_attention=1', '/api/reports/resolved', '/api/resolution-label-targets']) {
       const res = await getWith(path, 'true', failingReads('report_index_meta'));
       const body = await res.json() as QueueBody;
       expect(res.status, path).toBe(502);
-      expect(body.success, path).toBe(false);
+      expect(body, path).toEqual({ success: false, error: 'Resolution label source unavailable' });
     }
     expect(labelReqs(filters)).toEqual([]);
+    const logged = errors.mock.calls.flat().map(a => (a instanceof Error ? `${a.name} ${a.message}` : String(a))).join(' ');
+    expect(logged).toContain('Resolving the label source failed');
+    expect(logged).not.toContain('report_index_meta unavailable');
+  });
+
+  // Bad input is a 400 whatever the state of D1: the cursor is checked before
+  // the label source is chosen.
+  it('a bad resolved-history cursor answers 400 even when the label source cannot be read', async () => {
+    stubRelay(corpus());
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const res = await getWith('/api/reports/resolved?cursor=invalid', 'true', failingReads('report_index_meta'));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ success: false, error: 'cursor must be a unix timestamp in seconds' });
   });
 
   // The copy now lacks a label the relay holds. Reading it would put that
@@ -1003,7 +1024,7 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
 
   // Schema setup runs inside the same 502 boundary as choosing the source: a
   // setup failure is a label source that cannot be read, not a 500.
-  it('a failed schema step answers 502 with the error on the queue and resolved reads', async () => {
+  it('a failed schema step answers a generic 502 on the queue and resolved reads', async () => {
     stubRelay(corpus());
     vi.spyOn(console, 'error').mockImplementation(() => {});
     // A fresh module: ensureSchemaOnce remembers success per isolate, and an
@@ -1028,7 +1049,7 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
       const res = await fresh.fetch(new Request(`https://api.example${path}`, { headers: { 'X-Admin-Key': 'test-admin-key' } }), e, ctx);
       const body = await res.json() as QueueBody;
       expect(res.status, path).toBe(502);
-      expect(body, path).toEqual({ success: false, error: 'schema setup failed' });
+      expect(body, path).toEqual({ success: false, error: 'Resolution label source unavailable' });
     }
   });
 

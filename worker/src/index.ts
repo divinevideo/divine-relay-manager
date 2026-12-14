@@ -17,7 +17,9 @@ import {
 import { ensureSchema } from './db';
 import { backfillProtectedMinorSubjects, handleProtectedMinorServiceRoute } from './protected-minors';
 import { reportsMode } from './reports-filter';
-import { getReportsForTarget, getReportsNeedingAttention, getResolvedReportsPage } from './reports-needing-attention';
+import {
+  getReportsForTarget, getReportsNeedingAttention, getResolvedReportsPage, resolvedPageInputError,
+} from './reports-needing-attention';
 import { generatePreAuthToken, verifyPreAuthToken, base64UrlEncode } from './zendesk-preauth';
 import { deriveFunnelcakeApiUrl, proxyFunnelcakeRequest } from './funnelcake-proxy';
 import { renderMediaPage } from './media-page';
@@ -1127,6 +1129,9 @@ export default {
       }
 
       if (path === '/api/reports/resolved' && request.method === 'GET') {
+        // Bad input is a 400 before any D1 or relay work, whatever their state.
+        const inputError = resolvedPageInputError(url.searchParams);
+        if (inputError) return proxyJsonResponse(inputError.body, inputError.status, corsHeaders);
         // Signer first, as on the needs-attention read above.
         const labelSigner = await resolveLabelSigner(env);
         if (!labelSigner) {
@@ -2950,15 +2955,14 @@ async function handleGetResolutionState(
   }
 }
 
-// A label source that cannot be chosen fails the request. It must not quietly
-// become the relay: a request never switches sources on a failure (#221).
+// A label source that cannot be chosen (schema setup or the certificate read
+// failed) fails the request with a 502, which the queue treats as unavailable.
+// It must not quietly become the relay: a request never switches sources on a
+// failure (#221). The answer is generic, never D1's error text; the log carries
+// the error's name only.
 function labelSourceFailure(error: unknown, corsHeaders: Record<string, string>): Response {
-  console.error('Resolving the label source failed:', error);
-  return jsonResponse(
-    { success: false, error: error instanceof Error ? error.message : 'Unknown error' },
-    502,
-    corsHeaders,
-  );
+  console.error('Resolving the label source failed:', errorNameOnly(error));
+  return jsonResponse({ success: false, error: 'Resolution label source unavailable' }, 502, corsHeaders);
 }
 
 // The label half of the same projection. /api/resolution-labels reads one page
@@ -2980,9 +2984,15 @@ async function handleGetResolutionLabelTargets(
     const labelSigner = await resolveLabelSigner(env);
     // Signer first: a missing key answers as before, ahead of any D1 work.
     if (!labelSigner) throw new Error(SIGNER_UNAVAILABLE);
-    // Flag off: this route stays a pure relay read, as before, with no D1 step.
-    if (env.DB && labelIndexReadsActive(env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC)) await ensureSchemaOnce(env.DB);
-    const labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC, labelSigner);
+    let labelSource: LabelSource;
+    // The same 502 boundary as the queue and resolved reads. Flag off: this
+    // route stays a pure relay read, as before, with no D1 step.
+    try {
+      if (env.DB && labelIndexReadsActive(env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC)) await ensureSchemaOnce(env.DB);
+      labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC, labelSigner);
+    } catch (error) {
+      return labelSourceFailure(error, corsHeaders);
+    }
     const { targets, truncated, oldestCovered } = await readLabelTargets(labelSource, env.DB, env.RELAY_URL, labelSigner);
 
     return proxyJsonResponse({
