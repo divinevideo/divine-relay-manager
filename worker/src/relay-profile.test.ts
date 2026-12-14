@@ -318,17 +318,32 @@ describe('queryRelay partial reads and late frames', () => {
     expect(res.events).toEqual([EVENT_A]);
   });
 
-  // NIP-01 frames are arrays. An object with the same numeric keys is not one:
-  // taking it as EOSE would end the read before the real events arrive, and a
-  // walk would read that as a confirmed empty page.
-  it('ignores objects posing as EVENT, EOSE or CLOSED frames', async () => {
+  // NIP-01 frames are arrays. An object with the same numeric keys is not one,
+  // so it cannot end the read: taken as EOSE, it would end it before the real
+  // events arrive, and a walk would read that as a confirmed empty page. The
+  // check is of the outer shape only.
+  it('ignores objects posing as EOSE or CLOSED frames', async () => {
     const relay = scriptedRelay();
     const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test');
     await relay.ready;
-    relay.message({ 0: 'EVENT', 1: relay.subId, 2: LATE });
     relay.message({ 0: 'CLOSED', 1: relay.subId, 2: 'error: fake' });
     relay.message({ 0: 'EOSE', 1: relay.subId });
     relay.message(['EVENT', relay.subId, EVENT_A]);
+    relay.message(['EOSE', relay.subId]);
+
+    const res = await pending;
+    expect(res).toMatchObject({ success: true, complete: true });
+    expect(res.events).toEqual([EVENT_A]);
+  });
+
+  // An EVENT-shaped object still passes its payload through, as it always has:
+  // the caller verifies what arrives. Dropping it would turn a page holding
+  // that one event into a confirmed empty page.
+  it('passes the payload of an EVENT-shaped object through, then ends on an array EOSE', async () => {
+    const relay = scriptedRelay();
+    const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test');
+    await relay.ready;
+    relay.message({ 0: 'EVENT', 1: relay.subId, 2: EVENT_A });
     relay.message(['EOSE', relay.subId]);
 
     const res = await pending;

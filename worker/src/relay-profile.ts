@@ -67,10 +67,13 @@ export async function queryRelay(
       ws.addEventListener('message', (msg) => {
         if (resolved) return;
         try {
-          const data: unknown = JSON.parse(msg.data as string);
-          // NIP-01 frames are arrays; an object with the same numeric keys is
-          // not one, and must not end the read (a false EOSE) or add an event.
-          if (!Array.isArray(data)) return;
+          const data = JSON.parse(msg.data as string);
+          // An EVENT-shaped frame's payload is kept whatever its outer shape:
+          // the caller verifies what arrives, and dropping it could turn a page
+          // into a confirmed empty one. Only a frame that ends the read must be
+          // a real array (NIP-01): an object with the same numeric keys cannot
+          // end it early as a false EOSE or CLOSED. The check is of the outer
+          // shape only.
           if (data[0] === 'EVENT' && data[1] === subId) {
             // A text frame: JSON.parse above has already read it as a string.
             const frameBytes = (msg.data as string).length;
@@ -90,13 +93,13 @@ export async function queryRelay(
             }
             eventBytes += frameBytes;
             events.push(data[2]);
-          } else if (data[0] === 'EOSE' && data[1] === subId) {
+          } else if (Array.isArray(data) && data[0] === 'EOSE' && data[1] === subId) {
             clearTimeout(timeout);
             resolved = true;
             // EOSE = relay confirmed end of stored events, so an empty result is real.
             resolve({ success: true, events, complete: true });
             closeQuietly();
-          } else if (data[0] === 'CLOSED' && data[1] === subId) {
+          } else if (Array.isArray(data) && data[0] === 'CLOSED' && data[1] === subId) {
             // NIP-01: the relay ended the subscription instead of fulfilling it,
             // with a machine-readable reason. Without this branch the socket sits
             // until the timeout, so a failure the relay already reported gets
