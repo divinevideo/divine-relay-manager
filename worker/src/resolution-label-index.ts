@@ -2,11 +2,17 @@
 // ABOUTME: Later reads take resolution state from this table instead of walking every label on the relay.
 
 import { canonicalHex64 } from '../../shared/hex-id';
-import { readMeta, runStatements } from './report-index';
+import { errorNameOnly } from './error-name';
+import type { Nip86Env } from './nip86';
+import { walkRelayEvents, type WalkOptions } from './relay-walk';
+import { metaStatement, readMeta, runStatements, runStatementsCountingChanges } from './report-index';
 import type { PagingOptions } from './reports-needing-attention';
 import {
+  LABEL_MAX_PAGES,
+  LABEL_PAGE_SIZE,
   readResolutionLabelTargets,
   reduceLabelsToTargets,
+  resolveLabelSigner,
   SIGNER_UNAVAILABLE,
   type PagedLabelTargets,
   type ResolutionLabelEvent,
@@ -168,4 +174,159 @@ export async function readLabelTargets(
     return readLabelTargetsFromIndex(db, signer);
   }
   return readResolutionLabelTargets(relayUrl, signer, paging);
+}
+
+// -- Backfill and hourly reconcile --------------------------------------------
+
+// The reconcile runs off the request path, so a page may take longer than a
+// request-path walk allows; a slow page then fails the run (walkRelayEvents never
+// retries) and the next hour tries again.
+export const LABEL_RECONCILE_PAGE_TIMEOUT_MS = 60000;
+export const LABEL_RECONCILE_INTERVAL_SECONDS = 3600;
+
+/**
+ * The sync switch (LABEL_INDEX_SYNC): only the exact string 'true' turns the
+ * backfill and reconcile on. Separate from the read flag so the copy can fill
+ * and certify before any request reads it. The one place the switch is checked.
+ */
+export function labelIndexSyncEnabled(flag: string | undefined): boolean {
+  return flag === 'true';
+}
+
+/** The walk the backfill and reconcile make: every resolution label the signer published. */
+export function labelReconcileWalkOptions(relayUrl: string, signer: string): WalkOptions {
+  return {
+    relayUrl,
+    filter: { authors: [signer], '#L': [NAMESPACE] },
+    kind: 1985,
+    pageSize: LABEL_PAGE_SIZE,
+    maxPages: LABEL_MAX_PAGES,
+    pageTimeoutMs: LABEL_RECONCILE_PAGE_TIMEOUT_MS,
+  };
+}
+
+/**
+ * One atomic upsert on labels_last_attempt_at, true only for the run that wins
+ * the hour (the claimCleanupRun pattern). Claimed before the run, so a failed
+ * run waits for the next hour rather than retrying every five minutes.
+ */
+export async function claimLabelReconcile(db: D1Database, nowSec: number): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `INSERT INTO report_index_meta (key, value) VALUES ('labels_last_attempt_at', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE report_index_meta.value <= ?`,
+    )
+    .bind(nowSec, nowSec - LABEL_RECONCILE_INTERVAL_SECONDS)
+    .run();
+  return result.meta?.changes === 1;
+}
+
+export interface LabelReconcileResult {
+  complete: boolean;
+  seen: number;
+  added: number;
+  certifiedNow: boolean;
+}
+
+export interface LabelReconcileEnv {
+  DB: D1Database;
+  RELAY_URL: string;
+  NOSTR_NSEC: Nip86Env['NOSTR_NSEC'];
+}
+
+/**
+ * Walks every resolution label the worker's key published and inserts the ones
+ * the copy lacks (INSERT OR IGNORE: labels are immutable). Before certification
+ * this is the backfill (source 'backfill'); after it, the reconcile that repairs
+ * labels whose publish-time write failed (source 'reconcile').
+ *
+ * Only a complete walk proves the copy holds every label, so only a complete walk
+ * writes labels_last_ok_at, and certifies the copy (labels_certified_at) if it is
+ * not yet certified. A failed or truncated walk keeps the rows its finished pages
+ * inserted (harmless: each is a real, signed label) and writes neither.
+ *
+ * Rows the relay no longer returns are counted, never deleted: a label the relay
+ * lost still records a moderator's decision. The one log line carries counts only,
+ * no ids or pubkeys (relay-manager is public).
+ */
+export async function runLabelReconcile(
+  env: LabelReconcileEnv,
+  nowSec: number,
+  walkOpts?: Partial<WalkOptions>,
+): Promise<LabelReconcileResult> {
+  const signer = await resolveLabelSigner(env);
+  if (!signer) {
+    console.error('[label-reconcile] skipped: no worker signing key');
+    return { complete: false, seen: 0, added: 0, certifiedNow: false };
+  }
+
+  const certified = typeof (await readMeta(env.DB)).labels_certified_at === 'number';
+  const source: ResolutionLabelSource = certified ? 'reconcile' : 'backfill';
+  let seen = 0;
+  let stored = 0;
+  let added = 0;
+  let rejected = 0;
+  let complete = false;
+  let stopReason: string | undefined;
+  let failure: string | undefined;
+
+  try {
+    const result = await walkRelayEvents<SignedLabel>(
+      { ...labelReconcileWalkOptions(env.RELAY_URL, signer), ...walkOpts },
+      async (events) => {
+        seen += events.length;
+        // The relay filter already asks for this author; check it again here, so a
+        // relay that ignores `authors` cannot put another key's label in the copy.
+        const mine = events.filter(e => e.pubkey === signer && isResolutionLabel(e));
+        stored += mine.length;
+        added += await runStatementsCountingChanges(env.DB, resolutionLabelStatements(env.DB, mine, source, nowSec));
+      },
+    );
+    complete = result.complete;
+    rejected = result.rejected;
+    stopReason = result.stopReason;
+  } catch (error) {
+    failure = errorNameOnly(error);
+  }
+
+  let certifiedNow = false;
+  let absent: number | 'unknown' = 'unknown';
+  if (complete) {
+    const [, certify] = await env.DB.batch([
+      metaStatement(env.DB, 'labels_last_ok_at', nowSec),
+      // Set only if unset: certification records when the copy was first proven whole.
+      env.DB
+        .prepare(`INSERT INTO report_index_meta (key, value) VALUES ('labels_certified_at', ?) ON CONFLICT(key) DO NOTHING`)
+        .bind(nowSec),
+    ]);
+    certifiedNow = certify.meta?.changes === 1;
+    // Every label this walk stored is now in the table, so the signer's rows
+    // beyond those are the ones the relay did not return.
+    const row = await env.DB
+      .prepare('SELECT COUNT(*) AS n FROM resolution_labels WHERE signer_pubkey = ?')
+      .bind(lower(signer))
+      .first<{ n: number }>();
+    absent = (row?.n ?? 0) - stored;
+  }
+
+  console.log(
+    `[label-reconcile] source=${source} seen=${seen} added=${added} rejected=${rejected} complete=${complete}`
+    + ` certifiedNow=${certifiedNow} absentFromRelay=${absent}`
+    + (stopReason ? ` stopReason=${stopReason}` : '')
+    + (failure ? ` failed=${failure}` : ''),
+  );
+  return { complete, seen, added, certifiedNow };
+}
+
+/**
+ * The hourly entry point from scheduled(). Returns null, touching nothing, unless
+ * the sync switch is on; then null unless this run wins the hour's claim.
+ */
+export async function maybeRunLabelReconcile(
+  env: LabelReconcileEnv & { LABEL_INDEX_SYNC?: string },
+  nowSec: number,
+): Promise<LabelReconcileResult | null> {
+  if (!labelIndexSyncEnabled(env.LABEL_INDEX_SYNC)) return null;
+  if (!(await claimLabelReconcile(env.DB, nowSec))) return null;
+  return runLabelReconcile(env, nowSec);
 }

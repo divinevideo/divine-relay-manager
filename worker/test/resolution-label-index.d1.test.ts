@@ -1,16 +1,24 @@
 // Real-D1 (Miniflare SQLite) validation of recording published resolution labels.
 import { Miniflare } from 'miniflare';
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
+import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
 import { ensureSchema } from '../src/db';
-import { runStatements } from '../src/report-index';
-import { reduceLabelsToTargets, SIGNER_UNAVAILABLE, type LabelTarget } from '../src/resolution-labels';
-import { metaStatement } from '../src/report-index';
+import { metaStatement, readMeta, runStatements } from '../src/report-index';
+import * as relayWalk from '../src/relay-walk';
 import {
+  LABEL_MAX_PAGES, LABEL_PAGE_SIZE, reduceLabelsToTargets, SIGNER_UNAVAILABLE, type LabelTarget,
+} from '../src/resolution-labels';
+import {
+  claimLabelReconcile,
+  LABEL_RECONCILE_PAGE_TIMEOUT_MS,
   labelIndexReadsEnabled,
+  labelReconcileWalkOptions,
+  maybeRunLabelReconcile,
   readLabelTargetsFromIndex,
   recordResolutionLabel,
   resolutionLabelStatements,
   resolveLabelSource,
+  runLabelReconcile,
   type SignedLabel,
 } from '../src/resolution-label-index';
 
@@ -202,5 +210,238 @@ describe('resolveLabelSource flag edges', () => {
 
   it("selects the index for 'true' on a certified copy", async () => {
     expect(await resolveLabelSource(DB, 'true')).toBe('index');
+  });
+});
+
+// Backfill and hourly reconcile (Task 3). The walk verifies signatures, so these
+// labels are really signed, with a throwaway test key (never a real signer).
+describe('label backfill and reconcile', () => {
+  const TEST_NSEC = 'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5';
+  const signerKey = nip19.decode(TEST_NSEC).data as Uint8Array;
+  const WORKER_SIGNER = getPublicKey(signerKey);
+  const otherKey = generateSecretKey();
+  const RELAY_URL = 'wss://relay.label-reconcile.test';
+  const NOW = 1_800_000_000;
+  const env = { DB: undefined as unknown as D1Database, RELAY_URL, NOSTR_NSEC: TEST_NSEC };
+
+  const signed = (n: number, createdAt: number, key: Uint8Array = signerKey): SignedLabel =>
+    finalizeEvent({
+      kind: 1985, created_at: createdAt, content: '',
+      tags: [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['e', hex(300000 + n)]],
+    }, key) as SignedLabel;
+
+  // A relay page over a fixed corpus: newest first, `until` inclusive, `limit` honoured.
+  function corpusFetch(corpus: SignedLabel[], opts: { failOnCall?: number } = {}) {
+    const sorted = [...corpus].sort((a, b) => b.created_at - a.created_at);
+    const filters: Array<Record<string, unknown>> = [];
+    const fetchPage = async (filter: Record<string, unknown>) => {
+      filters.push(filter);
+      if (opts.failOnCall === filters.length) throw new Error('page failed');
+      const until = filter.until as number | undefined;
+      const rows = sorted.filter(e => until === undefined || e.created_at <= until);
+      return rows.slice(0, filter.limit as number);
+    };
+    return { fetchPage, filters };
+  }
+
+  const rows = async () =>
+    (await DB.prepare('SELECT label_id, source FROM resolution_labels ORDER BY label_id').all<{ label_id: string; source: string }>()).results;
+
+  beforeEach(async () => {
+    env.DB = DB;
+    await DB.exec('DELETE FROM report_index_meta');
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('backfills every label and certifies on a complete walk', async () => {
+    const corpus = [signed(1, 3001), signed(2, 3002), signed(3, 3003)];
+    const { fetchPage, filters } = corpusFetch(corpus);
+
+    const result = await runLabelReconcile(env, NOW, { fetchPage, pageSize: 2 });
+
+    expect(filters.length).toBeGreaterThanOrEqual(2);
+    expect(result).toEqual({ complete: true, seen: 3, added: 3, certifiedNow: true });
+    const stored = await rows();
+    expect(stored.map(r => r.label_id).sort()).toEqual(corpus.map(e => e.id).sort());
+    expect(stored.every(r => r.source === 'backfill')).toBe(true);
+    const meta = await readMeta(DB);
+    expect(meta.labels_certified_at).toBe(NOW);
+    expect(meta.labels_last_ok_at).toBe(NOW);
+  });
+
+  it('adds a label whose publish-time write failed', async () => {
+    const recorded = signed(1, 3001);
+    const missed = signed(2, 3002);
+    await runStatements(DB, [metaStatement(DB, 'labels_certified_at', NOW - 7200)]);
+    await recordResolutionLabel(DB, recorded, NOW - 7200);
+    const { fetchPage } = corpusFetch([recorded, missed]);
+
+    const result = await runLabelReconcile(env, NOW, { fetchPage });
+
+    expect(result).toEqual({ complete: true, seen: 2, added: 1, certifiedNow: false });
+    const stored = Object.fromEntries((await rows()).map(r => [r.label_id, r.source]));
+    expect(stored).toEqual({ [recorded.id]: 'publish', [missed.id]: 'reconcile' });
+    const meta = await readMeta(DB);
+    expect(meta.labels_certified_at).toBe(NOW - 7200);
+    expect(meta.labels_last_ok_at).toBe(NOW);
+  });
+
+  it('does not certify when a page fails', async () => {
+    await runStatements(DB, [metaStatement(DB, 'labels_last_ok_at', NOW - 3600)]);
+    const corpus = [signed(1, 3001), signed(2, 3002), signed(3, 3003)];
+    const { fetchPage } = corpusFetch(corpus, { failOnCall: 2 });
+
+    const result = await runLabelReconcile(env, NOW, { fetchPage, pageSize: 2 });
+
+    expect(result.complete).toBe(false);
+    expect(result.certifiedNow).toBe(false);
+    expect((await rows()).map(r => r.label_id).sort()).toEqual([corpus[1].id, corpus[2].id].sort());
+    const meta = await readMeta(DB);
+    expect(meta.labels_certified_at).toBeUndefined();
+    expect(meta.labels_last_ok_at).toBe(NOW - 3600);
+  });
+
+  it('does not certify a truncated walk', async () => {
+    const corpus = [signed(1, 3001), signed(2, 3002), signed(3, 3003)];
+    const { fetchPage } = corpusFetch(corpus);
+
+    const result = await runLabelReconcile(env, NOW, { fetchPage, pageSize: 2, maxPages: 1 });
+
+    expect(result).toEqual({ complete: false, seen: 2, added: 2, certifiedNow: false });
+    const meta = await readMeta(DB);
+    expect(meta.labels_certified_at).toBeUndefined();
+    expect(meta.labels_last_ok_at).toBeUndefined();
+  });
+
+  it('skips labels from another signer', async () => {
+    const mine = signed(1, 3001);
+    const theirs = signed(2, 3002, otherKey);
+    const { fetchPage } = corpusFetch([mine, theirs]);
+
+    const result = await runLabelReconcile(env, NOW, { fetchPage });
+
+    expect(result.added).toBe(1);
+    expect((await rows()).map(r => r.label_id)).toEqual([mine.id]);
+  });
+
+  it('logs counts only, with the D1 rows the relay did not return', async () => {
+    // Recorded at publish time, but the relay no longer returns it.
+    const gone = signed(9, 2009);
+    await recordResolutionLabel(DB, gone, NOW - 7200);
+    const { fetchPage } = corpusFetch([signed(1, 3001)]);
+
+    await runLabelReconcile(env, NOW, { fetchPage });
+
+    const text = vi.mocked(console.log).mock.calls.flat().map(String).join('\n');
+    expect(text).toMatch(/absentFromRelay=1\b/);
+    expect(text).not.toContain(gone.id);
+    expect(text).not.toContain(WORKER_SIGNER);
+    // The absent row is never deleted.
+    expect((await rows()).map(r => r.label_id)).toContain(gone.id);
+  });
+
+  it('logs the absent count as unknown on an incomplete walk', async () => {
+    const { fetchPage } = corpusFetch([signed(1, 3001)], { failOnCall: 1 });
+    await runLabelReconcile(env, NOW, { fetchPage });
+    const text = vi.mocked(console.log).mock.calls.flat().map(String).join('\n');
+    expect(text).toMatch(/absentFromRelay=unknown/);
+  });
+
+  it('returns an empty run without a signer', async () => {
+    const { fetchPage, filters } = corpusFetch([signed(1, 3001)]);
+    const result = await runLabelReconcile({ ...env, NOSTR_NSEC: 'not-a-key' }, NOW, { fetchPage });
+    expect(result).toEqual({ complete: false, seen: 0, added: 0, certifiedNow: false });
+    expect(filters).toEqual([]);
+  });
+
+  it('claims at most one run per hour', async () => {
+    const t = NOW;
+    expect(await claimLabelReconcile(DB, t)).toBe(true);
+    expect(await claimLabelReconcile(DB, t + 3599)).toBe(false);
+    expect(await claimLabelReconcile(DB, t + 3600)).toBe(true);
+    expect((await readMeta(DB)).labels_last_attempt_at).toBe(t + 3600);
+  });
+
+  // A relay socket that records every REQ filter it is sent, serving `corpus`.
+  function stubRelay(corpus: SignedLabel[]) {
+    const filters: Array<Record<string, unknown>> = [];
+    class FakeWebSocket {
+      private listeners = new Map<string, Array<(event: unknown) => void>>();
+      constructor(_url: string) { setTimeout(() => this.emit('open', {}), 0); }
+      addEventListener(type: string, listener: (event: unknown) => void) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type)!.push(listener);
+      }
+      send(raw: string) {
+        const [verb, subId, filter] = JSON.parse(raw) as [string, string, Record<string, unknown>];
+        if (verb !== 'REQ') return;
+        filters.push(filter);
+        const until = filter.until as number | undefined;
+        const page = [...corpus].sort((a, b) => b.created_at - a.created_at)
+          .filter(e => until === undefined || e.created_at <= until)
+          .slice(0, filter.limit as number);
+        setTimeout(() => {
+          for (const ev of page) this.emit('message', { data: JSON.stringify(['EVENT', subId, ev]) });
+          this.emit('message', { data: JSON.stringify(['EOSE', subId]) });
+        }, 0);
+      }
+      close() { /* no-op */ }
+      private emit(type: string, event: unknown) {
+        for (const handler of this.listeners.get(type) || []) handler(event);
+      }
+    }
+    vi.stubGlobal('WebSocket', FakeWebSocket as never);
+    return filters;
+  }
+
+  it('does nothing while the sync switch is off', async () => {
+    const filters = stubRelay([signed(1, 3001)]);
+    for (const flag of [undefined, 'false', 'TRUE']) {
+      const result = await maybeRunLabelReconcile({ ...env, ...(flag === undefined ? {} : { LABEL_INDEX_SYNC: flag }) }, NOW);
+      expect(result, String(flag)).toBeNull();
+    }
+    expect(filters).toEqual([]);
+    expect((await readMeta(DB)).labels_last_attempt_at).toBeUndefined();
+    expect(await rows()).toEqual([]);
+  });
+
+  it('with the switch on, claims the hour and walks the relay for the signer\'s labels', async () => {
+    const corpus = [signed(1, 3001)];
+    const filters = stubRelay(corpus);
+
+    const first = await maybeRunLabelReconcile({ ...env, LABEL_INDEX_SYNC: 'true' }, NOW);
+    const second = await maybeRunLabelReconcile({ ...env, LABEL_INDEX_SYNC: 'true' }, NOW + 60);
+
+    expect(first).toEqual({ complete: true, seen: 1, added: 1, certifiedNow: true });
+    expect(second).toBeNull();
+    expect(filters[0]).toEqual({
+      authors: [WORKER_SIGNER], '#L': ['moderation/resolution'], kinds: [1985], limit: LABEL_PAGE_SIZE,
+    });
+    expect((await readMeta(DB)).labels_last_attempt_at).toBe(NOW);
+  });
+
+  it('uses a 60 s page timeout', async () => {
+    const opts = labelReconcileWalkOptions(RELAY_URL, WORKER_SIGNER);
+    expect(opts).toEqual({
+      relayUrl: RELAY_URL,
+      filter: { authors: [WORKER_SIGNER], '#L': ['moderation/resolution'] },
+      kind: 1985,
+      pageSize: LABEL_PAGE_SIZE,
+      maxPages: LABEL_MAX_PAGES,
+      pageTimeoutMs: 60000,
+    });
+    expect(LABEL_RECONCILE_PAGE_TIMEOUT_MS).toBe(60000);
+
+    // runLabelReconcile walks with exactly these options (plus the test seam).
+    const walk = vi.spyOn(relayWalk, 'walkRelayEvents');
+    const { fetchPage } = corpusFetch([]);
+    await runLabelReconcile(env, NOW, { fetchPage });
+    expect(walk).toHaveBeenCalledTimes(1);
+    expect(walk.mock.calls[0][0]).toEqual({ ...opts, fetchPage });
   });
 });

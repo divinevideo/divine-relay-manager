@@ -78,8 +78,8 @@ import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
 import { secretsMatch } from './secret-compare';
 import {
-  isResolutionLabel as isResolutionLabelEvent, labelIndexReadsEnabled, readLabelTargets, recordResolutionLabel, resolveLabelSource,
-  type LabelSource,
+  isResolutionLabel as isResolutionLabelEvent, labelIndexReadsEnabled, maybeRunLabelReconcile, readLabelTargets,
+  recordResolutionLabel, resolveLabelSource, type LabelSource,
 } from './resolution-label-index';
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
 import {
@@ -131,6 +131,8 @@ interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLo
   RELAY_URL: string;
   // 'true' reads resolution labels from D1 instead of the relay, once labels_certified_at is set.
   LABEL_INDEX_READS?: string;
+  // 'true' runs the hourly label backfill/reconcile that fills and certifies that copy.
+  LABEL_INDEX_SYNC?: string;
   ALLOWED_ORIGINS: string;
   // Comma-separated public hostnames whose NIP-98 `u`-tag host is accepted in
   // addition to the worker's own request host, for mobile-facing endpoints only
@@ -1395,7 +1397,7 @@ export default {
       }
 
       // Once a day, look up stored report copies on the relay and mark or erase the
-      // ones it stopped serving. Last of the D1 jobs (only restart catch-up follows);
+      // ones it stopped serving. Last of the D1 jobs (only restart catch-up and the label reconcile follow);
       // the gate is claimed before the run (claimCleanupRun in report-cleanup.ts), so a failure
       // waits a day. Claimed at the cron's scheduled time (always on the 5-minute mark), not the
       // wall clock, so variable-length earlier jobs cannot push the daily slot later. Own try/catch; logs the error name only, never ids.
@@ -1425,9 +1427,10 @@ export default {
     }
 
     // Resume restart catch-up windows a connect could not finish (a failed
-    // page waits out the attempt interval). Last of all: a pass can read many
-    // relay pages, and age-review deadlines, retention, the suspension tick
-    // and the report copy cleanup must not wait on it. Its own try/catch.
+    // page waits out the attempt interval). After the D1 jobs (only the label
+    // reconcile follows): a pass can read many relay pages, and age-review
+    // deadlines, retention, the suspension tick and the report copy cleanup
+    // must not wait on it. Its own try/catch.
     if (env.REPORT_WATCHER) {
       try {
         const stub = env.REPORT_WATCHER.get(env.REPORT_WATCHER.idFromName('singleton'));
@@ -1439,6 +1442,22 @@ export default {
         }
       } catch (error) {
         console.error('[scheduled] Report catch-up failed:', error);
+      }
+    }
+
+    // Hourly backfill and reconcile of the resolution label copy, behind
+    // LABEL_INDEX_SYNC (checked inside maybeRunLabelReconcile, before the claim).
+    // After the catch-up: it can read up to LABEL_MAX_PAGES relay pages, and no
+    // other cron job may wait on it. Claimed at the cron's scheduled time, like the
+    // report cleanup. Own try/catch; logs the error name only, never ids.
+    if (env.DB) {
+      try {
+        await ensureSchemaOnce(env.DB);
+        await maybeRunLabelReconcile({
+          DB: env.DB, RELAY_URL: env.RELAY_URL, NOSTR_NSEC: env.NOSTR_NSEC, LABEL_INDEX_SYNC: env.LABEL_INDEX_SYNC,
+        }, Math.floor(event.scheduledTime / 1000));
+      } catch (error) {
+        console.error('[scheduled] Label reconcile failed:', errorNameOnly(error));
       }
     }
   },
