@@ -73,14 +73,6 @@ const UNREADABLE_STORED_ROW = `CASE WHEN json_valid(resolution_labels.event_json
   ELSE 1 END`;
 
 /**
- * Whether a parsed stored event is the signer's resolution label its row names,
- * in a shape reduceLabelsToTargets reads. Kept in step with
- * UNREADABLE_STORED_ROW, the reconcile's repair condition. A label failing any
- * check would be dropped by the reducer, so the read counts it as unreadable,
- * never as a quiet gap. Signatures are not verified at read time (cost): each
- * row was verified, or signed by the worker, when it was written.
- */
-/**
  * The stored row's label, or null when the reader cannot use it (see
  * isReadableStoredLabel). The one check of a stored row: the index read and
  * the reconcile's check before certifying both use it, so the walk never
@@ -96,6 +88,14 @@ function readStoredLabel(row: { label_id: string; event_json: string }, signerHe
   return isReadableStoredLabel(parsed, row.label_id, signerHex) ? parsed as ResolutionLabelEvent : null;
 }
 
+/**
+ * Whether a parsed stored event is the signer's resolution label its row names,
+ * in a shape reduceLabelsToTargets reads. Kept in step with
+ * UNREADABLE_STORED_ROW, the reconcile's repair condition. A label failing any
+ * check would be dropped by the reducer, so the read counts it as unreadable,
+ * never as a quiet gap. Signatures are not verified at read time (cost): each
+ * row was verified, or signed by the worker, when it was written.
+ */
 function isReadableStoredLabel(parsed: unknown, labelId: string, signer: string): boolean {
   // No separate top-level check: null, a number or an array has no tags array,
   // so it fails here like any other malformed event.

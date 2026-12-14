@@ -1646,8 +1646,8 @@ async function handlePublish(
   // decertified, and the human-review mark and Zendesk sync must still run.
   // Cloudflare cancels waitUntil work 30 s after a disconnect; the Zendesk sync
   // starts nothing new 25 s after the request arrived (zendeskResponseDeadline),
-  // so it fits inside that. The
-  // relay send waits for the socket to open, so it starts after this registers.
+  // so it fits inside that. The relay send waits for the socket to open, so it
+  // starts after this registers.
   return surviveDisconnect(publishAndFollowUp(
     env, corsHeaders, body, event, secretKey, receivedAt, resolutionVisibility,
   ), ctx);

@@ -1070,6 +1070,35 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
     });
   }
 
+  // With both switches off the label targets route is the relay read it was
+  // before: no schema step and no meta read, so a D1 that fails every call
+  // cannot turn it into a 502.
+  it('with both switches off, the label targets route never touches D1', async () => {
+    const filters = stubRelay(corpus());
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    // A fresh module: ensureSchemaOnce remembers success per isolate.
+    vi.resetModules();
+    const fresh = (await import('../src/index')).default;
+    const touched: string[] = [];
+    const brokenDb = new Proxy(DB, {
+      get(_target, prop) {
+        touched.push(String(prop));
+        return () => { throw new Error('D1 unavailable'); };
+      },
+    });
+    const e = { ...(env() as object), DB: brokenDb, LABEL_INDEX_READS: 'false', LABEL_INDEX_SYNC: 'false' } as never;
+
+    const res = await fresh.fetch(
+      new Request('https://api.example/api/resolution-label-targets', { headers: { 'X-Admin-Key': 'test-admin-key' } }), e, ctx,
+    );
+    const body = await res.json() as QueueBody;
+
+    expect(res.status).toBe(200);
+    expect(body.label_source).toBe('relay');
+    expect(labelReqs(filters).length).toBeGreaterThan(0);
+    expect(touched).toEqual([]);
+  });
+
   // Schema setup runs inside the same 502 boundary as choosing the source: a
   // setup failure is a label source that cannot be read, not a 500.
   it('a failed schema step answers a generic 502 on the queue and resolved reads', async () => {
