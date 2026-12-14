@@ -127,11 +127,13 @@ and there is no version negotiation between them:
 
 ```bash
 # 1. Worker (staging, verify, then prod)
-cd worker
-npx wrangler deploy --config wrangler.staging.toml
-npx wrangler deploy --config wrangler.prod.toml
+(
+  cd worker
+  npx wrangler deploy --config wrangler.staging.toml
+  npx wrangler deploy --config wrangler.prod.toml
+)
 
-# 2. Frontend (Cloudflare Pages; blank local overrides and chain to build)
+# 2. Frontend (Cloudflare Pages; from repo root, blank local overrides and chain to build)
 VITE_RELAY_URL= VITE_WORKER_URL= VITE_LOCAL_RELAY_URL= VITE_LOCAL_API_URL= VITE_ADMIN_API_KEY= npm run build && \
   npx wrangler pages deploy dist --project-name divine-relay-admin --branch main
 ```

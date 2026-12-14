@@ -54,8 +54,9 @@ Before enabling the workflow, Platform must confirm the following.
   to the dedicated frontend service token accepted by both Worker APIs. The
   frontend build maps these to `VITE_CF_ACCESS_CLIENT_ID` and
   `VITE_CF_ACCESS_CLIENT_SECRET`. The workflow verifies that this token can
-  complete an authenticated read against both Worker APIs before promoting the
-  staging Worker to production and before uploading Pages.
+  complete an authenticated read against the staging Worker API before promoting
+  to production, against the production Worker API right after it deploys, and
+  against both Worker APIs before uploading Pages.
 - The Cloudflare Pages production branch is `main`. Direct Upload is enabled
   and no Git integration automatically deploys pushes or PRs.
 - Cloudflare Access protects the frontend's custom hostname
@@ -293,7 +294,9 @@ negotiation, so order matters and the gap should be minimized:
      differently: each restarts the other's file walk. With one version serving
      the queue that costs at most one restart per job, but with both serving it a
      job can restart on every message until its page bound.
-2. **Frontend second**, back-to-back. `npx vite build && npx wrangler pages deploy dist ...`.
+2. **Frontend second**, back-to-back, using the clean build-and-deploy command in
+   [Manual Pages deploy](#manual-pages-deploy) above (blanking local overrides
+   and copying `dist/404.html`).
    - New frontend + old worker: the UI polls `/api/bulk-moderate/status/:jobId` against
      a worker with no status route (404) — bulk moderation breaks until the worker catches up.
 
