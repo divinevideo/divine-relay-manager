@@ -118,6 +118,22 @@ describe('SeriesPanel', () => {
     expect(mediaCalls.hashes.every((h) => h.length === 1 && h[0] === '9'.repeat(64))).toBe(true);
   });
 
+  it('remounts the action controls when an expanded address resolves to a new event', () => {
+    const first = video('1', LIST_AUTHOR, 'Pilot');
+    const address = addr(LIST_AUTHOR, '1');
+    seriesState.value = ready(seriesVersion(), [{ event: first, address }]);
+    const { rerender } = renderPanel();
+    fireEvent.click(screen.getByRole('button', { name: /Pilot/ }));
+    const oldActions = screen.getByTestId('actions-1111');
+
+    const replacement = { ...first, id: '2'.repeat(64) };
+    seriesState.value = ready(seriesVersion(), [{ event: replacement, address }]);
+    rerender(<SeriesPanel list={LIST} reportedVersion={null} />);
+
+    expect(oldActions).not.toBeInTheDocument();
+    expect(screen.getByTestId('actions-2222')).toBeInTheDocument();
+  });
+
   it('shows Banned from the loaded banned-events list', () => {
     banned.value = { isError: false, data: [{ id: '1'.repeat(64) }] };
     seriesState.value = ready(seriesVersion(), [

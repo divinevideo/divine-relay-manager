@@ -167,6 +167,8 @@ function EpisodeRow({
       </button>
       {open && (
         <EpisodeActions
+          // Close any confirmation when the event or its moderation context changes.
+          key={`${eventId}:${seriesAddress ?? ''}`}
           event={event}
           banned={banned}
           seriesAddress={seriesAddress}
