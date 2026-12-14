@@ -203,6 +203,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // one: the pane is then a list's report item, and an action taken in it is
   // also recorded on the address, which is what moves the item out of the queue.
   const seriesAddress = groupTarget?.type === 'address' ? groupTarget.value : undefined;
+  const seriesList = seriesAddress ? parseListAddress(seriesAddress) : null;
 
   // A toast for a failed write. Without a handle, a toast of its own. With one:
   // in place on that toast while it is open, so what it carries stays (the
@@ -315,7 +316,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const [confirmDismiss, setConfirmDismiss] = useState(false);
   const [dismissReason, setDismissReason] = useState("");
 
-  const context = useReportContext(report);
+  const context = useReportContext(report, seriesList?.pubkey);
   const reportedPubkey = context.reportedUser.pubkey;
   // Until the post's author is read, the pane's account is only the one the
   // reporter named, which isn't verified. So what restricts that account waits
@@ -332,7 +333,8 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // linkedTicketTarget): an event-scoped report looks up only its event, a
   // pubkey-scoped report looks up the author.
   const { eventId: linkedTicketEventId, pubkey: linkedTicketPubkey } =
-    linkedTicketTarget(context.target, reportedPubkey);
+    linkedTicketTarget(context.target, seriesAddress && context.target?.type === 'pubkey'
+      ? context.target.value : reportedPubkey);
 
   // Banned event fallback: if thread found no event and target is an event ID, try management API
   const targetEventId = context.target?.type === 'event' ? context.target.value : undefined;
@@ -392,7 +394,6 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // `p`). Only an action on a version of that list, or on its author's account,
   // is recorded on the address; one on any other event or account must not
   // mark the list's item handled.
-  const seriesList = groupTarget?.type === 'address' ? parseListAddress(groupTarget.value) : null;
   const displayIsVersion = !!seriesList && !!displayEvent && isVersionOf(displayEvent, seriesList);
   // Known not to be a version: the event was read and does not match. An event
   // that could not be read is not known either way, and gets no address either.

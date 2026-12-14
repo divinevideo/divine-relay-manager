@@ -43,13 +43,14 @@ function getRelayHint(event: NostrEvent): string | undefined {
  */
 export type AccountCheck = 'confirmed' | 'checking' | 'unconfirmed';
 
-export function useReportContext(report: NostrEvent | null) {
+export function useReportContext(report: NostrEvent | null, listOwner?: string) {
   const { config } = useAppContext();
   const apiUrl = config.apiUrl;
 
   const target = report ? getReportTarget(report) : null;
   const reportedEventId = target?.type === 'event' ? target.value : undefined;
-  const reportedPubkey = report ? getReportedPubkey(report) : null;
+  const taggedPubkey = report ? getReportedPubkey(report) : null;
+  const reportedPubkey = listOwner ? canonicalHex64(taggedPubkey) ?? listOwner : taggedPubkey;
   const reporterPubkey = report?.pubkey;
   const relayHint = report ? getRelayHint(report) : undefined;
 
