@@ -16,13 +16,17 @@ compatibility_date = "2024-12-01"
 # BLOSSOM_WEBHOOK_SECRET - set via: wrangler secret put BLOSSOM_WEBHOOK_SECRET
 
 [vars]
-# Read resolution labels from this worker's D1 copy instead of the relay. Only takes
-# effect once labels_certified_at is set (by the label backfill); until then every
-# request still walks the relay. See docs/superpowers/plans/2026-12-14-label-index-reads.md.
+# Read resolution labels from this worker's D1 copy instead of the relay. Takes
+# effect only while LABEL_INDEX_SYNC is also "true" and the copy is certified
+# (labels_certified_at, set by the label backfill's first complete walk);
+# otherwise every request walks the relay. See docs/superpowers/plans/2026-12-14-label-index-reads.md.
 LABEL_INDEX_READS = "false"
-# Run the hourly label backfill/reconcile that fills this worker's D1 copy and, after
-# its first complete walk, sets labels_certified_at. Off: the copy gets only the
-# publish-time writes, and is never certified. See docs/superpowers/plans/2026-12-14-label-index-reads.md.
+# Run the hourly label backfill/reconcile that fills this worker's D1 copy and,
+# after its first complete walk, certifies it (labels_certified_at). Off: no
+# hourly walk, and every request reads the relay whatever LABEL_INDEX_READS says.
+# Turning it off keeps an existing certificate (publish-time writes, and their
+# decertify on failure, still run), so turning it back on resumes copy reads
+# under that certificate at once. See docs/superpowers/plans/2026-12-14-label-index-reads.md.
 LABEL_INDEX_SYNC = "false"
 # Every URL this worker calls points at the local stack. Not tidiness: the
 # worker signs and publishes events to RELAY_URL and proxies moderation actions

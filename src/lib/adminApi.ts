@@ -800,8 +800,11 @@ export async function fetchReportsByTarget(
 // (/api/resolution-label-targets) reads the same label source, the relay walk or
 // Relay Manager's copy, and already says so. Under the copy both report
 // truncated:false. Each request picks its source on its own, so the two can
-// briefly differ around a switch-on. That fails safe: both sets hold only
-// worker-signed labels.
+// briefly differ whenever the source changes (a switch-on, a decertify, a
+// recertify). That is accepted, but not fail-safe: a label held only in the
+// copy (the relay no longer serves it) keeps its report out of the queue while
+// the queue reads the copy, and out of resolved history while history reads
+// the relay, so for that window the report is in neither view.
 export interface ReportsNeedingAttention {
   events: NostrEvent[];
   truncated: boolean;
