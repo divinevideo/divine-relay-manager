@@ -24,6 +24,12 @@ export interface WalkOptions {
   // reads on from its oldest second. Unset, a page holds whatever the relay
   // sends.
   pageByteBudget?: number;
+  // The caller's own check that a frame matches `filter`, for a relay that may
+  // not apply it. A frame that fails is ignored: it is not new, does not move
+  // the cursor and is not passed to onPage, so it cannot steer the walk past
+  // rows the filter does select. Counted as offFilter. Unset, every frame of
+  // `kind` is used, and the result has no offFilter.
+  matches?: (frame: unknown) => boolean;
   // Test seam. The default asks the relay and throws on an unconfirmed read,
   // except one cut short by pageByteBudget, which it returns as a CutShortPage.
   fetchPage?: (filter: Record<string, unknown>) => Promise<unknown[] | CutShortPage>;
@@ -56,8 +62,16 @@ export interface WalkResult {
   truncated: boolean;
   pages: number;
   rejected: number;
+  /** Distinct frames that failed `matches`. Present only when `matches` was given. */
+  offFilter?: number;
   /** Set only when truncated. */
   stopReason?: WalkStopReason;
+}
+
+/** The frames the walk has refused so far, as onPage sees them. */
+export interface WalkRefusals {
+  rejected: number;
+  offFilter: number;
 }
 
 // Never retries: the relay keeps running an abandoned query for up to 30s, so a
@@ -105,8 +119,9 @@ function isCandidate(value: unknown, kind: number): value is NostrEvent {
  * Walks the window newest first. A page ends the walk only when it adds no id
  * not already seen; a short page proves nothing, because a relay may return
  * fewer rows than `limit` (NIP-01: `limit` is a maximum). `onPage` is awaited
- * before the next page and receives the page's verified events plus the
- * inclusive cursor (its oldest second) to resume from.
+ * before the next page and receives the page's verified events, the
+ * inclusive cursor (its oldest second) to resume from, and the frames refused
+ * so far (rejected, offFilter), so a caller can act on them before the walk ends.
  *
  * The walk stops `truncated`, never `complete`, when it cannot prove it reached
  * the end: it ran out of pages, or a full page lies entirely in one second (more
@@ -118,7 +133,7 @@ function isCandidate(value: unknown, kind: number): value is NostrEvent {
  */
 export async function walkRelayEvents<T extends { id: string; created_at: number }>(
   opts: WalkOptions,
-  onPage: (events: T[], nextUntil: number) => Promise<void>,
+  onPage: (events: T[], nextUntil: number, refused: WalkRefusals) => Promise<void>,
 ): Promise<WalkResult> {
   const fetchPage = opts.fetchPage ?? defaultFetchPage(opts.relayUrl, opts.pageTimeoutMs, opts.pageByteBudget);
   // Ids of events that verified. A rejected copy is remembered separately (by its
@@ -126,9 +141,12 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
   // shadows a genuine copy of the same id arriving later.
   const seen = new Set<string>();
   const seenBad = new Set<string>();
+  const seenOff = new Set<string>();
   let until = opts.until;
   let pages = 0;
   let rejected = 0;
+  // Every return carries offFilter only when the caller gave a matcher.
+  const done = (r: WalkResult): WalkResult => (opts.matches ? { ...r, offFilter: seenOff.size } : r);
   // Length of the previous page when it was short but added rows, and the largest
   // such length a later page proved too small (older new rows followed it).
   let prevShort: { length: number; oldest: number } | null = null;
@@ -164,7 +182,11 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
       const id = raw && typeof raw === 'object' ? (raw as { id?: unknown }).id : undefined;
       if (typeof id === 'string' && seen.has(id)) continue;
       const badKey = JSON.stringify(raw) ?? String(raw);
-      if (seenBad.has(badKey)) continue;
+      if (seenBad.has(badKey) || seenOff.has(badKey)) continue;
+      if (opts.matches && !opts.matches(raw)) {
+        seenOff.add(badKey);
+        continue;
+      }
       newIds += 1;
       const createdAt = raw && typeof raw === 'object' ? (raw as { created_at?: unknown }).created_at : undefined;
       if (typeof createdAt === 'number' && Number.isFinite(createdAt)) {
@@ -196,24 +218,24 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
           until = cutAt;
           continue;
         }
-        return { complete: false, truncated: true, pages, rejected, stopReason: 'byte_budget' };
+        return done({ complete: false, truncated: true, pages, rejected, stopReason: 'byte_budget' });
       }
       const lies = batch.length > 0 && until !== undefined && batch.every((e) => (e as { created_at?: unknown } | null)?.created_at === until);
       if (lies && evidencedCap > 0 && batch.length >= evidencedCap) {
-        return { complete: false, truncated: true, pages, rejected, stopReason: 'evidenced_cap' };
+        return done({ complete: false, truncated: true, pages, rejected, stopReason: 'evidenced_cap' });
       }
-      return { complete: true, truncated: false, pages, rejected };
+      return done({ complete: true, truncated: false, pages, rejected });
     }
 
     // No usable cursor: cannot continue without risking a loop or a gap.
-    if (oldest === Infinity) return { complete: false, truncated: true, pages, rejected, stopReason: 'no_cursor' };
+    if (oldest === Infinity) return done({ complete: false, truncated: true, pages, rejected, stopReason: 'no_cursor' });
 
     // After a cut-short page, everything newer than where it was cut is in
     // it, so the walk reads on from that second; a second it kept whole is
     // not read again.
     // assertNewestFirst has already checked cutAt <= every kept row.
     const nextUntil = cutShort && cutAt !== undefined ? cutAt : oldest;
-    await onPage(fresh, nextUntil);
+    await onPage(fresh, nextUntil, { rejected, offFilter: seenOff.size });
 
     // A full page entirely inside one second: rows beyond the page share that
     // second and the cursor cannot reach them. Judged over every row in the
@@ -222,14 +244,14 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
     // rest of S-1. A second holding exactly pageSize events (or exactly the
     // evidenced cap, below) also reads as truncated: conservative, never a gap.
     if (batch.length >= opts.pageSize && batchOldest === batchNewest) {
-      return { complete: false, truncated: true, pages, rejected, stopReason: 'saturated_second' };
+      return done({ complete: false, truncated: true, pages, rejected, stopReason: 'saturated_second' });
     }
     // The same for a page cut short by the byte budget inside one second:
     // the rest of that second did not fit, and the next page would start with
     // what this one already holds. Unless it was cut on an older second, in
     // which case this one was read whole.
     if (cutShort && batchOldest === batchNewest && (cutAt === undefined || cutAt >= batchOldest)) {
-      return { complete: false, truncated: true, pages, rejected, stopReason: 'byte_budget' };
+      return done({ complete: false, truncated: true, pages, rejected, stopReason: 'byte_budget' });
     }
 
     // A cut-short page is short because of the budget, not the relay, so it is
@@ -237,5 +259,5 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
     prevShort = batch.length < opts.pageSize && !cutShort ? { length: batch.length, oldest } : null;
     until = nextUntil;
   }
-  return { complete: false, truncated: true, pages, rejected, stopReason: 'page_cap' };
+  return done({ complete: false, truncated: true, pages, rejected, stopReason: 'page_cap' });
 }

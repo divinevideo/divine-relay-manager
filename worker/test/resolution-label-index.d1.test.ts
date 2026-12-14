@@ -914,6 +914,92 @@ describe('label backfill and reconcile', () => {
     expect(meta.labels_certified_signer).toBe(other);
   });
 
+  // A relay that adds another key's label to every page reaching its second,
+  // below a genuine label the honest pages have not reached yet. The stray
+  // frame neither steers the walk past that label nor counts as new; and a
+  // relay that answers outside the filter cannot prove the copy whole, so the
+  // walk does not certify.
+  function strayFetch(own: SignedLabel[], stray: SignedLabel) {
+    const honest = corpusFetch(own);
+    return async (filter: Record<string, unknown>) => {
+      const page = await honest.fetchPage(filter);
+      const until = filter.until as number | undefined;
+      return until === undefined || stray.created_at <= until ? [...page, stray] : page;
+    };
+  }
+
+  it('a frame outside the filter does not steer the walk past a genuine label, and blocks certification', async () => {
+    const own = [signed(1, 3000), signed(2, 2000), signed(3, 1500)];
+    const stray = signed(9, 1000, otherKey);
+
+    const result = await runLabelReconcile(env, NOW, { fetchPage: strayFetch(own, stray), pageSize: 2 });
+
+    expect(result).toEqual({ complete: true, seen: 3, added: 3, certifiedNow: false });
+    expect((await rows()).map(r => r.label_id).sort()).toEqual(own.map(e => e.id).sort());
+    expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+    const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toMatch(/offFilter=1 .*certifyBlocked=off_filter/);
+  });
+
+  // A relay ignoring the filter can fill a page with other frames: with nothing
+  // new from the walking key, that page would end the walk as complete.
+  it('a page of only frames outside the filter does not certify an empty copy', async () => {
+    const page = [signed(7, 5000, otherKey), signed(8, 4000, otherKey)];
+    const result = await runLabelReconcile(env, NOW, { fetchPage: async () => page, pageSize: 2 });
+    expect(result.certifiedNow).toBe(false);
+    expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+  });
+
+  // A frame that fails verification, or one outside the filter, may stand for a
+  // label the copy lacks: a certified copy is decertified, not only kept from
+  // recertifying.
+  for (const [name, extra, reason] of [
+    ['a rejected frame', () => ({ ...JSON.parse(JSON.stringify(signed(2, 3002))), content: 'tampered' }) as SignedLabel, 'rejected'],
+    ['a frame outside the filter', () => signed(2, 3002, otherKey), 'off_filter'],
+  ] as const) {
+    it(`${name} decertifies a copy certified for the walking key`, async () => {
+      const recorded = signed(1, 3001);
+      await recordResolutionLabel(DB, recorded, NOW - 7200);
+      await runStatements(DB, [
+        metaStatement(DB, 'labels_certified_at', NOW - 7200),
+        metaStatement(DB, 'labels_certified_count', 1),
+        metaStatement(DB, 'labels_certified_signer', signerFingerprint(WORKER_SIGNER)),
+        metaStatement(DB, 'labels_last_ok_at', NOW - 3600),
+      ]);
+
+      const result = await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([recorded, extra()]).fetchPage });
+
+      expect(result.certifiedNow).toBe(false);
+      const meta = await readMeta(DB);
+      expect(meta.labels_certified_at).toBeUndefined();
+      expect(meta.labels_last_ok_at).toBe(NOW - 3600);
+      const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+        .find(l => l.startsWith('[label-reconcile]'));
+      expect(line).toContain(`decertified=${reason}`);
+    });
+  }
+
+  // A page holding only refused frames adds nothing new, so it ends the walk
+  // without reaching onPage: the decertify then comes from the walk's result.
+  it('a last page of only frames outside the filter still decertifies a certified copy', async () => {
+    await recordResolutionLabel(DB, signed(1, 3001), NOW - 7200);
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_at', NOW - 7200),
+      metaStatement(DB, 'labels_certified_count', 1),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint(WORKER_SIGNER)),
+    ]);
+    const page = [signed(7, 5000, otherKey)];
+
+    const result = await runLabelReconcile(env, NOW, { fetchPage: async () => page });
+
+    expect(result).toEqual({ complete: true, seen: 0, added: 0, certifiedNow: false });
+    expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+    const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toContain('decertified=off_filter');
+  });
+
   it('does not certify when a page fails', async () => {
     await runStatements(DB, [metaStatement(DB, 'labels_last_ok_at', NOW - 3600)]);
     const corpus = [signed(1, 3001), signed(2, 3002), signed(3, 3003)];
@@ -1131,15 +1217,25 @@ describe('label backfill and reconcile', () => {
       pageSize: LABEL_PAGE_SIZE,
       maxPages: LABEL_MAX_PAGES,
       pageTimeoutMs: 60000,
+      matches: expect.any(Function),
     });
     expect(LABEL_RECONCILE_PAGE_TIMEOUT_MS).toBe(60000);
+
+    // The walk's own check of the filter: this key, the namespace, any shape.
+    const mine = signed(1, 3001);
+    expect(opts.matches!(mine)).toBe(true);
+    expect(opts.matches!(signed(2, 3002, otherKey))).toBe(false);
+    expect(opts.matches!({ ...mine, tags: [['L', 'moderation/other']] })).toBe(false);
+    for (const frame of [null, 5, 'x', { pubkey: WORKER_SIGNER, tags: 'x' }, { pubkey: WORKER_SIGNER, tags: [null] }]) {
+      expect(opts.matches!(frame), JSON.stringify(frame)).toBe(false);
+    }
 
     // runLabelReconcile walks with exactly these options (plus the test seam).
     const walk = vi.spyOn(relayWalk, 'walkRelayEvents');
     const { fetchPage } = corpusFetch([]);
     await runLabelReconcile(env, NOW, { fetchPage });
     expect(walk).toHaveBeenCalledTimes(1);
-    expect(walk.mock.calls[0][0]).toEqual({ ...opts, fetchPage });
+    expect(walk.mock.calls[0][0]).toEqual({ ...opts, fetchPage, matches: expect.any(Function) });
   });
 
   // The path scheduled() takes: no test seam, so the walk opens its own relay
@@ -1158,6 +1254,7 @@ describe('label backfill and reconcile', () => {
       pageSize: LABEL_PAGE_SIZE,
       maxPages: LABEL_MAX_PAGES,
       pageTimeoutMs: 60000,
+      matches: expect.any(Function),
     });
   });
 });

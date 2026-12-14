@@ -4,7 +4,7 @@
 import { canonicalHex64 } from '../../shared/hex-id';
 import { errorNameOnly } from './error-name';
 import type { Nip86Env } from './nip86';
-import { walkRelayEvents, type WalkOptions } from './relay-walk';
+import { walkRelayEvents, type WalkOptions, type WalkRefusals } from './relay-walk';
 import { readMeta, runStatements } from './report-index';
 import type { PagingOptions } from './reports-needing-attention';
 import {
@@ -38,6 +38,15 @@ const lower = (value: string): string => canonicalHex64(value) ?? value;
 
 export function isResolutionLabel(event: { kind: number; tags: string[][] }): boolean {
   return event.kind === 1985 && event.tags.some(t => t[0] === 'L' && t[1] === NAMESPACE);
+}
+
+// The reconcile walk's filter (authors: [signer], '#L': [NAMESPACE]) applied to
+// a raw relay frame, which may be any shape.
+function isFromSignerInNamespace(frame: unknown, signer: string): boolean {
+  if (!frame || typeof frame !== 'object') return false;
+  const { pubkey, tags } = frame as { pubkey?: unknown; tags?: unknown };
+  return pubkey === signer && Array.isArray(tags)
+    && tags.some(t => Array.isArray(t) && t[0] === 'L' && t[1] === NAMESPACE);
 }
 
 // A stored row readLabelTargetsFromIndex cannot use (see isReadableStoredLabel):
@@ -481,6 +490,10 @@ export function labelReconcileWalkOptions(relayUrl: string, signer: string): Wal
     pageSize: LABEL_PAGE_SIZE,
     maxPages: LABEL_MAX_PAGES,
     pageTimeoutMs: LABEL_RECONCILE_PAGE_TIMEOUT_MS,
+    // The filter's author and namespace, checked again on every frame, so a
+    // relay that does not apply them can neither put another key's label in
+    // the copy nor steer the walk with one.
+    matches: frame => isFromSignerInNamespace(frame, signer),
   };
 }
 
@@ -528,9 +541,15 @@ export interface LabelReconcileEnv {
  * the label behind the doubt. It logs doubtedDuringWalk=true, and the next
  * hour's walk certifies. Nor does a walk that rejected any frame (one matching
  * the filter that failed verification, possibly a label the copy lacks): it logs
- * certifyBlocked=rejected. A failed or truncated walk keeps the rows its finished
- * pages inserted (harmless: each is a real, signed label) and writes none of
- * them.
+ * certifyBlocked=rejected. Nor does one that received any frame outside its
+ * filter (another key, or not moderation/resolution): the walker ignores those
+ * (WalkOptions.matches), so they cannot steer it, but a relay that does not
+ * apply the filter cannot prove the copy whole (certifyBlocked=off_filter).
+ * Either kind of frame also decertifies a copy certified for the walking key
+ * (decertified=rejected or off_filter), on the page it arrives.
+ *
+ * A failed or truncated walk keeps the rows its finished pages inserted
+ * (harmless: each is a real, signed label) and writes none of them.
  *
  * The walk itself decertifies the copy (stamping a doubt, so it cannot certify
  * either) when the copy was certified for the walking key as it began and a
@@ -573,32 +592,39 @@ export async function runLabelReconcile(
   let stored = 0;
   let added = 0;
   let repaired = 0;
-  let decertified: 'inserted' | 'write_failed' | undefined;
+  let decertified: 'inserted' | 'write_failed' | 'rejected' | 'off_filter' | undefined;
   let decertifyFailed = false;
   let rejected = 0;
+  let offFilter = 0;
   let complete = false;
   let stopReason: string | undefined;
   let failure: string | undefined;
 
+  // Decertifies, or throws: a copy that still reads as whole must not go on
+  // taking writes, so inside the walk a failure stops it.
+  const doubt = async (reason: NonNullable<typeof decertified>) => {
+    if (await decertifyLabelIndex(env.DB)) {
+      decertified = reason;
+      return;
+    }
+    decertifyFailed = true;
+    throw new Error('Label copy could not be decertified');
+  };
+  // A refused frame may stand for a label the copy lacks.
+  const doubtRefused = async (refused: WalkRefusals) => {
+    if (!certified || decertified) return;
+    if (refused.rejected > 0) await doubt('rejected');
+    else if (refused.offFilter > 0) await doubt('off_filter');
+  };
+
   try {
     const result = await walkRelayEvents<SignedLabel>(
       { ...labelReconcileWalkOptions(env.RELAY_URL, signer), ...walkOpts },
-      async (events) => {
+      async (events, _nextUntil, refused) => {
         seen += events.length;
-        // The relay filter already asks for this author; check it again here, so a
-        // relay that ignores `authors` cannot put another key's label in the copy.
         const mine = events.filter(e => e.pubkey === signer && isResolutionLabel(e));
         stored += mine.length;
-        // Decertifies, or stops the walk: a copy that still reads as whole must
-        // not go on taking writes.
-        const doubt = async (reason: 'inserted' | 'write_failed') => {
-          if (await decertifyLabelIndex(env.DB)) {
-            decertified = reason;
-            return;
-          }
-          decertifyFailed = true;
-          throw new Error('Label copy could not be decertified');
-        };
+        await doubtRefused(refused);
         let missing = 0;
         let written: { inserted: number; repaired: number };
         try {
@@ -623,7 +649,10 @@ export async function runLabelReconcile(
     );
     complete = result.complete;
     rejected = result.rejected;
+    offFilter = result.offFilter ?? 0;
     stopReason = result.stopReason;
+    // A last page of refused frames alone reaches no onPage.
+    await doubtRefused({ rejected, offFilter });
   } catch (error) {
     failure = errorNameOnly(error);
   }
@@ -632,7 +661,10 @@ export async function runLabelReconcile(
   let doubtedDuringWalk = false;
   let absent: number | 'unknown' = 'unknown';
   let absentCountFailure: string | undefined;
-  const certifyBlocked = complete && rejected > 0;
+  const certifyBlocked: 'rejected' | 'off_filter' | undefined = !complete ? undefined
+    : rejected > 0 ? 'rejected'
+    : offFilter > 0 ? 'off_filter'
+    : undefined;
   if (complete && !certifyBlocked) {
     // Every write below holds only if no doubt was stamped since the walk began
     // (NO_DOUBT_SINCE, checked inside the same batch, so a doubt cannot land
@@ -697,13 +729,13 @@ export async function runLabelReconcile(
   }
 
   console.log(
-    `[label-reconcile] source=${source} seen=${seen} added=${added} repaired=${repaired} rejected=${rejected}`
+    `[label-reconcile] source=${source} seen=${seen} added=${added} repaired=${repaired} rejected=${rejected} offFilter=${offFilter}`
     + ` complete=${complete} certifiedNow=${certifiedNow} absentFromRelay=${absent}`
     + (stopReason ? ` stopReason=${stopReason}` : '')
     + (failure ? ` failed=${failure}` : '')
     + (absentCountFailure ? ` absentCountFailed=${absentCountFailure}` : '')
     + (doubtedDuringWalk ? ' doubtedDuringWalk=true' : '')
-    + (certifyBlocked ? ' certifyBlocked=rejected' : '')
+    + (certifyBlocked ? ` certifyBlocked=${certifyBlocked}` : '')
     + (decertified ? ` decertified=${decertified}` : '')
     + (decertifyFailed ? ' decertifyFailed=true' : ''),
   );

@@ -153,6 +153,52 @@ describe('walkRelayEvents', () => {
     expect(result.complete).toBe(true);
   });
 
+  // A relay that adds a frame the filter excludes (another author here) to
+  // every page that reaches its second. The frame sits below a genuine row the
+  // honest pages have not reached yet.
+  function strayRelay(own: NostrEvent[], stray: NostrEvent) {
+    const honest = relayOver(own);
+    const fetchPage = vi.fn(async (filter: Record<string, unknown>) => {
+      const page = await honest.fetchPage(filter);
+      const until = filter.until as number | undefined;
+      return until === undefined || stray.created_at <= until ? [...page, stray] : page;
+    });
+    return { fetchPage, requests: honest.requests };
+  }
+
+  it('with a matcher, a frame outside it neither moves the cursor nor counts as new', async () => {
+    const own = [signed(3000), signed(2000), signed(1500)];
+    const stray = finalizeEvent({ kind: 1984, created_at: 1000, tags: [], content: 'stray' }, generateSecretKey());
+    const { fetchPage, requests } = strayRelay(own, stray);
+    const { got, result } = await collect(opts(fetchPage, { pageSize: 2, matches: (e) => (e as NostrEvent).pubkey === own[0].pubkey }));
+    expect(got.map((e) => e.id).sort()).toEqual(own.map((e) => e.id).sort());
+    expect(requests.map((r) => r.until)).not.toContain(1000);
+    expect(result).toEqual({ complete: true, truncated: false, pages: 3, rejected: 0, offFilter: 1 });
+  });
+
+  it('without a matcher, every verified frame of the kind is used, as before', async () => {
+    const own = [signed(3000), signed(2000), signed(1500)];
+    const stray = finalizeEvent({ kind: 1984, created_at: 1000, tags: [], content: 'stray' }, generateSecretKey());
+    const { got, result } = await collect(opts(strayRelay(own, stray).fetchPage, { pageSize: 2 }));
+    expect(got.map((e) => e.id)).toContain(stray.id);
+    expect(result).not.toHaveProperty('offFilter');
+  });
+
+  it('passes onPage the rejected and off-filter frames seen so far', async () => {
+    const good = series(2, 3000);
+    const tampered = { ...JSON.parse(JSON.stringify(signed(2500))), content: 'changed after signing' } as NostrEvent;
+    const corpus = [...good, tampered];
+    const fetchPage = vi.fn(async (filter: Record<string, unknown>) => {
+      const until = filter.until as number | undefined;
+      return corpus.filter((e) => until === undefined || e.created_at <= until).sort((a, b) => b.created_at - a.created_at);
+    });
+    const counts: unknown[] = [];
+    await walkRelayEvents<NostrEvent>(opts(fetchPage, { pageSize: 10, matches: () => true }), async (_events, _until, soFar) => {
+      counts.push({ ...soFar });
+    });
+    expect(counts[0]).toEqual({ rejected: 1, offFilter: 0 });
+  });
+
   it('ends complete when a same-second burst is split across the last page boundary', async () => {
     const corpus = [signed(1010), signed(1011), signed(1012), signed(1000), signed(1000), signed(1000)];
     const { fetchPage } = relayOver(corpus);
