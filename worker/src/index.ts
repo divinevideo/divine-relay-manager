@@ -1553,7 +1553,18 @@ async function handlePublish(
   receivedAt: number,
   ctx?: ExecutionContext,
 ): Promise<Response> {
-  const body = (await request.json()) as UnsignedEvent & { moderatorPubkey?: unknown };
+  // Anything but a JSON object answers 400 before any work (null, an array or
+  // a primitive would otherwise throw at the first field read below).
+  let parsed: unknown;
+  try {
+    parsed = await request.json();
+  } catch {
+    parsed = undefined;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return jsonResponse({ success: false, error: 'Request body must be a JSON object' }, 400, corsHeaders);
+  }
+  const body = parsed as UnsignedEvent & { moderatorPubkey?: unknown };
   // The moderator is the verified login, never a body field. A body claim is
   // only compared, to log a stale or forged client.
   noteClaimedModerator('/api/publish', body.moderatorPubkey, moderator);
@@ -1618,11 +1629,33 @@ async function handlePublish(
     }
   }
 
+  // Everything from the relay send to the answer is kept alive past a client
+  // disconnect (surviveDisconnect), and still awaited, so the answer is
+  // unchanged: once the relay may hold the label, the copy must record it or be
+  // decertified, and the human-review mark and Zendesk sync must still run.
+  // Cloudflare cancels waitUntil work 30 s after a disconnect; the Zendesk sync
+  // starts nothing new 25 s after the request arrived (zendeskResponseDeadline),
+  // so it fits inside that. The
+  // relay send waits for the socket to open, so it starts after this registers.
+  return surviveDisconnect(publishAndFollowUp(
+    env, corsHeaders, body, event, secretKey, receivedAt, resolutionVisibility,
+  ), ctx);
+}
+
+// handlePublish's work after its checks: the relay send, the label copy, and
+// the human-review and Zendesk bookkeeping. Every side effect is awaited.
+async function publishAndFollowUp(
+  env: Env,
+  corsHeaders: Record<string, string>,
+  body: UnsignedEvent,
+  event: ReturnType<typeof finalizeEvent>,
+  secretKey: Uint8Array,
+  receivedAt: number,
+  resolutionVisibility: EventVisibilityResult | undefined,
+): Promise<Response> {
   // Publish to relay, then keep Relay Manager's copy of a resolution label in
-  // step with it. Once the relay may hold the label, the copy must record it or
-  // be decertified, so this whole step is kept alive past a client disconnect
-  // (surviveDisconnect), and still awaited: the answer below is unchanged.
-  const publishResult = await surviveDisconnect((async () => {
+  // step with it.
+  const publishResult = await (async () => {
     const result = await publishToRelay(event, env.RELAY_URL);
     if (!env.DB || !isResolutionLabelEvent(event)) return result;
     // Both decertifies below run whatever the switches say: a certificate kept
@@ -1648,7 +1681,7 @@ async function handlePublish(
       await decertifyLabelIndex(env.DB);
     }
     return result;
-  })(), ctx);
+  })();
 
   if (!publishResult.success) {
     return jsonResponse({ success: false, error: publishResult.error,

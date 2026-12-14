@@ -633,6 +633,79 @@ describe('human decision persistence', () => {
         expect(labelInserts(sqlLog)).toHaveLength(1);
       });
 
+      // Registered before the relay send starts, so no part of the send runs
+      // unprotected.
+      it('registers the publish with waitUntil before the relay send starts', async () => {
+        const waitUntil = vi.fn();
+        let registeredAtSend = -1;
+        class RecordingWebSocket extends MockWebSocket {
+          send(data: string): void {
+            if (JSON.parse(data)[0] === 'EVENT') registeredAtSend = waitUntil.mock.calls.length;
+            super.send(data);
+          }
+        }
+        vi.stubGlobal('WebSocket', RecordingWebSocket);
+        const { db } = createMockDB();
+        const response = await worker.fetch(new Request('http://localhost/api/publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
+          body: JSON.stringify(resolutionBody),
+        }), createEnv(db) as never, { waitUntil, passThroughOnException: vi.fn() } as unknown as ExecutionContext);
+        expect(response.status).toBe(200);
+        expect(registeredAtSend).toBe(1);
+      });
+
+      // Everything after the relay send is kept alive with it: the human-review
+      // mark and the Zendesk sync too, so a disconnect cannot leave the label
+      // published and its bookkeeping (an open ticket) undone.
+      it('keeps the human-review mark and the Zendesk sync alive past a client disconnect', async () => {
+        const { db, sqlLog } = createMockDB();
+        const realPrepare = db.prepare.getMockImplementation()!;
+        let releaseLookup!: () => void;
+        const lookupHeld = new Promise<void>(resolve => { releaseLookup = resolve; });
+        let lookupReached!: () => void;
+        const reachedLookup = new Promise<void>(resolve => { lookupReached = resolve; });
+        let lookupDone = false;
+        db.prepare.mockImplementation((sql: string) => {
+          const stmt = realPrepare(sql);
+          if (!/SELECT ticket_id FROM zendesk_tickets/.test(sql)) return stmt;
+          return {
+            ...stmt,
+            bind: (...args: unknown[]) => ({
+              ...stmt.bind(...args),
+              all: async () => {
+                lookupReached();
+                await lookupHeld;
+                lookupDone = true;
+                return { results: [], success: true, meta: {} };
+              },
+            }),
+          };
+        });
+        const waitUntil = vi.fn();
+        const pending = worker.fetch(new Request('http://localhost/api/publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
+          body: JSON.stringify({ ...resolutionBody, tags: [
+            ['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['p', 'cd'.repeat(32)],
+          ] }),
+        }), createEnv(db) as never, { waitUntil, passThroughOnException: vi.fn() } as unknown as ExecutionContext);
+
+        await reachedLookup;
+        // The account's human-review mark ran after the publish, inside the same protected work.
+        expect(sqlLog.some(st => st.sql.includes('INSERT INTO moderation_targets'))).toBe(true);
+        const registered = Promise.all(waitUntil.mock.calls.map(c => c[0]));
+        const settledWithLookupHeld = await Promise.race([
+          registered.then(() => true),
+          new Promise(resolve => setTimeout(() => resolve(false), 20)),
+        ]);
+        expect(settledWithLookupHeld).toBe(false);
+        releaseLookup();
+        expect((await pending).status).toBe(200);
+        await registered;
+        expect(lookupDone).toBe(true);
+      });
+
       it('still answers success when the label write and the decertify both throw, logging the error name only', async () => {
         const { db } = createMockDB();
         const realPrepare = db.prepare.getMockImplementation()!;
@@ -651,6 +724,27 @@ describe('human decision persistence', () => {
         expect(decertifyLines).toHaveLength(1);
         expect(decertifyLines[0]).not.toContain('decertify detail');
       });
+    });
+
+    // A body that is not a JSON object answers 400 before any work: no D1, no
+    // relay socket, no signing.
+    it('answers 400 to a publish body that is not a JSON object', async () => {
+      const opened = vi.fn();
+      vi.stubGlobal('WebSocket', class extends MockWebSocket {
+        constructor(url: string) { super(url); opened(); }
+      });
+      for (const raw of ['null', '[1985]', '5', '"text"', 'true', '{not json']) {
+        const { db, sqlLog } = createMockDB();
+        const response = await worker.fetch(new Request('http://localhost/api/publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
+          body: raw,
+        }), createEnv(db) as never, mockCtx);
+        expect(response.status, raw).toBe(400);
+        expect(await response.json(), raw).toEqual({ success: false, error: 'Request body must be a JSON object' });
+        expect(sqlLog, raw).toEqual([]);
+      }
+      expect(opened).not.toHaveBeenCalled();
     });
 
     it('should NOT call markHumanReviewed for non-resolution labels', async () => {
