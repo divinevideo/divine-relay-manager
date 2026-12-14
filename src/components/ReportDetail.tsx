@@ -652,7 +652,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const showAlreadyHandled = hasHandlingDecisions && !handledBefore;
 
   // Auto-hide specific status
-  const isPendingReview = decisionLog.isPendingReview;
+  const isPendingReview = !withholdReportedEvent && decisionLog.isPendingReview;
 
   const reviewMutation = useMutation({
     mutationFn: async ({ status, comment }: { status: ResolutionStatus; comment?: string }): Promise<
@@ -848,12 +848,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
     // well formed or not. Some out-of-spec reposts carry a media URL as plain
     // text instead, which the preview shows, so that is read too, as any post's
     // text is.
-    if (displayEvent && isRepostEvent) {
-      add('', displayEvent.tags);
+    if (shownEvent && isRepostEvent) {
+      add('', shownEvent.tags);
       if (checkedOriginal) add(originalHasCopy ? '' : checkedOriginal.content, checkedOriginal.tags);
-      if (!repostHasCopy) add(displayEvent.content, []);
-    } else if (displayEvent) {
-      add(displayEvent.content, displayEvent.tags);
+      if (!repostHasCopy) add(shownEvent.content, []);
+    } else if (shownEvent) {
+      add(shownEvent.content, shownEvent.tags);
     }
     // As within one extraction, a file any source names as a thumbnail stays one:
     // a repost's text linking the original's thumbnail does not make it a video,
@@ -862,7 +862,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       mediaHashes: Array.from(media).filter(h => !thumbnails.has(h)),
       thumbnailHashes: Array.from(thumbnails),
     };
-  }, [displayEvent, isRepostEvent, repostHasCopy, checkedOriginal, originalHasCopy]);
+  }, [shownEvent, isRepostEvent, repostHasCopy, checkedOriginal, originalHasCopy]);
 
   // Check media status from moderation service. Thumbnails are included, so a
   // gated thumbnail gets its own undo button and Age Restrict skips a blocked one.
@@ -1279,7 +1279,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                   </Badge>
                 )
               )}
-              {isEventDeleted && goneCause.kind !== 'not-gone' && (
+              {!withholdReportedEvent && isEventDeleted && goneCause.kind !== 'not-gone' && (
                 <Tooltip>
                   <TooltipTrigger asChild>
                     {/* Label, icon and tooltip all come from goneCause, so they
@@ -1338,7 +1338,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
           </div>
 
           {/* Linked Zendesk ticket(s), when the report has a valid lookup target. */}
-          {(linkedTicketEventId || linkedTicketPubkey) && (
+          {!withholdReportedEvent && (linkedTicketEventId || linkedTicketPubkey) && (
             <div className="flex items-start gap-2">
               <h4 className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Linked ticket</h4>
               <LinkedTicketPanel eventId={linkedTicketEventId} pubkey={linkedTicketPubkey} />
@@ -1474,7 +1474,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
           {/* Decision History - show if target already has decisions. For a
               report handled before (#324) it is never "Already Handled": this
               report is the one no one has answered. */}
-          {decisionLog.hasDecisions && (
+          {!withholdReportedEvent && decisionLog.hasDecisions && (
             <Card className={showAlreadyHandled ? 'border-green-200 bg-green-50/50 dark:bg-green-950/20' : undefined}>
               <CardHeader className="py-3">
                 <CardTitle className={`text-sm flex items-center gap-2 ${showAlreadyHandled ? 'text-green-700 dark:text-green-400' : 'text-muted-foreground'}`}>
@@ -1491,14 +1491,14 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
           {/* Section: Reported Content (event reports only; user reports skip to profile card) */}
           {context.target?.type === 'event' && (
             <h4 className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-              {displayEvent ? `Reported ${getKindLabel(displayEvent.kind)}` : 'Reported Content'}
+              {shownEvent ? `Reported ${getKindLabel(shownEvent.kind)}` : 'Reported Content'}
             </h4>
           )}
 
           {/* Thread Context - the text content being reported */}
           {context.target?.type === 'event' && (
             <>
-              {isDisplayedEventBanned && (
+              {!withholdReportedEvent && isDisplayedEventBanned && (
                 <div className="flex items-center gap-2 px-3 py-2 rounded-md bg-red-50 border border-red-200 dark:bg-red-950/30 dark:border-red-800">
                   <Ban className="h-4 w-4 text-red-600" />
                   <span className="text-sm font-medium text-red-700 dark:text-red-400">Event is banned on relay</span>
@@ -2025,7 +2025,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             </div>
 
             {/* Event & media actions */}
-            {context.target?.type === 'event' && context.target.value && (
+            {!withholdReportedEvent && context.target?.type === 'event' && context.target.value && (
               <EventActions
                 eventId={context.target.value}
                 onEventRestored={rereadRestoredPost}

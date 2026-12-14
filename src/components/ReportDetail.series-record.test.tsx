@@ -686,34 +686,22 @@ describe('ReportDetail: the list item is the address, not the report\'s own even
       expect(props.seriesAddress).toBe(ADDR);
     });
 
-    it('hands no address to any action on that event or its account', () => {
+    it('omits event actions and does not attach the list address to account actions', () => {
       renderDetail();
-      expect(mainEventActions()?.seriesAddress).toBeUndefined();
-      expect(mainEventActions()?.listVersion).toBeFalsy();
+      expect(mainEventActions()).toBeUndefined();
       expect(seen.userActions.at(-1)?.seriesAddress).toBeUndefined();
       expect(seen.bulkDelete.at(-1)?.seriesAddress).toBeUndefined();
     });
 
-    it('Confirm Hide on that event writes nothing on the address', async () => {
+    it("keeps auto-hide controls off the pane even after the unrelated event's decision log loads", async () => {
       rows.version = [{ id: 9, action: 'auto_hidden', created_at: '2026-10-02 10:00:00', target_type: 'event', target_id: DECOY.id }];
+      rows.address = [{ id: 10, action: 'dismissed', created_at: '2026-10-03 10:00:00', target_type: 'address', target_id: ADDR }];
       renderDetail();
 
-      fireEvent.click(await screen.findByRole('button', { name: 'Confirm Hide' }));
-
-      await waitFor(() => expect(api.confirmAutoHide).toHaveBeenCalled());
-      await new Promise((r) => setTimeout(r, 20));
-      expect(lastCalls(api.logDecision).filter((p) => p.targetType === 'address')).toEqual([]);
-    });
-
-    it('Restore Content on that event writes nothing on the address', async () => {
-      rows.version = [{ id: 9, action: 'auto_hidden', created_at: '2026-10-02 10:00:00', target_type: 'event', target_id: DECOY.id }];
-      renderDetail();
-
-      fireEvent.click(await screen.findByRole('button', { name: 'Restore Content' }));
-
-      await waitFor(() => expect(api.restoreEvent).toHaveBeenCalled());
-      await new Promise((r) => setTimeout(r, 20));
-      expect(lastCalls(api.logDecision).filter((p) => p.targetType === 'address')).toEqual([]);
+      expect(await screen.findByText(/Last action: dismissed/)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Confirm Hide' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Restore Content' })).not.toBeInTheDocument();
+      expect(mainEventActions()).toBeUndefined();
     });
 
     it("a delete from the account's card writes nothing on the address", async () => {
