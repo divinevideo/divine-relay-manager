@@ -18,32 +18,66 @@ This application consists of two deployable components:
 ### Automatic deploys
 
 The [Deploy workflow](.github/workflows/deploy.yml) runs the PR test suite on
-pushes to `main`, then deploys the staging Worker, the production Worker, and
-Pages in that order. Run attempts share a queue. If a failed run is stale, use
-the run for the current `main` commit.
+every push to `main` (including docs-only merges), then deploys the staging
+Worker, the production Worker, and Pages in that order. `main` is the source of
+truth for what staging and production run:
+
+- Manual Worker deploys and Cloudflare Dashboard variable overrides only last
+  until the next push to `main`. Put persistent Worker `[vars]` in
+  `worker/wrangler.{staging,prod}.toml` instead of the dashboard.
+- A manual deploy from an older checkout skips the workflow queue and can
+  overwrite a newer release (and will itself be overwritten by the next push to
+  `main`).
+- Run attempts share a queue. When a newer push to `main` supersedes an earlier
+  push before staging deploys, the superseded run skips deployment with a
+  notice. Manual reruns of an older commit fail loudly; rerun the latest Deploy
+  run for `main` instead.
+- **Rolling back a change whose frontend depends on the Worker:** merging a
+  revert to `main` triggers the normal deploy order (Workers first, then Pages),
+  which briefly serves the reverted Workers to the newer frontend. When reverse
+  order is required (see "Deploy order (worker BEFORE frontend)" below), roll
+  Pages back first (via the Cloudflare Pages dashboard or a clean manual Pages
+  deploy from the target commit), then merge the revert to `main`.
 
 Before enabling the workflow, Platform must confirm the following.
 
-- The Cloudflare Pages production branch is `main`. Direct Upload is enabled
-  and no Git integration automatically deploys pushes or PRs.
-- Cloudflare Access protects the frontend's custom hostname, the Pages
-  production hostname, and per-deployment hostnames.
-- GitHub Actions has `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` for
-  the Worker and Pages deployments. Confirm the token can manage both
-  Workers and their bound resources, and read and deploy the Pages project.
+- Create the GitHub `production` environment with a deployment branch policy
+  restricted to `main` only (custom branch policy, not "protected branches").
+  Store `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`,
+  `RELAY_ADMIN_UI_ACCESS_CLIENT_ID`, and `RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET`
+  in that `production` environment and remove broader repository- or
+  organization-scoped copies of those deploy credentials from this repository so
+  same-repository pull requests cannot read them.
+- Confirm `CLOUDFLARE_API_TOKEN` can manage both Workers and their bound
+  resources, and read and deploy the Pages project.
 - Set `RELAY_ADMIN_UI_ACCESS_CLIENT_ID` and `RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET`
   to the dedicated frontend service token accepted by both Worker APIs. The
   frontend build maps these to `VITE_CF_ACCESS_CLIENT_ID` and
-  `VITE_CF_ACCESS_CLIENT_SECRET`.
+  `VITE_CF_ACCESS_CLIENT_SECRET`. The workflow verifies that this token can
+  complete an authenticated read against both Worker APIs before promoting the
+  staging Worker to production and before uploading Pages.
+- The Cloudflare Pages production branch is `main`. Direct Upload is enabled
+  and no Git integration automatically deploys pushes or PRs.
+- Cloudflare Access protects the frontend's custom hostname
+  (`relay.admin.divine.video`), the Pages production hostname
+  (`divine-relay-admin.pages.dev`), and per-deployment hostnames
+  (`*.divine-relay-admin.pages.dev`). The workflow checks that unauthenticated
+  requests to all three redirect to Cloudflare Access before uploading.
+- Confirm that live staging, production, and Pages match `main` (or that any
+  undeployed commits on `main` are intended to ship), because the first push to
+  `main` after merge deploys everything on `main`.
 
 ### Manual Pages deploy
 
-Set the dedicated frontend build variables in `.env.local`. Frontend endpoint
-defaults are in the tracked `.env.production`.
+Set the dedicated frontend build variables (`VITE_CF_ACCESS_CLIENT_ID` and
+`VITE_CF_ACCESS_CLIENT_SECRET`) in `.env.local`. Endpoints come from the tracked
+`.env.production`, but local overrides in `.env.local` take precedence over them
+(`src/App.tsx`, `src/lib/environments.ts`, `src/lib/adminApi.ts`), so blank
+those overrides and chain the upload to a successful build:
 
 ```bash
-npm run build
-npx wrangler pages deploy dist --project-name divine-relay-admin --branch main
+VITE_RELAY_URL= VITE_WORKER_URL= VITE_LOCAL_RELAY_URL= VITE_LOCAL_API_URL= VITE_ADMIN_API_KEY= npm run build && \
+  npx wrangler pages deploy dist --project-name divine-relay-admin --branch main
 ```
 
 ### Frontend artifact path
@@ -62,8 +96,10 @@ binding.
 ### Environment Variables
 
 Configure in the `[vars]` section of the per-environment `worker/wrangler.local.toml`,
-`worker/wrangler.staging.toml`, and `worker/wrangler.prod.toml`, or override in the
-Cloudflare Dashboard. There is no root `worker/wrangler.toml`.
+`worker/wrangler.staging.toml`, and `worker/wrangler.prod.toml`. There is no root
+`worker/wrangler.toml`. Avoid temporary Cloudflare Dashboard overrides for
+deployed environments: the next push to `main` redeploys from the Wrangler
+config and overwrites them.
 
 | Variable | Required | Description | Example |
 |----------|----------|-------------|---------|
@@ -117,12 +153,10 @@ frontend first. See "Deploy order (worker BEFORE frontend)" below.
 
 ## Environment Configurations
 
-### Production (relay.divine.video)
+**Frontend (Pages):** One Pages bundle serves both production and staging. Its
+endpoints come from `VITE_PROD_*` and `VITE_STAGING_*` in `.env.production`.
 
-**Frontend (Pages):**
-```
-VITE_RELAY_URL=wss://relay.divine.video
-```
+### Production (relay.divine.video)
 
 **Worker (`worker/wrangler.prod.toml`):**
 ```toml
@@ -132,11 +166,6 @@ MANAGEMENT_PATH = "/"
 ```
 
 ### Staging (relay.staging.divine.video)
-
-**Frontend (Pages):**
-```
-VITE_RELAY_URL=wss://relay.staging.divine.video
-```
 
 **Worker (`worker/wrangler.staging.toml`):**
 ```toml
