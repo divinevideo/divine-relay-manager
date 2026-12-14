@@ -793,18 +793,23 @@ export async function fetchReportsByTarget(
 // lookup adds from outside the feed has no arrival here; the lookup carries
 // its own (fetchReportsByTarget), and the queue dates it by those.
 //
-// `truncated` means the worker's walk over the relay's reports stopped at its
-// page bound, so older reports may be missing. The response's `counts` are
-// deliberately not read: every number the queue shows is counted from the
-// rows it renders. Nor is `resolution_truncated`: the queue's own label read
-// (/api/resolution-label-targets) reads the same label source, the relay walk or
-// Relay Manager's copy, and already says so. Under the copy both report
-// truncated:false. Each request picks its source on its own, so the two can
-// briefly differ whenever the source changes (a switch-on, a decertify, a
-// recertify). That is accepted, but not fail-safe: a label held only in the
-// copy (the relay no longer serves it) keeps its report out of the queue while
-// the queue reads the copy, and out of resolved history while history reads
-// the relay, so for that window the report is in neither view.
+// `truncated` is about reports: the worker's walk over the relay's reports
+// stopped at its page bound, so older reports may be missing. Reports always
+// come from the relay, so the label source does not change it. The response's
+// `counts` are deliberately not read: every number the queue shows is counted
+// from the rows it renders. Nor is `resolution_truncated`, which is about
+// labels: the queue's own label read (/api/resolution-label-targets) reads the
+// same label source, the relay walk or Relay Manager's copy, and its own
+// `truncated` already says so. The copy is read whole, so under it those two
+// label flags are false; the reports flag is not affected.
+//
+// Each request picks its label source on its own, so the queue and history can
+// differ whenever the source changes (a switch-on, a decertify, a recertify).
+// That is accepted, but not fail-safe: a label held only in the copy (the relay
+// no longer serves it) keeps its report out of the queue while the queue reads
+// the copy, and out of resolved history while history reads the relay. The
+// queue re-reads on its next poll, but loaded history pages are not re-read, so
+// such a report stays out of history until history is reloaded.
 export interface ReportsNeedingAttention {
   events: NostrEvent[];
   truncated: boolean;
