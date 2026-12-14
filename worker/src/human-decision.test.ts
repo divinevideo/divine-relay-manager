@@ -747,6 +747,36 @@ describe('human decision persistence', () => {
       expect(opened).not.toHaveBeenCalled();
     });
 
+    // A JSON object whose fields have the wrong shape answers 400 too, before
+    // any work: tags must be an array of string arrays (when sent at all) and
+    // content a string. The kind checks are unchanged.
+    it('answers 400 to a publish body whose tags or content have the wrong shape', async () => {
+      const opened = vi.fn();
+      vi.stubGlobal('WebSocket', class extends MockWebSocket {
+        constructor(url: string) { super(url); opened(); }
+      });
+      const label = [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution']];
+      for (const [body, error] of [
+        [{ kind: 1985, content: '', tags: {} }, 'tags must be an array of string arrays'],
+        [{ kind: 1985, content: '', tags: null }, 'tags must be an array of string arrays'],
+        [{ kind: 1985, content: '', tags: [...label, ['e', 42]] }, 'tags must be an array of string arrays'],
+        [{ kind: 1985, content: '', tags: [...label, 'e'] }, 'tags must be an array of string arrays'],
+        [{ kind: 1985, content: 5, tags: label }, 'content must be a string'],
+      ] as const) {
+        const { db, sqlLog } = createMockDB();
+        const response = await worker.fetch(new Request('http://localhost/api/publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
+          body: JSON.stringify(body),
+        }), createEnv(db) as never, mockCtx);
+        const name = JSON.stringify(body);
+        expect(response.status, name).toBe(400);
+        expect(await response.json(), name).toEqual({ success: false, error });
+        expect(sqlLog, name).toEqual([]);
+      }
+      expect(opened).not.toHaveBeenCalled();
+    });
+
     it('should NOT call markHumanReviewed for non-resolution labels', async () => {
       const { db, sqlLog } = createMockDB();
       const env = createEnv(db);

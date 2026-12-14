@@ -1583,6 +1583,17 @@ async function handlePublish(
   if (body.moderationReason !== undefined && typeof body.moderationReason !== 'string') {
     return jsonResponse({ success: false, error: 'Invalid moderationReason' }, 400, corsHeaders);
   }
+  // Every read below assumes these shapes (tags.some, tag[0], a string content),
+  // so a body without them answers 400 here rather than throwing. Tags may be
+  // left out (an empty list).
+  if (typeof body.content !== 'string') {
+    return jsonResponse({ success: false, error: 'content must be a string' }, 400, corsHeaders);
+  }
+  const rawTags: unknown = body.tags;
+  if (rawTags !== undefined && !(Array.isArray(rawTags)
+    && rawTags.every(tag => Array.isArray(tag) && tag.every(value => typeof value === 'string')))) {
+    return jsonResponse({ success: false, error: 'tags must be an array of string arrays' }, 400, corsHeaders);
+  }
 
   const secretKey = await getSecretKey(env);
 
