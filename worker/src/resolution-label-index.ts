@@ -5,7 +5,7 @@ import { canonicalHex64 } from '../../shared/hex-id';
 import { errorNameOnly } from './error-name';
 import type { Nip86Env } from './nip86';
 import { walkRelayEvents, type WalkOptions } from './relay-walk';
-import { readMeta, runStatements, runStatementsCountingChanges } from './report-index';
+import { readMeta, runStatements } from './report-index';
 import type { PagingOptions } from './reports-needing-attention';
 import {
   LABEL_MAX_PAGES,
@@ -62,40 +62,95 @@ export function resolutionLabelStatements(
   source: ResolutionLabelSource,
   nowSec: number,
 ): D1PreparedStatement[] {
-  const resolutions = labels.filter(isResolutionLabel);
-  const statements: D1PreparedStatement[] = [];
+  return resolutionChunks(labels).map(chunk => upsertStatement(db, chunk, source, nowSec));
+}
 
+// The resolution labels among `labels`, in groups of ROWS_PER_STATEMENT.
+function resolutionChunks(labels: readonly SignedLabel[]): SignedLabel[][] {
+  const resolutions = labels.filter(isResolutionLabel);
+  const chunks: SignedLabel[][] = [];
   for (let i = 0; i < resolutions.length; i += ROWS_PER_STATEMENT) {
-    const chunk = resolutions.slice(i, i + ROWS_PER_STATEMENT);
-    const params: unknown[] = [];
-    for (const l of chunk) {
-      const targetEvent = l.tags.find(t => t[0] === 'e')?.[1];
-      const targetPubkey = l.tags.find(t => t[0] === 'p')?.[1];
-      const status = l.tags.find(t => t[0] === 'l' && t[2] === NAMESPACE)?.[1];
-      const eventJson = JSON.stringify({
-        id: l.id, pubkey: l.pubkey, created_at: l.created_at, kind: l.kind,
-        tags: l.tags, content: l.content, sig: l.sig,
-      });
-      params.push(
-        lower(l.id), l.created_at, lower(l.pubkey),
-        targetEvent ? lower(targetEvent) : null,
-        targetPubkey ? lower(targetPubkey) : null,
-        status ?? null, eventJson, source, nowSec,
-      );
-    }
-    const rows = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
-    statements.push(db.prepare(
-      `INSERT INTO resolution_labels
-         (label_id, created_at, signer_pubkey, target_event, target_pubkey, status, event_json, source, recorded_at)
-       VALUES ${rows}
-       ON CONFLICT(label_id) DO UPDATE SET
-         created_at = excluded.created_at, signer_pubkey = excluded.signer_pubkey,
-         target_event = excluded.target_event, target_pubkey = excluded.target_pubkey,
-         status = excluded.status, event_json = excluded.event_json
-       WHERE ${UNREADABLE_STORED_ROW}`,
-    ).bind(...params));
+    chunks.push(resolutions.slice(i, i + ROWS_PER_STATEMENT));
   }
-  return statements;
+  return chunks;
+}
+
+function upsertStatement(
+  db: D1Database,
+  chunk: readonly SignedLabel[],
+  source: ResolutionLabelSource,
+  nowSec: number,
+): D1PreparedStatement {
+  const params: unknown[] = [];
+  for (const l of chunk) {
+    const targetEvent = l.tags.find(t => t[0] === 'e')?.[1];
+    const targetPubkey = l.tags.find(t => t[0] === 'p')?.[1];
+    const status = l.tags.find(t => t[0] === 'l' && t[2] === NAMESPACE)?.[1];
+    const eventJson = JSON.stringify({
+      id: l.id, pubkey: l.pubkey, created_at: l.created_at, kind: l.kind,
+      tags: l.tags, content: l.content, sig: l.sig,
+    });
+    params.push(
+      lower(l.id), l.created_at, lower(l.pubkey),
+      targetEvent ? lower(targetEvent) : null,
+      targetPubkey ? lower(targetPubkey) : null,
+      status ?? null, eventJson, source, nowSec,
+    );
+  }
+  const rows = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+  return db.prepare(
+    `INSERT INTO resolution_labels
+       (label_id, created_at, signer_pubkey, target_event, target_pubkey, status, event_json, source, recorded_at)
+     VALUES ${rows}
+     ON CONFLICT(label_id) DO UPDATE SET
+       created_at = excluded.created_at, signer_pubkey = excluded.signer_pubkey,
+       target_event = excluded.target_event, target_pubkey = excluded.target_pubkey,
+       status = excluded.status, event_json = excluded.event_json
+     WHERE ${UNREADABLE_STORED_ROW}`,
+  ).bind(...params);
+}
+
+// Statements per D1 batch in writeReconcilePage. Even, so a chunk's count and
+// its upsert are never split across two batches.
+const RECONCILE_STATEMENTS_PER_BATCH = 50;
+
+/**
+ * The reconcile's write of one walk page: the same upserts as
+ * resolutionLabelStatements, each preceded by a count of how many of its labels
+ * the copy already held. The pair runs in one D1 batch (a transaction), so a
+ * concurrent publish-time write cannot land between them, and the walk can tell
+ * a label the copy lacked (inserted) from a stored row it replaced (repaired).
+ */
+async function writeReconcilePage(
+  db: D1Database,
+  labels: readonly SignedLabel[],
+  source: ResolutionLabelSource,
+  nowSec: number,
+): Promise<{ inserted: number; repaired: number }> {
+  const statements: D1PreparedStatement[] = [];
+  const distinct: number[] = [];
+  for (const chunk of resolutionChunks(labels)) {
+    const ids = [...new Set(chunk.map(l => lower(l.id)))];
+    distinct.push(ids.length);
+    statements.push(
+      db.prepare(`SELECT COUNT(*) AS held FROM resolution_labels WHERE label_id IN (${ids.map(() => '?').join(', ')})`)
+        .bind(...ids),
+      upsertStatement(db, chunk, source, nowSec),
+    );
+  }
+  let inserted = 0;
+  let repaired = 0;
+  for (let i = 0; i < statements.length; i += RECONCILE_STATEMENTS_PER_BATCH) {
+    const results = await db.batch(statements.slice(i, i + RECONCILE_STATEMENTS_PER_BATCH));
+    for (let j = 0; j < results.length; j += 2) {
+      const held = (results[j].results as Array<{ held: number }>)[0]?.held ?? 0;
+      const fresh = distinct[(i + j) / 2] - held;
+      inserted += fresh;
+      // The upsert changes one row per label inserted or stored row replaced.
+      repaired += (results[j + 1].meta?.changes ?? 0) - fresh;
+    }
+  }
+  return { inserted, repaired };
 }
 
 export async function recordResolutionLabel(db: D1Database, event: SignedLabel, nowSec: number): Promise<void> {
@@ -370,9 +425,19 @@ export interface LabelReconcileEnv {
  * a complete walk writes none of them when the copy was doubted after the walk
  * began (decertifyLabelIndex stamps labels_doubt_at): the walk may have passed
  * the label behind the doubt. It logs doubtedDuringWalk=true, and the next
- * hour's walk certifies. A failed or truncated walk keeps the rows its finished
+ * hour's walk certifies. Nor does a walk that rejected any frame (one matching
+ * the filter that failed verification, possibly a label the copy lacks): it logs
+ * certifyBlocked=rejected. A failed or truncated walk keeps the rows its finished
  * pages inserted (harmless: each is a real, signed label) and writes none of
  * them.
+ *
+ * The walk itself decertifies the copy (stamping a doubt, so it cannot certify
+ * either) when the copy was certified for the walking key as it began and the
+ * walk inserts a label
+ * the copy lacked: the copy was short while certified (decertified=inserted).
+ * Replacing an unreadable stored row is a repair, not a missing label, and does
+ * not count. It also decertifies when a page's D1 write fails, since that page
+ * may have held labels the copy lacks (decertified=write_failed).
  *
  * Rows the relay no longer returns are counted, never deleted: a label the relay
  * lost still records a moderator's decision. The one log line carries counts only,
@@ -393,11 +458,17 @@ export async function runLabelReconcile(
   // means this walk cannot prove the copy whole.
   const walkStartSec = Math.floor(Date.now() / 1000);
   const doubtBound = walkStartSec - LABEL_DOUBT_MARGIN_SECONDS;
-  const certified = typeof (await readMeta(env.DB)).labels_certified_at === 'number';
+  // Certified for this walk's key, as resolveLabelSource decides it: after a
+  // rotation the copy is not certified for the new key, so the walk is its backfill.
+  const meta = await readMeta(env.DB);
+  const certified = typeof meta.labels_certified_at === 'number'
+    && meta.labels_certified_signer === signerFingerprint(signer);
   const source: ResolutionLabelSource = certified ? 'reconcile' : 'backfill';
   let seen = 0;
   let stored = 0;
   let added = 0;
+  let repaired = 0;
+  let decertified: 'inserted' | 'write_failed' | undefined;
   let rejected = 0;
   let complete = false;
   let stopReason: string | undefined;
@@ -412,8 +483,22 @@ export async function runLabelReconcile(
         // relay that ignores `authors` cannot put another key's label in the copy.
         const mine = events.filter(e => e.pubkey === signer && isResolutionLabel(e));
         stored += mine.length;
-        // Counts rows inserted and stored rows repaired.
-        added += await runStatementsCountingChanges(env.DB, resolutionLabelStatements(env.DB, mine, source, nowSec));
+        let written: { inserted: number; repaired: number };
+        try {
+          written = await writeReconcilePage(env.DB, mine, source, nowSec);
+        } catch (error) {
+          if (!decertified) {
+            decertified = 'write_failed';
+            await decertifyLabelIndex(env.DB);
+          }
+          throw error;
+        }
+        added += written.inserted;
+        repaired += written.repaired;
+        if (certified && written.inserted > 0 && !decertified) {
+          decertified = 'inserted';
+          await decertifyLabelIndex(env.DB);
+        }
       },
     );
     complete = result.complete;
@@ -427,7 +512,8 @@ export async function runLabelReconcile(
   let doubtedDuringWalk = false;
   let absent: number | 'unknown' = 'unknown';
   let absentCountFailure: string | undefined;
-  if (complete) {
+  const certifyBlocked = complete && rejected > 0;
+  if (complete && !certifyBlocked) {
     // Every write below holds only if no doubt was stamped since the walk began
     // (NO_DOUBT_SINCE, checked inside the same batch, so a doubt cannot land
     // between the check and the write).
@@ -473,6 +559,8 @@ export async function runLabelReconcile(
     ]);
     certifiedNow = certify.meta?.changes === 1;
     doubtedDuringWalk = (doubt.results?.length ?? 0) > 0;
+  }
+  if (complete) {
     // Every label this walk stored is now in the table, so the signer's rows
     // beyond those are the ones the relay did not return. Only a diagnostic, read
     // after certification is committed: a failed count leaves it unknown and must
@@ -489,12 +577,14 @@ export async function runLabelReconcile(
   }
 
   console.log(
-    `[label-reconcile] source=${source} seen=${seen} added=${added} rejected=${rejected} complete=${complete}`
-    + ` certifiedNow=${certifiedNow} absentFromRelay=${absent}`
+    `[label-reconcile] source=${source} seen=${seen} added=${added} repaired=${repaired} rejected=${rejected}`
+    + ` complete=${complete} certifiedNow=${certifiedNow} absentFromRelay=${absent}`
     + (stopReason ? ` stopReason=${stopReason}` : '')
     + (failure ? ` failed=${failure}` : '')
     + (absentCountFailure ? ` absentCountFailed=${absentCountFailure}` : '')
-    + (doubtedDuringWalk ? ' doubtedDuringWalk=true' : ''),
+    + (doubtedDuringWalk ? ' doubtedDuringWalk=true' : '')
+    + (certifyBlocked ? ' certifyBlocked=rejected' : '')
+    + (decertified ? ` decertified=${decertified}` : ''),
   );
   return { complete, seen, added, certifiedNow };
 }

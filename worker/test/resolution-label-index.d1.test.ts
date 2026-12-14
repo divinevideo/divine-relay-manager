@@ -364,6 +364,9 @@ describe('label backfill and reconcile', () => {
     expect((await readMeta(DB)).labels_certified_count).toBe(2);
     expect((await readMeta(DB)).labels_certified_signer).toBe(signerFingerprint(WORKER_SIGNER));
 
+    // Recorded at publish time, so the next walk inserts nothing and the copy
+    // stays certified; the count still grows with it.
+    await recordResolutionLabel(DB, signed(2, 3002), NOW);
     await runLabelReconcile(env, NOW + 3600, { fetchPage: corpusFetch([signed(1, 3001), signed(2, 3002)]).fetchPage });
     const meta = await readMeta(DB);
     expect(meta.labels_certified_count).toBe(3);
@@ -447,8 +450,12 @@ describe('label backfill and reconcile', () => {
     });
 
     it('a doubt also undoes a certification the copy held when the walk began', async () => {
-      await runStatements(DB, [metaStatement(DB, 'labels_certified_at', NOW - 7200), metaStatement(DB, 'labels_certified_count', 0)]);
-      const { fetchPage } = corpusFetch([signed(1, 3001), signed(2, 3002), signed(3, 3003)], {
+      const corpus = [signed(1, 3001), signed(2, 3002), signed(3, 3003)];
+      // The copy already holds every label, so the walk inserts nothing: only
+      // the doubt can take the certificate away.
+      for (const l of corpus) await recordResolutionLabel(DB, l, NOW - 7200);
+      await runStatements(DB, [metaStatement(DB, 'labels_certified_at', NOW - 7200), metaStatement(DB, 'labels_certified_count', 3)]);
+      const { fetchPage } = corpusFetch(corpus, {
         beforeCall: async (call) => { if (call === 2) await decertifyLabelIndex(DB); },
       });
 
@@ -506,21 +513,115 @@ describe('label backfill and reconcile', () => {
     expect(await resolveLabelSource(DB, 'true', 'true', WORKER_SIGNER)).toBe('index');
   });
 
-  it('adds a label whose publish-time write failed', async () => {
+  // A certified copy that lacked a label the relay holds was short while it was
+  // certified. The walk adds the label and decertifies the copy, so reads use
+  // the relay until the next clean walk proves it whole again.
+  it('a certified copy the walk finds short is decertified; the next clean walk recertifies it', async () => {
     const recorded = signed(1, 3001);
     const missed = signed(2, 3002);
-    await runStatements(DB, [metaStatement(DB, 'labels_certified_at', NOW - 7200)]);
     await recordResolutionLabel(DB, recorded, NOW - 7200);
-    const { fetchPage } = corpusFetch([recorded, missed]);
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_at', NOW - 7200),
+      metaStatement(DB, 'labels_certified_count', 1),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint(WORKER_SIGNER)),
+      metaStatement(DB, 'labels_last_ok_at', NOW - 3600),
+    ]);
+    expect(await resolveLabelSource(DB, 'true', 'true', WORKER_SIGNER)).toBe('index');
 
-    const result = await runLabelReconcile(env, NOW, { fetchPage });
+    const result = await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([recorded, missed]).fetchPage });
 
     expect(result).toEqual({ complete: true, seen: 2, added: 1, certifiedNow: false });
     const stored = Object.fromEntries((await rows()).map(r => [r.label_id, r.source]));
     expect(stored).toEqual({ [recorded.id]: 'publish', [missed.id]: 'reconcile' });
     const meta = await readMeta(DB);
+    expect(meta.labels_certified_at).toBeUndefined();
+    expect(meta.labels_last_ok_at).toBe(NOW - 3600);
+    expect(await resolveLabelSource(DB, 'true', 'true', WORKER_SIGNER)).toBe('relay');
+    const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toMatch(/decertified=inserted/);
+    expect(line).not.toContain(missed.id);
+
+    // The next walk, after the doubt's margin, inserts nothing and recertifies.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 3600 * 1000);
+      const clean = await runLabelReconcile(env, NOW + 3600, { fetchPage: corpusFetch([recorded, missed]).fetchPage });
+      expect(clean).toEqual({ complete: true, seen: 2, added: 0, certifiedNow: true });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect((await readMeta(DB)).labels_certified_count).toBe(2);
+    expect(await resolveLabelSource(DB, 'true', 'true', WORKER_SIGNER)).toBe('index');
+  });
+
+  // A repair replaces a row the copy already held; the copy was not short of a
+  // label, so the certificate stands.
+  it('a repair on a certified copy keeps its certificate', async () => {
+    const good = signed(1, 3001);
+    await DB.prepare(
+      `INSERT INTO resolution_labels (label_id, created_at, signer_pubkey, event_json, source, recorded_at)
+       VALUES (?, 3001, ?, '{', 'publish', 5000)`,
+    ).bind(good.id, WORKER_SIGNER).run();
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_at', NOW - 7200),
+      metaStatement(DB, 'labels_certified_count', 1),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint(WORKER_SIGNER)),
+    ]);
+
+    const result = await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([good]).fetchPage });
+
+    expect(result).toEqual({ complete: true, seen: 1, added: 0, certifiedNow: false });
+    const meta = await readMeta(DB);
     expect(meta.labels_certified_at).toBe(NOW - 7200);
     expect(meta.labels_last_ok_at).toBe(NOW);
+    expect(meta.labels_doubt_at).toBeUndefined();
+    const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toMatch(/added=0 repaired=1/);
+  });
+
+  // A backfill inserts every label: an uncertified copy is expected to be short.
+  it('inserts into an uncertified copy stamp no doubt', async () => {
+    await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([signed(1, 3001)]).fetchPage });
+    expect((await readMeta(DB)).labels_doubt_at).toBeUndefined();
+  });
+
+  // Frames that match the filter but fail verification may be labels the copy
+  // lacks, so a walk with any cannot prove the copy whole: no certificate, and
+  // the count and signer of an existing one are left as they were.
+  it('a walk with rejected frames does not certify or refresh the certificate', async () => {
+    // Through JSON, so nostr-tools' cached verification does not come along.
+    const tampered = { ...JSON.parse(JSON.stringify(signed(2, 3002))), content: 'tampered' } as SignedLabel;
+    const { fetchPage } = corpusFetch([signed(1, 3001), tampered]);
+
+    const fresh = await runLabelReconcile(env, NOW, { fetchPage });
+
+    expect(fresh.complete).toBe(true);
+    expect(fresh.certifiedNow).toBe(false);
+    let meta = await readMeta(DB);
+    expect(meta.labels_certified_at).toBeUndefined();
+    expect(meta.labels_certified_count).toBeUndefined();
+    expect(meta.labels_certified_signer).toBeUndefined();
+    expect(meta.labels_last_ok_at).toBeUndefined();
+    const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toMatch(/rejected=1 .*certifyBlocked=rejected/);
+    expect(line).not.toContain(tampered.id);
+
+    // An existing certificate keeps its count and signer.
+    const other = signerFingerprint('c'.repeat(64));
+    await recordResolutionLabel(DB, signed(3, 3003), NOW);
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_at', NOW - 7200),
+      metaStatement(DB, 'labels_certified_count', 1),
+      metaStatement(DB, 'labels_certified_signer', other),
+    ]);
+    await runLabelReconcile(env, NOW + 3600, { fetchPage: corpusFetch([signed(1, 3001), signed(3, 3003), tampered]).fetchPage });
+    meta = await readMeta(DB);
+    expect(meta.labels_certified_at).toBe(NOW - 7200);
+    expect(meta.labels_certified_count).toBe(1);
+    expect(meta.labels_certified_signer).toBe(other);
   });
 
   it('does not certify when a page fails', async () => {
@@ -633,6 +734,29 @@ describe('label backfill and reconcile', () => {
     const meta = await readMeta(DB);
     expect(meta.labels_certified_at).toBeUndefined();
     expect(meta.labels_last_ok_at).toBe(NOW - 3600);
+  });
+
+  // A page whose write failed may have held labels the copy lacks: doubt the copy.
+  it('a page write that fails mid-walk decertifies a certified copy', async () => {
+    const corpus = [signed(1, 3001), signed(2, 3002), signed(3, 3003)];
+    for (const l of corpus) await recordResolutionLabel(DB, l, NOW - 7200);
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_at', NOW - 7200),
+      metaStatement(DB, 'labels_certified_count', 3),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint(WORKER_SIGNER)),
+    ]);
+    const db = faultyDb({ failBatchCall: 2 });
+
+    const result = await runLabelReconcile({ ...env, DB: db }, NOW, { fetchPage: corpusFetch(corpus).fetchPage, pageSize: 2 });
+
+    expect(result.complete).toBe(false);
+    const meta = await readMeta(DB);
+    expect(meta.labels_certified_at).toBeUndefined();
+    expect(meta.labels_doubt_at).toBeTypeOf('number');
+    const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toMatch(/decertified=write_failed/);
+    expect(line).not.toContain('insert failed');
   });
 
   it('returns an empty run without a signer', async () => {

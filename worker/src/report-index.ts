@@ -149,12 +149,6 @@ export async function runStatements(db: D1Database, statements: D1PreparedStatem
   await batchInGroups(db, statements);
 }
 
-/** runStatements, returning the rows the statements changed (for the resolution label upsert, rows inserted or repaired). */
-export async function runStatementsCountingChanges(db: D1Database, statements: D1PreparedStatement[]): Promise<number> {
-  const results = await batchInGroups(db, statements);
-  return results.reduce((sum, r) => sum + (r.meta?.changes ?? 0), 0);
-}
-
 export async function indexReports(
   db: D1Database,
   reports: readonly SignedReport[],
