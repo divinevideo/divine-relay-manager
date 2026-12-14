@@ -192,6 +192,17 @@ describe('readLabelTargetsFromIndex', () => {
     ['another kind', stored998({ kind: 1984 })],
     ['a kind written as a string', stored998({ kind: '1985' })],
     ['no moderation/resolution namespace tag', stored998({ tags: [['l', 'reviewed', 'moderation/resolution'], ['e', hex(5)]] })],
+    // The reducer drops a target that is not a string, and dates an event with
+    // no created_at at zero.
+    ['a tag holding a number', stored998({
+      tags: [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['e', 42]],
+    })],
+    ['a tag holding an array', stored998({
+      tags: [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['e', [hex(5)]]],
+    })],
+    ['no created_at', stored998({}, 'created_at')],
+    ['a fractional created_at', stored998({ created_at: 1600.5 })],
+    ['a created_at written as a string', stored998({ created_at: '1600' })],
   ] as const) {
     it(`a row with ${name} fails the read and decertifies the copy, logging no ids`, async () => {
       await seed([label(1)]);
@@ -460,6 +471,10 @@ describe('label backfill and reconcile', () => {
       JSON.stringify({ ...g, tags: (g.tags as string[][]).filter(t => t[0] !== 'L') })],
     ['a tag that is not an array', (g: Record<string, unknown>) => JSON.stringify({ ...g, tags: [...(g.tags as unknown[]), null] })],
     ['a tag that is a string', (g: Record<string, unknown>) => JSON.stringify({ ...g, tags: [...(g.tags as unknown[]), 'junk'] })],
+    ['a tag holding a number', (g: Record<string, unknown>) =>
+      JSON.stringify({ ...g, tags: (g.tags as string[][]).map(t => (t[0] === 'e' ? ['e', 42] : t)) })],
+    ['no created_at', (g: Record<string, unknown>) => { const { created_at: _createdAt, ...rest } = g; return JSON.stringify(rest); }],
+    ['a fractional created_at', (g: Record<string, unknown>) => JSON.stringify({ ...g, created_at: 3001.5 })],
   ] as const) {
     it(`repairs a stored event with ${name} from the relay copy`, async () => {
       const original = signed(1, 3001);

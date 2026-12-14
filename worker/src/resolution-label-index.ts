@@ -41,15 +41,19 @@ export function isResolutionLabel(event: { kind: number; tags: string[][] }): bo
 }
 
 // A stored row readLabelTargetsFromIndex cannot use (see isReadableStoredLabel):
-// event_json that does not parse, whose tags are not an array of arrays, or that
-// is not the label the row names (its id, its signer's pubkey, kind 1985, a
-// moderation/resolution namespace tag). The row's signer_pubkey is the key the
-// read selects by, so comparing against it is comparing against the signer.
+// event_json that does not parse, whose tags are not arrays of strings, whose
+// created_at is not an integer, or that is not the label the row names (its id,
+// its signer's pubkey, kind 1985, a moderation/resolution namespace tag). The
+// row's signer_pubkey is the key the read selects by, so comparing against it is
+// comparing against the signer.
 // CASE, not OR, so no JSON function sees invalid JSON, and none reads a tag
 // that is not an array.
 const UNREADABLE_STORED_ROW = `CASE WHEN json_valid(resolution_labels.event_json)
   THEN json_type(resolution_labels.event_json, '$.tags') IS NOT 'array'
     OR EXISTS (SELECT 1 FROM json_each(resolution_labels.event_json, '$.tags') WHERE json_each.type <> 'array')
+    OR EXISTS (SELECT 1 FROM json_tree(resolution_labels.event_json, '$.tags')
+      WHERE json_tree.path LIKE '$.tags[%' AND json_tree.type <> 'text')
+    OR json_type(resolution_labels.event_json, '$.created_at') IS NOT 'integer'
     OR json_extract(resolution_labels.event_json, '$.id') IS NOT resolution_labels.label_id
     OR json_extract(resolution_labels.event_json, '$.pubkey') IS NOT resolution_labels.signer_pubkey
     OR json_extract(resolution_labels.event_json, '$.kind') IS NOT 1985
@@ -71,7 +75,9 @@ function isReadableStoredLabel(parsed: unknown, labelId: string, signer: string)
   // No separate top-level check: null, a number or an array has no tags array,
   // so it fails here like any other malformed event.
   const event = parsed as Record<string, unknown> | null;
-  return Array.isArray(event?.tags) && event.tags.every(Array.isArray)
+  return Array.isArray(event?.tags)
+    && event.tags.every(tag => Array.isArray(tag) && tag.every(value => typeof value === 'string'))
+    && Number.isInteger(event.created_at)
     && event.id === labelId
     && event.pubkey === signer
     && isResolutionLabel(event as { kind: number; tags: string[][] });
