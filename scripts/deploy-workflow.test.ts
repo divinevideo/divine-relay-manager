@@ -120,6 +120,17 @@ const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);
 
 describe('.github/workflows/deploy.yml', () => {
+  it('waits for tests and preflight before deploying staging, production, and Pages in order', () => {
+    for (const [job, dependency] of [
+      ['preflight', 'checks'],
+      ['deploy-staging', 'preflight'],
+      ['deploy-production', 'deploy-staging'],
+      ['deploy-pages', 'deploy-production'],
+    ]) {
+      expect(extractJobBlock(job), job).toMatch(new RegExp(`^ {4}needs: ${dependency}$`, 'm'));
+    }
+  });
+
   it('scopes all deploy jobs to the production GitHub Environment and sets timeout-minutes', () => {
     for (const job of ['preflight', 'deploy-staging', 'deploy-production', 'deploy-pages']) {
       const block = extractJobBlock(job);
@@ -197,7 +208,6 @@ describe('.github/workflows/deploy.yml', () => {
       expect(extractStep(staging, stepName), stepName).toContain("if: steps.freshness.outputs.superseded != 'true'");
     }
     expect(extractJobBlock('deploy-production')).toMatch(/^ {4}if: needs\.deploy-staging\.outputs\.superseded != 'true'$/m);
-    expect(extractJobBlock('deploy-pages')).toMatch(/^ {4}needs: deploy-production$/m);
   });
 
   describe('main head checks', () => {
