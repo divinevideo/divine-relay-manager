@@ -14,8 +14,8 @@ import { parseKind0Profile, type ReportedProfile } from './report-note';
 // flag-based contract keep type-checking; it is an alias of the confirmed path.
 //
 // `opts.timeoutMs` bounds connect + query + streaming together. The default
-// stays 5000 for every caller that does not ask; only the paged walks behind
-// the queue pass a longer one (RELAY_WALK_PAGE_TIMEOUT_MS).
+// stays 5000 for callers that use the default. Paged reads and reconciliation
+// supply their own timeouts.
 //
 // `opts.byteBudget` caps how much event text one read holds: the relay sends a
 // whole page at once and every event is kept until the read ends, so a page of
