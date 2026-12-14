@@ -352,6 +352,56 @@ describe('label backfill and reconcile', () => {
     expect(text).toMatch(/absentFromRelay=unknown/);
   });
 
+  // A D1 that forwards to the real one, except where a test makes one call fail.
+  function faultyDb(opts: { failPrepare?: (sql: string) => boolean; failBatchCall?: number }): D1Database {
+    let batches = 0;
+    return {
+      prepare: (sql: string) => {
+        if (opts.failPrepare?.(sql)) throw new Error('count failed');
+        return DB.prepare(sql);
+      },
+      batch: (statements: D1PreparedStatement[]) => {
+        batches += 1;
+        if (batches === opts.failBatchCall) return Promise.reject(new Error('insert failed'));
+        return DB.batch(statements);
+      },
+    } as unknown as D1Database;
+  }
+
+  it('a failed absent count still reports the certified run, with the count unknown', async () => {
+    const db = faultyDb({ failPrepare: sql => sql.includes('SELECT COUNT(*) AS n FROM resolution_labels') });
+    const { fetchPage } = corpusFetch([signed(1, 3001)]);
+
+    const result = await runLabelReconcile({ ...env, DB: db }, NOW, { fetchPage });
+
+    expect(result).toEqual({ complete: true, seen: 1, added: 1, certifiedNow: true });
+    const meta = await readMeta(DB);
+    expect(meta.labels_certified_at).toBe(NOW);
+    expect(meta.labels_last_ok_at).toBe(NOW);
+    const lines = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .filter(l => l.startsWith('[label-reconcile]'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/complete=true certifiedNow=true absentFromRelay=unknown/);
+    expect(lines[0]).not.toContain('count failed');
+  });
+
+  it('does not certify when a page\'s D1 insert fails after a good relay page', async () => {
+    await runStatements(DB, [metaStatement(DB, 'labels_last_ok_at', NOW - 3600)]);
+    const corpus = [signed(1, 3001), signed(2, 3002), signed(3, 3003)];
+    const { fetchPage } = corpusFetch(corpus);
+    // The first page's insert lands; the second page's insert is rejected.
+    const db = faultyDb({ failBatchCall: 2 });
+
+    const result = await runLabelReconcile({ ...env, DB: db }, NOW, { fetchPage, pageSize: 2 });
+
+    expect(result.complete).toBe(false);
+    expect(result.certifiedNow).toBe(false);
+    expect((await rows()).map(r => r.label_id).sort()).toEqual([corpus[1].id, corpus[2].id].sort());
+    const meta = await readMeta(DB);
+    expect(meta.labels_certified_at).toBeUndefined();
+    expect(meta.labels_last_ok_at).toBe(NOW - 3600);
+  });
+
   it('returns an empty run without a signer', async () => {
     const { fetchPage, filters } = corpusFetch([signed(1, 3001)]);
     const result = await runLabelReconcile({ ...env, NOSTR_NSEC: 'not-a-key' }, NOW, { fetchPage });

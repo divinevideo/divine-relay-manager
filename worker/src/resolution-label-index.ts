@@ -147,6 +147,13 @@ export function labelIndexReadsEnabled(flag: string | undefined): boolean {
  * then the copy may be missing labels, and a missing label un-hides handled work.
  * With the flag off, D1 is not touched. A meta read error propagates so the route
  * answers 502: a source that cannot be read must not quietly become the other one.
+ *
+ * Signer rotation: labels_certified_at is not tied to a signer (report_index_meta
+ * values are integers, so a pubkey cannot be stored beside it). After a NOSTR_NSEC
+ * rotation the copy still counts as certified for the new key, though no walk has
+ * yet proven it holds that key's labels, until the next hourly reconcile walks
+ * them. That is on top of the existing rule (see resolveLabelSigner) that a
+ * rotation needs a re-label: the old key's labels stop counting on either source.
  */
 export async function resolveLabelSource(
   db: D1Database | undefined,
@@ -291,6 +298,7 @@ export async function runLabelReconcile(
 
   let certifiedNow = false;
   let absent: number | 'unknown' = 'unknown';
+  let absentCountFailure: string | undefined;
   if (complete) {
     const [, certify] = await env.DB.batch([
       metaStatement(env.DB, 'labels_last_ok_at', nowSec),
@@ -301,19 +309,26 @@ export async function runLabelReconcile(
     ]);
     certifiedNow = certify.meta?.changes === 1;
     // Every label this walk stored is now in the table, so the signer's rows
-    // beyond those are the ones the relay did not return.
-    const row = await env.DB
-      .prepare('SELECT COUNT(*) AS n FROM resolution_labels WHERE signer_pubkey = ?')
-      .bind(lower(signer))
-      .first<{ n: number }>();
-    absent = (row?.n ?? 0) - stored;
+    // beyond those are the ones the relay did not return. Only a diagnostic, read
+    // after certification is committed: a failed count leaves it unknown and must
+    // not turn a certified run into a "Label reconcile failed" log.
+    try {
+      const row = await env.DB
+        .prepare('SELECT COUNT(*) AS n FROM resolution_labels WHERE signer_pubkey = ?')
+        .bind(lower(signer))
+        .first<{ n: number }>();
+      absent = (row?.n ?? 0) - stored;
+    } catch (error) {
+      absentCountFailure = errorNameOnly(error);
+    }
   }
 
   console.log(
     `[label-reconcile] source=${source} seen=${seen} added=${added} rejected=${rejected} complete=${complete}`
     + ` certifiedNow=${certifiedNow} absentFromRelay=${absent}`
     + (stopReason ? ` stopReason=${stopReason}` : '')
-    + (failure ? ` failed=${failure}` : ''),
+    + (failure ? ` failed=${failure}` : '')
+    + (absentCountFailure ? ` absentCountFailed=${absentCountFailure}` : ''),
   );
   return { complete, seen, added, certifiedNow };
 }
