@@ -6,8 +6,8 @@ import { useAdminApi } from "@/hooks/useAdminApi";
 import { AUTO_HIDE_ACTION, getLatestAutoHideState } from "@/lib/constants";
 import { latestHandlingSinceReopen } from "@/lib/seriesDecision";
 
-// `targetType` is for a list address, whose rows the worker returns only when asked
-// for by type; a version's event id needs none.
+// Address reads ask the worker to canonicalize the coordinate and scope the history
+// to address decisions. Event ids keep their existing history lookup.
 export function useDecisionLog(targetId: string | null | undefined, targetType?: 'address') {
   const { getDecisions } = useAdminApi();
 

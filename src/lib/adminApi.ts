@@ -1308,8 +1308,8 @@ export async function confirmAutoHide(apiUrl: string, params: {
 }
 
 // Get decisions for a target
-// An address must be read with targetType 'address': without it the worker
-// takes the id as hex and finds nothing.
+// Pass targetType 'address' to canonicalize the list coordinate and scope
+// the history to address decisions.
 export async function getDecisions(
   apiUrl: string,
   targetId: string,

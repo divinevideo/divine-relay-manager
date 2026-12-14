@@ -4315,13 +4315,13 @@ describe('bulk relay-query integrity (/api/reports, /api/resolution-labels)', ()
       expect(writes.map((w) => w.binds[1])).toEqual([address]);
     });
 
-    it('refuses an address that is not a list coordinate', async () => {
+    it.each(['1:abc:x', 123])('refuses an invalid address value %s on write', async (targetId) => {
       const { db, decisionWrites } = recordingDb();
 
       const res = await worker.fetch(
         new Request('https://api.example/api/decisions', {
           method: 'POST', headers: { ...asAdmin, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ targetType: 'address', targetId: '1:abc:x', action: 'reviewed' }),
+          body: JSON.stringify({ targetType: 'address', targetId, action: 'reviewed' }),
         }),
         env(db),
         ctx,
@@ -4356,7 +4356,9 @@ describe('bulk relay-query integrity (/api/reports, /api/resolution-labels)', ()
       );
 
       expect(res.status).toBe(200);
-      expect(statements.find((s) => /FROM moderation_decisions d/.test(s.sql))?.binds).toEqual([`30005:${PK}:show`]);
+      const read = statements.find((s) => /FROM moderation_decisions d/.test(s.sql));
+      expect(read?.sql).toContain('AND d.target_type = ?');
+      expect(read?.binds).toEqual([`30005:${PK}:show`, 'address']);
     });
 
     it('refuses to read the history of an address that is not a list coordinate', async () => {

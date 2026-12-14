@@ -1043,7 +1043,7 @@ export default {
           if (url.searchParams.get('targetType') === 'address') {
             const address = canonicalListAddress(rawId);
             if (address === null) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
-            return handleGetDecisions(address, env, corsHeaders);
+            return handleGetDecisions(address, env, corsHeaders, 'address');
           }
           return handleGetDecisions(canonicalHex64(rawId) ?? rawId, env, corsHeaders);
         }
@@ -2718,8 +2718,8 @@ Respond with JSON only:
 // null when the id is not a list coordinate. Every decision route that takes an
 // address goes through this, so a write and the read or reopen that must match
 // it cannot disagree on the spelling.
-function canonicalListAddress(id: string): string | null {
-  const list = parseListAddress(id);
+function canonicalListAddress(id: unknown): string | null {
+  const list = typeof id === 'string' ? parseListAddress(id) : null;
   return list ? listAddressValue(list) : null;
 }
 
@@ -2980,7 +2980,8 @@ async function handleGetResolutionLabelTargets(
 async function handleGetDecisions(
   targetId: string,
   env: Env,
-  corsHeaders: Record<string, string>
+  corsHeaders: Record<string, string>,
+  targetType?: 'address',
 ): Promise<Response> {
   try {
     if (!env.DB) {
@@ -2997,7 +2998,7 @@ async function handleGetDecisions(
     // lowercase (#313). Widening it would also fold in a machine auto-hide row
     // written in uppercase before #315, which never hid the lowercase target
     // (see pendingReviewTargetStates).
-    const decisions = await readDecisionsWithMessages(env.DB, targetId);
+    const decisions = await readDecisionsWithMessages(env.DB, targetId, targetType);
 
     return new Response(JSON.stringify({
       success: true,
