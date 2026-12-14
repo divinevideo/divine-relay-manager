@@ -1050,6 +1050,35 @@ describe('label backfill and reconcile', () => {
     });
   }
 
+  // The page-level check: a refused frame decertifies on the page it arrives,
+  // so a walk that then fails (here a page timeout) and never reaches its
+  // end-of-walk check still leaves the copy decertified. The copy holds the
+  // page's good label, so nothing else on the page decertifies it.
+  for (const [name, extra, reason] of [
+    ['a rejected frame', () => ({ ...JSON.parse(JSON.stringify(signed(2, 3002))), content: 'tampered' }) as SignedLabel, 'rejected'],
+    ['a frame outside the filter', () => signed(2, 3002, otherKey), 'off_filter'],
+  ] as const) {
+    it(`${name} followed by a failed page still decertifies`, async () => {
+      const held = signed(1, 3001);
+      await recordResolutionLabel(DB, held, NOW - 7200);
+      await runStatements(DB, [
+        metaStatement(DB, 'labels_certified_at', NOW - 7200),
+        metaStatement(DB, 'labels_certified_count', 1),
+        metaStatement(DB, 'labels_certified_signer', signerFingerprint(WORKER_SIGNER)),
+        metaStatement(DB, 'labels_last_ok_at', NOW - 3600),
+      ]);
+      const { fetchPage } = corpusFetch([extra(), held, signed(3, 3000)], { failOnCall: 2 });
+
+      const result = await runLabelReconcile(env, NOW, { fetchPage, pageSize: 2 });
+
+      expect(result.complete).toBe(false);
+      expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+      const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+        .find(l => l.startsWith('[label-reconcile]'));
+      expect(line).toContain(`decertified=${reason}`);
+    });
+  }
+
   // A page holding only refused frames adds nothing new, so it ends the walk
   // without reaching onPage: the decertify then comes from the walk's result.
   it('a last page of only frames outside the filter still decertifies a certified copy', async () => {
@@ -1108,9 +1137,10 @@ describe('label backfill and reconcile', () => {
     });
   }
 
-  // An existing certificate is not refreshed either: its count and last_ok stay,
-  // so it goes stale rather than being renewed over a row the reader refuses.
-  it('a row the reader would refuse keeps an existing certificate from being refreshed', async () => {
+  // An existing certificate for the walking key is decertified, not only left
+  // unrefreshed: the next indexed read would otherwise still answer 502 on
+  // that row. last_ok stays as it was.
+  it('a row the reader would refuse decertifies an existing certificate for the walking key', async () => {
     const good = signed(1, 3001);
     await recordResolutionLabel(DB, good, NOW - 7200);
     await DB.prepare(
@@ -1127,15 +1157,74 @@ describe('label backfill and reconcile', () => {
     await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([good]).fetchPage });
 
     const meta = await readMeta(DB);
-    expect(meta.labels_certified_count).toBe(1);
+    expect(meta.labels_certified_at).toBeUndefined();
+    expect(meta.labels_certified_count).toBeUndefined();
     expect(meta.labels_last_ok_at).toBe(NOW - 3600);
+    expect(await resolveLabelSource(DB, 'true', 'true', WORKER_SIGNER)).toBe('relay');
+    const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toMatch(/unreadableRows=1 .*certifyBlocked=unreadable/);
+    expect(line).toContain('decertified=unreadable');
   });
 
-  it('does not certify when the check of stored rows cannot read them', async () => {
+  it('logs a failed decertify after the row check', async () => {
+    const good = signed(1, 3001);
+    await recordResolutionLabel(DB, good, NOW - 7200);
+    await DB.prepare(
+      `INSERT INTO resolution_labels (label_id, created_at, signer_pubkey, event_json, source, recorded_at)
+       VALUES (?, 3001, ?, '{', 'publish', 5000)`,
+    ).bind(hex(4242), WORKER_SIGNER).run();
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_at', NOW - 7200),
+      metaStatement(DB, 'labels_certified_count', 1),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint(WORKER_SIGNER)),
+    ]);
+    const db = faultyDb({ failPrepare: sql => /DELETE FROM report_index_meta/.test(sql) });
+
+    await runLabelReconcile({ ...env, DB: db }, NOW, { fetchPage: corpusFetch([good]).fetchPage });
+
+    const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toContain('decertifyFailed=true');
+    expect(line).not.toContain('decertified=');
+  });
+
+  // A certificate for another key is left alone: the reader already refuses
+  // it for this key, and the other key's rows are not what was checked.
+  it('a row the reader would refuse leaves a certificate for another key alone', async () => {
+    const good = signed(1, 3001);
+    await recordResolutionLabel(DB, good, NOW - 7200);
+    await DB.prepare(
+      `INSERT INTO resolution_labels (label_id, created_at, signer_pubkey, event_json, source, recorded_at)
+       VALUES (?, 3001, ?, '{', 'publish', 5000)`,
+    ).bind(hex(4242), WORKER_SIGNER).run();
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_at', NOW - 7200),
+      metaStatement(DB, 'labels_certified_count', 1),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint(getPublicKey(otherKey))),
+    ]);
+
+    await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([good]).fetchPage });
+
+    expect((await readMeta(DB)).labels_certified_at).toBe(NOW - 7200);
+  });
+
+  // A failed check proves nothing either way: it blocks certification but
+  // leaves an existing certificate to go stale on its own.
+  it('does not certify, or decertify, when the check of stored rows cannot read them', async () => {
+    const held = signed(1, 3001);
+    await recordResolutionLabel(DB, held, NOW - 7200);
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_at', NOW - 7200),
+      metaStatement(DB, 'labels_certified_count', 1),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint(WORKER_SIGNER)),
+    ]);
     const db = faultyDb({ failPrepare: sql => /SELECT label_id, event_json FROM resolution_labels/.test(sql) });
-    const result = await runLabelReconcile({ ...env, DB: db }, NOW, { fetchPage: corpusFetch([signed(1, 3001)]).fetchPage });
+    const result = await runLabelReconcile({ ...env, DB: db }, NOW, { fetchPage: corpusFetch([held]).fetchPage });
     expect(result.certifiedNow).toBe(false);
-    expect((await readMeta(DB)).labels_last_ok_at).toBeUndefined();
+    const meta = await readMeta(DB);
+    expect(meta.labels_last_ok_at).toBeUndefined();
+    expect(meta.labels_certified_at).toBe(NOW - 7200);
     const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
       .find(l => l.startsWith('[label-reconcile]'));
     expect(line).toMatch(/certifyBlocked=row_check_failed/);
@@ -1219,6 +1308,44 @@ describe('label backfill and reconcile', () => {
       },
     } as unknown as D1Database;
   }
+
+  // The backstop after a page write: the missing-label check found nothing, but
+  // the write still inserted a row (the row vanished between the two). The
+  // certified copy lacked that label, so it is decertified after the write.
+  it('a row that vanishes between the missing-label check and the write still decertifies', async () => {
+    const held = signed(1, 3001);
+    await recordResolutionLabel(DB, held, NOW - 7200);
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_at', NOW - 7200),
+      metaStatement(DB, 'labels_certified_count', 1),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint(WORKER_SIGNER)),
+      metaStatement(DB, 'labels_last_ok_at', NOW - 3600),
+    ]);
+    let checked = false;
+    const db = {
+      prepare: (sql: string) => {
+        if (sql.includes('AS held FROM resolution_labels')) checked = true;
+        return DB.prepare(sql);
+      },
+      batch: async (statements: D1PreparedStatement[]) => {
+        const out = await DB.batch(statements);
+        if (checked) {
+          checked = false;
+          await DB.prepare('DELETE FROM resolution_labels WHERE label_id = ?').bind(held.id).run();
+        }
+        return out;
+      },
+    } as unknown as D1Database;
+
+    const result = await runLabelReconcile({ ...env, DB: db }, NOW, { fetchPage: corpusFetch([held]).fetchPage });
+
+    expect(result).toEqual({ complete: true, seen: 1, added: 1, certifiedNow: false });
+    const meta = await readMeta(DB);
+    expect(meta.labels_certified_at).toBeUndefined();
+    const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toContain('decertified=inserted');
+  });
 
   it('a failed absent count still reports the certified run, with the count unknown', async () => {
     const db = faultyDb({ failPrepare: sql => sql.includes('SELECT COUNT(*) AS n FROM resolution_labels') });

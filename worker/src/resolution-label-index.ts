@@ -563,7 +563,8 @@ export interface LabelReconcileEnv {
  * Either kind of frame also decertifies a copy certified for the walking key
  * (decertified=rejected or off_filter), on the page it arrives. Nor, last, does
  * a walk that finds a stored row for its key the reader would refuse
- * (readStoredLabel): it logs unreadableRows and certifyBlocked=unreadable.
+ * (readStoredLabel): it logs unreadableRows and certifyBlocked=unreadable, and
+ * decertifies a copy certified for the walking key (decertified=unreadable).
  *
  * A failed or truncated walk keeps the rows its finished pages inserted
  * (harmless: each is a real, signed label) and writes none of them.
@@ -609,7 +610,7 @@ export async function runLabelReconcile(
   let stored = 0;
   let added = 0;
   let repaired = 0;
-  let decertified: 'inserted' | 'write_failed' | 'rejected' | 'off_filter' | undefined;
+  let decertified: 'inserted' | 'write_failed' | 'rejected' | 'off_filter' | 'unreadable' | undefined;
   let decertifyFailed = false;
   let rejected = 0;
   let offFilter = 0;
@@ -701,6 +702,13 @@ export async function runLabelReconcile(
     } catch (error) {
       console.error('[label-reconcile] checking the stored rows failed:', errorNameOnly(error));
       rowCheck = 'row_check_failed';
+    }
+    // A certificate for this key over a row the reader refuses only sends the
+    // next indexed read to a 502: clear it now. A failed check proves nothing
+    // either way, so it leaves the certificate to go stale.
+    if (rowCheck === 'unreadable' && certified && !decertified) {
+      if (await decertifyLabelIndex(env.DB)) decertified = 'unreadable';
+      else decertifyFailed = true;
     }
   }
 
