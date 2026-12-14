@@ -747,21 +747,60 @@ describe('human decision persistence', () => {
       expect(opened).not.toHaveBeenCalled();
     });
 
+    // What those checks still let through is published as sent: an expiration
+    // on a label outside the resolution namespace, an integer created_at, and a
+    // resolution label's e tag with no value, which is kept as sent rather than
+    // given an undefined value that signing cannot serialize.
+    it('publishes an expiring label outside the resolution namespace, an integer created_at, and a valueless e tag', async () => {
+      const sent: string[] = [];
+      const originalSend = MockWebSocket.prototype.send;
+      vi.spyOn(MockWebSocket.prototype, 'send').mockImplementation(function (this: MockWebSocket, data: string) {
+        sent.push(data);
+        originalSend.call(this, data);
+      });
+      const label = [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution']];
+      for (const body of [
+        { kind: 1985, content: '', tags: [['L', 'other/namespace'], ['l', 'x', 'other/namespace'], ['expiration', '1900000000']] },
+        { kind: 1985, content: '', tags: [...label, ['e', 'ab'.repeat(32)]], created_at: 1800000000 },
+        { kind: 1985, content: '', tags: [...label, ['e']] },
+      ]) {
+        sent.length = 0;
+        const { db } = createMockDB();
+        const response = await worker.fetch(new Request('http://localhost/api/publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
+          body: JSON.stringify(body),
+        }), createEnv(db) as never, mockCtx);
+        const name = JSON.stringify(body);
+        expect(response.status, name).toBe(200);
+        const published = sent.map(d => JSON.parse(d)).find(m => m[0] === 'EVENT')?.[1] as { tags: string[][]; created_at: number };
+        expect(published.tags, name).toEqual(body.tags);
+        if ('created_at' in body) expect(published.created_at, name).toBe(body.created_at);
+      }
+    });
+
     // A JSON object whose fields have the wrong shape answers 400 too, before
-    // any work: tags must be an array of string arrays (when sent at all) and
-    // content a string. The kind checks are unchanged.
-    it('answers 400 to a publish body whose tags or content have the wrong shape', async () => {
+    // any work: tags must be an array of non-empty string arrays (when sent at
+    // all), content a string, and created_at (when sent) an integer. A
+    // resolution label may not expire (NIP-40): the relay would stop returning
+    // it while the copy kept counting it. The kind checks are unchanged.
+    it('answers 400 to a publish body whose tags, content or created_at have the wrong shape, or a resolution label that expires', async () => {
       const opened = vi.fn();
       vi.stubGlobal('WebSocket', class extends MockWebSocket {
         constructor(url: string) { super(url); opened(); }
       });
       const label = [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution']];
       for (const [body, error] of [
-        [{ kind: 1985, content: '', tags: {} }, 'tags must be an array of string arrays'],
-        [{ kind: 1985, content: '', tags: null }, 'tags must be an array of string arrays'],
-        [{ kind: 1985, content: '', tags: [...label, ['e', 42]] }, 'tags must be an array of string arrays'],
-        [{ kind: 1985, content: '', tags: [...label, 'e'] }, 'tags must be an array of string arrays'],
+        [{ kind: 1985, content: '', tags: {} }, 'tags must be an array of non-empty string arrays'],
+        [{ kind: 1985, content: '', tags: null }, 'tags must be an array of non-empty string arrays'],
+        [{ kind: 1985, content: '', tags: [...label, ['e', 42]] }, 'tags must be an array of non-empty string arrays'],
+        [{ kind: 1985, content: '', tags: [...label, 'e'] }, 'tags must be an array of non-empty string arrays'],
+        [{ kind: 1985, content: '', tags: [...label, []] }, 'tags must be an array of non-empty string arrays'],
         [{ kind: 1985, content: 5, tags: label }, 'content must be a string'],
+        [{ kind: 1985, content: '', tags: label, created_at: '1800000000' }, 'created_at must be an integer'],
+        [{ kind: 1985, content: '', tags: label, created_at: 1800000000.5 }, 'created_at must be an integer'],
+        [{ kind: 1985, content: '', tags: label, created_at: null }, 'created_at must be an integer'],
+        [{ kind: 1985, content: '', tags: [...label, ['expiration', '1900000000']] }, 'a resolution label cannot carry an expiration tag'],
       ] as const) {
         const { db, sqlLog } = createMockDB();
         const response = await worker.fetch(new Request('http://localhost/api/publish', {

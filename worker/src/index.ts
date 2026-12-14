@@ -1583,25 +1583,38 @@ async function handlePublish(
   if (body.moderationReason !== undefined && typeof body.moderationReason !== 'string') {
     return jsonResponse({ success: false, error: 'Invalid moderationReason' }, 400, corsHeaders);
   }
-  // Every read below assumes these shapes (tags.some, tag[0], a string content),
-  // so a body without them answers 400 here rather than throwing. Tags may be
-  // left out (an empty list).
+  // Every read below assumes these shapes (tags.some, tag[0], a string content,
+  // a created_at signing can serialize), so a body without them answers 400
+  // here rather than throwing. Tags and created_at may be left out (an empty
+  // list, the current time).
   if (typeof body.content !== 'string') {
     return jsonResponse({ success: false, error: 'content must be a string' }, 400, corsHeaders);
   }
   const rawTags: unknown = body.tags;
-  if (rawTags !== undefined && !(Array.isArray(rawTags)
-    && rawTags.every(tag => Array.isArray(tag) && tag.every(value => typeof value === 'string')))) {
-    return jsonResponse({ success: false, error: 'tags must be an array of string arrays' }, 400, corsHeaders);
+  if (rawTags !== undefined && !(Array.isArray(rawTags) && rawTags.every(tag => Array.isArray(tag)
+    && tag.length > 0 && tag.every(value => typeof value === 'string')))) {
+    return jsonResponse({ success: false, error: 'tags must be an array of non-empty string arrays' }, 400, corsHeaders);
+  }
+  const rawCreatedAt: unknown = body.created_at;
+  if (rawCreatedAt !== undefined && !Number.isInteger(rawCreatedAt)) {
+    return jsonResponse({ success: false, error: 'created_at must be an integer' }, 400, corsHeaders);
+  }
+  // A resolution label may not expire (NIP-40): the relay would stop returning
+  // it while the copy (resolution_labels) kept counting it. Nothing in the app
+  // sends one.
+  if (body.kind === 1985 && body.tags?.some(tag => tag[0] === 'L' && tag[1] === 'moderation/resolution')
+    && body.tags.some(tag => tag[0] === 'expiration')) {
+    return jsonResponse({ success: false, error: 'a resolution label cannot carry an expiration tag' }, 400, corsHeaders);
   }
 
   const secretKey = await getSecretKey(env);
 
   // A resolution label names its target by the lowercase id every reader keys
   // it by (#313, #315): an older frontend can still send a report's tag as
-  // written. Only the label's e and p values change, before it is signed.
+  // written. Only the label's e and p values change, before it is signed; a
+  // tag with no value is kept as sent (an undefined value cannot be signed).
   if (body.kind === 1985 && body.tags?.some(tag => tag[0] === 'L' && tag[1] === 'moderation/resolution')) {
-    body.tags = body.tags.map(tag => (tag[0] === 'e' || tag[0] === 'p')
+    body.tags = body.tags.map(tag => (tag[0] === 'e' || tag[0] === 'p') && tag.length > 1
       ? [tag[0], canonicalHex64(tag[1]) ?? tag[1], ...tag.slice(2)]
       : tag);
   }
