@@ -9,7 +9,8 @@ import {
   handlingByTarget, reportStatus, reportTime, REOPENED_ACTION, type HandlingEntry, type ReportStatus,
 } from '../../shared/handling';
 import { getAutoHideStates, getHandlingRows } from './resolution-state';
-import { readResolutionLabelTargets, SIGNER_UNAVAILABLE } from './resolution-labels';
+import { SIGNER_UNAVAILABLE } from './resolution-labels';
+import { readLabelTargets, type LabelSource } from './resolution-label-index';
 import { readReportArrivals } from './report-arrivals';
 import { REPORT_KIND, REPORTS_MAX_PAGES, REPORTS_PAGE_SIZE } from './reports-filter';
 
@@ -153,10 +154,11 @@ export async function readResolutionKeys(
   relayUrl: string,
   labelSigner: string | null,
   labelsPaging?: PagingOptions,
+  labelSource: LabelSource = 'relay',
 ): Promise<ResolutionKeys> {
   const [autoHideStates, labels, handlingRows] = await Promise.all([
     getAutoHideStates(db),
-    readResolutionLabelTargets(relayUrl, labelSigner, labelsPaging),
+    readLabelTargets(labelSource, db, relayUrl, labelSigner, labelsPaging),
     getHandlingRows(db),
   ]);
   return {
@@ -207,7 +209,7 @@ export async function getReportsNeedingAttention(
   // The pubkey resolution labels must be signed by, or null when it could not
   // be resolved (no label is then trusted). See readResolutionLabelTargets.
   labelSigner: string | null,
-  opts?: { reportsPaging?: PagingOptions; labelsPaging?: PagingOptions },
+  opts?: { reportsPaging?: PagingOptions; labelsPaging?: PagingOptions; labelSource?: LabelSource },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   if (!db) return failure(503, 'Database not configured');
   const reportsPageSize = opts?.reportsPaging?.pageSize ?? REPORTS_PAGE_SIZE;
@@ -224,7 +226,7 @@ export async function getReportsNeedingAttention(
         relayPageFetcher<RelayReport>(relayUrl, { kinds: [REPORT_KIND] }, reportsPageSize),
         { pageSize: reportsPageSize, maxPages: reportsMaxPages },
       ).then(async paged => ({ reports: paged, arrivals: await readArrivalsFor(db, paged.events) })),
-      readResolutionKeys(db, relayUrl, labelSigner, opts?.labelsPaging),
+      readResolutionKeys(db, relayUrl, labelSigner, opts?.labelsPaging, opts?.labelSource),
     ]);
     const { events, counts, handledBefore } = selectReportsNeedingAttention(
       reports.events, keys.handling, keys.pendingReview, arrivals,
@@ -256,6 +258,8 @@ export async function getReportsNeedingAttention(
         // The label walk stopped early: some handled targets may appear.
         resolution_truncated: keys.labelsTruncated,
         oldest_covered: reports.oldestCovered,
+        // Which source decided the resolved set, so a switch-on is visible.
+        label_source: opts?.labelSource ?? 'relay',
       },
     };
   } catch (error) {
@@ -331,6 +335,7 @@ export async function getResolvedReportsPage(
   // Test-only: lets a fixture shrink the label walk to exercise
   // resolution_truncated without a large corpus. The route never passes this.
   labelsPaging?: PagingOptions,
+  labelSource?: LabelSource,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   if (!db) return failure(503, 'Database not configured');
 
@@ -351,7 +356,7 @@ export async function getResolvedReportsPage(
     const [{ page, arrivals }, keys] = await Promise.all([
       relayPageFetcher<RelayReport>(relayUrl, { kinds: [REPORT_KIND] }, limit)(cursor)
         .then(async fetched => ({ page: fetched, arrivals: await readArrivalsFor(db, fetched) })),
-      readResolutionKeys(db, relayUrl, labelSigner, labelsPaging),
+      readResolutionKeys(db, relayUrl, labelSigner, labelsPaging, labelSource),
     ]);
 
     const events = page.filter(report => {
@@ -411,6 +416,7 @@ export async function getResolvedReportsPage(
         // New beside the fields above (#324), shaped as the feed's: the
         // screen dates these rows by the arrival this page was filtered by.
         report_arrivals: arrivalsOf(events, arrivals),
+        label_source: labelSource ?? 'relay',
       },
     };
   } catch (error) {

@@ -87,6 +87,10 @@ store_id = "ef490704b12a4feb91c7feb51229c364"
 secret_name = "ZENDESK_AGE_REVIEW_WEBHOOK_SECRET"
 
 [vars]
+# Read resolution labels from this worker's D1 copy instead of the relay. Only takes
+# effect once labels_certified_at is set (by the label backfill); until then every
+# request still walks the relay. See docs/superpowers/plans/2026-12-14-label-index-reads.md.
+LABEL_INDEX_READS = "false"
 RELAY_URL = "wss://relay.staging.divine.video"
 ENVIRONMENT = "staging"
 # Auto-hide feature flag (set to "true" to enable automatic content hiding)

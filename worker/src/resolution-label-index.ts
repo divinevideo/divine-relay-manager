@@ -2,8 +2,10 @@
 // ABOUTME: Later reads take resolution state from this table instead of walking every label on the relay.
 
 import { canonicalHex64 } from '../../shared/hex-id';
-import { runStatements } from './report-index';
+import { readMeta, runStatements } from './report-index';
+import type { PagingOptions } from './reports-needing-attention';
 import {
+  readResolutionLabelTargets,
   reduceLabelsToTargets,
   SIGNER_UNAVAILABLE,
   type PagedLabelTargets,
@@ -124,4 +126,41 @@ export async function readLabelTargetsFromIndex(
   }
 
   return { targets: reduceLabelsToTargets(events, signer), truncated: false, oldestCovered };
+}
+
+export type LabelSource = 'relay' | 'index';
+
+/**
+ * Picks the label source for one request, once. The index is chosen only with the
+ * flag exactly 'true' AND labels_certified_at set (the backfill finished): until
+ * then the copy may be missing labels, and a missing label un-hides handled work.
+ * With the flag off, D1 is not touched. A meta read error propagates so the route
+ * answers 502: a source that cannot be read must not quietly become the other one.
+ */
+export async function resolveLabelSource(
+  db: D1Database | undefined,
+  flag: string | undefined,
+): Promise<LabelSource> {
+  if (flag !== 'true' || !db) return 'relay';
+  const meta = await readMeta(db);
+  return typeof meta.labels_certified_at === 'number' ? 'index' : 'relay';
+}
+
+/**
+ * Reads the resolution-label targets from the chosen source. There is deliberately
+ * no fallback between them: a failure of the selected source fails the request,
+ * so one request never mixes two sources (and never reads a failed one as empty, #221).
+ */
+export async function readLabelTargets(
+  source: LabelSource,
+  db: D1Database | undefined,
+  relayUrl: string,
+  signer: string | null,
+  paging?: PagingOptions,
+): Promise<PagedLabelTargets> {
+  if (source === 'index') {
+    if (!db) throw new Error('Database not configured');
+    return readLabelTargetsFromIndex(db, signer);
+  }
+  return readResolutionLabelTargets(relayUrl, signer, paging);
 }

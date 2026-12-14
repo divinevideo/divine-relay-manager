@@ -70,14 +70,17 @@ import { canonicalHex64 } from '../../shared/hex-id';
 import { REOPENED_ACTION } from '../../shared/handling';
 import { getAutoHideStates, getHandlingRows } from './resolution-state';
 import { isHex64, isLowerHex64 } from './hex';
-import { readResolutionLabelTargets, resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
+import { resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
 import { runRetentionDisposal } from './retention';
 import { errorNameOnly } from './error-name';
 import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
 import { secretsMatch } from './secret-compare';
-import { isResolutionLabel as isResolutionLabelEvent, recordResolutionLabel } from './resolution-label-index';
+import {
+  isResolutionLabel as isResolutionLabelEvent, readLabelTargets, recordResolutionLabel, resolveLabelSource,
+  type LabelSource,
+} from './resolution-label-index';
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
 import {
   applyUnbanChoice,
@@ -126,6 +129,8 @@ export { ReportWatcher } from './ReportWatcher';
 interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLoginEnv {
   NOSTR_NSEC: string | SecretStoreSecret;
   RELAY_URL: string;
+  // 'true' reads resolution labels from D1 instead of the relay, once labels_certified_at is set.
+  LABEL_INDEX_READS?: string;
   ALLOWED_ORIGINS: string;
   // Comma-separated public hostnames whose NIP-98 `u`-tag host is accepted in
   // addition to the worker's own request host, for mobile-facing endpoints only
@@ -1088,7 +1093,13 @@ export default {
             return jsonResponse({ success: false, error: SIGNER_UNAVAILABLE }, 502, corsHeaders);
           }
           if (env.DB) await ensureSchemaOnce(env.DB);
-          const { status, body } = await getReportsNeedingAttention(env.DB, env.RELAY_URL, labelSigner);
+          let labelSource: LabelSource;
+          try {
+            labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS);
+          } catch (error) {
+            return labelSourceFailure(error, corsHeaders);
+          }
+          const { status, body } = await getReportsNeedingAttention(env.DB, env.RELAY_URL, labelSigner, { labelSource });
           return proxyJsonResponse(body, status, corsHeaders);
         }
         if (mode.kind === 'target') {
@@ -1117,7 +1128,15 @@ export default {
           return jsonResponse({ success: false, error: SIGNER_UNAVAILABLE }, 502, corsHeaders);
         }
         if (env.DB) await ensureSchemaOnce(env.DB);
-        const { status, body } = await getResolvedReportsPage(url.searchParams, env.DB, env.RELAY_URL, labelSigner);
+        let labelSource: LabelSource;
+        try {
+          labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS);
+        } catch (error) {
+          return labelSourceFailure(error, corsHeaders);
+        }
+        const { status, body } = await getResolvedReportsPage(
+          url.searchParams, env.DB, env.RELAY_URL, labelSigner, undefined, labelSource,
+        );
         return proxyJsonResponse(body, status, corsHeaders);
       }
 
@@ -2890,6 +2909,17 @@ async function handleGetResolutionState(
   }
 }
 
+// A label source that cannot be chosen fails the request. It must not quietly
+// become the relay: a request never switches sources on a failure (#221).
+function labelSourceFailure(error: unknown, corsHeaders: Record<string, string>): Response {
+  console.error('Resolving the label source failed:', error);
+  return jsonResponse(
+    { success: false, error: error instanceof Error ? error.message : 'Unknown error' },
+    502,
+    corsHeaders,
+  );
+}
+
 // The label half of the same projection. /api/resolution-labels reads one page
 // of 500 and discloses the bound; this walks every page and returns only the
 // target keys the queue subtracts, so the bound stops being a date in the UI.
@@ -2906,13 +2936,20 @@ async function handleGetResolutionLabelTargets(
     // what stops a timed-out page from being folded into the result as
     // "nothing older" -- which would hand the queue a short list of resolved
     // targets and un-hide handled work (#221).
-    const { targets, truncated, oldestCovered } = await readResolutionLabelTargets(env.RELAY_URL, await resolveLabelSigner(env));
+    const labelSigner = await resolveLabelSigner(env);
+    // Signer first: a missing key answers as before, ahead of any D1 work.
+    if (!labelSigner) throw new Error(SIGNER_UNAVAILABLE);
+    // Flag off: this route stays a pure relay read, as before, with no D1 step.
+    if (env.DB && env.LABEL_INDEX_READS === 'true') await ensureSchemaOnce(env.DB);
+    const labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS);
+    const { targets, truncated, oldestCovered } = await readLabelTargets(labelSource, env.DB, env.RELAY_URL, labelSigner);
 
     return proxyJsonResponse({
       success: true,
       targets,
       truncated,
       oldest_covered: oldestCovered,
+      label_source: labelSource,
     }, 200, corsHeaders);
   } catch (error) {
     // 502, matching /api/resolution-labels: the frontend treats an errored

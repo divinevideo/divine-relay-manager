@@ -16,6 +16,10 @@ compatibility_date = "2024-12-01"
 # BLOSSOM_WEBHOOK_SECRET - set via: wrangler secret put BLOSSOM_WEBHOOK_SECRET
 
 [vars]
+# Read resolution labels from this worker's D1 copy instead of the relay. Only takes
+# effect once labels_certified_at is set (by the label backfill); until then every
+# request still walks the relay. See docs/superpowers/plans/2026-12-14-label-index-reads.md.
+LABEL_INDEX_READS = "false"
 # Every URL this worker calls points at the local stack. Not tidiness: the
 # worker signs and publishes events to RELAY_URL and proxies moderation actions
 # to MODERATION_ADMIN_URL, so a deployed URL here means running the admin UI
