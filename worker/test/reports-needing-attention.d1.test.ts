@@ -1068,6 +1068,56 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
     });
   }
 
+  // The request picks the index under this key's certificate; a walk by a
+  // rotated key then lands before the read, moving the certificate (and its
+  // count, here 0) to the other key. This key's rows are gone, so comparing them
+  // against the other key's count would pass and answer 200 with nothing
+  // resolved. The read sees the move in the same batch and fails instead.
+  it('a certificate that moves to another key mid-request answers 502, not a short set', async () => {
+    const filters = stubRelay(corpus());
+    await certify(true, 1);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    let moved = false;
+    const rotatesAfterSourcePick = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            const stmt = target.prepare(sql);
+            if (moved || !/^SELECT key, value FROM report_index_meta$/.test(sql.trim())) return stmt;
+            return new Proxy(stmt, {
+              get(s, p) {
+                if (p === 'all') {
+                  return async () => {
+                    const result = await s.all();
+                    moved = true;
+                    await runStatements(target, [
+                      metaStatement(target, 'labels_certified_signer', signerFingerprint('c'.repeat(64))),
+                      metaStatement(target, 'labels_certified_count', 0),
+                    ]);
+                    return result;
+                  };
+                }
+                const value = Reflect.get(s, p, s);
+                return typeof value === 'function' ? value.bind(s) : value;
+              },
+            });
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const res = await getWith('/api/reports?needs_attention=1', 'true', rotatesAfterSourcePick);
+
+    expect(moved).toBe(true);
+    expect(res.status).toBe(502);
+    expect(((await res.json()) as QueueBody).success).toBe(false);
+    expect(labelReqs(filters)).toEqual([]);
+    // The copy is whole for the key it now names: not decertified.
+    expect((await readMeta(DB)).labels_certified_at).toBe(1_700_000_000);
+  });
+
   it('label targets route serves the index under the flag with no relay request', async () => {
     const filters = stubRelay(corpus());
     await seedLabels(label(1, 150, ['e', E(3)]));

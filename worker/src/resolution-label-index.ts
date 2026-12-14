@@ -40,13 +40,42 @@ export function isResolutionLabel(event: { kind: number; tags: string[][] }): bo
   return event.kind === 1985 && event.tags.some(t => t[0] === 'L' && t[1] === NAMESPACE);
 }
 
-// A stored row readLabelTargetsFromIndex cannot use: event_json that does not
-// parse, or whose tags are not an array of arrays. Kept in step with the checks
-// in that read. CASE, not OR, so json_type never sees invalid JSON.
+// A stored row readLabelTargetsFromIndex cannot use (see isReadableStoredLabel):
+// event_json that does not parse, whose tags are not an array of arrays, or that
+// is not the label the row names (its id, its signer's pubkey, kind 1985, a
+// moderation/resolution namespace tag). The row's signer_pubkey is the key the
+// read selects by, so comparing against it is comparing against the signer.
+// CASE, not OR, so no JSON function sees invalid JSON, and none reads a tag
+// that is not an array.
 const UNREADABLE_STORED_ROW = `CASE WHEN json_valid(resolution_labels.event_json)
   THEN json_type(resolution_labels.event_json, '$.tags') IS NOT 'array'
     OR EXISTS (SELECT 1 FROM json_each(resolution_labels.event_json, '$.tags') WHERE json_each.type <> 'array')
+    OR json_extract(resolution_labels.event_json, '$.id') IS NOT resolution_labels.label_id
+    OR json_extract(resolution_labels.event_json, '$.pubkey') IS NOT resolution_labels.signer_pubkey
+    OR json_extract(resolution_labels.event_json, '$.kind') IS NOT 1985
+    OR NOT EXISTS (SELECT 1 FROM json_each(resolution_labels.event_json, '$.tags')
+      WHERE CASE WHEN json_each.type = 'array'
+        THEN json_extract(json_each.value, '$[0]') = 'L' AND json_extract(json_each.value, '$[1]') = '${NAMESPACE}'
+        ELSE 0 END)
   ELSE 1 END`;
+
+/**
+ * Whether a parsed stored event is the signer's resolution label its row names,
+ * in a shape reduceLabelsToTargets reads. Kept in step with
+ * UNREADABLE_STORED_ROW, the reconcile's repair condition. A label failing any
+ * check would be dropped by the reducer, so the read counts it as unreadable,
+ * never as a quiet gap. Signatures are not verified at read time (cost): each
+ * row was verified, or signed by the worker, when it was written.
+ */
+function isReadableStoredLabel(parsed: unknown, labelId: string, signer: string): boolean {
+  // No separate top-level check: null, a number or an array has no tags array,
+  // so it fails here like any other malformed event.
+  const event = parsed as Record<string, unknown> | null;
+  return Array.isArray(event?.tags) && event.tags.every(Array.isArray)
+    && event.id === labelId
+    && event.pubkey === signer
+    && isResolutionLabel(event as { kind: number; tags: string[][] });
+}
 
 /**
  * A label is immutable, so the first write keeps its row (and its source and
@@ -161,6 +190,8 @@ export const LABEL_COPY_SHORT =
   'Resolution label copy holds fewer labels than its last complete walk; reads use the relay until the next reconcile';
 export const LABEL_COPY_UNREADABLE =
   'Resolution label copy has a row that cannot be read; reads use the relay until the next reconcile';
+export const LABEL_COPY_OTHER_SIGNER =
+  'Resolution label copy is now certified for another signing key; reads use the relay';
 
 /**
  * Reads the signer's resolution-label targets from this table instead of walking
@@ -178,11 +209,16 @@ export const LABEL_COPY_UNREADABLE =
  * reads the relay and the next complete reconcile walk repairs and recertifies it:
  *  - fewer rows for this signer than labels_certified_count, the signer's row
  *    count at the last complete walk (rows are never deleted, so it only grows).
- *    Catches a table emptied or recreated. A missing count is a doubt too. (A
- *    rotated key never reaches this read: resolveLabelSource checks the
- *    certificate's signer first.)
- *  - a row whose event_json does not parse or whose tags are not an array of
- *    arrays (the row's label would be dropped from the set).
+ *    Catches a table emptied or recreated. A missing count is a doubt too.
+ *  - a row whose event_json does not parse, or is not the label the row names
+ *    (isReadableStoredLabel): the row's label would be dropped from the set.
+ *
+ * It also checks, in the same batch, that the certificate still names this
+ * signer. resolveLabelSource checked that earlier in the request, but a walk by
+ * a rotated key can land between the two, and the count then describes the
+ * other key's rows. That fails the read without decertifying: the copy is whole
+ * for the key it names.
+ *
  * The log lines carry counts only (no ids: relay-manager is public).
  */
 export async function readLabelTargetsFromIndex(
@@ -191,13 +227,24 @@ export async function readLabelTargetsFromIndex(
 ): Promise<PagedLabelTargets> {
   if (!signer) throw new Error(SIGNER_UNAVAILABLE);
 
-  // One batch, so the count and the rows are read from the same state.
-  const [countResult, rowsResult] = await db.batch([
-    db.prepare(`SELECT value FROM report_index_meta WHERE key = 'labels_certified_count'`),
-    db.prepare('SELECT event_json, created_at FROM resolution_labels WHERE signer_pubkey = ?').bind(lower(signer)),
+  // One batch, so the certificate's signer, its count and the rows are read
+  // from the same state.
+  const signerHex = lower(signer);
+  const [metaResult, rowsResult] = await db.batch([
+    db.prepare(
+      `SELECT key, value FROM report_index_meta WHERE key IN ('labels_certified_count', 'labels_certified_signer')`,
+    ),
+    db.prepare('SELECT label_id, event_json, created_at FROM resolution_labels WHERE signer_pubkey = ?').bind(signerHex),
   ]);
-  const certifiedCount = (countResult.results as Array<{ value: number }>)[0]?.value;
-  const results = rowsResult.results as Array<{ event_json: string; created_at: number }>;
+  const meta = new Map((metaResult.results as Array<{ key: string; value: number }>).map(r => [r.key, r.value]));
+  const results = rowsResult.results as Array<{ label_id: string; event_json: string; created_at: number }>;
+
+  if (meta.get('labels_certified_signer') !== signerFingerprint(signer)) {
+    console.error('[label-index] the copy is now certified for another signing key; failing the read');
+    throw new Error(LABEL_COPY_OTHER_SIGNER);
+  }
+
+  const certifiedCount = meta.get('labels_certified_count');
 
   if (typeof certifiedCount !== 'number' || results.length < certifiedCount) {
     console.error(
@@ -214,15 +261,15 @@ export async function readLabelTargetsFromIndex(
   for (const row of results) {
     if (oldestCovered === null || row.created_at < oldestCovered) oldestCovered = row.created_at;
     try {
-      const parsed = JSON.parse(row.event_json);
-      // reduceLabelsToTargets reads t[0] of every tag. Kept in step with
-      // UNREADABLE_STORED_ROW, the reconcile's repair condition.
-      if (parsed === null || typeof parsed !== 'object') throw new Error('not an object');
-      if (!Array.isArray(parsed.tags) || !parsed.tags.every(Array.isArray)) throw new Error('malformed tags');
-      events.push(parsed as ResolutionLabelEvent);
+      const parsed: unknown = JSON.parse(row.event_json);
+      if (isReadableStoredLabel(parsed, row.label_id, signerHex)) {
+        events.push(parsed as ResolutionLabelEvent);
+        continue;
+      }
     } catch {
-      unreadable++;
+      // Does not parse: unreadable, counted below.
     }
+    unreadable++;
   }
   if (unreadable > 0) {
     console.error(`[label-index] ${unreadable} unreadable row(s) in the copy; decertifying`);

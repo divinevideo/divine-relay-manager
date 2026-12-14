@@ -11,6 +11,7 @@ import {
 import {
   claimLabelReconcile,
   decertifyLabelIndex,
+  LABEL_COPY_OTHER_SIGNER,
   LABEL_COPY_SHORT,
   LABEL_COPY_UNREADABLE,
   LABEL_RECONCILE_PAGE_TIMEOUT_MS,
@@ -100,9 +101,10 @@ describe('readLabelTargetsFromIndex', () => {
     [...ts].sort((a, b) => `${a.type}:${a.value}`.localeCompare(`${b.type}:${b.value}`));
   const seed = (labels: SignedLabel[]) =>
     runStatements(DB, resolutionLabelStatements(DB, labels, 'publish', 5000));
-  const certifyWith = (count: number) => runStatements(DB, [
+  const certifyWith = (count: number, signer = SIGNER) => runStatements(DB, [
     metaStatement(DB, 'labels_certified_at', 1_700_000_000),
     metaStatement(DB, 'labels_certified_count', count),
+    metaStatement(DB, 'labels_certified_signer', signerFingerprint(signer)),
   ]);
 
   // A certified copy whose last complete walk counted no rows, so each case
@@ -151,12 +153,45 @@ describe('readLabelTargetsFromIndex', () => {
      VALUES (?, 1500, ?, ?, 'publish', 5000)`,
   ).bind(labelId, signer, eventJson).run();
 
+  // A stored event for row hex(998), well formed unless a case changes it.
+  const stored998 = (change: Record<string, unknown> = {}, drop?: string) => {
+    const event: Record<string, unknown> = {
+      id: hex(998), pubkey: SIGNER, created_at: 1600, kind: 1985,
+      tags: [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['e', hex(5)]],
+      content: '', sig: '', ...change,
+    };
+    if (drop) delete event[drop];
+    return JSON.stringify(event);
+  };
+
+  it('reads a well-formed stored row (the base the cases below change)', async () => {
+    await insertRaw(hex(998), stored998());
+    expect((await readLabelTargetsFromIndex(DB, SIGNER)).targets.map(t => t.value)).toEqual([hex(5)]);
+  });
+
   // A row the read cannot use leaves the set short by its label: a doubt about
   // the copy, so the read fails loudly and the copy stops counting as certified.
+  // The reducer would silently drop a row that is not this signer's resolution
+  // label, so each of those is unreadable too.
   for (const [name, eventJson] of [
     ['event_json that does not parse', '{'],
-    ['tags that are not an array', JSON.stringify({ id: hex(998), pubkey: SIGNER, created_at: 1600, kind: 1985, tags: 'x', content: '', sig: '' })],
-    ['a tag that is not an array', JSON.stringify({ id: hex(998), pubkey: SIGNER, created_at: 1600, kind: 1985, tags: [null], content: '', sig: '' })],
+    ['a top level that is null', 'null'],
+    ['a top level that is a number', '5'],
+    ['a top level that is an array', '[]'],
+    ['tags that are not an array', stored998({ tags: 'x' })],
+    ['a tag that is not an array', stored998({ tags: [null] })],
+    // After the namespace tag, so only the tags check (not the namespace
+    // search) meets it before the reducer would.
+    ['a tag that is not an array after the namespace tag', stored998({
+      tags: [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], null, ['e', hex(5)]],
+    })],
+    ['no pubkey', stored998({}, 'pubkey')],
+    ["another key's pubkey", stored998({ pubkey: OTHER })],
+    ["an id that is not the row's", stored998({ id: hex(997) })],
+    ['no id', stored998({}, 'id')],
+    ['another kind', stored998({ kind: 1984 })],
+    ['a kind written as a string', stored998({ kind: '1985' })],
+    ['no moderation/resolution namespace tag', stored998({ tags: [['l', 'reviewed', 'moderation/resolution'], ['e', hex(5)]] })],
   ] as const) {
     it(`a row with ${name} fails the read and decertifies the copy, logging no ids`, async () => {
       await seed([label(1)]);
@@ -207,6 +242,21 @@ describe('readLabelTargetsFromIndex', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     await expect(readLabelTargetsFromIndex(DB, SIGNER)).rejects.toThrow(LABEL_COPY_SHORT);
     expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+  });
+
+  // A request picks the index under this key's certificate, then a walk by a
+  // rotated key lands before the read: the count now describes the other key's
+  // rows. Read in one batch with the rows, the certificate's signer no longer
+  // matches, so the read fails (the route answers 502) instead of comparing
+  // this key's rows against another key's count. The copy is whole for the key
+  // it names, so it stays certified.
+  it('a certificate moved to another key before the read fails it, without decertifying', async () => {
+    await certifyWith(0, OTHER);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(readLabelTargetsFromIndex(DB, SIGNER)).rejects.toThrow(LABEL_COPY_OTHER_SIGNER);
+    const meta = await readMeta(DB);
+    expect(meta.labels_certified_at).toBe(1_700_000_000);
+    expect(meta.labels_doubt_at).toBeUndefined();
   });
 
   it('throws without a signer and does not query', async () => {
@@ -399,6 +449,48 @@ describe('label backfill and reconcile', () => {
       expect(read.targets.map(t => t.value)).toEqual([hex(300001)]);
     });
   }
+
+  // The same for a stored event that parses but is not the label the row names:
+  // the read would drop it, so the walk replaces it with the relay's copy.
+  for (const [name, damage] of [
+    ['no pubkey', (g: Record<string, unknown>) => { const { pubkey: _pubkey, ...rest } = g; return JSON.stringify(rest); }],
+    ["an id that is not the row's", (g: Record<string, unknown>) => JSON.stringify({ ...g, id: hex(997) })],
+    ['another kind', (g: Record<string, unknown>) => JSON.stringify({ ...g, kind: 1984 })],
+    ['no moderation/resolution namespace tag', (g: Record<string, unknown>) =>
+      JSON.stringify({ ...g, tags: (g.tags as string[][]).filter(t => t[0] !== 'L') })],
+    ['a tag that is not an array', (g: Record<string, unknown>) => JSON.stringify({ ...g, tags: [...(g.tags as unknown[]), null] })],
+    ['a tag that is a string', (g: Record<string, unknown>) => JSON.stringify({ ...g, tags: [...(g.tags as unknown[]), 'junk'] })],
+  ] as const) {
+    it(`repairs a stored event with ${name} from the relay copy`, async () => {
+      const original = signed(1, 3001);
+      const good = JSON.parse(JSON.stringify(original)) as Record<string, unknown>;
+      await DB.prepare(
+        `INSERT INTO resolution_labels (label_id, created_at, signer_pubkey, event_json, source, recorded_at)
+         VALUES (?, 3001, ?, ?, 'publish', 5000)`,
+      ).bind(good.id, WORKER_SIGNER, damage(good)).run();
+
+      const result = await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([original]).fetchPage });
+
+      expect(result.certifiedNow).toBe(true);
+      const row = await DB.prepare('SELECT event_json FROM resolution_labels WHERE label_id = ?')
+        .bind(good.id).first<{ event_json: string }>();
+      expect(JSON.parse(row!.event_json)).toEqual(good);
+      expect((await readLabelTargetsFromIndex(DB, WORKER_SIGNER)).targets.map(t => t.value)).toEqual([hex(300001)]);
+    });
+  }
+
+  // A well-formed stored row is never rewritten by a later copy of its label.
+  it('keeps a well-formed stored row as it is', async () => {
+    const good = signed(1, 3001);
+    await recordResolutionLabel(DB, good, NOW - 7200);
+    const before = await DB.prepare('SELECT event_json, source, recorded_at FROM resolution_labels').first();
+    const result = await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([good]).fetchPage });
+    expect(result.added).toBe(0);
+    expect(await DB.prepare('SELECT event_json, source, recorded_at FROM resolution_labels').first()).toEqual(before);
+    const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
+      .find(l => l.startsWith('[label-reconcile]'));
+    expect(line).toMatch(/added=0 repaired=0/);
+  });
 
   // A doubt (a missed publish-time write, or a read that found the copy short)
   // can land while a walk is running. The walk may already be past the newest
