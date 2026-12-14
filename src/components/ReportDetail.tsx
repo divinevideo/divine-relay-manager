@@ -536,7 +536,10 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // pending-review flags, and shows decisions logged before the address existed.
   const addressLog = useDecisionLog(seriesAddress, 'address');
   const seriesHandling = seriesAddress
-    ? latestHandlingAcross(decisionLog.decisions, addressLog.decisions)
+    ? latestHandlingAcross(
+      context.target?.type === 'event' ? decisionLog.decisions.filter(row => row.target_type === 'event') : [],
+      addressLog.decisions.filter(row => row.target_type === 'address'),
+    )
     : undefined;
   const hasHandlingDecisions = seriesAddress ? seriesHandling !== undefined : decisionLog.hasHandlingDecisions;
   // Until the address log has answered, a list's item handled only on its address
@@ -627,18 +630,23 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // the queue (spec decision 3, reportResolution.ts). Counted otherwise, a new
   // post report by an author once marked OK would read as resolved here, with
   // a Reopen, while the queue lists it as new.
-  const isResolved = hasHandlingDecisions || isUserBanned || isEventDeleted;
-  // The banner names what handled the report, not a skip logged after it.
+  const resolvedByAccountBan = seriesAddress ? authorBanned === true : isUserBanned;
+  const isResolved = hasHandlingDecisions || resolvedByAccountBan || (!seriesAddress && isEventDeleted);
+  // The banner names what handled the report. In a list item the selected
+  // report's account history is relevant only if it belongs to the list owner.
   const lastHandlingDecision = (seriesAddress ? seriesHandling : decisionLog.latestHandlingDecision)
-    || (isUserBanned ? pubkeyDecisionLog.latestHandlingDecision : undefined);
+    || (resolvedByAccountBan && (!seriesAddress || accountSeriesAddress)
+      ? pubkeyDecisionLog.latestHandlingDecision : undefined);
 
   // A relay ban that keeps this report handled whatever a Reopen does: on a
-  // post, its author's ban as the queue applies it (#432); on an account
-  // report, the account's own. While the queue cannot say (null), Reopen is
-  // offered and its promise qualified (see reopenMutation).
-  const isPostReport = context.target?.type === 'event';
-  const banKeepsHandled = isPostReport ? authorBanned === true : isUserBanned;
-  const reopenPromise = isPostReport && authorBanned === null ? REOPEN_PROMISE_AUTHOR_UNKNOWN : REOPEN_PROMISE;
+  // post or list, its author's ban as the queue applies it (#432); on an
+  // account report, the account's own. A deleted version cannot keep the
+  // list handled after an address reopen.
+  const goesByAuthorBan = !!seriesAddress || context.target?.type === 'event';
+  const banKeepsHandled = goesByAuthorBan ? authorBanned === true : isUserBanned;
+  const canReopen = (hasHandlingDecisions || queueHandled)
+    && !banKeepsHandled && (!!seriesAddress || !isEventDeleted);
+  const reopenPromise = goesByAuthorBan && authorBanned === null ? REOPEN_PROMISE_AUTHOR_UNKNOWN : REOPEN_PROMISE;
 
   // The decision log card's "Already Handled" title and colour.
   const showAlreadyHandled = hasHandlingDecisions && !handledBefore;
@@ -1974,7 +1982,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                   banned, and Reopen is not offered once the queue applies that
                   ban (banKeepsHandled; see reopenMutation for when the queue
                   cannot say). */}
-              {(hasHandlingDecisions || queueHandled) && !banKeepsHandled && !isEventDeleted && (
+              {canReopen && (
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Button

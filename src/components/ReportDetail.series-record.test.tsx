@@ -59,8 +59,9 @@ vi.mock('@/hooks/useCurrentUser', () => ({
 vi.mock('@/hooks/useAppContext', () => ({
   useAppContext: () => ({ config: { relayUrl: 'wss://relay.example' } }),
 }));
+const eventGone = vi.hoisted(() => ({ value: false }));
 vi.mock('@/hooks/useModerationStatus', () => ({
-  useModerationStatus: () => moderationStatusMock({ isUserBanned: false, isEventGone: false }),
+  useModerationStatus: () => moderationStatusMock({ isUserBanned: false, isEventGone: eventGone.value }),
 }));
 vi.mock('@/hooks/useBannedEvent', () => ({ useBannedEvent: () => ({ data: null, isLoading: false }) }));
 vi.mock('@/hooks/useUserSummary', () => ({ useUserSummary: () => ({ data: null, isLoading: false }) }));
@@ -210,6 +211,7 @@ function dismiss() {
 beforeEach(() => {
   vi.clearAllMocks();
   resetContext();
+  eventGone.value = false;
   toastsOnScreen.value = [];
   waitingForToasts.value = [];
   seriesRead.value = { status: 'error' };
@@ -395,6 +397,28 @@ describe('ReportDetail inside a list item', () => {
 
     expect(await screen.findByRole('button', { name: /reopen/i })).toBeInTheDocument();
     expect(screen.getByText(/Last action: ban event/)).toBeInTheDocument();
+  });
+
+  it('reopens an address even when the reported version is gone', async () => {
+    eventGone.value = true;
+    reportCtx.event = null;
+    rows.address = [{ id: 5, action: 'dismissed', created_at: daysFromCutoff(1), target_type: 'address', target_id: ADDR }];
+    renderDetail({ authorBanned: false });
+
+    fireEvent.click(await screen.findByRole('button', { name: /reopen/i }));
+
+    await waitFor(() => expect(api.deleteDecisions).toHaveBeenCalledWith(ADDR, 'address'));
+  });
+
+  it("does not offer Reopen for a p-only list report based on the account's old decisions", async () => {
+    reportCtx.target = { type: 'pubkey', value: REPORTED_PUBKEY };
+    reportCtx.event = null;
+    rows.version = [{ id: 5, action: 'dismissed', created_at: daysFromCutoff(-1), target_type: 'pubkey', target_id: REPORTED_PUBKEY }];
+    renderDetail({ authorBanned: false });
+
+    expect(await screen.findByText(/Decision History/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /reopen/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Last action:/)).not.toBeInTheDocument();
   });
 
   // Option B: the version's own actions, written once the address grouping
