@@ -134,6 +134,24 @@ export async function readLabelTargetsFromIndex(
   return { targets: reduceLabelsToTargets(events, signer), truncated: false, oldestCovered };
 }
 
+/**
+ * Marks the copy uncertified, so later requests read the relay (resolveLabelSource)
+ * until the next complete reconcile walk proves the copy whole and certifies it
+ * again. Called when the copy can no longer be trusted to hold every label: a
+ * label set read from it would be short, and a short set puts handled reports
+ * back in front of moderators.
+ *
+ * Best effort and never throws: its callers are already answering (or failing)
+ * for their own reason. A failure is logged with the error name only.
+ */
+export async function decertifyLabelIndex(db: D1Database): Promise<void> {
+  try {
+    await db.prepare(`DELETE FROM report_index_meta WHERE key = 'labels_certified_at'`).run();
+  } catch (error) {
+    console.error('[label-index] decertify failed:', errorNameOnly(error));
+  }
+}
+
 export type LabelSource = 'relay' | 'index';
 
 /** The one flag predicate: only the exact string 'true' switches the index on. */

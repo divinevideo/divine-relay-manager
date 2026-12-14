@@ -8,7 +8,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } 
 import { ensureSchema } from '../src/db';
 import worker from '../src/index';
 import { REPORTS_PAGE_SIZE } from '../src/reports-filter';
-import { metaStatement, runStatements } from '../src/report-index';
+import { metaStatement, readMeta, runStatements } from '../src/report-index';
 import { getReportsNeedingAttention, getResolvedReportsPage } from '../src/reports-needing-attention';
 import { resolutionLabelStatements, type SignedLabel } from '../src/resolution-label-index';
 
@@ -62,7 +62,14 @@ function stubRelay(corpus: RelayEvent[], opts: { closeKind?: number } = {}) {
       this.listeners.get(type)!.push(listener);
     }
     send(raw: string) {
-      const [, subId, filter] = JSON.parse(raw) as [string, string, SeenFilter];
+      const message = JSON.parse(raw) as unknown[];
+      // A publish: accept it, as the relay does.
+      if (message[0] === 'EVENT') {
+        const published = message[1] as { id: string };
+        setTimeout(() => this.emit('message', { data: JSON.stringify(['OK', published.id, true, '']) }), 0);
+        return;
+      }
+      const [, subId, filter] = message as [string, string, SeenFilter];
       filters.push(filter);
       if (opts.closeKind !== undefined && filter.kinds?.includes(opts.closeKind)) {
         setTimeout(() => this.emit('message', { data: JSON.stringify(['CLOSED', subId, 'error: test']) }), 0);
@@ -804,6 +811,22 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
     });
   }
 
+  // A db whose inserts into one table throw.
+  function failingWrites(table: string): D1Database {
+    return new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            if (/^\s*INSERT/i.test(sql) && sql.includes(table)) throw new Error(`${table} write failed`);
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  }
+
   type QueueBody = {
     success: boolean; error?: string; events: RelayEvent[]; counts: unknown; label_source?: string;
     targets?: Array<{ value: string }>; truncated?: boolean; oldest_covered?: number | null;
@@ -895,6 +918,30 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
       expect(body.success, path).toBe(false);
     }
     expect(labelReqs(filters)).toEqual([]);
+  });
+
+  // The copy now lacks a label the relay holds. Reading it would put that
+  // label's target back in the queue, so the copy stops counting as whole until
+  // the next complete reconcile walk proves it again.
+  it('a failed label write at publish decertifies the copy, so the next queue read walks the relay', async () => {
+    const filters = stubRelay(corpus());
+    await certify(true);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const published = await worker.fetch(new Request('https://api.example/api/publish', {
+      method: 'POST',
+      headers: { 'X-Admin-Key': 'test-admin-key', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 1985, content: '',
+        tags: [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['p', P1]],
+      }),
+    }), { ...(env() as object), DB: failingWrites('resolution_labels'), LABEL_INDEX_READS: 'true' } as never, ctx);
+
+    expect(published.status).toBe(200);
+    expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+    const body = await (await getWith('/api/reports?needs_attention=1', 'true')).json() as QueueBody;
+    expect(body.label_source).toBe('relay');
+    expect(labelReqs(filters).length).toBeGreaterThan(0);
   });
 
   it('label targets route serves the index under the flag with no relay request', async () => {

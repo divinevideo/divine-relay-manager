@@ -391,6 +391,41 @@ describe('human decision persistence', () => {
         expect(errors.mock.calls.some(c => String(c[0]).includes('resolution label'))).toBe(true);
         expect(labelInserts(sqlLog)).toHaveLength(0);
       });
+
+      it('marks the copy uncertified when the label write throws', async () => {
+        const { db, sqlLog } = createMockDB();
+        const realPrepare = db.prepare.getMockImplementation()!;
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        const decertifies: string[] = [];
+        db.prepare.mockImplementation((sql: string) => {
+          if (sql.includes('INSERT OR IGNORE INTO resolution_labels')) throw new Error('d1 down');
+          if (/DELETE FROM report_index_meta/.test(sql) && sql.includes('labels_certified_at')) decertifies.push(sql);
+          return realPrepare(sql);
+        });
+        const response = await publish(createEnv(db));
+        expect(response.status).toBe(200);
+        expect(decertifies).toHaveLength(1);
+        expect(labelInserts(sqlLog)).toHaveLength(0);
+      });
+
+      it('still answers success when the label write and the decertify both throw, logging the error name only', async () => {
+        const { db } = createMockDB();
+        const realPrepare = db.prepare.getMockImplementation()!;
+        db.prepare.mockImplementation((sql: string) => {
+          if (sql.includes('INSERT OR IGNORE INTO resolution_labels')) throw new Error('d1 down');
+          if (/DELETE FROM report_index_meta/.test(sql)) throw new Error('decertify detail');
+          return realPrepare(sql);
+        });
+        const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const response = await publish(createEnv(db));
+        const body = await response.json() as { success: boolean };
+        expect(response.status).toBe(200);
+        expect(body.success).toBe(true);
+        const lines = errors.mock.calls.map(c => c.map(a => (a instanceof Error ? `${a.name} ${a.message}` : String(a))).join(' '));
+        const decertifyLines = lines.filter(l => l.includes('decertify'));
+        expect(decertifyLines).toHaveLength(1);
+        expect(decertifyLines[0]).not.toContain('decertify detail');
+      });
     });
 
     it('should NOT call markHumanReviewed for non-resolution labels', async () => {
