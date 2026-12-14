@@ -10,7 +10,7 @@ import worker from '../src/index';
 import { REPORTS_PAGE_SIZE } from '../src/reports-filter';
 import { metaStatement, readMeta, runStatements } from '../src/report-index';
 import { getReportsNeedingAttention, getResolvedReportsPage } from '../src/reports-needing-attention';
-import { resolutionLabelStatements, type SignedLabel } from '../src/resolution-label-index';
+import { resolutionLabelStatements, signerFingerprint, type SignedLabel } from '../src/resolution-label-index';
 
 let mf: Miniflare;
 let DB: D1Database;
@@ -788,12 +788,14 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
   async function seedLabels(...events: RelayEvent[]) {
     await runStatements(DB, resolutionLabelStatements(DB, events.map(toSigned), 'backfill', 1_700_000_000));
   }
-  // Certified, with the row count the last complete walk recorded.
-  async function certify(on: boolean, count = 0) {
+  // Certified for `signer` (the worker's key unless a test says otherwise), with
+  // the row count the last complete walk recorded.
+  async function certify(on: boolean, count = 0, signer = LABEL_SIGNER) {
     if (on) {
       await runStatements(DB, [
         metaStatement(DB, 'labels_certified_at', 1_700_000_000),
         metaStatement(DB, 'labels_certified_count', count),
+        metaStatement(DB, 'labels_certified_signer', signerFingerprint(signer)),
       ]);
     }
   }
@@ -892,6 +894,23 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
         expect(body.label_source, `${path} sync=${sync}`).toBe('relay');
         expect(labelReqs(filters).length, `${path} sync=${sync}`).toBeGreaterThan(before);
       }
+    }
+  });
+
+  // After a key rotation the certificate still names the old key, so every
+  // label route reads the relay until a walk certifies the copy for the new key.
+  it('a copy certified for another key: every label route reads the relay', async () => {
+    const filters = stubRelay(corpus());
+    await seedLabels(label(1, 150, ['e', E(3)]));
+    await certify(true, 0, 'c'.repeat(64));
+
+    for (const path of ['/api/reports?needs_attention=1', '/api/reports/resolved', '/api/resolution-label-targets']) {
+      const before = labelReqs(filters).length;
+      const res = await getWith(path, 'true');
+      const body = await res.json() as QueueBody;
+      expect(res.status, path).toBe(200);
+      expect(body.label_source, path).toBe('relay');
+      expect(labelReqs(filters).length, path).toBeGreaterThan(before);
     }
   });
 
@@ -1011,7 +1030,7 @@ describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
       await certify(true, 1);
       await DB.exec('DELETE FROM resolution_labels');
     }],
-    ["a rotated signer with fewer rows than the old key's count", async () => {
+    ["a copy with fewer of this key's rows than it was certified with", async () => {
       await seedLabels(label(1, 150, ['e', E(3)], 'c'.repeat(64)), label(2, 151, ['e', E(2)], 'c'.repeat(64)));
       await certify(true, 2);
     }],

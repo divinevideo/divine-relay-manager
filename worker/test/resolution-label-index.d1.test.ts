@@ -22,6 +22,7 @@ import {
   resolutionLabelStatements,
   resolveLabelSource,
   runLabelReconcile,
+  signerFingerprint,
   type SignedLabel,
 } from '../src/resolution-label-index';
 
@@ -226,7 +227,10 @@ describe('readLabelTargetsFromIndex', () => {
 describe('resolveLabelSource flag edges', () => {
   beforeEach(async () => {
     await DB.exec('DELETE FROM report_index_meta');
-    await runStatements(DB, [metaStatement(DB, 'labels_certified_at', 1_700_000_000)]);
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_at', 1_700_000_000),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint(SIGNER)),
+    ]);
   });
 
   it('labelIndexReadsEnabled is true only for the exact string true', () => {
@@ -237,27 +241,51 @@ describe('resolveLabelSource flag edges', () => {
   });
 
   it('reads the relay when the flag is undefined', async () => {
-    expect(await resolveLabelSource(DB, undefined, 'true')).toBe('relay');
+    expect(await resolveLabelSource(DB, undefined, 'true', SIGNER)).toBe('relay');
   });
 
   it("reads the relay for 'TRUE', which is not the exact string", async () => {
-    expect(await resolveLabelSource(DB, 'TRUE', 'true')).toBe('relay');
+    expect(await resolveLabelSource(DB, 'TRUE', 'true', SIGNER)).toBe('relay');
   });
 
   it("reads the relay with no db, even when the flag is 'true'", async () => {
-    expect(await resolveLabelSource(undefined, 'true', 'true')).toBe('relay');
+    expect(await resolveLabelSource(undefined, 'true', 'true', SIGNER)).toBe('relay');
   });
 
   // With sync off, nothing keeps the copy current: no hourly walk repairs a
   // missed publish-time write, so the copy cannot stay trusted.
   it('reads the relay with the read flag on but the sync switch off', async () => {
     for (const sync of [undefined, 'false', 'TRUE']) {
-      expect(await resolveLabelSource(DB, 'true', sync), String(sync)).toBe('relay');
+      expect(await resolveLabelSource(DB, 'true', sync, SIGNER), String(sync)).toBe('relay');
     }
   });
 
-  it("selects the index for 'true' on a certified copy", async () => {
-    expect(await resolveLabelSource(DB, 'true', 'true')).toBe('index');
+  it("selects the index for 'true' on a copy certified for this signer", async () => {
+    expect(await resolveLabelSource(DB, 'true', 'true', SIGNER)).toBe('index');
+    // The fingerprint is taken from the lowercase key, as every reader keys it.
+    expect(await resolveLabelSource(DB, 'true', 'true', SIGNER.toUpperCase())).toBe('index');
+  });
+
+  // The certificate names the key whose labels the walk copied. A copy
+  // certified for one key proves nothing about another key's labels.
+  it('reads the relay for a copy certified for another signer', async () => {
+    expect(await resolveLabelSource(DB, 'true', 'true', 'c'.repeat(64))).toBe('relay');
+  });
+
+  it('reads the relay for a certificate with no signer fingerprint', async () => {
+    await DB.exec("DELETE FROM report_index_meta WHERE key = 'labels_certified_signer'");
+    expect(await resolveLabelSource(DB, 'true', 'true', SIGNER)).toBe('relay');
+  });
+
+  it('reads the relay without a signer', async () => {
+    expect(await resolveLabelSource(DB, 'true', 'true', null)).toBe('relay');
+  });
+
+  it('signerFingerprint is the first 48 bits of the lowercase key, exactly', () => {
+    const key = '0123456789abcdef'.repeat(4);
+    expect(signerFingerprint(key)).toBe(0x0123456789ab);
+    expect(signerFingerprint(key.toUpperCase())).toBe(0x0123456789ab);
+    expect(Number.isSafeInteger(signerFingerprint('f'.repeat(64)))).toBe(true);
   });
 });
 
@@ -334,6 +362,7 @@ describe('label backfill and reconcile', () => {
 
     await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([signed(1, 3001)]).fetchPage });
     expect((await readMeta(DB)).labels_certified_count).toBe(2);
+    expect((await readMeta(DB)).labels_certified_signer).toBe(signerFingerprint(WORKER_SIGNER));
 
     await runLabelReconcile(env, NOW + 3600, { fetchPage: corpusFetch([signed(1, 3001), signed(2, 3002)]).fetchPage });
     const meta = await readMeta(DB);
@@ -401,6 +430,7 @@ describe('label backfill and reconcile', () => {
       const meta = await readMeta(DB);
       expect(meta.labels_certified_at).toBeUndefined();
       expect(meta.labels_certified_count).toBeUndefined();
+      expect(meta.labels_certified_signer).toBeUndefined();
       expect(meta.labels_last_ok_at).toBe(NOW - 3600);
       const line = vi.mocked(console.log).mock.calls.map(c => c.map(String).join(' '))
         .find(l => l.startsWith('[label-reconcile]'));
@@ -445,6 +475,19 @@ describe('label backfill and reconcile', () => {
       await decertifyLabelIndex(DB);
       expect((await readMeta(DB)).labels_doubt_at).toBe(T0);
     });
+  });
+
+  // After a key rotation the next complete walk copies the new key's labels
+  // and moves the certificate to that key.
+  it("a complete walk moves the certificate's signer to the walking key", async () => {
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_at', NOW - 7200),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint('c'.repeat(64))),
+    ]);
+    await runLabelReconcile(env, NOW, { fetchPage: corpusFetch([signed(1, 3001)]).fetchPage });
+    const meta = await readMeta(DB);
+    expect(meta.labels_certified_signer).toBe(signerFingerprint(WORKER_SIGNER));
+    expect(await resolveLabelSource(DB, 'true', 'true', WORKER_SIGNER)).toBe('index');
   });
 
   it('adds a label whose publish-time write failed', async () => {

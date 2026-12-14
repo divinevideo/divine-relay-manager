@@ -123,8 +123,9 @@ export const LABEL_COPY_UNREADABLE =
  * reads the relay and the next complete reconcile walk repairs and recertifies it:
  *  - fewer rows for this signer than labels_certified_count, the signer's row
  *    count at the last complete walk (rows are never deleted, so it only grows).
- *    Catches a table emptied or recreated, and a rotated key whose rows the walk
- *    has not yet copied. A missing count is a doubt too.
+ *    Catches a table emptied or recreated. A missing count is a doubt too. (A
+ *    rotated key never reaches this read: resolveLabelSource checks the
+ *    certificate's signer first.)
  *  - a row whose event_json does not parse or whose tags are not an array of
  *    arrays (the row's label would be dropped from the set).
  * The log lines carry counts only (no ids: relay-manager is public).
@@ -206,6 +207,17 @@ export async function decertifyLabelIndex(db: D1Database): Promise<void> {
 
 export type LabelSource = 'relay' | 'index';
 
+/**
+ * The signer a certificate names, as an integer (report_index_meta values are
+ * integers): the first 12 hex digits of the key, 48 bits, which a JS number
+ * holds exactly. Case does not matter (parseInt reads either). A fingerprint,
+ * not an identity: it only has to tell the worker's own keys apart across a
+ * rotation.
+ */
+export function signerFingerprint(signer: string): number {
+  return parseInt(lower(signer).slice(0, 12), 16);
+}
+
 /** The read flag (LABEL_INDEX_READS): only the exact string 'true' switches it on. */
 export function labelIndexReadsEnabled(flag: string | undefined): boolean {
   return flag === 'true';
@@ -229,23 +241,27 @@ export function labelIndexReadsActive(readsFlag: string | undefined, syncFlag: s
  * A meta read error propagates so the route answers 502: a source that cannot be
  * read must not quietly become the other one.
  *
- * Signer rotation: labels_certified_at is not tied to a signer (report_index_meta
- * values are integers, so a pubkey cannot be stored beside it). After a NOSTR_NSEC
- * rotation this still picks the index, but the read compares the new key's rows
- * with labels_certified_count (the old key's count at the last walk). Fewer rows
- * fail the read and decertify the copy until the next complete walk copies the
- * new key's labels (see readLabelTargetsFromIndex). That is on top of the existing
- * rule (see resolveLabelSigner) that a rotation needs a re-label: the old key's
- * labels stop counting on either source.
+ * The certificate is for one signer: labels_certified_signer holds the
+ * fingerprint (signerFingerprint) of the key whose labels the certifying walk
+ * copied. A missing or different fingerprint means the copy is not certified for
+ * this signer (after a NOSTR_NSEC rotation, until the next complete walk copies
+ * the new key's labels), so the request reads the relay. Nothing is decertified:
+ * the copy may still be whole for the key it names. That is on top of the
+ * existing rule (see resolveLabelSigner) that a rotation needs a re-label: the
+ * old key's labels stop counting on either source.
  */
 export async function resolveLabelSource(
   db: D1Database | undefined,
   readsFlag: string | undefined,
   syncFlag: string | undefined,
+  signer: string | null,
 ): Promise<LabelSource> {
-  if (!labelIndexReadsActive(readsFlag, syncFlag) || !db) return 'relay';
+  if (!labelIndexReadsActive(readsFlag, syncFlag) || !db || !signer) return 'relay';
   const meta = await readMeta(db);
-  return typeof meta.labels_certified_at === 'number' ? 'index' : 'relay';
+  return typeof meta.labels_certified_at === 'number'
+    && meta.labels_certified_signer === signerFingerprint(signer)
+    ? 'index'
+    : 'relay';
 }
 
 /**
@@ -341,13 +357,14 @@ export interface LabelReconcileEnv {
  * labels whose publish-time write failed (source 'reconcile').
  *
  * Only a complete walk proves the copy holds every label, so only a complete walk
- * writes labels_last_ok_at and labels_certified_count, and certifies the copy
- * (labels_certified_at) if it is not yet certified. Even a complete walk writes
- * none of them when the copy was doubted after the walk began (decertifyLabelIndex
- * stamps labels_doubt_at): the walk may have passed the label behind the doubt.
- * It logs doubtedDuringWalk=true, and the next hour's walk certifies. A failed
- * or truncated walk keeps the rows its finished pages inserted (harmless: each is
- * a real, signed label) and writes none of the three.
+ * writes labels_last_ok_at, labels_certified_count and labels_certified_signer,
+ * and certifies the copy (labels_certified_at) if it is not yet certified. Even
+ * a complete walk writes none of them when the copy was doubted after the walk
+ * began (decertifyLabelIndex stamps labels_doubt_at): the walk may have passed
+ * the label behind the doubt. It logs doubtedDuringWalk=true, and the next
+ * hour's walk certifies. A failed or truncated walk keeps the rows its finished
+ * pages inserted (harmless: each is a real, signed label) and writes none of
+ * them.
  *
  * Rows the relay no longer returns are counted, never deleted: a label the relay
  * lost still records a moderator's decision. The one log line carries counts only,
@@ -406,7 +423,7 @@ export async function runLabelReconcile(
     // Every write below holds only if no doubt was stamped since the walk began
     // (NO_DOUBT_SINCE, checked inside the same batch, so a doubt cannot land
     // between the check and the write).
-    const [, certify, , doubt] = await env.DB.batch([
+    const [, certify, , , doubt] = await env.DB.batch([
       env.DB
         .prepare(
           `INSERT INTO report_index_meta (key, value) SELECT 'labels_last_ok_at', ? WHERE ${NO_DOUBT_SINCE}
@@ -433,6 +450,15 @@ export async function runLabelReconcile(
            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
         )
         .bind(lower(signer), doubtBound),
+      // The key whose labels this walk copied: the certificate is for it alone
+      // (resolveLabelSource). Rewritten by every complete walk, like the count,
+      // so after a rotation the first complete walk moves it to the new key.
+      env.DB
+        .prepare(
+          `INSERT INTO report_index_meta (key, value) SELECT 'labels_certified_signer', ? WHERE ${NO_DOUBT_SINCE}
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        )
+        .bind(signerFingerprint(signer), doubtBound),
       env.DB
         .prepare(`SELECT 1 AS doubted FROM report_index_meta WHERE key = 'labels_doubt_at' AND value >= ?`)
         .bind(doubtBound),

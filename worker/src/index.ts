@@ -1100,7 +1100,7 @@ export default {
           // label source that cannot be read, not a 500.
           try {
             if (env.DB) await ensureSchemaOnce(env.DB);
-            labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC);
+            labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC, labelSigner);
           } catch (error) {
             return labelSourceFailure(error, corsHeaders);
           }
@@ -1136,7 +1136,7 @@ export default {
         // Schema setup inside the 502 boundary, as on the needs-attention read.
         try {
           if (env.DB) await ensureSchemaOnce(env.DB);
-          labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC);
+          labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC, labelSigner);
         } catch (error) {
           return labelSourceFailure(error, corsHeaders);
         }
@@ -2968,7 +2968,7 @@ async function handleGetResolutionLabelTargets(
     if (!labelSigner) throw new Error(SIGNER_UNAVAILABLE);
     // Flag off: this route stays a pure relay read, as before, with no D1 step.
     if (env.DB && labelIndexReadsActive(env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC)) await ensureSchemaOnce(env.DB);
-    const labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC);
+    const labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC, labelSigner);
     const { targets, truncated, oldestCovered } = await readLabelTargets(labelSource, env.DB, env.RELAY_URL, labelSigner);
 
     return proxyJsonResponse({
