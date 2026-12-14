@@ -125,16 +125,19 @@ and has no asset binding.
 Deploy the Worker first, then the frontend back-to-back, because the two version independently
 and there is no version negotiation between them:
 
-```bash
-# 1. Worker (staging, verify, then prod)
-(
-  cd worker
-  npx wrangler deploy --config wrangler.staging.toml
-  npx wrangler deploy --config wrangler.prod.toml
-)
+1. Deploy and verify the staging Worker:
 
-# 2. Frontend (Cloudflare Pages; from repo root, blank local overrides and chain to build)
-VITE_RELAY_URL= VITE_WORKER_URL= VITE_LOCAL_RELAY_URL= VITE_LOCAL_API_URL= VITE_ADMIN_API_KEY= npm run build && \
+```bash
+(cd worker && npx wrangler deploy --config wrangler.staging.toml)
+```
+
+2. Once staging is verified, deploy the production Worker, build the frontend from the repo root
+   with local overrides blanked, and deploy Pages (chained with `&&` so any failure stops the
+   sequence):
+
+```bash
+(cd worker && npx wrangler deploy --config wrangler.prod.toml) && \
+  VITE_RELAY_URL= VITE_WORKER_URL= VITE_LOCAL_RELAY_URL= VITE_LOCAL_API_URL= VITE_ADMIN_API_KEY= npm run build && \
   npx wrangler pages deploy dist --project-name divine-relay-admin --branch main
 ```
 
