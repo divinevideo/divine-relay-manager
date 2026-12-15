@@ -311,6 +311,8 @@ const STEP_REASON_TEXT: Record<Exclude<WalkStopReason, 'page_cap'>, string> = {
   evidenced_cap: 'the relay returns fewer rows per page than that second holds',
   no_cursor: 'the relay returned a page with no usable timestamps',
   byte_budget: `the reports in that one second are more than one page budget of ${CATCHUP_PAGE_BYTE_BUDGET} characters of report text holds`,
+  // Only a walk with a matcher stops this way; the catch-up passes none.
+  stuck_page: 'the relay sent a full page with nothing new',
 };
 
 /** Thrown from a page handler when the watcher stopped: no further id is claimed, and the page's cursor is not saved. */

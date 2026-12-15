@@ -17,7 +17,9 @@ import {
 import { ensureSchema } from './db';
 import { backfillProtectedMinorSubjects, handleProtectedMinorServiceRoute } from './protected-minors';
 import { reportsMode } from './reports-filter';
-import { getReportsForTarget, getReportsNeedingAttention, getResolvedReportsPage } from './reports-needing-attention';
+import {
+  getReportsForTarget, getReportsNeedingAttention, getResolvedReportsPage, resolvedPageInputError,
+} from './reports-needing-attention';
 import { generatePreAuthToken, verifyPreAuthToken, base64UrlEncode } from './zendesk-preauth';
 import { deriveFunnelcakeApiUrl, proxyFunnelcakeRequest } from './funnelcake-proxy';
 import { renderMediaPage } from './media-page';
@@ -70,14 +72,17 @@ import { canonicalHex64 } from '../../shared/hex-id';
 import { REOPENED_ACTION } from '../../shared/handling';
 import { getAutoHideStates, getHandlingRows } from './resolution-state';
 import { isHex64, isLowerHex64 } from './hex';
-import { readResolutionLabelTargets, resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
+import { resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
 import { runRetentionDisposal } from './retention';
 import { errorNameOnly } from './error-name';
 import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
 import { secretsMatch } from './secret-compare';
-import { isResolutionLabel as isResolutionLabelEvent, recordResolutionLabel } from './resolution-label-index';
+import {
+  isResolutionLabel as isResolutionLabelEvent, labelIndexReadsActive, labelIndexSyncEnabled, maybeRunLabelReconcile, readLabelTargets,
+  decertifyLabelIndex, recordResolutionLabel, resolveLabelSource, type LabelSource,
+} from './resolution-label-index';
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
 import {
   applyUnbanChoice,
@@ -126,6 +131,13 @@ export { ReportWatcher } from './ReportWatcher';
 interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLoginEnv {
   NOSTR_NSEC: string | SecretStoreSecret;
   RELAY_URL: string;
+  // 'true' reads resolution labels from D1 instead of the relay, once labels_certified_at is set
+  // for the current signing key (labels_certified_signer), only while LABEL_INDEX_SYNC is also
+  // 'true' (labelIndexReadsActive), and only while the last complete walk is under two hours old
+  // (resolveLabelSource).
+  LABEL_INDEX_READS?: string;
+  // 'true' runs the hourly label backfill/reconcile that fills and certifies that copy.
+  LABEL_INDEX_SYNC?: string;
   ALLOWED_ORIGINS: string;
   // Comma-separated public hostnames whose NIP-98 `u`-tag host is accepted in
   // addition to the worker's own request host, for mobile-facing endpoints only
@@ -891,7 +903,7 @@ export default {
       }
 
       if (path === '/api/publish' && request.method === 'POST') {
-        return handlePublish(request, env, corsHeaders, moderator, receivedAt);
+        return handlePublish(request, env, corsHeaders, moderator, receivedAt, ctx);
       }
 
       if (path === '/api/admin/protected-minors/backfill' && request.method === 'POST') {
@@ -1074,10 +1086,12 @@ export default {
         return handleFunnelcakeProxy(path, env, corsHeaders);
       }
 
-      // Server-side relay queries for reports and resolution labels.
+      // Server-side reads for reports and resolution labels.
       // Replaces browser-side WebSocket queries that served stale data due to
-      // nostrify NPool connection caching. The worker opens a fresh WebSocket
+      // nostrify NPool connection caching. A relay read opens a fresh WebSocket
       // per request via queryRelay(), so every poll gets current data.
+      // Resolution labels may come from Relay Manager's own copy instead
+      // (resolveLabelSource).
       if (path === '/api/reports' && request.method === 'GET') {
         const mode = reportsMode(url.searchParams);
         if (mode.kind === 'needs-attention') {
@@ -1087,8 +1101,16 @@ export default {
           if (!labelSigner) {
             return jsonResponse({ success: false, error: SIGNER_UNAVAILABLE }, 502, corsHeaders);
           }
-          if (env.DB) await ensureSchemaOnce(env.DB);
-          const { status, body } = await getReportsNeedingAttention(env.DB, env.RELAY_URL, labelSigner);
+          let labelSource: LabelSource;
+          // Schema setup inside the same 502 boundary: a setup failure is a
+          // label source that cannot be read, not a 500.
+          try {
+            if (env.DB) await ensureSchemaOnce(env.DB);
+            labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC, labelSigner);
+          } catch (error) {
+            return labelSourceFailure(error, corsHeaders);
+          }
+          const { status, body } = await getReportsNeedingAttention(env.DB, env.RELAY_URL, labelSigner, { labelSource });
           return proxyJsonResponse(body, status, corsHeaders);
         }
         if (mode.kind === 'target') {
@@ -1111,13 +1133,25 @@ export default {
       }
 
       if (path === '/api/reports/resolved' && request.method === 'GET') {
+        // Bad input is a 400 before any D1 or relay work, whatever their state.
+        const inputError = resolvedPageInputError(url.searchParams);
+        if (inputError) return proxyJsonResponse(inputError.body, inputError.status, corsHeaders);
         // Signer first, as on the needs-attention read above.
         const labelSigner = await resolveLabelSigner(env);
         if (!labelSigner) {
           return jsonResponse({ success: false, error: SIGNER_UNAVAILABLE }, 502, corsHeaders);
         }
-        if (env.DB) await ensureSchemaOnce(env.DB);
-        const { status, body } = await getResolvedReportsPage(url.searchParams, env.DB, env.RELAY_URL, labelSigner);
+        let labelSource: LabelSource;
+        // Schema setup inside the 502 boundary, as on the needs-attention read.
+        try {
+          if (env.DB) await ensureSchemaOnce(env.DB);
+          labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC, labelSigner);
+        } catch (error) {
+          return labelSourceFailure(error, corsHeaders);
+        }
+        const { status, body } = await getResolvedReportsPage(
+          url.searchParams, env.DB, env.RELAY_URL, labelSigner, undefined, labelSource,
+        );
         return proxyJsonResponse(body, status, corsHeaders);
       }
 
@@ -1376,7 +1410,7 @@ export default {
       }
 
       // Once a day, look up stored report copies on the relay and mark or erase the
-      // ones it stopped serving. Last of the D1 jobs (only restart catch-up follows);
+      // ones it stopped serving. Last of the D1 jobs in this block (only restart catch-up and the label reconcile follow);
       // the gate is claimed before the run (claimCleanupRun in report-cleanup.ts), so a failure
       // waits a day. Claimed at the cron's scheduled time (always on the 5-minute mark), not the
       // wall clock, so variable-length earlier jobs cannot push the daily slot later. Own try/catch; logs the error name only, never ids.
@@ -1406,9 +1440,10 @@ export default {
     }
 
     // Resume restart catch-up windows a connect could not finish (a failed
-    // page waits out the attempt interval). Last of all: a pass can read many
-    // relay pages, and age-review deadlines, retention, the suspension tick
-    // and the report copy cleanup must not wait on it. Its own try/catch.
+    // page waits out the attempt interval). After the D1 jobs (only the label
+    // reconcile follows): a pass can read many relay pages, and age-review
+    // deadlines, retention, the suspension tick and the report copy cleanup
+    // must not wait on it. Its own try/catch.
     if (env.REPORT_WATCHER) {
       try {
         const stub = env.REPORT_WATCHER.get(env.REPORT_WATCHER.idFromName('singleton'));
@@ -1420,6 +1455,23 @@ export default {
         }
       } catch (error) {
         console.error('[scheduled] Report catch-up failed:', error);
+      }
+    }
+
+    // Hourly backfill and reconcile of the resolution label copy, behind
+    // LABEL_INDEX_SYNC, checked here before any D1 work (schema included), so
+    // with the switch off this block touches nothing and logs nothing.
+    // After the catch-up: it can read up to LABEL_MAX_PAGES relay pages, and no
+    // other cron job may wait on it. Claimed at the cron's scheduled time, like the
+    // report cleanup. Own try/catch; logs the error name only, never ids.
+    if (env.DB && labelIndexSyncEnabled(env.LABEL_INDEX_SYNC)) {
+      try {
+        await ensureSchemaOnce(env.DB);
+        await maybeRunLabelReconcile({
+          DB: env.DB, RELAY_URL: env.RELAY_URL, NOSTR_NSEC: env.NOSTR_NSEC, LABEL_INDEX_SYNC: env.LABEL_INDEX_SYNC,
+        }, Math.floor(event.scheduledTime / 1000));
+      } catch (error) {
+        console.error('[scheduled] Label reconcile failed:', errorNameOnly(error));
       }
     }
   },
@@ -1502,8 +1554,20 @@ async function handlePublish(
   corsHeaders: Record<string, string>,
   moderator: string | undefined,
   receivedAt: number,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
-  const body = (await request.json()) as UnsignedEvent & { moderatorPubkey?: unknown };
+  // Anything but a JSON object answers 400 before any work (null, an array or
+  // a primitive would otherwise throw at the first field read below).
+  let parsed: unknown;
+  try {
+    parsed = await request.json();
+  } catch {
+    parsed = undefined;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return jsonResponse({ success: false, error: 'Request body must be a JSON object' }, 400, corsHeaders);
+  }
+  const body = parsed as UnsignedEvent & { moderatorPubkey?: unknown };
   // The moderator is the verified login, never a body field. A body claim is
   // only compared, to log a stale or forged client.
   noteClaimedModerator('/api/publish', body.moderatorPubkey, moderator);
@@ -1521,6 +1585,34 @@ async function handlePublish(
   }
   if (body.moderationReason !== undefined && typeof body.moderationReason !== 'string') {
     return jsonResponse({ success: false, error: 'Invalid moderationReason' }, 400, corsHeaders);
+  }
+  // Every read below assumes these shapes (tags.some, tag[0], a string content,
+  // a created_at signing can serialize), so a body without them answers 400
+  // here rather than throwing. Tags and created_at may be left out (an empty
+  // list, the current time).
+  if (typeof body.content !== 'string') {
+    return jsonResponse({ success: false, error: 'content must be a string' }, 400, corsHeaders);
+  }
+  const rawTags: unknown = body.tags;
+  if (rawTags !== undefined && !(Array.isArray(rawTags) && rawTags.every(tag => Array.isArray(tag)
+    && tag.length > 0 && tag.every(value => typeof value === 'string')))) {
+    return jsonResponse({ success: false, error: 'tags must be an array of non-empty string arrays' }, 400, corsHeaders);
+  }
+  const rawCreatedAt: unknown = body.created_at;
+  if (rawCreatedAt !== undefined && !Number.isInteger(rawCreatedAt)) {
+    return jsonResponse({ success: false, error: 'created_at must be an integer' }, 400, corsHeaders);
+  }
+  // A resolution label may not expire (NIP-40): the relay would stop returning
+  // it while the copy (resolution_labels) kept counting it. Nor may its e or p
+  // tag lack a value, or carry an empty one: follow-up would take the target
+  // type from one tag and the id from another. Nothing in the app sends either.
+  if (body.kind === 1985 && body.tags?.some(tag => tag[0] === 'L' && tag[1] === 'moderation/resolution')) {
+    if (body.tags.some(tag => tag[0] === 'expiration')) {
+      return jsonResponse({ success: false, error: 'a resolution label cannot carry an expiration tag' }, 400, corsHeaders);
+    }
+    if (body.tags.some(tag => (tag[0] === 'e' || tag[0] === 'p') && !tag[1])) {
+      return jsonResponse({ success: false, error: "a resolution label's e and p tags must each carry a value" }, 400, corsHeaders);
+    }
   }
 
   const secretKey = await getSecretKey(env);
@@ -1568,25 +1660,64 @@ async function handlePublish(
     }
   }
 
-  // Publish to relay
-  const publishResult = await publishToRelay(event, env.RELAY_URL);
+  // Everything from the relay send to the answer is kept alive past a client
+  // disconnect (surviveDisconnect), and still awaited, so the answer is
+  // unchanged: once the relay may hold the label, the copy must record it or be
+  // decertified, and the human-review mark and Zendesk sync must still run.
+  // Cloudflare cancels waitUntil work 30 s after a disconnect; the Zendesk sync
+  // starts nothing new 25 s after the request arrived (zendeskResponseDeadline),
+  // so it fits inside that. The relay send waits for the socket to open, so it
+  // starts after this registers.
+  return surviveDisconnect(publishAndFollowUp(
+    env, corsHeaders, body, event, secretKey, receivedAt, resolutionVisibility,
+  ), ctx);
+}
+
+// handlePublish's work after its checks: the relay send, the label copy, and
+// the human-review and Zendesk bookkeeping. Every side effect is awaited.
+async function publishAndFollowUp(
+  env: Env,
+  corsHeaders: Record<string, string>,
+  body: UnsignedEvent,
+  event: ReturnType<typeof finalizeEvent>,
+  secretKey: Uint8Array,
+  receivedAt: number,
+  resolutionVisibility: EventVisibilityResult | undefined,
+): Promise<Response> {
+  // Publish to relay, then keep Relay Manager's copy of a resolution label in
+  // step with it.
+  const publishResult = await (async () => {
+    const result = await publishToRelay(event, env.RELAY_URL);
+    if (!env.DB || !isResolutionLabelEvent(event)) return result;
+    // Both decertifies below run whatever the switches say: a certificate kept
+    // through a sync-off period that missed a label would be read again, short,
+    // as soon as both switches are back on (it is still fresh for two hours).
+    if (!result.success) {
+      // A failed publish (not OK, a timeout, a closed socket) may still have
+      // been stored by the relay, so the copy may now lack a label the relay
+      // holds: decertify it, as for a failed copy write below.
+      await decertifyLabelIndex(env.DB);
+      return result;
+    }
+    // After the relay accepted it. Non-critical: a failed write is logged and
+    // never changes the answer. A label missing here is repaired by the later
+    // reconcile walk. Until then the copy lacks a label the relay holds, so it
+    // is marked uncertified and reads go to the relay. decertifyLabelIndex is
+    // best effort with its own try/catch and never throws.
+    try {
+      await ensureSchemaOnce(env.DB);
+      await recordResolutionLabel(env.DB, event, Math.floor(Date.now() / 1000));
+    } catch (err) {
+      console.error('[handlePublish] Failed to record resolution label:', errorNameOnly(err));
+      await decertifyLabelIndex(env.DB);
+    }
+    return result;
+  })();
 
   if (!publishResult.success) {
     return jsonResponse({ success: false, error: publishResult.error,
       ...(resolutionVisibility ? { recorded: resolutionVisibility.recorded, reconciled: resolutionVisibility.success && resolutionVisibility.recorded === true } : {}),
     }, 500, corsHeaders);
-  }
-
-  // Keep Relay Manager's own copy of the resolution label, after the relay accepted
-  // it. Non-critical: a failed write is logged and never changes the answer. A label
-  // missing here is repaired by the later backfill and reconcile writes.
-  if (env.DB && isResolutionLabelEvent(event)) {
-    try {
-      await ensureSchemaOnce(env.DB);
-      await recordResolutionLabel(env.DB, event, Math.floor(Date.now() / 1000));
-    } catch (err) {
-      console.error('[handlePublish] Failed to record resolution label:', err);
-    }
   }
 
   // If this is a moderation/resolution label (kind 1985), sync to Zendesk
@@ -2890,9 +3021,20 @@ async function handleGetResolutionState(
   }
 }
 
+// A label source that cannot be chosen (schema setup or the certificate read
+// failed) fails the request with a 502, which the queue treats as unavailable.
+// It must not quietly become the relay: a request never switches sources on a
+// failure (#221). The answer is generic, never D1's error text; the log carries
+// the error's name only.
+function labelSourceFailure(error: unknown, corsHeaders: Record<string, string>): Response {
+  console.error('Resolving the label source failed:', errorNameOnly(error));
+  return jsonResponse({ success: false, error: 'Resolution label source unavailable' }, 502, corsHeaders);
+}
+
 // The label half of the same projection. /api/resolution-labels reads one page
-// of 500 and discloses the bound; this walks every page and returns only the
-// target keys the queue subtracts, so the bound stops being a date in the UI.
+// of 500 and discloses the bound; this reads every label (every relay page, or
+// Relay Manager's own copy) and returns only the target keys the queue
+// subtracts, so the bound stops being a date in the UI.
 // /api/resolution-labels stays as it is for a frontend deployed before this one.
 // Each target also carries `at`, its newest label's created_at (#324), beside
 // the type and value an older frontend reads.
@@ -2906,13 +3048,26 @@ async function handleGetResolutionLabelTargets(
     // what stops a timed-out page from being folded into the result as
     // "nothing older" -- which would hand the queue a short list of resolved
     // targets and un-hide handled work (#221).
-    const { targets, truncated, oldestCovered } = await readResolutionLabelTargets(env.RELAY_URL, await resolveLabelSigner(env));
+    const labelSigner = await resolveLabelSigner(env);
+    // Signer first: a missing key answers as before, ahead of any D1 work.
+    if (!labelSigner) throw new Error(SIGNER_UNAVAILABLE);
+    let labelSource: LabelSource;
+    // The same 502 boundary as the queue and resolved reads. Flag off: this
+    // route stays a pure relay read, as before, with no D1 step.
+    try {
+      if (env.DB && labelIndexReadsActive(env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC)) await ensureSchemaOnce(env.DB);
+      labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC, labelSigner);
+    } catch (error) {
+      return labelSourceFailure(error, corsHeaders);
+    }
+    const { targets, truncated, oldestCovered } = await readLabelTargets(labelSource, env.DB, env.RELAY_URL, labelSigner);
 
     return proxyJsonResponse({
       success: true,
       targets,
       truncated,
       oldest_covered: oldestCovered,
+      label_source: labelSource,
     }, 200, corsHeaders);
   } catch (error) {
     // 502, matching /api/resolution-labels: the frontend treats an errored
@@ -3800,20 +3955,30 @@ async function handleModerateMedia(
 }
 
 async function publishToRelay(
-  event: object,
+  event: { id: string },
   relayUrl: string
 ): Promise<{ success: boolean; error?: string }> {
   return new Promise((resolve) => {
     try {
       const ws = new WebSocket(relayUrl);
       let resolved = false;
+      // Answers once, before closing the socket: closing is cleanup, and a
+      // close that throws must not leave the publish unanswered.
+      const settle = (result: { success: boolean; error?: string }, close: boolean) => {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(timeout);
+        resolve(result);
+        if (!close) return;
+        try {
+          ws.close();
+        } catch (error) {
+          console.error('[publishToRelay] closing the socket failed:', errorNameOnly(error));
+        }
+      };
 
       const timeout = setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
-          ws.close();
-          resolve({ success: false, error: 'Timeout connecting to relay' });
-        }
+        settle({ success: false, error: 'Timeout connecting to relay' }, true);
       }, 10000);
 
       ws.addEventListener('open', () => {
@@ -3821,37 +3986,28 @@ async function publishToRelay(
       });
 
       ws.addEventListener('message', (msg) => {
+        let data: unknown;
         try {
-          const data = JSON.parse(msg.data as string);
-          if (data[0] === 'OK') {
-            clearTimeout(timeout);
-            resolved = true;
-            ws.close();
-            if (data[2] === true) {
-              resolve({ success: true });
-            } else {
-              resolve({ success: false, error: data[3] || 'Relay rejected event' });
-            }
-          }
+          data = JSON.parse(msg.data as string);
         } catch {
-          // Ignore parse errors for other messages
+          return; // Not JSON: not an answer to this publish.
         }
+        // NIP-01 sends ["OK", <event id>, <boolean>, <message>]. Accept an
+        // omitted message. Ignore malformed replies while waiting for the
+        // acknowledgment for this event.
+        if (!Array.isArray(data) || data[0] !== 'OK' || data[1] !== event.id
+          || typeof data[2] !== 'boolean' || (data[3] !== undefined && typeof data[3] !== 'string')) return;
+        settle(data[2]
+          ? { success: true }
+          : { success: false, error: data[3] || 'Relay rejected event' }, true);
       });
 
       ws.addEventListener('error', (_err) => {
-        if (!resolved) {
-          clearTimeout(timeout);
-          resolved = true;
-          resolve({ success: false, error: 'WebSocket error' });
-        }
+        settle({ success: false, error: 'WebSocket error' }, false);
       });
 
       ws.addEventListener('close', () => {
-        if (!resolved) {
-          clearTimeout(timeout);
-          resolved = true;
-          resolve({ success: false, error: 'Connection closed before OK received' });
-        }
+        settle({ success: false, error: 'Connection closed before OK received' }, false);
       });
     } catch (error) {
       resolve({ success: false, error: error instanceof Error ? error.message : 'Unknown error' });

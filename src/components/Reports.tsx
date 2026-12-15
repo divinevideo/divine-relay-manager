@@ -600,9 +600,10 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     return () => { mountedRef.current = false; };
   }, []);
 
-  // Reports and resolution labels fetched via server-side relay query through
-  // the worker. Replaces browser-side WebSocket (nostrify NPool) which served
-  // stale cached data. The worker opens a fresh WebSocket per request.
+  // Reports and resolution labels fetched through the worker. Replaces
+  // browser-side WebSocket (nostrify NPool) which served stale cached data. The
+  // worker opens a fresh relay WebSocket per request, or reads resolution
+  // labels from its own copy (label_source).
   //
   // None of the queue's reads carry `placeholderData: prev => prev`. After an
   // environment switch it seeded the new environment's empty query with the
@@ -719,9 +720,10 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // The resolution sources are subtractive: these labels HIDE work already
   // handled, so a failed fetch makes the queue bigger and wrong rather than
   // smaller and safe (#221). NOT retried: a retry re-runs the worker's whole
-  // relay walk, and the relay keeps running an abandoned query for up to 30s,
-  // so retrying a slow read doubles the database load. The 60s poll and the
-  // blocked pane's Retry button are the recovery paths.
+  // relay walk unless the worker reads its own label copy, and the relay keeps
+  // running an abandoned query for up to 30s, so retrying a slow read doubles
+  // the database load. The 60s poll and the blocked pane's Retry button are the
+  // recovery paths.
   const {
     data: labelsResult,
     error: labelsError,
@@ -733,17 +735,23 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   } = useQuery({
     queryKey: ['resolution-label-targets', relayUrl],
     queryFn: () => fetchResolutionLabelTargets({ timeoutMs: RESOLUTION_LABEL_READ_TIMEOUT_MS }),
-    // 60s, not the 15s resolution-state uses. This one walks every page of
-    // resolution labels on the relay (two today, and one more every few
-    // months), so a 15s poll opens a socket per page per tab per interval to
-    // re-derive a set that barely moves. A moderator's OWN action still clears
-    // instantly, because the action handlers (ReportDetail, UserActions,
-    // EventActions) invalidate ['resolution-state'] and, for label-writing
-    // actions, this query -- not because of either poll. Only another
-    // moderator's label-only resolution can lag, by at most a minute.
+    // 60s, not the 15s resolution-state uses. Depending on the worker's label
+    // switches (LABEL_INDEX_READS and LABEL_INDEX_SYNC, and a certified copy),
+    // the worker either walks every page of resolution labels on the relay
+    // (two today, and one more every few months) or reads Relay Manager's own
+    // copy of them. On the relay path a 15s poll opens a socket per page per
+    // tab per interval to re-derive a set that barely moves. A moderator's OWN
+    // action still clears instantly, because the action handlers (ReportDetail,
+    // UserActions, EventActions) invalidate ['resolution-state'] and, for
+    // label-writing actions, this query -- not because of either poll. Only
+    // another moderator's label-only resolution can lag: by up to a minute in a
+    // visible tab. The poll pauses in a background tab (TanStack Query's
+    // default) and focus does not refetch, so a tab coming back can show older
+    // labels until its next poll.
     refetchInterval: 60 * 1000,
     retry: false,
-    // As for the feed: a full relay walk, so never on window focus.
+    // As for the feed: a full relay walk unless the worker reads its own
+    // label copy, so never on window focus.
     refetchOnWindowFocus: false,
   });
   const labelTargets = labelsResult?.targets;

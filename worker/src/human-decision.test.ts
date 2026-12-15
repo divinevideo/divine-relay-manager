@@ -57,13 +57,18 @@ class MockWebSocket {
 // Track all SQL statements executed against the mock DB
 function createMockDB() {
   const sqlLog: { sql: string; bindings: unknown[] }[] = [];
+  // The SQL of every statement a batch ran, so a test can tell a batch that
+  // executed from statements that were only prepared.
+  const executed: string[] = [];
 
   const db = {
     prepare: vi.fn().mockImplementation((sql: string) => {
       const stmt = {
+        sql,
         bind: vi.fn().mockImplementation((...args: unknown[]) => {
           sqlLog.push({ sql, bindings: args });
           return {
+            sql,
             run: vi.fn().mockResolvedValue({ success: true, meta: { changes: 1 } }),
             first: vi.fn().mockResolvedValue(null),
             all: vi.fn().mockResolvedValue({ results: [] }),
@@ -75,12 +80,14 @@ function createMockDB() {
       };
       return stmt;
     }),
-    // Each statement is already logged at bind; a batch just runs them.
-    batch: vi.fn().mockImplementation(async (stmts: Array<{ run: () => Promise<unknown> }>) =>
-      Promise.all(stmts.map(stmt => stmt.run()))),
+    // Each statement is already logged at bind; a batch records and runs them.
+    batch: vi.fn().mockImplementation(async (stmts: Array<{ sql: string; run: () => Promise<unknown> }>) => {
+      executed.push(...stmts.map(stmt => stmt.sql));
+      return Promise.all(stmts.map(stmt => stmt.run()));
+    }),
   };
 
-  return { db, sqlLog };
+  return { db, sqlLog, executed };
 }
 
 const TEST_ADMIN_KEY = 'test-admin-key';
@@ -337,12 +344,15 @@ describe('human decision persistence', () => {
           ['e', 'target_event_xyz'],
         ],
       };
+      // createEnv sets neither label switch: every decertify below runs with both
+      // off, since a certificate must not outlive a sync-off period that missed
+      // a label (the copy may be read again as soon as sync is back on).
       const publish = (env: unknown) => worker.fetch(new Request('http://localhost/api/publish', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
         body: JSON.stringify(resolutionBody),
       }), env as never, mockCtx);
-      const labelInserts = (log: { sql: string; bindings: unknown[] }[]) => log.filter(s => s.sql.includes('INSERT OR IGNORE INTO resolution_labels'));
+      const labelInserts = (log: { sql: string; bindings: unknown[] }[]) => log.filter(s => s.sql.includes('INSERT INTO resolution_labels'));
 
       it('records the label after the relay accepts it', async () => {
         const { db, sqlLog } = createMockDB();
@@ -376,11 +386,198 @@ describe('human decision persistence', () => {
         expect(labelInserts(sqlLog)).toHaveLength(0);
       });
 
+      // A relay that answers "not OK", times out or closes the socket may still
+      // have stored the label. The copy may then lack a label the relay holds,
+      // so it is decertified. The publish answer is unchanged.
+      describe('when the relay publish fails', () => {
+        class RejectingWebSocket extends MockWebSocket {
+          send(data: string): void {
+            const parsed = JSON.parse(data);
+            if (parsed[0] === 'EVENT') {
+              (this as unknown as { emit: (t: string, e: unknown) => void })
+                .emit('message', { data: JSON.stringify(['OK', parsed[1]?.id, false, 'blocked: no']) });
+            } else super.send(data);
+          }
+        }
+        const isDecertify = (sql: string) => /DELETE FROM report_index_meta/.test(sql) && sql.includes('labels_certified_at');
+        const publishWith = async (
+          db: ReturnType<typeof createMockDB>['db'],
+          body: unknown = resolutionBody,
+          socket: typeof MockWebSocket = RejectingWebSocket,
+        ) => {
+          vi.stubGlobal('WebSocket', socket);
+          return worker.fetch(new Request('http://localhost/api/publish', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
+            body: JSON.stringify(body),
+          }), createEnv(db) as never, mockCtx);
+        };
+
+        it('decertifies the copy for a resolution label, and answers as before', async () => {
+          const { db, executed } = createMockDB();
+          const response = await publishWith(db);
+          expect(response.status).toBe(500);
+          expect(await response.json()).toEqual({ success: false, error: 'blocked: no', recorded: true, reconciled: true });
+          // The decertify batch ran: the certificate's delete and the doubt stamp.
+          expect(executed.filter(isDecertify)).toHaveLength(1);
+          expect(executed.filter(sql => sql.includes("'labels_doubt_at'"))).toHaveLength(1);
+        });
+
+        // Only an OK naming the event sent counts. An OK for another event is
+        // ignored, so with no answer for this one the publish times out: a
+        // failed publish (no copy write), which decertifies the copy.
+        it('ignores an OK for another event, timing out with no copy write', async () => {
+          class OtherOkWebSocket extends MockWebSocket {
+            send(data: string): void {
+              const parsed = JSON.parse(data);
+              if (parsed[0] === 'EVENT') {
+                (this as unknown as { emit: (t: string, e: unknown) => void })
+                  .emit('message', { data: JSON.stringify(['OK', 'f'.repeat(64), true, '']) });
+              } else super.send(data);
+            }
+          }
+          const { db, sqlLog, executed } = createMockDB();
+          vi.useFakeTimers();
+          try {
+            const pending = publishWith(db, resolutionBody, OtherOkWebSocket);
+            await vi.advanceTimersByTimeAsync(10_000);
+            const response = await pending;
+            expect(response.status).toBe(500);
+            expect(await response.json()).toMatchObject({ success: false, error: 'Timeout connecting to relay' });
+          } finally {
+            vi.useRealTimers();
+          }
+          expect(labelInserts(sqlLog)).toHaveLength(0);
+          expect(executed.filter(isDecertify)).toHaveLength(1);
+        });
+
+        it('still accepts the OK for its own event after one for another', async () => {
+          class OtherThenOwnOkWebSocket extends MockWebSocket {
+            send(data: string): void {
+              const parsed = JSON.parse(data);
+              if (parsed[0] === 'EVENT') {
+                const emit = (this as unknown as { emit: (t: string, e: unknown) => void }).emit.bind(this);
+                emit('message', { data: JSON.stringify(['OK', 'f'.repeat(64), false, 'not yours']) });
+                emit('message', { data: JSON.stringify(['OK', parsed[1].id, true, '']) });
+              } else super.send(data);
+            }
+          }
+          const { db, sqlLog } = createMockDB();
+          const response = await publishWith(db, resolutionBody, OtherThenOwnOkWebSocket);
+          expect(response.status).toBe(200);
+          expect(labelInserts(sqlLog)).toHaveLength(1);
+        });
+
+        it.each([
+          ['missing acceptance flag', []],
+          ['non-boolean acceptance flag', ['true']],
+          ['non-string message', [false, 42]],
+        ])('waits for a valid reply after an OK with a %s', async (_name, malformedFields) => {
+          class MalformedThenValidOkWebSocket extends MockWebSocket {
+            send(data: string): void {
+              const parsed = JSON.parse(data);
+              if (parsed[0] === 'EVENT') {
+                const emit = (this as unknown as { emit: (t: string, e: unknown) => void }).emit.bind(this);
+                emit('message', { data: JSON.stringify(['OK', parsed[1].id, ...malformedFields]) });
+                emit('message', { data: JSON.stringify(['OK', parsed[1].id, true]) });
+              } else super.send(data);
+            }
+          }
+          const { db, sqlLog, executed } = createMockDB();
+          const response = await publishWith(db, resolutionBody, MalformedThenValidOkWebSocket);
+          expect(response.status).toBe(200);
+          expect(labelInserts(sqlLog)).toHaveLength(1);
+          expect(executed.filter(isDecertify)).toHaveLength(0);
+        });
+
+        // NIP-01: an OK is an array. An object with the same positions is not
+        // one, so it is ignored like any other frame and the publish times out:
+        // a failed publish, with no copy write.
+        it('ignores an OK-shaped object that is not an array, timing out with no copy write', async () => {
+          class ObjectOkWebSocket extends MockWebSocket {
+            send(data: string): void {
+              const parsed = JSON.parse(data);
+              if (parsed[0] === 'EVENT') {
+                (this as unknown as { emit: (t: string, e: unknown) => void })
+                  .emit('message', { data: JSON.stringify({ 0: 'OK', 1: parsed[1].id, 2: true, 3: '' }) });
+              } else super.send(data);
+            }
+          }
+          const { db, sqlLog, executed } = createMockDB();
+          vi.useFakeTimers();
+          try {
+            const pending = publishWith(db, resolutionBody, ObjectOkWebSocket);
+            await vi.advanceTimersByTimeAsync(10_000);
+            const response = await pending;
+            expect(response.status).toBe(500);
+            expect(await response.json()).toMatchObject({ success: false, error: 'Timeout connecting to relay' });
+          } finally {
+            vi.useRealTimers();
+          }
+          expect(labelInserts(sqlLog)).toHaveLength(0);
+          expect(executed.filter(isDecertify)).toHaveLength(1);
+        });
+
+        // Closing the socket is cleanup. A close that throws after the relay's
+        // OK must not leave the publish unanswered (its timeout is already
+        // cleared): the OK still decides the result.
+        it('still answers after an OK when closing the socket throws', async () => {
+          class ThrowingCloseWebSocket extends MockWebSocket {
+            close(): void { throw new Error('close failed'); }
+          }
+          for (const [socket, status] of [
+            [ThrowingCloseWebSocket, 200],
+            [class extends ThrowingCloseWebSocket {
+              send(data: string): void {
+                const parsed = JSON.parse(data);
+                if (parsed[0] === 'EVENT') {
+                  (this as unknown as { emit: (t: string, e: unknown) => void })
+                    .emit('message', { data: JSON.stringify(['OK', parsed[1].id, false, 'blocked: no']) });
+                } else super.send(data);
+              }
+            }, 500],
+          ] as const) {
+            const { db, sqlLog } = createMockDB();
+            const answered = await Promise.race([
+              publishWith(db, resolutionBody, socket).then(r => r.status),
+              new Promise(resolve => setTimeout(() => resolve('no answer'), 200)),
+            ]);
+            expect(answered).toBe(status);
+            expect(labelInserts(sqlLog)).toHaveLength(status === 200 ? 1 : 0);
+          }
+        });
+
+        it('answers exactly the same when the decertify itself fails', async () => {
+          const { db } = createMockDB();
+          const realPrepare = db.prepare.getMockImplementation()!;
+          db.prepare.mockImplementation((sql: string) => {
+            if (isDecertify(sql)) throw new Error('decertify detail');
+            return realPrepare(sql);
+          });
+          const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+          const response = await publishWith(db);
+          expect(response.status).toBe(500);
+          expect(await response.json()).toEqual({ success: false, error: 'blocked: no', recorded: true, reconciled: true });
+          const logged = errors.mock.calls.flat().map(a => (a instanceof Error ? `${a.name} ${a.message}` : String(a))).join(' ');
+          expect(logged).toContain('decertify failed');
+          expect(logged).not.toContain('decertify detail');
+        });
+
+        it('leaves the copy alone for a label outside moderation/resolution', async () => {
+          const { db, executed } = createMockDB();
+          const response = await publishWith(db, {
+            kind: 1985, content: '', tags: [['L', 'moderation/other'], ['l', 'x', 'moderation/other'], ['e', 'target_event_xyz']],
+          });
+          expect(response.status).toBe(500);
+          expect(executed.filter(isDecertify)).toHaveLength(0);
+        });
+      });
+
       it('still answers success when the label write throws', async () => {
         const { db, sqlLog } = createMockDB();
         const realPrepare = db.prepare.getMockImplementation()!;
         db.prepare.mockImplementation((sql: string) => {
-          if (sql.includes('INSERT OR IGNORE INTO resolution_labels')) throw new Error('d1 down');
+          if (sql.includes('INSERT INTO resolution_labels')) throw new Error('d1 down');
           return realPrepare(sql);
         });
         const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -391,6 +588,260 @@ describe('human decision persistence', () => {
         expect(errors.mock.calls.some(c => String(c[0]).includes('resolution label'))).toBe(true);
         expect(labelInserts(sqlLog)).toHaveLength(0);
       });
+
+      it('marks the copy uncertified when the label write throws', async () => {
+        const { db, sqlLog, executed } = createMockDB();
+        const realPrepare = db.prepare.getMockImplementation()!;
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        db.prepare.mockImplementation((sql: string) => {
+          if (sql.includes('INSERT INTO resolution_labels')) throw new Error('d1 down');
+          return realPrepare(sql);
+        });
+        const response = await publish(createEnv(db));
+        expect(response.status).toBe(200);
+        expect(executed.filter(sql => /DELETE FROM report_index_meta/.test(sql) && sql.includes('labels_certified_at')))
+          .toHaveLength(1);
+        expect(labelInserts(sqlLog)).toHaveLength(0);
+      });
+
+      // Once the relay holds the label, the copy must record it or be
+      // decertified, even if the moderator's browser gives up first: the work
+      // from the relay call on is registered with waitUntil, and still awaited.
+      it('keeps the copy write alive past a client disconnect, and answers after it', async () => {
+        const { db, sqlLog } = createMockDB();
+        const realPrepare = db.prepare.getMockImplementation()!;
+        let releaseWrite!: () => void;
+        const writeHeld = new Promise<void>(resolve => { releaseWrite = resolve; });
+        let writeReached!: () => void;
+        const reachedWrite = new Promise<void>(resolve => { writeReached = resolve; });
+        db.prepare.mockImplementation((sql: string) => {
+          const stmt = realPrepare(sql);
+          if (!sql.includes('INSERT INTO resolution_labels')) return stmt;
+          return {
+            ...stmt,
+            bind: (...args: unknown[]) => ({
+              ...stmt.bind(...args),
+              run: async () => {
+                writeReached();
+                await writeHeld;
+                return { success: true, meta: { changes: 1 } };
+              },
+            }),
+          };
+        });
+        const waitUntil = vi.fn();
+        const pending = worker.fetch(new Request('http://localhost/api/publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
+          body: JSON.stringify(resolutionBody),
+        }), createEnv(db) as never, { waitUntil, passThroughOnException: vi.fn() } as unknown as ExecutionContext);
+
+        let responded = false;
+        void pending.then(() => { responded = true; });
+        await reachedWrite;
+        expect(waitUntil).toHaveBeenCalled();
+        const registered = Promise.all(waitUntil.mock.calls.map(c => c[0]));
+        const settledWithWriteHeld = await Promise.race([
+          registered.then(() => true),
+          new Promise(resolve => setTimeout(() => resolve(false), 20)),
+        ]);
+        expect(settledWithWriteHeld).toBe(false);
+        // The answer waits for the copy write too: it is not sent first and the
+        // write left to waitUntil alone.
+        expect(responded).toBe(false);
+        releaseWrite();
+        expect((await pending).status).toBe(200);
+        await registered;
+        expect(labelInserts(sqlLog)).toHaveLength(1);
+      });
+
+      // Registered before the relay send starts, so no part of the send runs
+      // unprotected.
+      it('registers the publish with waitUntil before the relay send starts', async () => {
+        const waitUntil = vi.fn();
+        let registeredAtSend = -1;
+        class RecordingWebSocket extends MockWebSocket {
+          send(data: string): void {
+            if (JSON.parse(data)[0] === 'EVENT') registeredAtSend = waitUntil.mock.calls.length;
+            super.send(data);
+          }
+        }
+        vi.stubGlobal('WebSocket', RecordingWebSocket);
+        const { db } = createMockDB();
+        const response = await worker.fetch(new Request('http://localhost/api/publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
+          body: JSON.stringify(resolutionBody),
+        }), createEnv(db) as never, { waitUntil, passThroughOnException: vi.fn() } as unknown as ExecutionContext);
+        expect(response.status).toBe(200);
+        expect(registeredAtSend).toBe(1);
+      });
+
+      // Everything after the relay send is kept alive with it: the human-review
+      // mark and the Zendesk sync too, so a disconnect cannot leave the label
+      // published and its bookkeeping (an open ticket) undone.
+      it('keeps the human-review mark and the Zendesk sync alive past a client disconnect', async () => {
+        const { db, sqlLog } = createMockDB();
+        const realPrepare = db.prepare.getMockImplementation()!;
+        let releaseLookup!: () => void;
+        const lookupHeld = new Promise<void>(resolve => { releaseLookup = resolve; });
+        let lookupReached!: () => void;
+        const reachedLookup = new Promise<void>(resolve => { lookupReached = resolve; });
+        let lookupDone = false;
+        db.prepare.mockImplementation((sql: string) => {
+          const stmt = realPrepare(sql);
+          if (!/SELECT ticket_id FROM zendesk_tickets/.test(sql)) return stmt;
+          return {
+            ...stmt,
+            bind: (...args: unknown[]) => ({
+              ...stmt.bind(...args),
+              all: async () => {
+                lookupReached();
+                await lookupHeld;
+                lookupDone = true;
+                return { results: [], success: true, meta: {} };
+              },
+            }),
+          };
+        });
+        const waitUntil = vi.fn();
+        const pending = worker.fetch(new Request('http://localhost/api/publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
+          body: JSON.stringify({ ...resolutionBody, tags: [
+            ['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['p', 'cd'.repeat(32)],
+          ] }),
+        }), createEnv(db) as never, { waitUntil, passThroughOnException: vi.fn() } as unknown as ExecutionContext);
+
+        await reachedLookup;
+        // The account's human-review mark ran after the publish, inside the same protected work.
+        expect(sqlLog.some(st => st.sql.includes('INSERT INTO moderation_targets'))).toBe(true);
+        const registered = Promise.all(waitUntil.mock.calls.map(c => c[0]));
+        const settledWithLookupHeld = await Promise.race([
+          registered.then(() => true),
+          new Promise(resolve => setTimeout(() => resolve(false), 20)),
+        ]);
+        expect(settledWithLookupHeld).toBe(false);
+        releaseLookup();
+        expect((await pending).status).toBe(200);
+        await registered;
+        expect(lookupDone).toBe(true);
+      });
+
+      it('still answers success when the label write and the decertify both throw, logging the error name only', async () => {
+        const { db } = createMockDB();
+        const realPrepare = db.prepare.getMockImplementation()!;
+        db.prepare.mockImplementation((sql: string) => {
+          if (sql.includes('INSERT INTO resolution_labels')) throw new Error('copy write detail');
+          if (/DELETE FROM report_index_meta/.test(sql)) throw new Error('decertify detail');
+          return realPrepare(sql);
+        });
+        const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const response = await publish(createEnv(db));
+        const body = await response.json() as { success: boolean };
+        expect(response.status).toBe(200);
+        expect(body.success).toBe(true);
+        const lines = errors.mock.calls.map(c => c.map(a => (a instanceof Error ? `${a.name} ${a.message}` : String(a))).join(' '));
+        const decertifyLines = lines.filter(l => l.includes('decertify'));
+        expect(decertifyLines).toHaveLength(1);
+        expect(decertifyLines[0]).not.toContain('decertify detail');
+        const writeLines = lines.filter(l => l.includes('Failed to record resolution label'));
+        expect(writeLines).toHaveLength(1);
+        expect(writeLines[0]).not.toContain('copy write detail');
+      });
+    });
+
+    // A body that is not a JSON object answers 400 before any work: no D1, no
+    // relay socket, no signing.
+    it('answers 400 to a publish body that is not a JSON object', async () => {
+      const opened = vi.fn();
+      vi.stubGlobal('WebSocket', class extends MockWebSocket {
+        constructor(url: string) { super(url); opened(); }
+      });
+      for (const raw of ['null', '[1985]', '5', '"text"', 'true', '{not json']) {
+        const { db, sqlLog } = createMockDB();
+        const response = await worker.fetch(new Request('http://localhost/api/publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
+          body: raw,
+        }), createEnv(db) as never, mockCtx);
+        expect(response.status, raw).toBe(400);
+        expect(await response.json(), raw).toEqual({ success: false, error: 'Request body must be a JSON object' });
+        expect(sqlLog, raw).toEqual([]);
+      }
+      expect(opened).not.toHaveBeenCalled();
+    });
+
+    // What those checks still let through is published as sent: an expiration
+    // on a label outside the resolution namespace, and an integer created_at.
+    it('publishes an expiring label outside the resolution namespace, and an integer created_at', async () => {
+      const sent: string[] = [];
+      const originalSend = MockWebSocket.prototype.send;
+      vi.spyOn(MockWebSocket.prototype, 'send').mockImplementation(function (this: MockWebSocket, data: string) {
+        sent.push(data);
+        originalSend.call(this, data);
+      });
+      const label = [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution']];
+      for (const body of [
+        { kind: 1985, content: '', tags: [['L', 'other/namespace'], ['l', 'x', 'other/namespace'], ['expiration', '1900000000']] },
+        { kind: 1985, content: '', tags: [...label, ['e', 'ab'.repeat(32)]], created_at: 1800000000 },
+      ]) {
+        sent.length = 0;
+        const { db } = createMockDB();
+        const response = await worker.fetch(new Request('http://localhost/api/publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
+          body: JSON.stringify(body),
+        }), createEnv(db) as never, mockCtx);
+        const name = JSON.stringify(body);
+        expect(response.status, name).toBe(200);
+        const published = sent.map(d => JSON.parse(d)).find(m => m[0] === 'EVENT')?.[1] as { tags: string[][]; created_at: number };
+        expect(published.tags, name).toEqual(body.tags);
+        if ('created_at' in body) expect(published.created_at, name).toBe(body.created_at);
+      }
+    });
+
+    // A JSON object whose fields have the wrong shape answers 400 too, before
+    // any work: tags must be an array of non-empty string arrays (when sent at
+    // all), content a string, and created_at (when sent) an integer. A
+    // resolution label may not expire (NIP-40): the relay would stop returning
+    // it while the copy kept counting it; and its e and p tags must carry a
+    // value. The kind checks are unchanged.
+    it('answers 400 to a publish body whose tags, content or created_at have the wrong shape, or a resolution label that expires or has a valueless e or p tag', async () => {
+      const opened = vi.fn();
+      vi.stubGlobal('WebSocket', class extends MockWebSocket {
+        constructor(url: string) { super(url); opened(); }
+      });
+      const label = [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution']];
+      for (const [body, error] of [
+        [{ kind: 1985, content: '', tags: {} }, 'tags must be an array of non-empty string arrays'],
+        [{ kind: 1985, content: '', tags: null }, 'tags must be an array of non-empty string arrays'],
+        [{ kind: 1985, content: '', tags: [...label, ['e', 42]] }, 'tags must be an array of non-empty string arrays'],
+        [{ kind: 1985, content: '', tags: [...label, 'e'] }, 'tags must be an array of non-empty string arrays'],
+        [{ kind: 1985, content: '', tags: [...label, []] }, 'tags must be an array of non-empty string arrays'],
+        [{ kind: 1985, content: 5, tags: label }, 'content must be a string'],
+        [{ kind: 1985, content: '', tags: label, created_at: '1800000000' }, 'created_at must be an integer'],
+        [{ kind: 1985, content: '', tags: label, created_at: 1800000000.5 }, 'created_at must be an integer'],
+        [{ kind: 1985, content: '', tags: label, created_at: null }, 'created_at must be an integer'],
+        [{ kind: 1985, content: '', tags: [...label, ['expiration', '1900000000']] }, 'a resolution label cannot carry an expiration tag'],
+        // The review's repro: follow-up would take the target type from the
+        // valueless e and the id from the p, and record the wrong target.
+        [{ kind: 1985, content: '', tags: [...label, ['e'], ['p', 'cd'.repeat(32)]] }, "a resolution label's e and p tags must each carry a value"],
+        [{ kind: 1985, content: '', tags: [...label, ['p']] }, "a resolution label's e and p tags must each carry a value"],
+        [{ kind: 1985, content: '', tags: [...label, ['e', ''], ['p', 'cd'.repeat(32)]] }, "a resolution label's e and p tags must each carry a value"],
+      ] as const) {
+        const { db, sqlLog } = createMockDB();
+        const response = await worker.fetch(new Request('http://localhost/api/publish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Admin-Key': TEST_ADMIN_KEY },
+          body: JSON.stringify(body),
+        }), createEnv(db) as never, mockCtx);
+        const name = JSON.stringify(body);
+        expect(response.status, name).toBe(400);
+        expect(await response.json(), name).toEqual({ success: false, error });
+        expect(sqlLog, name).toEqual([]);
+      }
+      expect(opened).not.toHaveBeenCalled();
     });
 
     it('should NOT call markHumanReviewed for non-resolution labels', async () => {

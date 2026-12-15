@@ -152,8 +152,9 @@ function stubFetch(state: SourceState) {
       });
     }
 
-    // The worker now reduces every page of resolution labels to target keys,
-    // so the browser receives targets rather than kind-1985 events.
+    // The worker now reduces the resolution labels it reads (from the relay or
+    // its own copy) to target keys, so the browser receives targets rather
+    // than kind-1985 events.
     if (url.includes('/api/resolution-label-targets')) {
       if (slow.has('labels')) return never;
       if (state.labels === 'error') return jsonResponse({ success: false, error: 'relay timeout' }, 502);
@@ -993,7 +994,7 @@ describe('the cold-load wait is bounded well under the poll interval (#221)', ()
 
     const bounds = timeoutSpy.mock.calls.map(([ms]) => ms);
     // The three D1/list-backed sources are shortened to 8s; the label read,
-    // which walks the relay, gets 28s instead.
+    // which can walk the relay, gets 28s instead.
     expect(bounds.filter(ms => ms === 8_000).length).toBeGreaterThanOrEqual(3);
     expect(bounds).toContain(28_000);
     // The reports query itself is untouched, so the change stays scoped to the
@@ -1005,9 +1006,10 @@ describe('the cold-load wait is bounded well under the poll interval (#221)', ()
 });
 
 describe('the label read is asked once', () => {
-  // A retry re-runs the worker's whole relay walk, and the relay keeps running
-  // an abandoned query for up to 30s, so a failed label read must settle after
-  // ONE request and hand the moderator the blocked pane's Retry button.
+  // A retry re-runs the worker's whole relay walk unless the worker reads its
+  // own label copy, and the relay keeps running an abandoned query for up to
+  // 30s, so a failed label read must settle after ONE request and hand the
+  // moderator the blocked pane's Retry button.
   it('does not retry a failed resolution-label read, and still offers Retry', async () => {
     stubFetch({ labels: 'empty', bannedPubkeys: 'empty', bannedEvents: 'empty', decisions: 'empty' });
     const healthy = globalThis.fetch as unknown as typeof fetch;

@@ -33,8 +33,9 @@ export function useResolvedHistory(relayUrl: string, enabled: boolean) {
     // refreshes, and when this moderator's own action changes what is resolved
     // (invalidateResolutionState), which re-reads however fresh the pages are.
     refetchOnWindowFocus: false,
-    // Not retried: each page runs a full label walk on the relay, a retry would
-    // re-run it while the relay is still running the abandoned one, and the
+    // Not retried: each page reads the relay (a page of reports, and every
+    // label unless the worker reads its own label copy), a retry would re-run
+    // that while the relay is still running the abandoned read, and the
     // footer's Try again is the recovery.
     retry: false,
   });
