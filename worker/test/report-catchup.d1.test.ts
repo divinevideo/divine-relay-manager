@@ -2773,6 +2773,42 @@ describe('a report recorded but never processed', () => {
     expect(await processedAt(report.id)).toEqual(expect.any(Number));
   });
 
+  it('defers recovery if the recorded ban outcome cannot be read', async () => {
+    let failLookup = true;
+    const lookupFailsOnce = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            if (failLookup && sql.includes("WHERE report_id = ? AND target_type = 'event' AND target_id = ? AND action = ?")) {
+              failLookup = false;
+              throw new Error('D1 unavailable');
+            }
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const w = await startedWatcher({ DB: lookupFailsOnce });
+    const target = hex(0xb33);
+    const report = minorsReport(target, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+
+    await cron(w);
+    expect(await processedAt(report.id)).toBeNull();
+    expect(bansFor(target)).toHaveLength(0);
+
+    const clock = shiftClock((REPORT_RETRY_BACKOFF_SECONDS + 60) * 1000);
+    try {
+      await cron(w);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+    expect(bansFor(target)).toHaveLength(1);
+  });
+
   it('retries a failed live stamp without running moderation again', async () => {
     let failStamp = true;
     const stampFailsOnce = new Proxy(DB, {

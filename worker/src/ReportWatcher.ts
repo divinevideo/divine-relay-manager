@@ -1483,7 +1483,14 @@ export class ReportWatcher implements DurableObject {
       }
     }
 
-    if (sideEffects) await this.runReportSideEffects(event, category, targetEventId, targetPubkeyTag, opts.retry ? db : undefined);
+    if (sideEffects) {
+      // Finish age review after a recorded rejection. If the lookup fails,
+      // leave the retry unstamped so it can check again before acting.
+      const failedHide = opts.retry && db && targetEventId && await db.prepare(`SELECT 1 FROM moderation_decisions
+        WHERE report_id = ? AND target_type = 'event' AND target_id = ? AND action = ? LIMIT 1`)
+        .bind(event.id, targetEventId, AUTO_HIDE_ACTION.failed).first();
+      await this.runReportSideEffects(event, category, failedHide ? null : targetEventId, targetPubkeyTag);
+    }
 
     // Processed, whatever the side effects decided: a ban the relay rejected is
     // logged and left to moderators, never retried. Only a report recorded
@@ -1511,17 +1518,11 @@ export class ReportWatcher implements DurableObject {
     category: string,
     targetEventId: string | null,
     targetPubkeyTag: string[] | undefined,
-    retryDb?: D1Database,
   ): Promise<void> {
     // Process auto-hide if enabled and category qualifies
     if (targetEventId) {
       try {
-        // If eviction followed a recorded rejection, resume age review without
-        // sending the failed ban again.
-        const failedHide = retryDb && await retryDb.prepare(`SELECT 1 FROM moderation_decisions
-          WHERE report_id = ? AND target_type = 'event' AND target_id = ? AND action = ? LIMIT 1`)
-          .bind(event.id, targetEventId, AUTO_HIDE_ACTION.failed).first();
-        if (!failedHide) await this.processAutoHide(event, category, targetEventId);
+        await this.processAutoHide(event, category, targetEventId);
       } catch (error) {
         console.error('[ReportWatcher] Auto-hide processing failed:', error);
       }
