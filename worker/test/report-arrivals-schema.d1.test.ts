@@ -169,6 +169,30 @@ describe('report_arrivals schema', () => {
     });
   });
 
+  it('a caller whose column read failed before a concurrent upgrade landed carries on', async () => {
+    await withFresh(async (db2) => {
+      await ensureSchema(db2);
+      // Its column read came before the winner's upgrade landed; its schema
+      // read came after, so it lists the column.
+      let columnReads = 0;
+      const early = new Proxy(db2, {
+        get(target, prop) {
+          if (prop === 'prepare') {
+            return (text: string) => {
+              if (text === 'SELECT processed_at FROM report_arrivals LIMIT 0' && columnReads++ === 0) {
+                return target.prepare('SELECT processed_at FROM (SELECT 1 AS other) LIMIT 0');
+              }
+              return target.prepare(text);
+            };
+          }
+          const value = Reflect.get(target, prop);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      await expect(ensureSchema(early)).resolves.toBeUndefined();
+    });
+  });
+
   it('a column read that fails while the column exists is rethrown, not a reason to add it', async () => {
     await withFresh(async (db2) => {
       await ensureSchema(db2);

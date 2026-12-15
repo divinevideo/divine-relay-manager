@@ -507,17 +507,23 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   // The same shape as the timed-suspension prompt column (PR #471): the
   // steady-state check is a read that starts no write. Only when it fails does
   // the schema (the PRAGMA statement form Cloudflare's D1 documents) decide:
-  // column listed, the read failed for another reason, so rethrow it; column
+  // column listed, read it again (a concurrent caller may have added it between
+  // the two reads), so only a read that fails for another reason throws; column
   // missing, add it. A concurrent caller that added the column after the check
   // fails this batch on the duplicate ALTER; its copy stands, and this batch
   // rolls back with it.
   let processedColumnMissing = false;
   try {
     await db.prepare(`SELECT processed_at FROM report_arrivals LIMIT 0`).run();
-  } catch (probeError) {
+  } catch {
     const { results: columns } = await db.prepare(`PRAGMA table_info(report_arrivals)`).all<{ name: string }>();
-    if (columns.some(column => column.name === 'processed_at')) throw probeError;
-    processedColumnMissing = true;
+    if (columns.some(column => column.name === 'processed_at')) {
+      // A concurrent caller may have added it between the two reads: read
+      // again, and let a failure for another reason throw.
+      await db.prepare(`SELECT processed_at FROM report_arrivals LIMIT 0`).run();
+    } else {
+      processedColumnMissing = true;
+    }
   }
   if (processedColumnMissing) {
     try {
