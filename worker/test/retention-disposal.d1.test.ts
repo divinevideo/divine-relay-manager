@@ -671,3 +671,63 @@ describe('private-report intake retention', () => {
     expect((await runRetentionDisposal({ DB, PROTECTED_MINOR_TOMBSTONE_KEY: KEY })).privateReportsRedacted).toBe(0);
   });
 });
+
+describe('suspension note retention', () => {
+  const NOTE = 'PRIVATE-NOTE';
+
+  beforeEach(async () => {
+    await DB.prepare('DELETE FROM moderation_decisions').run();
+  });
+
+  // A suspension whose decision is `age` old, as SQLite date modifiers.
+  async function suspension(age: string[], reason = 'harassment_dms') {
+    await DB.batch([
+      DB.prepare(`INSERT INTO moderation_decisions (target_type, target_id, action, reason, created_at)
+        VALUES ('pubkey', ?, 'suspend_user', 'Suspended by moderator', datetime('now'${age.map(a => `, '${a}'`).join('')}))`).bind(PUBKEY_A),
+      DB.prepare(`INSERT INTO suspension_messages (decision_id, reason, qualifier, ban_warning, note)
+        VALUES (last_insert_rowid(), ?, 'more_serious', 1, ?)`).bind(reason, NOTE),
+    ]);
+  }
+  const YEAR = `-${RETENTION_DAYS.suspensionNote} days`;
+  const notes = async () => (await DB.prepare('SELECT note FROM suspension_messages ORDER BY decision_id')
+    .all<{ note: string | null }>()).results.map(r => r.note);
+
+  it('deletes only the note, a year after the suspension', async () => {
+    expect(RETENTION_DAYS.suspensionNote).toBe(365);
+    await suspension([YEAR, '-1 minute'], 'other');
+    await suspension([YEAR, '+1 minute']);
+
+    // No key, bucket or webhook: nothing else has to be configured for it to run.
+    expect((await runRetentionDisposal({ DB })).suspensionNotesDeleted).toBe(1);
+    const { results } = await DB.prepare(`SELECT d.action, d.reason AS decision_reason, m.reason, m.qualifier, m.ban_warning, m.note
+      FROM moderation_decisions d JOIN suspension_messages m ON m.decision_id = d.id ORDER BY d.id`).all();
+    const kept = { action: 'suspend_user', decision_reason: 'Suspended by moderator', qualifier: 'more_serious', ban_warning: 1 };
+    expect(results).toEqual([
+      { ...kept, reason: 'other', note: null },
+      { ...kept, reason: 'harassment_dms', note: NOTE },
+    ]);
+    expect((await runRetentionDisposal({ DB })).suspensionNotesDeleted).toBe(0);
+  });
+
+  it('deletes at most 100 a run, and the rest on the next', async () => {
+    for (let i = 0; i < 101; i++) await suspension([YEAR, '-1 day']);
+    expect((await runRetentionDisposal({ DB })).suspensionNotesDeleted).toBe(100);
+    expect((await runRetentionDisposal({ DB })).suspensionNotesDeleted).toBe(1);
+    expect(new Set(await notes())).toEqual(new Set([null]));
+  });
+
+  it('runs when an earlier stage fails', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await suspension([YEAR, '-1 day']);
+    await runRetentionDisposal({ DB: faultyDb(DB, 'private_report_intake') });
+    expect(await notes()).toEqual([null]);
+  });
+
+  it('logs its own failure and is retried', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await suspension([YEAR, '-1 day']);
+    await expect(runRetentionDisposal({ DB: faultyDb(DB, 'UPDATE suspension_messages') })).resolves.toMatchObject({ suspensionNotesDeleted: 0 });
+    expect(errors.mock.calls.map(c => c[0])).toEqual(['[retention] disposal stage suspension-note-delete failed:']);
+    expect((await runRetentionDisposal({ DB })).suspensionNotesDeleted).toBe(1);
+  });
+});

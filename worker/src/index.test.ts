@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
-import worker, { notifyAccountState, notifyModerationService } from './index';
+import worker, { buildModerationServiceHeaders, moderationNoticeOutcome, notifyAccountState, notifyModerationService } from './index';
 import { LABEL_PAGE_SIZE } from './resolution-labels';
 import { RELAY_WALK_PAGE_TIMEOUT_MS } from './relay-profile';
 import * as ageReview from './age-review';
@@ -8,6 +8,7 @@ import * as accountStatus from './account-status';
 import * as retention from './retention';
 import * as timedSuspensions from './timed-suspensions';
 import * as reportCleanup from './report-cleanup';
+import * as labelIndex from './resolution-label-index';
 import { __clearModeratorLoginCache } from './moderator-identity';
 import { relayFake } from './test-helpers/relay-fake';
 
@@ -53,6 +54,33 @@ describe('account-status route', () => {
     }), { ALLOWED_ORIGINS: 'https://app.divine.video', ADMIN_API_KEY: 'test-admin-key' } as never, ctx);
 
     expect(handler).toHaveBeenCalledWith(pubkey, expect.anything(), expect.anything(), expect.any(Function));
+  });
+});
+
+describe('age-review search route', () => {
+  afterEach(() => vi.restoreAllMocks());
+  const adminEnv = { ALLOWED_ORIGINS: 'https://app.divine.video', ADMIN_API_KEY: 'test-admin-key' } as never;
+
+  const searchRequest = (headers?: HeadersInit) => new Request('https://worker.test/api/age-review/search', {
+    method: 'POST',
+    body: JSON.stringify({ q: 'skater' }),
+    headers,
+  });
+
+  it('dispatches POST /api/age-review/search to the search handler', async () => {
+    const handler = vi.spyOn(ageReview, 'handleSearchAgeReviewCases')
+      .mockResolvedValue(new Response('{}', { status: 200 }));
+    const res = await worker.fetch(searchRequest({ 'X-Admin-Key': 'test-admin-key' }), adminEnv, ctx);
+    expect(res.status).toBe(200);
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(await handler.mock.calls[0][0].json()).toEqual({ q: 'skater' });
+  });
+
+  it('sits behind the admin gate', async () => {
+    const handler = vi.spyOn(ageReview, 'handleSearchAgeReviewCases');
+    const res = await worker.fetch(searchRequest(), adminEnv, ctx);
+    expect(res.status).toBe(401);
+    expect(handler).not.toHaveBeenCalled();
   });
 });
 
@@ -251,7 +279,37 @@ describe('SERVICE_API_TOKEN secrets store resolution', () => {
     expect(response.status).toBe(500);
     const body = await response.json() as { success: boolean; error: string };
     expect(body.success).toBe(false);
-    expect(body.error).toContain('SERVICE_API_TOKEN');
+    // The route's own answer, not the top-level catch's.
+    expect(body.error).toBe('SERVICE_API_TOKEN binding exists but resolved to empty');
+  });
+});
+
+describe('buildModerationServiceHeaders', () => {
+  it('uses the bearer token when SERVICE_API_TOKEN is a string', async () => {
+    expect(await buildModerationServiceHeaders({ SERVICE_API_TOKEN: 'tok' } as never)).toEqual({
+      'Content-Type': 'application/json', Authorization: 'Bearer tok',
+    });
+  });
+
+  it('uses the bearer token when SERVICE_API_TOKEN is a Secrets Store binding', async () => {
+    const binding = { get: vi.fn(async () => 'bound-tok') };
+    expect(await buildModerationServiceHeaders({ SERVICE_API_TOKEN: binding, CF_ACCESS_CLIENT_ID: 'id', CF_ACCESS_CLIENT_SECRET: 's' } as never))
+      .toEqual({ 'Content-Type': 'application/json', Authorization: 'Bearer bound-tok' });
+  });
+
+  it('throws naming SERVICE_API_TOKEN when the binding resolves empty', async () => {
+    const binding = { get: vi.fn(async () => null) };
+    await expect(buildModerationServiceHeaders({ SERVICE_API_TOKEN: binding } as never)).rejects.toThrow('SERVICE_API_TOKEN');
+  });
+
+  it('falls back to the CF Access pair', async () => {
+    expect(await buildModerationServiceHeaders({ CF_ACCESS_CLIENT_ID: 'id', CF_ACCESS_CLIENT_SECRET: 'secret' } as never)).toEqual({
+      'Content-Type': 'application/json', 'CF-Access-Client-Id': 'id', 'CF-Access-Client-Secret': 'secret',
+    });
+  });
+
+  it('answers null with no credentials', async () => {
+    expect(await buildModerationServiceHeaders({} as never)).toBeNull();
   });
 });
 
@@ -336,6 +394,34 @@ describe('notifyModerationService sent report', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  describe('with an abort signal', () => {
+    it('passes it to the moderation-service binding', async () => {
+      const controller = new AbortController();
+      const binding = { fetch: vi.fn((_req: Request) => new Promise<Response>(() => {})) };
+      void notifyModerationService({ ...(env as object), MODERATION_API: binding } as never, PK, 'ACCOUNT_RESTORED', 'r',
+        undefined, undefined, undefined, controller.signal);
+      await vi.waitFor(() => expect(binding.fetch).toHaveBeenCalledTimes(1));
+      const req = binding.fetch.mock.calls[0][0];
+      expect(req.signal.aborted).toBe(false);
+      controller.abort();
+      expect(req.signal.aborted).toBe(true);
+    });
+
+    // A message sent after the caller gave up could reach someone suspended again since.
+    it('sends nothing once aborted, even through a binding that ignores the signal', async () => {
+      const controller = new AbortController();
+      const binding = { fetch: vi.fn(async () => Response.json({ dm_sent: true })) };
+      let resolveToken!: (v: string) => void;
+      const token = { get: () => new Promise<string>(r => { resolveToken = r; }) };
+      const sent = notifyModerationService({ ...(env as object), SERVICE_API_TOKEN: token, MODERATION_API: binding } as never,
+        PK, 'ACCOUNT_RESTORED', 'r', undefined, undefined, undefined, controller.signal);
+      controller.abort();
+      resolveToken('late-token');
+      await expect(sent).rejects.toThrow();
+      expect(binding.fetch).not.toHaveBeenCalled();
+    });
+  });
+
   async function sentBody(end: Parameters<typeof notifyModerationService>[6]) {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     const fetchSpy = answer(new Response(JSON.stringify({ dm_sent: true }), { status: 200 }));
@@ -360,6 +446,197 @@ describe('notifyModerationService sent report', () => {
     const body = await sentBody('2030-01-01T00:00:00.000Z');
     expect(body.endsAt).toBe('2030-01-01T00:00:00.000Z');
     expect(body).not.toHaveProperty('endDateWithdrawn');
+  });
+});
+
+// The timer's restored message records what became of it, so it needs more than a boolean:
+// 'not_sent' (nothing went out), 'sent' (moderation-service confirmed it), or 'unknown' (it may
+// have gone out). Never throws.
+describe('moderationNoticeOutcome', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  const PK = 'e5'.repeat(32);
+  const env = { MODERATION_ADMIN_URL: 'https://moderation-api.divine.video', SERVICE_API_TOKEN: 'test-token' };
+  const answer = (res: Response) => vi.spyOn(globalThis, 'fetch').mockResolvedValue(res);
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+
+  it.each([
+    ['dm_sent true', 'sent', () => json({ success: true, dm_sent: true })],
+    // Returned by moderation-service before anything is published: certainly not sent.
+    ['dm_sent false, not configured', 'not_sent', () => json({ success: true, dm_sent: false, reason: 'DM sending not configured' })],
+    ['dm_sent false, invalid recipient', 'not_sent', () => json({ success: true, dm_sent: false, reason: 'Invalid recipient pubkey' })],
+    ['dm_sent false, rate limited', 'not_sent', () => json({ success: true, dm_sent: false, reason: 'Rate limited' })],
+    // A relay that stored the message but whose OK was lost counts as a failed publish there, so
+    // this may have arrived.
+    ['dm_sent false, all relay publishes failed', 'unknown',
+      () => json({ success: true, dm_sent: false, reason: 'All relay publishes failed' })],
+    ['dm_sent false, an unrecognised reason', 'unknown', () => json({ success: true, dm_sent: false, reason: 'socket hang up' })],
+    ['dm_sent false, no reason', 'unknown', () => json({ success: true, dm_sent: false, reason: null })],
+    ['a 400', 'not_sent', () => json({ error: 'bad' }, 400)],
+    ['a 500', 'unknown', () => json({ error: 'down' }, 500)],
+    ['a 502', 'unknown', () => new Response('bad gateway', { status: 502 })],
+    ['a 200 without dm_sent', 'unknown', () => json({ success: true })],
+    ['a 200 with a non-boolean dm_sent', 'unknown', () => json({ dm_sent: 'true' })],
+    ['a non-JSON 200', 'unknown', () => new Response('<html>ok</html>', { status: 200 })],
+    ['a JSON null 200', 'unknown', () => new Response('null', { status: 200 })],
+  ] as const)('answers %s as %s', async (_name, expected, res) => {
+    answer(res());
+    expect(await moderationNoticeOutcome(env as never, PK, 'ACCOUNT_RESTORED', 'r')).toBe(expected);
+  });
+
+  it('sends the same request notifyModerationService does', async () => {
+    const spy = answer(json({ dm_sent: true }));
+    await moderationNoticeOutcome(env as never, PK, 'ACCOUNT_RESTORED', 'Timed suspension ended');
+    const req = spy.mock.calls[0][0] as Request;
+    expect(req.url).toBe('https://moderation-api.divine.video/api/v1/notify');
+    expect(req.headers.get('Authorization')).toBe('Bearer test-token');
+    expect(await req.json()).toEqual({ recipientPubkey: PK, action: 'ACCOUNT_RESTORED', reason: 'Timed suspension ended' });
+  });
+
+  it('a fetch that throws after dispatch is unknown', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('network connection lost'));
+    expect(await moderationNoticeOutcome(env as never, PK, 'ACCOUNT_RESTORED', 'r')).toBe('unknown');
+  });
+
+  it('a moderation-service binding whose fetch rejects is unknown', async () => {
+    const binding = { fetch: vi.fn(async () => { throw new Error('binding reset'); }) };
+    expect(await moderationNoticeOutcome({ ...env, MODERATION_API: binding } as never, PK, 'ACCOUNT_RESTORED', 'r')).toBe('unknown');
+    expect(binding.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['no credentials', { MODERATION_ADMIN_URL: 'https://m.example.test' }],
+    ['an empty token', { ...env, SERVICE_API_TOKEN: { get: async () => '' } }],
+    ['a token lookup that throws', { ...env, SERVICE_API_TOKEN: { get: async () => { throw new Error('store down'); } } }],
+    ['no MODERATION_ADMIN_URL', { SERVICE_API_TOKEN: 'test-token' }],
+  ])('nothing dispatched (%s) is not_sent', async (_name, e) => {
+    const spy = answer(json({ dm_sent: true }));
+    expect(await moderationNoticeOutcome(e as never, PK, 'ACCOUNT_RESTORED', 'r')).toBe('not_sent');
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('aborted before dispatch is not_sent, and nothing is sent', async () => {
+    const controller = new AbortController();
+    const binding = { fetch: vi.fn(async () => Response.json({ dm_sent: true })) };
+    let resolveToken!: (v: string) => void;
+    const token = { get: () => new Promise<string>(r => { resolveToken = r; }) };
+    const outcome = moderationNoticeOutcome({ ...env, SERVICE_API_TOKEN: token, MODERATION_API: binding } as never,
+      PK, 'ACCOUNT_RESTORED', 'r', undefined, controller.signal);
+    controller.abort();
+    resolveToken('late-token');
+    expect(await outcome).toBe('not_sent');
+    expect(binding.fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('notifyModerationService with a suspension reason and note', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+  const PK = 'e5'.repeat(32);
+  const END = '2030-01-01T00:00:00.000Z';
+  const NOTE = 'PRIVATE-NOTE';
+  const env = { MODERATION_ADMIN_URL: 'https://moderation.example', SERVICE_API_TOKEN: 'test-token' };
+  const message = { reason: 'other', note: NOTE } as const;
+  type End = Parameters<typeof notifyModerationService>[6];
+
+  async function send(answers: Response[], end?: End, suspension: Parameters<typeof notifyModerationService>[8] = message) {
+    const logged: string[] = [];
+    const errors: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...a) => { logged.push(a.join(' ')); });
+    vi.spyOn(console, 'error').mockImplementation((...a) => { logged.push(a.join(' ')); errors.push(a.join(' ')); });
+    const bodies: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      bodies.push(await (input as Request).json());
+      return answers.shift() ?? Response.json({ dm_sent: true });
+    });
+    const sent = await notifyModerationService(env as never, PK, 'ACCOUNT_SUSPENDED', 'r', undefined, undefined, end, undefined, suspension);
+    expect(logged.join()).not.toContain(NOTE);
+    return { sent, bodies, errors, logged };
+  }
+  const confirmed = () => Response.json({ dm_sent: true, suspension_message: true });
+  const refused = () => Response.json({ error: `bad note ${NOTE}` }, { status: 400 });
+
+  it('sends it, and logs no error when moderation-service confirms it', async () => {
+    const { sent, bodies, errors } = await send([confirmed()]);
+    expect(sent).toBe(true);
+    expect(bodies).toEqual([{ recipientPubkey: PK, action: 'ACCOUNT_SUSPENDED', reason: 'r', suspension: message }]);
+    expect(errors).toEqual([]);
+  });
+
+  it.each([['missing', { dm_sent: true }], ['not true', { dm_sent: true, suspension_message: 'yes' }]])(
+    'logs an error when the confirmation is %s, and still counts the send', async (_name, answer) => {
+      const { sent, bodies, errors } = await send([Response.json(answer)]);
+      expect(sent).toBe(true);
+      expect(bodies).toHaveLength(1);
+      expect(errors).toEqual([expect.stringContaining('did not confirm')]);
+    });
+
+  it('expects no confirmation when there was nothing to confirm', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ dm_sent: true }));
+    await notifyModerationService(env as never, PK, 'ACCOUNT_SUSPENDED', 'r');
+    expect(errors).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, End, Record<string, unknown>]>([
+    ['no end', undefined, { action: 'ACCOUNT_SUSPENDED', reason: 'r' }],
+    ['an end', END, { action: 'ACCOUNT_SUSPENDED', reason: 'r', endsAt: END }],
+    ['a withdrawn end', { withdrawn: true }, { action: 'ACCOUNT_SUSPENSION_CHANGED', reason: 'Suspension end date withdrawn', endDateWithdrawn: true }],
+  ])('a 400 is followed by the notice without it, once: %s', async (_name, end, expected) => {
+    const { sent, bodies, errors } = await send([refused()], end);
+    expect(sent).toBe(true);
+    expect(bodies.slice(1)).toEqual([{ recipientPubkey: PK, ...expected }]);
+    expect(errors.join()).toContain('without the reason and note');
+  });
+
+  it('gives up when the notice without it is refused too', async () => {
+    const { sent, bodies } = await send([refused(), Response.json({ error: 'no' }, { status: 400 })]);
+    expect(sent).toBe(false);
+    expect(bodies).toHaveLength(2);
+  });
+
+  // The message may have gone out already.
+  it.each([500, 503])('does not send again after a %i, and does not log a body that repeats the note', async status => {
+    const { sent, bodies, errors } = await send([new Response(`failed on ${NOTE}`, { status })]);
+    expect(sent).toBe(false);
+    expect(bodies).toHaveLength(1);
+    expect(errors).toEqual([expect.stringContaining(String(status))]);
+  });
+
+  it('does not log a reason that repeats the note', async () => {
+    await send([Response.json({ dm_sent: false, reason: `could not send ${NOTE}`, suspension_message: true })]);
+  });
+
+  it('logs a boolean delivery status even when the service sends an unexpected type', async () => {
+    const { sent, logged } = await send([Response.json({ dm_sent: 'unknown', suspension_message: true })]);
+    expect(sent).toBe(false);
+    expect(logged).toEqual(['[notifyModerationService] DM sent=false']);
+  });
+
+  it('logs only the error name when a notification with a note throws', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const serviceFetch = vi.fn().mockRejectedValue(new Error('notification failed'));
+    const waitUntil = vi.fn();
+    notifyAccountState({ ...env, MODERATION_API: { fetch: serviceFetch } } as never,
+      PK, 'ACCOUNT_SUSPENDED', 'r', { waitUntil } as unknown as ExecutionContext, undefined, undefined, message);
+    await Promise.all(waitUntil.mock.calls.map(c => c[0]));
+    expect(errors.mock.calls).toEqual([['[notifyAccountState] DM notification error:', 'Error']]);
+  });
+
+  it('still sends the notice without it when the 400 cannot be read', async () => {
+    const unreadable = { ok: false, status: 400, text: async () => { throw new Error('cut off'); } } as unknown as Response;
+    const { sent, bodies } = await send([unreadable], undefined, { reason: 'harassment_dms' });
+    expect(sent).toBe(true);
+    expect(bodies).toHaveLength(2);
+  });
+
+  it('still logs the error body when there is no note in the request', async () => {
+    const { errors } = await send([new Response('no such relay', { status: 500 })], undefined, { reason: 'harassment_dms' });
+    expect(errors.join()).toContain('no such relay');
   });
 });
 
@@ -2870,7 +3147,7 @@ describe('scheduled cron — restart catch-up', () => {
     vi.restoreAllMocks();
   });
 
-  it('asks the ReportWatcher to resume catch-up last, after every other cron job', async () => {
+  it('asks the ReportWatcher to resume catch-up after the other cron jobs, with only the label reconcile after it', async () => {
     const order: string[] = [];
     vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockImplementation(async () => {
       order.push('tick');
@@ -2880,15 +3157,29 @@ describe('scheduled cron — restart catch-up', () => {
       order.push('cleanup');
       return null;
     });
-    const { paths, binding } = watcherCalls(async () => Response.json({ ran: false }), order);
+    vi.spyOn(labelIndex, 'maybeRunLabelReconcile').mockImplementation(async () => {
+      order.push('labels');
+      return null;
+    });
+    // The catch-up answers only when the test says so: the label reconcile must
+    // wait for it to settle, not merely start after it was sent.
+    let settleCatchUp!: (response: Response) => void;
+    const catchUpResponse = new Promise<Response>(resolve => { settleCatchUp = resolve; });
+    const { paths, binding } = watcherCalls(() => catchUpResponse, order);
     const env = {
       ALLOWED_ORIGINS: 'https://app.divine.video', RELAY_URL: 'wss://relay.divine.video', ENVIRONMENT: 'test',
-      DB: tolerantDb(), REPORT_WATCHER: binding,
+      DB: tolerantDb(), REPORT_WATCHER: binding, LABEL_INDEX_SYNC: 'true',
     } as never;
 
-    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx);
+    const run = worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx);
+    await vi.waitFor(() => expect(order).toContain('/internal/report-catchup'));
+    for (let i = 0; i < 20; i++) await new Promise(resolve => setTimeout(resolve, 0));
+    expect(order).not.toContain('labels');
 
-    expect(order).toEqual(['/internal/sexual-quarantine-maintenance', 'tick', 'cleanup', '/internal/report-catchup']);
+    settleCatchUp(Response.json({ ran: false }));
+    await run;
+
+    expect(order).toEqual(['/internal/sexual-quarantine-maintenance', 'tick', 'cleanup', '/internal/report-catchup', 'labels']);
     expect(paths).toEqual(['POST /internal/sexual-quarantine-maintenance', 'POST /internal/report-catchup']);
   });
 
@@ -2948,6 +3239,106 @@ describe('scheduled cron — restart catch-up', () => {
   });
 });
 
+// -- scheduled() label reconcile ----------------------------------------------
+
+describe('scheduled cron — label reconcile', () => {
+  const zeroSummary = {
+    lifted: 0, alreadyLifted: 0, cancelledByBan: 0, waiting: 0, failed: 0, keycastSettled: 0, recovered: 0,
+    dueForManualLift: 0,
+  };
+  const tolerantDb = () => {
+    const statement = (): unknown => ({
+      bind: () => statement(),
+      run: async () => ({ success: true, meta: { changes: 0 } }),
+      first: async () => null,
+      all: async () => ({ results: [] }),
+    });
+    return { prepare: statement };
+  };
+  // The sync switch on, so the reconcile is reached, unless a test turns it off.
+  const env = (overrides: Record<string, unknown> = {}) => ({
+    ALLOWED_ORIGINS: 'https://app.divine.video', RELAY_URL: 'wss://relay.divine.video', ENVIRONMENT: 'test',
+    DB: tolerantDb(), LABEL_INDEX_SYNC: 'true', ...overrides,
+  }) as never;
+
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+    vi.spyOn(reportCleanup, 'maybeRunReportCleanup').mockResolvedValue(null);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('runs at the cron scheduled time, not the later wall clock', async () => {
+    const reconcile = vi.spyOn(labelIndex, 'maybeRunLabelReconcile').mockResolvedValue(null);
+    const scheduledTime = Date.UTC(2026, 10, 20, 14, 5);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(scheduledTime + 41_000);
+    try {
+      await worker.scheduled({ scheduledTime } as ScheduledEvent, env(), ctx);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    expect(reconcile.mock.calls[0][1]).toBe(Math.floor(scheduledTime / 1000));
+  });
+
+  it('forwards the sync switch, relay, signing key and DB', async () => {
+    const reconcile = vi.spyOn(labelIndex, 'maybeRunLabelReconcile').mockResolvedValue(null);
+    const db = tolerantDb();
+    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent,
+      env({ DB: db, LABEL_INDEX_SYNC: 'true', NOSTR_NSEC: 'nsec-under-test' }), ctx);
+    expect(reconcile.mock.calls[0][0]).toEqual({
+      DB: db, RELAY_URL: 'wss://relay.divine.video', NOSTR_NSEC: 'nsec-under-test', LABEL_INDEX_SYNC: 'true',
+    });
+  });
+
+  it('a failing reconcile does not fail the cron and logs no error detail', async () => {
+    vi.spyOn(labelIndex, 'maybeRunLabelReconcile').mockRejectedValue(new Error('secret detail'));
+
+    await expect(worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env(), ctx))
+      .resolves.toBeUndefined();
+
+    const calls = vi.mocked(console.error).mock.calls;
+    expect(calls.some(c => String(c[0]).includes('Label reconcile failed'))).toBe(true);
+    const logged = calls.flat().map(a => (a instanceof Error ? `${a.name} ${a.message}` : String(a))).join(' ');
+    expect(logged).not.toContain('secret detail');
+  });
+
+  // With the sync switch off the label block must not touch D1 at all. The
+  // schema step is the observable one: it fails here, so a label block entered
+  // with the switch off would log a reconcile failure.
+  it('with the sync switch off, runs no label schema step and logs nothing', async () => {
+    // A fresh module: ensureSchemaOnce remembers success per isolate, and an
+    // earlier test has already run it.
+    vi.resetModules();
+    const fresh = (await import('./index')).default;
+    const base = tolerantDb();
+    const db = {
+      prepare: (sql: string) => {
+        if (/CREATE TABLE/i.test(sql)) throw new Error('schema down');
+        return base.prepare();
+      },
+    };
+
+    for (const sync of [undefined, 'false']) {
+      vi.mocked(console.error).mockClear();
+      await fresh.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent,
+        env({ DB: db, LABEL_INDEX_SYNC: sync }), ctx);
+      const lines = vi.mocked(console.error).mock.calls.map(c => String(c[0]));
+      expect(lines.some(l => l.includes('Label reconcile')), String(sync)).toBe(false);
+    }
+  });
+
+  it('is skipped without a D1 binding', async () => {
+    const reconcile = vi.spyOn(labelIndex, 'maybeRunLabelReconcile').mockResolvedValue(null);
+    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env({ DB: undefined }), ctx);
+    expect(reconcile).not.toHaveBeenCalled();
+  });
+});
+
 // -- scheduled() timed-suspension tick (#263) ----------------------------------
 
 describe('scheduled cron — timed-suspension tick', () => {
@@ -2999,7 +3390,7 @@ describe('scheduled cron — timed-suspension tick', () => {
       order.push('retention');
       return {
         claimLinksCleared: 0, casesRedacted: 0, casesDeleted: 0, projectionsDeleted: 0, bindingsDeleted: 0,
-        operationsCompacted: 0, subjectsDeleted: 0, privateReportsRedacted: 0,
+        operationsCompacted: 0, subjectsDeleted: 0, privateReportsRedacted: 0, suspensionNotesDeleted: 0,
       } as never;
     });
     vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockImplementation(async () => {
@@ -3016,7 +3407,7 @@ describe('scheduled cron — timed-suspension tick', () => {
     vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockRejectedValue(new Error('tick down'));
     const disposal = vi.spyOn(retention, 'runRetentionDisposal').mockResolvedValue({
       claimLinksCleared: 0, casesRedacted: 0, casesDeleted: 0, projectionsDeleted: 0, bindingsDeleted: 0,
-      operationsCompacted: 0, subjectsDeleted: 0, privateReportsRedacted: 0,
+      operationsCompacted: 0, subjectsDeleted: 0, privateReportsRedacted: 0, suspensionNotesDeleted: 0,
     } as never);
 
     await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 0) } as ScheduledEvent, cronEnv(recordingDb().db), ctx);
@@ -3045,6 +3436,42 @@ describe('scheduled cron — timed-suspension tick', () => {
     await worker.scheduled(event, cronEnv(recordingDb().db), ctx);
     expect(tickLogs()).toHaveLength(2);
     expect(String(tickLogs()[1][0])).toContain('"dueForManualLift":1');
+  });
+
+  it.each([
+    { which: 'notify', timeoutMs: 15_000 },
+    { which: 'keycast', timeoutMs: 10_000 },
+  ])('stops waiting on a hung $which call after $timeoutMs ms', async ({ which, timeoutMs }) => {
+    const tick = vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+    const hung = vi.fn((_req: Request) => new Promise<Response>(() => {}));
+    const env = {
+      ...(cronEnv(recordingDb().db) as object), MODERATION_API: { fetch: hung }, MODERATION_ADMIN_URL: 'https://m.example.test',
+      SERVICE_API_TOKEN: 't', KEYCAST_URL: 'https://login.example.test', KEYCAST_SERVICE_TOKEN: 't',
+    } as never;
+    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx);
+    const io = tick.mock.calls[0][1];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => new Promise<Response>(() => {}));
+    vi.useFakeTimers();
+    try {
+      let outcome: unknown = 'waiting';
+      const call: Promise<unknown> = which === 'notify'
+        ? io.notifyOutcome('ab'.repeat(32), 'ACCOUNT_RESTORED', 'r')
+        : io.keycastActivate('ab'.repeat(32), undefined, { expectedStatus: 'suspended' });
+      call.then(v => { outcome = v; }, e => { outcome = e; });
+      await vi.advanceTimersByTimeAsync(timeoutMs - 1);
+      expect(outcome).toBe('waiting');
+      await vi.advanceTimersByTimeAsync(1);
+      if (which === 'notify') {
+        // It may still have gone out: an answer of its own, never a rejection.
+        expect(outcome).toBe('timed_out');
+        // The request the binding was given is aborted too.
+        expect(hung.mock.calls[0][0].signal.aborted).toBe(true);
+      } else {
+        expect(outcome).toMatchObject({ success: false, error: expect.stringContaining('timed out') });
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('passes the automatic-lift switch through to the tick, as set', async () => {

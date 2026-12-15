@@ -12,6 +12,7 @@ import {
   CATCHUP_MAX_PENDING_WINDOWS,
   CATCHUP_MIN_ATTEMPT_INTERVAL_MS,
   CATCHUP_OVERLAP_SECONDS,
+  CATCHUP_PAGE_BYTE_BUDGET,
   CATCHUP_RELAY_CLOCK_ALLOWANCE_SECONDS,
   CATCHUP_SUCCESS_INTERVAL_MS,
   addPendingWindow,
@@ -31,6 +32,7 @@ import {
 import { partialEnv } from '../src/test-helpers/partial-env';
 import { createQuarantineIO } from '../src/sexual-quarantine-io';
 import { sendReportIndexAlert } from '../src/report-index-alerts';
+import * as relayProfile from '../src/relay-profile';
 
 vi.mock('../src/relay-profile', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/relay-profile')>(),
@@ -428,6 +430,31 @@ describe('catch-up when the listener connects', () => {
     const response = await w.post('/internal/report-catchup');
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ ran: false });
+  });
+
+  it('opens no second age-review case when catch-up re-runs a report whose case a moderator already closed', async () => {
+    // The live path handled this report and opened its case, but the arrival
+    // write failed and the in-memory claim was lost in a restart, so catch-up
+    // finds the report unseen in the overlap. A moderator closed the case in
+    // between.
+    const now = nowSec();
+    await seedHeartbeat(now - 120);
+    const pubkeyB = getPublicKey(generateSecretKey());
+    const b = underageReport(pubkeyB, now - 60);
+    relay.corpus = [b];
+    const closedCase = crypto.randomUUID();
+    await DB.prepare(`INSERT INTO age_review_cases (id, pubkey, reporter_pubkey, report_id, suspected_age_band, state,
+      allowed_resolution, created_via, closed_at)
+      VALUES (?, ?, ?, ?, 'age_13_15', 'cleared', 'parent_video_or_email', 'report', datetime('now'))`)
+      .bind(closedCase, pubkeyB, b.pubkey, b.id).run();
+
+    const w = await newWatcher();
+    await w.post('/start');
+    await settle(w.pending);
+
+    expect(await allRows(`SELECT id FROM age_review_cases WHERE pubkey = '${pubkeyB}'`)).toEqual([{ id: closedCase }]);
+    // Catch-up still records the report it found.
+    expect(await allRows(`SELECT report_id FROM report_arrivals WHERE report_id = '${b.id}'`)).toHaveLength(1);
   });
 
   it('skips a report already in report_arrivals', async () => {
@@ -880,6 +907,69 @@ describe('catch-up when the listener connects', () => {
     expect(String(alerts()[0][0])).toContain(String(first));
     expect(String(alerts()[0][0])).toContain(String(second));
     expect(webhookPosts).toHaveLength(1);
+  }, 90_000);
+
+  // funnelcake's default content limit is 100 KB, so a report close to it
+  // stands in for a maximum-size one. A page of 500 such reports would hold
+  // about 50 MB of text before parsing; the byte budget cuts it far sooner.
+  const bulky = (target: string, createdAt: number) =>
+    finalizeEvent({ kind: 1984, created_at: createdAt, content: 'x'.repeat(100_000), tags: [['e', target], ['report', 'spam']] }, reporterKey);
+
+  it('reads a window of maximum-size reports in pages held under the byte budget, and handles every one', async () => {
+    const base = nowSec() - 2000;
+    const window: CatchUpWindow = { since: base - 1000, until: base };
+    // One report a second: no second holds more than the budget.
+    const reports = Array.from({ length: 100 }, (_, i) => bulky(hex(0x40000 + i), base - 900 + i));
+    const olderTarget = hex(0xf7);
+    relay.corpus = [...reports, minorsReport(olderTarget, base - 950)];
+    const kept: number[] = [];
+    const realQuery = relayProfile.queryRelay;
+    vi.spyOn(relayProfile, 'queryRelay').mockImplementation(async (...args) => {
+      const result = await realQuery(...args);
+      kept.push(JSON.stringify(result.events ?? []).length);
+      return result;
+    });
+
+    const w = await newWatcher();
+    w.data.set('report-catchup-windows', [window]);
+    await w.post('/start');
+    await settle(w.pending);
+
+    expect(Math.max(...kept)).toBeLessThanOrEqual(CATCHUP_PAGE_BYTE_BUDGET);
+    // The first page was cut short; the walk read on from it.
+    expect(relay.queries.length).toBeGreaterThanOrEqual(3);
+    expect((await DB.prepare('SELECT COUNT(*) AS n FROM report_index').first<{ n: number }>())?.n).toBe(101);
+    expect(bansFor(olderTarget)).toHaveLength(1);
+    expect(w.data.get('report-catchup-windows')).toEqual([]);
+  }, 90_000);
+
+  it('steps past a second whose reports are more than one page budget holds, with an alert that says so', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const alerts = () => errors.mock.calls.filter(call => String(call[0]).startsWith('[ALERT] [report-index]'));
+    const base = nowSec() - 2000;
+    const window: CatchUpWindow = { since: base - 1000, until: base };
+    const second = base - 500;
+    const flood = Array.from({ length: 100 }, (_, i) => bulky(hex(0x50000 + i), second));
+    const olderTarget = hex(0xf8);
+    relay.corpus = [...flood, minorsReport(olderTarget, base - 600)];
+
+    const w = await newWatcher({ SLACK_WEBHOOK_URL: WEBHOOK_URL });
+    w.data.set('report-catchup-windows', [window]);
+    await w.post('/start');
+    await settle(w.pending);
+
+    // Most of the crowded second fits and is recorded; the rest is skipped.
+    const recorded = (await DB.prepare('SELECT COUNT(*) AS n FROM report_index WHERE created_at = ?').bind(second).first<{ n: number }>())?.n;
+    expect(recorded).toBeGreaterThan(50);
+    expect(recorded).toBeLessThan(flood.length);
+    expect(bansFor(olderTarget)).toHaveLength(1);
+    expect(w.data.get('report-catchup-windows')).toEqual([]);
+    expect(alerts()).toHaveLength(1);
+    expect(String(alerts()[0][0])).toContain(String(second));
+    expect(String(alerts()[0][0])).toContain('more than one page');
+    // Nothing retries what was skipped, so the alert sends a person to the queue.
+    expect(String(alerts()[0][0])).toContain('nothing will retry them');
+    expect(String(alerts()[0][0])).toContain('check the queue');
   }, 90_000);
 
   it('a stop halts a running pass at the next page boundary without stranding claimed ids', async () => {

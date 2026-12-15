@@ -17,7 +17,9 @@ import {
 import { ensureSchema } from './db';
 import { backfillProtectedMinorSubjects, handleProtectedMinorServiceRoute } from './protected-minors';
 import { reportsMode } from './reports-filter';
-import { getReportsForTarget, getReportsNeedingAttention, getResolvedReportsPage } from './reports-needing-attention';
+import {
+  getReportsForTarget, getReportsNeedingAttention, getResolvedReportsPage, resolvedPageInputError,
+} from './reports-needing-attention';
 import { generatePreAuthToken, verifyPreAuthToken, base64UrlEncode } from './zendesk-preauth';
 import { deriveFunnelcakeApiUrl, proxyFunnelcakeRequest } from './funnelcake-proxy';
 import { renderMediaPage } from './media-page';
@@ -37,6 +39,7 @@ import { suspendUser, unsuspendUser, banUser } from './keycast-client';
 import {
   handleGetAgeReviewCases,
   handleGetAgeReviewCaseCounts,
+  handleSearchAgeReviewCases,
   handleGetAgeReviewCase,
   handleGetActiveAgeReviewCase,
   ageReviewActiveGuard,
@@ -58,7 +61,7 @@ import { handleBulkModerateEnqueue, handleBulkJobStatus, handleBulkKindCounts, p
 import { handleBulkJobNotes, handleCaseBulkNotesJob, markStillHiddenRestored } from './bulk-notes';
 import { MediaRecordMissing, readMediaRecord, STATUS_READ_TIMEOUT_MS, type BlossomBlob } from './media-server';
 import type { BulkAction, BulkJobMessage } from '../../shared/bulk-moderation';
-import { ensureZendeskTable, addZendeskInternalNote, syncZendeskAfterAction, getLinkedTickets, closeTicketById } from './zendesk-sync';
+import { ensureZendeskTable, addZendeskInternalNote, syncZendeskAfterAction, getLinkedTickets, closeTicketById, zendeskResponseDeadline } from './zendesk-sync';
 import { buildReportNote, parseKind0Profile, type ReportedProfile } from './report-note';
 import { queryRelay, withTimeout, ENRICHMENT_TIMEOUT_MS } from './relay-profile';
 import { coordinateEventVisibility, type EventVisibilityResult } from './event-visibility';
@@ -69,24 +72,29 @@ import { canonicalHex64 } from '../../shared/hex-id';
 import { REOPENED_ACTION } from '../../shared/handling';
 import { getAutoHideStates, getHandlingRows } from './resolution-state';
 import { isHex64, isLowerHex64 } from './hex';
-import { readResolutionLabelTargets, resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
+import { resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
 import { runRetentionDisposal } from './retention';
 import { errorNameOnly } from './error-name';
 import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
 import { secretsMatch } from './secret-compare';
-import { isResolutionLabel as isResolutionLabelEvent, recordResolutionLabel } from './resolution-label-index';
+import {
+  isResolutionLabel as isResolutionLabelEvent, labelIndexReadsActive, labelIndexSyncEnabled, maybeRunLabelReconcile, readLabelTargets,
+  decertifyLabelIndex, recordResolutionLabel, resolveLabelSource, type LabelSource,
+} from './resolution-label-index';
 import { MODERATOR_LOGIN_HEADER, moderatorLoginRequired, needsModeratorLogin, noteClaimedModerator, requireVerifiedModerator, verifyModeratorLogin, type ModeratorLoginEnv } from './moderator-identity';
 import {
   applyUnbanChoice,
-  autoLiftEnabled, END_WITHDRAWN, markEndTold, type NoticeEnd, WITHDRAWN_REASON,
+  autoLiftEnabled, markEndTold, type NoticeEnd, type NoticeOutcome, WITHDRAWN_REASON,
   endSuspensionRecord,
   clearEndedEndTold,
   getSuspensionRecord,
   handleChangeSuspensionEnd,
   handleListSuspensions,
+  readDecisionsWithMessages,
   recordSuspensionDecision,
+  recordSuspensionWithMessage,
   replaceSuspensionRecord,
   type ReplaceResult,
   restoreAfterManualUnsuspend,
@@ -96,11 +104,14 @@ import {
 } from './timed-suspensions';
 import { maybeRunReportCleanup } from './report-cleanup';
 import { liveCleanupIo } from './report-cleanup-io';
-import { liveSuspensionIo } from './timed-suspensions-io';
+import { liveSuspensionIo, tickSuspensionIo } from './timed-suspensions-io';
 import {
   checkSuspensionDuration, DURATION_ERROR, isUnbanSuspensionChoice, SUSPENSION_ACTIONS, suspensionEndsAt,
   type SuspensionDuration, type UnbanSuspensionChoice, type UnbanSuspensionState,
 } from '../../shared/suspension';
+import { checkSuspensionMessage, describeSuspensionMessage, type SuspensionMessage } from '../../shared/suspension-message';
+import { suspendNotice, type SuspensionNotice } from './suspend-notice';
+import { handleSuspensionMessagePreview, previewUnavailable } from './suspension-preview';
 
 const COORDINATED_AUTO_HIDE_ACTIONS = new Set<string>(AUTO_HIDE_STATE_ACTIONS);
 
@@ -120,6 +131,13 @@ export { ReportWatcher } from './ReportWatcher';
 interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLoginEnv {
   NOSTR_NSEC: string | SecretStoreSecret;
   RELAY_URL: string;
+  // 'true' reads resolution labels from D1 instead of the relay, once labels_certified_at is set
+  // for the current signing key (labels_certified_signer), only while LABEL_INDEX_SYNC is also
+  // 'true' (labelIndexReadsActive), and only while the last complete walk is under two hours old
+  // (resolveLabelSource).
+  LABEL_INDEX_READS?: string;
+  // 'true' runs the hourly label backfill/reconcile that fills and certifies that copy.
+  LABEL_INDEX_SYNC?: string;
   ALLOWED_ORIGINS: string;
   // Comma-separated public hostnames whose NIP-98 `u`-tag host is accepted in
   // addition to the worker's own request host, for mobile-facing endpoints only
@@ -133,6 +151,8 @@ interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLo
   REALNESS?: Fetcher;
   // Service binding to divine-moderation-service (bypasses CF Access + no cold starts)
   MODERATION_API?: Fetcher;
+  // divine-name-server, for the age-review search's username lookup (prod only).
+  NAME_SERVER?: Fetcher;
   // Zendesk integration
   ZENDESK_SUBDOMAIN?: string | SecretStoreSecret;
   // These three are per-worker secrets (not Secrets Store). If migrated to SecretStoreSecret,
@@ -225,6 +245,34 @@ async function resolveSecret(binding: string | SecretStoreSecret | undefined): P
   return value ?? null;
 }
 
+// Thrown when SERVICE_API_TOKEN is bound but resolves empty: a misconfigured secret, not a missing one.
+class ServiceTokenEmptyError extends Error {
+  constructor() {
+    super('SERVICE_API_TOKEN binding exists but resolved to empty — secret misconfigured');
+    this.name = 'ServiceTokenEmptyError';
+  }
+}
+
+/**
+ * The one builder of headers for calls to moderation-service: Bearer auth when SERVICE_API_TOKEN
+ * is configured (throws ServiceTokenEmptyError when it resolves empty), else the CF Access client
+ * pair, else null (no credentials).
+ */
+export async function buildModerationServiceHeaders(env: Env): Promise<Record<string, string> | null> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (env.SERVICE_API_TOKEN) {
+    const token = await resolveSecret(env.SERVICE_API_TOKEN);
+    if (!token) throw new ServiceTokenEmptyError();
+    headers['Authorization'] = `Bearer ${token}`;
+    return headers;
+  }
+  const cfAccess = await getCfAccessCredentials(env);
+  if (!cfAccess) return null;
+  headers['CF-Access-Client-Id'] = cfAccess.clientId;
+  headers['CF-Access-Client-Secret'] = cfAccess.clientSecret;
+  return headers;
+}
+
 /**
  * Resolve CF Access credentials from env (supports both plain strings and SecretStoreSecret bindings).
  */
@@ -238,6 +286,108 @@ async function getCfAccessCredentials(env: Env): Promise<{ clientId: string; cli
   return { clientId, clientSecret };
 }
 
+// The moderation-service notify request, shared by notifyModerationService and
+// moderationNoticeOutcome. Null when no credentials are configured (nothing to send with).
+// Throws, before anything is sent, when the token resolves empty, MODERATION_ADMIN_URL is unset,
+// or the caller gave up during the secret lookup.
+async function buildNotifyRequest(
+  env: Env,
+  recipientPubkey: string,
+  action: string,
+  reason: string,
+  o: { sha256?: string; eventId?: string; end?: NoticeEnd; signal?: AbortSignal; suspension?: SuspensionNotice },
+): Promise<Request | null> {
+  const headers = await buildModerationServiceHeaders(env);
+  if (!headers) {
+    console.warn('[notifyModerationService] No auth credentials configured, skipping DM');
+    return null;
+  }
+
+  // The caller may have given up during the secret lookup: send nothing late.
+  o.signal?.throwIfAborted();
+  const { sha256, eventId, end, signal, suspension } = o;
+  return new Request(`${getModerationAdminUrl(env)}/api/v1/notify`, {
+    method: 'POST',
+    headers,
+    ...(signal && { signal }),
+    body: JSON.stringify({
+      recipientPubkey,
+      action,
+      reason,
+      ...(sha256 && { sha256 }),
+      ...(eventId && { eventId }),
+      ...(typeof end === 'string' && end && { endsAt: end }),
+      ...(typeof end === 'object' && end?.withdrawn === true && { endDateWithdrawn: true }),
+      ...(suspension && { suspension }),
+    }),
+  });
+}
+
+// moderation-service's dm_sent false reasons that it returns before anything is published (its
+// notify route and sendModerationDM, read at moderation-service dfbeeee). Every other dm_sent
+// false can follow a real publish: 'All relay publishes failed' counts a relay that stored the
+// message but whose OK was lost (a timeout or a closed socket) as failed, and an unexpected
+// error's message is passed through as the reason. Other pre-publish reasons ('Invalid sha256',
+// no template, a moderator-key error) are left out on purpose: reading one as unknown costs at
+// most the one resend.
+const DEFINITE_NOT_SENT_REASONS = new Set(['DM sending not configured', 'Invalid recipient pubkey', 'Rate limited']);
+
+/**
+ * The timer's restored message, reporting what became of it so the timer can record it and
+ * decide on a resend. Never throws.
+ * - 'not_sent': nothing was dispatched (no credentials, an empty or unreadable token, no
+ *   MODERATION_ADMIN_URL, the caller gave up first), a 400, or a 2xx with dm_sent false for one
+ *   of DEFINITE_NOT_SENT_REASONS.
+ * - 'sent': a 2xx with dm_sent true.
+ * - 'unknown': the message may have arrived: the fetch or binding threw after dispatch, any
+ *   other non-2xx answer, a 2xx body that is unreadable or has no boolean dm_sent, or any other
+ *   dm_sent false.
+ */
+export async function moderationNoticeOutcome(
+  env: Env,
+  recipientPubkey: string,
+  action: string,
+  reason: string,
+  end?: NoticeEnd,
+  signal?: AbortSignal,
+): Promise<NoticeOutcome> {
+  let notifyRequest: Request | null;
+  try {
+    notifyRequest = await buildNotifyRequest(env, recipientPubkey, action, reason, { end, signal });
+  } catch (error) {
+    console.error('[moderationNoticeOutcome] not sent, request not built:', error instanceof Error ? error.message : String(error));
+    return 'not_sent';
+  }
+  if (!notifyRequest) return 'not_sent';
+  let response: Response;
+  try {
+    response = env.MODERATION_API ? await env.MODERATION_API.fetch(notifyRequest) : await fetch(notifyRequest);
+  } catch (error) {
+    console.error('[moderationNoticeOutcome] may have been sent, the request failed:', error instanceof Error ? error.name : String(error));
+    return 'unknown';
+  }
+  if (!response.ok) {
+    console.error(`[moderationNoticeOutcome] moderation-service answered ${response.status}`);
+    return response.status === 400 ? 'not_sent' : 'unknown';
+  }
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    console.error('[moderationNoticeOutcome] may have been sent, unreadable response body');
+    return 'unknown';
+  }
+  const answer = body !== null && typeof body === 'object' ? body as { dm_sent?: unknown; reason?: unknown } : {};
+  if (typeof answer.dm_sent !== 'boolean') {
+    console.error('[moderationNoticeOutcome] may have been sent, the answer has no dm_sent');
+    return 'unknown';
+  }
+  const why = typeof answer.reason === 'string' ? answer.reason : null;
+  console.log(`[moderationNoticeOutcome] DM sent=${answer.dm_sent}${why ? ` (${why})` : ''}`);
+  if (answer.dm_sent) return 'sent';
+  return why !== null && DEFINITE_NOT_SENT_REASONS.has(why) ? 'not_sent' : 'unknown';
+}
+
 /**
  * Notify moderation-service to send a DM to an affected user.
  * Non-critical side effect — caller must wrap in try/catch.
@@ -245,7 +395,7 @@ async function getCfAccessCredentials(env: Env): Promise<{ clientId: string; cli
  * Uses Bearer auth when SERVICE_API_TOKEN is configured,
  * falls back to CF Access headers otherwise.
  * If a dedicated DM service is extracted later (support-trust-safety#118),
- * this function is the single call site to update.
+ * buildNotifyRequest is the single place to update.
  */
 export async function notifyModerationService(
   env: Env,
@@ -259,67 +409,59 @@ export async function notifyModerationService(
   // back a stated end. A moderation-service that predates endsAt ignores it on ACCOUNT_SUSPENDED
   // and sends today's wording. One that predates endDateWithdrawn answers a withdrawal with a
   // 400 (it requires endsAt on ACCOUNT_SUSPENSION_CHANGED), logged below and returned as not sent.
-  end?: NoticeEnd
+  end?: NoticeEnd,
+  // Only the scheduler tick passes one (tickSuspensionIo).
+  signal?: AbortSignal,
+  // ACCOUNT_SUSPENDED only. An older moderation-service ignores it and sends today's wording,
+  // except that it refuses a withdrawn end on ACCOUNT_SUSPENDED with a 400.
+  suspension?: SuspensionNotice
 ): Promise<boolean> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-
-  if (env.SERVICE_API_TOKEN) {
-    const token = await resolveSecret(env.SERVICE_API_TOKEN);
-    if (!token) {
-      throw new Error('SERVICE_API_TOKEN binding exists but resolved to empty — secret misconfigured');
-    }
-    headers['Authorization'] = `Bearer ${token}`;
-  } else {
-    const cfAccess = await getCfAccessCredentials(env);
-    if (!cfAccess) {
-      console.warn('[notifyModerationService] No auth credentials configured, skipping DM');
-      return false;
-    }
-    headers['CF-Access-Client-Id'] = cfAccess.clientId;
-    headers['CF-Access-Client-Secret'] = cfAccess.clientSecret;
-  }
-
-  const notifyRequest = new Request(`${getModerationAdminUrl(env)}/api/v1/notify`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      recipientPubkey,
-      action,
-      reason,
-      ...(sha256 && { sha256 }),
-      ...(eventId && { eventId }),
-      ...(typeof end === 'string' && end && { endsAt: end }),
-      ...(typeof end === 'object' && end?.withdrawn === true && { endDateWithdrawn: true }),
-    }),
-  });
+  const notifyRequest = await buildNotifyRequest(env, recipientPubkey, action, reason, { sha256, eventId, end, signal, suspension });
+  if (!notifyRequest) return false;
 
   const response = env.MODERATION_API
     ? await env.MODERATION_API.fetch(notifyRequest)
     : await fetch(notifyRequest);
 
+  // Log free-form response details only when the request carried no note.
+  const hasNote = suspension?.note !== undefined;
+
   if (!response.ok) {
-    const errorText = await response.text();
-    console.error(`[notifyModerationService] Failed: ${response.status} - ${errorText}`);
+    const detail = hasNote ? '' : ` - ${await response.text().catch(() => 'unreadable response body')}`;
+    console.error(`[notifyModerationService] Failed: ${response.status}${detail}`);
+    // A 400 means nothing was sent: an older moderation-service, or one whose rules have drifted
+    // from ours. The person is already suspended, so they get the notice they would have had
+    // without the message, rather than none. Any other failure may have sent it.
+    if (response.status === 400 && suspension) {
+      console.error(`[notifyModerationService] Sending ${recipientPubkey} the suspension notice without the reason and note`);
+      return typeof end === 'object'
+        ? notifyModerationService(env, recipientPubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, sha256, eventId, end, signal)
+        : notifyModerationService(env, recipientPubkey, action, reason, sha256, eventId, end, signal);
+    }
     return false;
   }
   // Only an explicit dm_sent true counts as sent; a body we cannot read is not a send, and
   // neither is valid JSON that is not an object (null, say).
-  let result: { dm_sent?: unknown; reason?: string };
+  let result: { dm_sent?: unknown; reason?: unknown; suspension_message?: unknown };
   try {
     const body: unknown = await response.json();
     if (body === null || typeof body !== 'object') {
       console.error('[notifyModerationService] Response body is not an object');
       return false;
     }
-    result = body as { dm_sent?: unknown; reason?: string };
+    result = body;
   } catch {
     console.error('[notifyModerationService] Unreadable response body');
     return false;
   }
-  console.log(`[notifyModerationService] DM sent=${result.dm_sent}${result.reason ? ` (${result.reason})` : ''}`);
-  return result.dm_sent === true;
+  if (suspension && result.suspension_message !== true) {
+    console.error(`[notifyModerationService] moderation-service did not confirm the suspension reason and note for ${recipientPubkey}: `
+      + 'it may predate them and have sent the standard wording');
+  }
+  const sent = result.dm_sent === true;
+  const detail = !hasNote && typeof result.reason === 'string' && result.reason ? ` (${result.reason})` : '';
+  console.log(`[notifyModerationService] DM sent=${sent}${detail}`);
+  return sent;
 }
 
 /**
@@ -339,13 +481,14 @@ export function notifyAccountState(
   end?: NoticeEnd,
   // Runs inside the same waitUntil, only after the send was accepted. Its failure is logged,
   // never thrown: it is a follow-up to a non-critical side effect.
-  onSent?: () => Promise<unknown>
+  onSent?: () => Promise<unknown>,
+  suspension?: SuspensionNotice
 ): void {
   if (!ctx) {
     console.warn(`[notifyAccountState] No ExecutionContext; skipping ${action} DM for ${pubkey}`);
     return;
   }
-  const dmPromise = notifyModerationService(env, pubkey, action, reason, undefined, undefined, end)
+  const dmPromise = notifyModerationService(env, pubkey, action, reason, undefined, undefined, end, undefined, suspension)
     .then(async sent => {
       if (!sent || !onSent) return;
       try {
@@ -354,7 +497,8 @@ export function notifyAccountState(
         console.error('[notifyAccountState] onSent failed:', err);
       }
     })
-    .catch(err => console.error('[notifyAccountState] DM notification error:', err));
+    .catch(err => console.error('[notifyAccountState] DM notification error:',
+      suspension?.note === undefined ? err : errorNameOnly(err)));
   ctx.waitUntil(dmPromise);
 }
 
@@ -593,6 +737,9 @@ async function verifyAdminAccess(
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    // When this request arrived, for work that must answer the moderator before
+    // the admin UI gives up on it (the Zendesk sync's deadline).
+    const receivedAt = Date.now();
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -756,7 +903,7 @@ export default {
       }
 
       if (path === '/api/publish' && request.method === 'POST') {
-        return handlePublish(request, env, corsHeaders, moderator);
+        return handlePublish(request, env, corsHeaders, moderator, receivedAt, ctx);
       }
 
       if (path === '/api/admin/protected-minors/backfill' && request.method === 'POST') {
@@ -767,7 +914,7 @@ export default {
       }
 
       if (path === '/api/moderate' && request.method === 'POST') {
-        return handleModerate(request, env, corsHeaders, ctx, moderator);
+        return handleModerate(request, env, corsHeaders, ctx, moderator, receivedAt);
       }
 
       if (path === '/api/relay-rpc' && request.method === 'POST') {
@@ -794,6 +941,27 @@ export default {
             notifyModerationService(env, pk, action, text, undefined, undefined, end));
           return handleChangeSuspensionEnd(request, env, corsHeaders, ctx, moderator, io);
         }
+      }
+
+      // The suspend dialog's message preview. It writes nothing, so it needs no moderator login
+      // (READ_ONLY_POSTS), and MOD_RELAY_ADMIN_KEY does not open it. Past its own refusals it always
+      // answers 200, with the message or why it is unavailable.
+      if (path === '/api/suspensions/message-preview' && request.method === 'POST') {
+        if (env.DB) {
+          try {
+            await ensureSchemaOnce(env.DB);
+          } catch (err) {
+            return previewUnavailable({ cause: 'database' }, corsHeaders, err);
+          }
+        }
+        return handleSuspensionMessagePreview(request, env, corsHeaders, {
+          // A token that resolves empty is no credential either.
+          headers: () => buildModerationServiceHeaders(env).catch((err) => {
+            if (err instanceof ServiceTokenEmptyError) return null;
+            throw err;
+          }),
+          baseUrl: () => getModerationAdminUrl(env),
+        });
       }
 
       // The audited suspended-content viewer. The two reads need a moderator
@@ -918,10 +1086,12 @@ export default {
         return handleFunnelcakeProxy(path, env, corsHeaders);
       }
 
-      // Server-side relay queries for reports and resolution labels.
+      // Server-side reads for reports and resolution labels.
       // Replaces browser-side WebSocket queries that served stale data due to
-      // nostrify NPool connection caching. The worker opens a fresh WebSocket
+      // nostrify NPool connection caching. A relay read opens a fresh WebSocket
       // per request via queryRelay(), so every poll gets current data.
+      // Resolution labels may come from Relay Manager's own copy instead
+      // (resolveLabelSource).
       if (path === '/api/reports' && request.method === 'GET') {
         const mode = reportsMode(url.searchParams);
         if (mode.kind === 'needs-attention') {
@@ -931,8 +1101,16 @@ export default {
           if (!labelSigner) {
             return jsonResponse({ success: false, error: SIGNER_UNAVAILABLE }, 502, corsHeaders);
           }
-          if (env.DB) await ensureSchemaOnce(env.DB);
-          const { status, body } = await getReportsNeedingAttention(env.DB, env.RELAY_URL, labelSigner);
+          let labelSource: LabelSource;
+          // Schema setup inside the same 502 boundary: a setup failure is a
+          // label source that cannot be read, not a 500.
+          try {
+            if (env.DB) await ensureSchemaOnce(env.DB);
+            labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC, labelSigner);
+          } catch (error) {
+            return labelSourceFailure(error, corsHeaders);
+          }
+          const { status, body } = await getReportsNeedingAttention(env.DB, env.RELAY_URL, labelSigner, { labelSource });
           return proxyJsonResponse(body, status, corsHeaders);
         }
         if (mode.kind === 'target') {
@@ -955,13 +1133,25 @@ export default {
       }
 
       if (path === '/api/reports/resolved' && request.method === 'GET') {
+        // Bad input is a 400 before any D1 or relay work, whatever their state.
+        const inputError = resolvedPageInputError(url.searchParams);
+        if (inputError) return proxyJsonResponse(inputError.body, inputError.status, corsHeaders);
         // Signer first, as on the needs-attention read above.
         const labelSigner = await resolveLabelSigner(env);
         if (!labelSigner) {
           return jsonResponse({ success: false, error: SIGNER_UNAVAILABLE }, 502, corsHeaders);
         }
-        if (env.DB) await ensureSchemaOnce(env.DB);
-        const { status, body } = await getResolvedReportsPage(url.searchParams, env.DB, env.RELAY_URL, labelSigner);
+        let labelSource: LabelSource;
+        // Schema setup inside the 502 boundary, as on the needs-attention read.
+        try {
+          if (env.DB) await ensureSchemaOnce(env.DB);
+          labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC, labelSigner);
+        } catch (error) {
+          return labelSourceFailure(error, corsHeaders);
+        }
+        const { status, body } = await getResolvedReportsPage(
+          url.searchParams, env.DB, env.RELAY_URL, labelSigner, undefined, labelSource,
+        );
         return proxyJsonResponse(body, status, corsHeaders);
       }
 
@@ -1108,6 +1298,10 @@ export default {
         if (env.DB) await ensureSchemaOnce(env.DB);
         return handleGetAgeReviewCaseCounts(request, env, corsHeaders);
       }
+      if (path === '/api/age-review/search' && request.method === 'POST') {
+        if (env.DB) await ensureSchemaOnce(env.DB);
+        return handleSearchAgeReviewCases(request, env, corsHeaders);
+      }
       if (path === '/api/age-review/active-case' && request.method === 'GET') {
         if (env.DB) await ensureSchemaOnce(env.DB);
         const pubkey = new URL(request.url).searchParams.get('pubkey') || '';
@@ -1191,7 +1385,7 @@ export default {
           const disposed = await runRetentionDisposal(env);
           const changed = disposed.claimLinksCleared + disposed.casesRedacted + disposed.casesDeleted
             + disposed.projectionsDeleted + disposed.bindingsDeleted + disposed.operationsCompacted
-            + disposed.subjectsDeleted + disposed.privateReportsRedacted;
+            + disposed.subjectsDeleted + disposed.privateReportsRedacted + disposed.suspensionNotesDeleted;
           if (changed > 0) console.log(`[scheduled] Disposed ${changed} expired protected record(s)`);
         } catch (error) {
           console.error('[scheduled] Protected-record retention failed:', error);
@@ -1202,8 +1396,8 @@ export default {
       // and restart catch-up still run if the relay, notify or Keycast calls fail.
       try {
         await ensureSchemaOnce(env.DB);
-        const io = liveSuspensionIo(env, (pk, action, text, end) =>
-          notifyModerationService(env, pk, action, text, undefined, undefined, end));
+        const io = tickSuspensionIo(env, (signal, pk, action, text, end) =>
+          moderationNoticeOutcome(env, pk, action, text, end, signal));
         const summary = await runTimedSuspensionTick({
           DB: env.DB, ENVIRONMENT: env.ENVIRONMENT, TIMED_SUSPENSION_AUTO_LIFT_ENABLED: env.TIMED_SUSPENSION_AUTO_LIFT_ENABLED,
         }, io);
@@ -1216,7 +1410,7 @@ export default {
       }
 
       // Once a day, look up stored report copies on the relay and mark or erase the
-      // ones it stopped serving. Last of the D1 jobs (only restart catch-up follows);
+      // ones it stopped serving. Last of the D1 jobs in this block (only restart catch-up and the label reconcile follow);
       // the gate is claimed before the run (claimCleanupRun in report-cleanup.ts), so a failure
       // waits a day. Claimed at the cron's scheduled time (always on the 5-minute mark), not the
       // wall clock, so variable-length earlier jobs cannot push the daily slot later. Own try/catch; logs the error name only, never ids.
@@ -1246,9 +1440,10 @@ export default {
     }
 
     // Resume restart catch-up windows a connect could not finish (a failed
-    // page waits out the attempt interval). Last of all: a pass can read many
-    // relay pages, and age-review deadlines, retention, the suspension tick
-    // and the report copy cleanup must not wait on it. Its own try/catch.
+    // page waits out the attempt interval). After the D1 jobs (only the label
+    // reconcile follows): a pass can read many relay pages, and age-review
+    // deadlines, retention, the suspension tick and the report copy cleanup
+    // must not wait on it. Its own try/catch.
     if (env.REPORT_WATCHER) {
       try {
         const stub = env.REPORT_WATCHER.get(env.REPORT_WATCHER.idFromName('singleton'));
@@ -1260,6 +1455,23 @@ export default {
         }
       } catch (error) {
         console.error('[scheduled] Report catch-up failed:', error);
+      }
+    }
+
+    // Hourly backfill and reconcile of the resolution label copy, behind
+    // LABEL_INDEX_SYNC, checked here before any D1 work (schema included), so
+    // with the switch off this block touches nothing and logs nothing.
+    // After the catch-up: it can read up to LABEL_MAX_PAGES relay pages, and no
+    // other cron job may wait on it. Claimed at the cron's scheduled time, like the
+    // report cleanup. Own try/catch; logs the error name only, never ids.
+    if (env.DB && labelIndexSyncEnabled(env.LABEL_INDEX_SYNC)) {
+      try {
+        await ensureSchemaOnce(env.DB);
+        await maybeRunLabelReconcile({
+          DB: env.DB, RELAY_URL: env.RELAY_URL, NOSTR_NSEC: env.NOSTR_NSEC, LABEL_INDEX_SYNC: env.LABEL_INDEX_SYNC,
+        }, Math.floor(event.scheduledTime / 1000));
+      } catch (error) {
+        console.error('[scheduled] Label reconcile failed:', errorNameOnly(error));
       }
     }
   },
@@ -1341,8 +1553,21 @@ async function handlePublish(
   env: Env,
   corsHeaders: Record<string, string>,
   moderator: string | undefined,
+  receivedAt: number,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
-  const body = (await request.json()) as UnsignedEvent & { moderatorPubkey?: unknown };
+  // Anything but a JSON object answers 400 before any work (null, an array or
+  // a primitive would otherwise throw at the first field read below).
+  let parsed: unknown;
+  try {
+    parsed = await request.json();
+  } catch {
+    parsed = undefined;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return jsonResponse({ success: false, error: 'Request body must be a JSON object' }, 400, corsHeaders);
+  }
+  const body = parsed as UnsignedEvent & { moderatorPubkey?: unknown };
   // The moderator is the verified login, never a body field. A body claim is
   // only compared, to log a stale or forged client.
   noteClaimedModerator('/api/publish', body.moderatorPubkey, moderator);
@@ -1360,6 +1585,34 @@ async function handlePublish(
   }
   if (body.moderationReason !== undefined && typeof body.moderationReason !== 'string') {
     return jsonResponse({ success: false, error: 'Invalid moderationReason' }, 400, corsHeaders);
+  }
+  // Every read below assumes these shapes (tags.some, tag[0], a string content,
+  // a created_at signing can serialize), so a body without them answers 400
+  // here rather than throwing. Tags and created_at may be left out (an empty
+  // list, the current time).
+  if (typeof body.content !== 'string') {
+    return jsonResponse({ success: false, error: 'content must be a string' }, 400, corsHeaders);
+  }
+  const rawTags: unknown = body.tags;
+  if (rawTags !== undefined && !(Array.isArray(rawTags) && rawTags.every(tag => Array.isArray(tag)
+    && tag.length > 0 && tag.every(value => typeof value === 'string')))) {
+    return jsonResponse({ success: false, error: 'tags must be an array of non-empty string arrays' }, 400, corsHeaders);
+  }
+  const rawCreatedAt: unknown = body.created_at;
+  if (rawCreatedAt !== undefined && !Number.isInteger(rawCreatedAt)) {
+    return jsonResponse({ success: false, error: 'created_at must be an integer' }, 400, corsHeaders);
+  }
+  // A resolution label may not expire (NIP-40): the relay would stop returning
+  // it while the copy (resolution_labels) kept counting it. Nor may its e or p
+  // tag lack a value, or carry an empty one: follow-up would take the target
+  // type from one tag and the id from another. Nothing in the app sends either.
+  if (body.kind === 1985 && body.tags?.some(tag => tag[0] === 'L' && tag[1] === 'moderation/resolution')) {
+    if (body.tags.some(tag => tag[0] === 'expiration')) {
+      return jsonResponse({ success: false, error: 'a resolution label cannot carry an expiration tag' }, 400, corsHeaders);
+    }
+    if (body.tags.some(tag => (tag[0] === 'e' || tag[0] === 'p') && !tag[1])) {
+      return jsonResponse({ success: false, error: "a resolution label's e and p tags must each carry a value" }, 400, corsHeaders);
+    }
   }
 
   const secretKey = await getSecretKey(env);
@@ -1407,25 +1660,64 @@ async function handlePublish(
     }
   }
 
-  // Publish to relay
-  const publishResult = await publishToRelay(event, env.RELAY_URL);
+  // Everything from the relay send to the answer is kept alive past a client
+  // disconnect (surviveDisconnect), and still awaited, so the answer is
+  // unchanged: once the relay may hold the label, the copy must record it or be
+  // decertified, and the human-review mark and Zendesk sync must still run.
+  // Cloudflare cancels waitUntil work 30 s after a disconnect; the Zendesk sync
+  // starts nothing new 25 s after the request arrived (zendeskResponseDeadline),
+  // so it fits inside that. The relay send waits for the socket to open, so it
+  // starts after this registers.
+  return surviveDisconnect(publishAndFollowUp(
+    env, corsHeaders, body, event, secretKey, receivedAt, resolutionVisibility,
+  ), ctx);
+}
+
+// handlePublish's work after its checks: the relay send, the label copy, and
+// the human-review and Zendesk bookkeeping. Every side effect is awaited.
+async function publishAndFollowUp(
+  env: Env,
+  corsHeaders: Record<string, string>,
+  body: UnsignedEvent,
+  event: ReturnType<typeof finalizeEvent>,
+  secretKey: Uint8Array,
+  receivedAt: number,
+  resolutionVisibility: EventVisibilityResult | undefined,
+): Promise<Response> {
+  // Publish to relay, then keep Relay Manager's copy of a resolution label in
+  // step with it.
+  const publishResult = await (async () => {
+    const result = await publishToRelay(event, env.RELAY_URL);
+    if (!env.DB || !isResolutionLabelEvent(event)) return result;
+    // Both decertifies below run whatever the switches say: a certificate kept
+    // through a sync-off period that missed a label would be read again, short,
+    // as soon as both switches are back on (it is still fresh for two hours).
+    if (!result.success) {
+      // A failed publish (not OK, a timeout, a closed socket) may still have
+      // been stored by the relay, so the copy may now lack a label the relay
+      // holds: decertify it, as for a failed copy write below.
+      await decertifyLabelIndex(env.DB);
+      return result;
+    }
+    // After the relay accepted it. Non-critical: a failed write is logged and
+    // never changes the answer. A label missing here is repaired by the later
+    // reconcile walk. Until then the copy lacks a label the relay holds, so it
+    // is marked uncertified and reads go to the relay. decertifyLabelIndex is
+    // best effort with its own try/catch and never throws.
+    try {
+      await ensureSchemaOnce(env.DB);
+      await recordResolutionLabel(env.DB, event, Math.floor(Date.now() / 1000));
+    } catch (err) {
+      console.error('[handlePublish] Failed to record resolution label:', errorNameOnly(err));
+      await decertifyLabelIndex(env.DB);
+    }
+    return result;
+  })();
 
   if (!publishResult.success) {
     return jsonResponse({ success: false, error: publishResult.error,
       ...(resolutionVisibility ? { recorded: resolutionVisibility.recorded, reconciled: resolutionVisibility.success && resolutionVisibility.recorded === true } : {}),
     }, 500, corsHeaders);
-  }
-
-  // Keep Relay Manager's own copy of the resolution label, after the relay accepted
-  // it. Non-critical: a failed write is logged and never changes the answer. A label
-  // missing here is repaired by the later backfill and reconcile writes.
-  if (env.DB && isResolutionLabelEvent(event)) {
-    try {
-      await ensureSchemaOnce(env.DB);
-      await recordResolutionLabel(env.DB, event, Math.floor(Date.now() / 1000));
-    } catch (err) {
-      console.error('[handlePublish] Failed to record resolution label:', err);
-    }
   }
 
   // If this is a moderation/resolution label (kind 1985), sync to Zendesk
@@ -1471,18 +1763,15 @@ async function handlePublish(
         if (resolutionVisibility?.conflict) {
           console.log('[handlePublish] Resolution refused by the quarantine case; Zendesk tickets left open');
         } else {
-          // Use waitUntil to ensure sync completes even after response is sent
-          const syncPromise = syncZendeskAfterAction(
-            env,
-            status, // 'reviewed', 'dismissed', 'no-action', 'false-positive'
-            targetType,
-            targetId,
-            getPublicKey(secretKey)
-          );
-          // Still await to catch errors, but also ensure completion via waitUntil pattern
           try {
-            await syncPromise;
-            console.log('[handlePublish] Zendesk sync completed successfully');
+            await syncZendeskAfterAction(
+              env,
+              status, // 'reviewed', 'dismissed', 'no-action', 'false-positive'
+              targetType,
+              targetId,
+              getPublicKey(secretKey),
+              { deadlineAt: zendeskResponseDeadline(receivedAt) },
+            );
           } catch (err) {
             console.error('[handlePublish] Zendesk sync error:', err);
           }
@@ -1510,6 +1799,7 @@ async function handleModerate(
   corsHeaders: Record<string, string>,
   ctx: ExecutionContext | undefined,
   moderator: string | undefined,
+  receivedAt: number,
 ): Promise<Response> {
   const body = (await request.json()) as {
     action: string;
@@ -1557,7 +1847,8 @@ async function handleModerate(
             body.action,
             'event',
             eventId,
-            getPublicKey(secretKey)
+            getPublicKey(secretKey),
+            { deadlineAt: zendeskResponseDeadline(receivedAt) },
           );
         } catch (err) {
           console.error('[handleModerate] Zendesk sync error:', err);
@@ -1651,7 +1942,8 @@ async function handleModerate(
         const reconciled = !isHide && recorded;
 
         try {
-          await syncZendeskAfterAction(env, body.action, 'event', eventId, getPublicKey(secretKey));
+          await syncZendeskAfterAction(env, body.action, 'event', eventId, getPublicKey(secretKey),
+            { deadlineAt: zendeskResponseDeadline(receivedAt) });
         } catch (err) {
           console.error('[handleModerate] Zendesk sync error:', err);
         }
@@ -1714,7 +2006,8 @@ async function handleModerate(
             );
           }
           try {
-            await syncZendeskAfterAction(env, body.action, 'pubkey', pubkey, getPublicKey(secretKey));
+            await syncZendeskAfterAction(env, body.action, 'pubkey', pubkey, getPublicKey(secretKey),
+              { deadlineAt: zendeskResponseDeadline(receivedAt) });
           } catch (err) {
             console.error('[handleModerate] Zendesk sync error:', err);
           }
@@ -1785,7 +2078,8 @@ async function handleModerate(
           await markHumanAction(env.DB, 'pubkey', markedPubkey, body.action);
         }
         try {
-          await syncZendeskAfterAction(env, body.action, 'pubkey', markedPubkey, getPublicKey(secretKey));
+          await syncZendeskAfterAction(env, body.action, 'pubkey', markedPubkey, getPublicKey(secretKey),
+            { deadlineAt: zendeskResponseDeadline(receivedAt) });
         } catch (err) {
           console.error('[handleModerate] Zendesk sync error:', err);
         }
@@ -1818,8 +2112,9 @@ type RelayRpcBody = {
   params?: (string | number | undefined)[];
   // suspendpubkey only. Present (from the suspend dialog): `duration` is a
   // SuspensionDuration, or null for no end date. Absent: a legacy suspend, which
-  // still replaces the record, open-ended, but writes no decision row.
-  suspension?: { duration: unknown };
+  // still replaces the record, open-ended, but writes no decision row. `message` is a
+  // SuspensionMessage for the person. Absent (an older tab): they get the standard wording.
+  suspension?: { duration: unknown; message?: unknown };
   // unbanpubkey only: what happens to a running suspension (resume | end_now | open_ended).
   // Absent means resume.
   suspensionChoice?: unknown;
@@ -1860,7 +2155,13 @@ async function handleRelayRpc(
   // as an argument because internal callers build a fresh Request with no headers.
   moderator?: string
 ): Promise<Response> {
-  const body = (await request.json()) as RelayRpcBody;
+  let body: RelayRpcBody;
+  try {
+    body = await request.json() as RelayRpcBody;
+  } catch {
+    // The parser's error quotes the body, which may hold a note to the person.
+    return jsonResponse({ success: false, error: 'Invalid JSON body' }, 400, corsHeaders);
+  }
   const response = runRelayRpc(body, env, corsHeaders, ctx, moderator);
   // A slow banpubkey now usually ends in success, so its Keycast mirror and DM
   // are registered late; keep the whole ban alive if the caller gives up first.
@@ -2047,6 +2348,7 @@ async function runRelayRpc(
   // value suspends nobody (Review Focus 5). duration null is an explicit "no end date".
   const suspensionField = body.method === 'suspendpubkey' && body.suspension != null ? body.suspension : undefined;
   let suspensionDuration: SuspensionDuration | null = null;
+  let suspensionMessage: SuspensionMessage | undefined;
   if (suspensionField !== undefined) {
     const duration = (suspensionField as { duration?: unknown }).duration;
     if (duration !== null) {
@@ -2055,6 +2357,15 @@ async function runRelayRpc(
         return jsonResponse({ success: false, error: DURATION_ERROR, code: 'invalid_duration' }, 400, corsHeaders);
       }
       suspensionDuration = checked.duration;
+    }
+    // Checked here for the same reason: moderation-service would refuse it only once the account
+    // is suspended.
+    if (suspensionField.message !== undefined) {
+      const checked = checkSuspensionMessage(suspensionField.message);
+      if (!checked.ok) {
+        return jsonResponse({ success: false, error: checked.error, code: 'invalid_suspension_message' }, 400, corsHeaders);
+      }
+      suspensionMessage = checked.message;
     }
   }
 
@@ -2129,7 +2440,8 @@ async function runRelayRpc(
   }
 
   // Only set for a suspend that came with the `suspension` field; legacy responses are unchanged.
-  let suspensionResponse: { endsAt: string | null; recorded: boolean; decisionRecorded: boolean } | undefined;
+  // messageRecorded only when it also came with a message.
+  let suspensionResponse: { endsAt: string | null; recorded: boolean; decisionRecorded: boolean; messageRecorded?: boolean } | undefined;
   // Only set for an unban: what became of a running suspension.
   let unbanSuspension: { state: UnbanSuspensionState; endsAt: string | null; decisionRecorded?: boolean } | undefined;
   let skippedChoice: 'non_canonical_pubkey' | undefined;
@@ -2196,9 +2508,10 @@ async function runRelayRpc(
         if (racedLift) {
           // The timer claimed the row during the relay call. Its relay unsuspend is conditional on
           // the suspension it read, so it normally will not lift this one, and it holds back its
-          // restored message and Keycast activate if it sees the new suspension. But if its relay
-          // read came after this suspend landed (and before this record write), the suspension it
-          // read is this one and it may lift it, so neither text below promises otherwise. Its
+          // restored message and Keycast activate if it sees the new suspension. If its relay read
+          // came after this suspend landed, it read this one, and refuses one newer than its record
+          // (newerThanRecord). Only a suspend within a minute of the record's last end-date change
+          // gets past that, so neither text below promises it was not lifted. Its
           // claim is left alone. The moderator gets the pre-check's refusal; the person and
           // Keycast are told nothing here; the history records the relay suspend that did
           // happen; and a person checks the account in case the timer's writes went out.
@@ -2226,35 +2539,37 @@ async function runRelayRpc(
             + `its timed suspension record, so a timed lift may have been in progress. ${checkAccount}`);
         }
         let decisionRecorded = false;
+        let messageRecorded = false;
         if (suspensionField !== undefined && env.DB) {
           const until = endsAt ? ` until ${endsAt}${recorded ? '' : ' (end date not saved)'}` : ', no end date';
-          decisionRecorded = await recordSuspensionDecision(env.DB, {
-            pubkey, action: SUSPENSION_ACTIONS.set, reason: `Suspended by moderator${until}`,
-            moderator: moderator ?? null, human: true,
-          });
+          const decision = {
+            pubkey, action: SUSPENSION_ACTIONS.set, reason: `Suspended by moderator${until}`, moderator: moderator ?? null,
+          };
+          if (suspensionMessage) {
+            ({ decisionRecorded, messageRecorded } = await recordSuspensionWithMessage(env.DB,
+              { ...decision, reason: `${decision.reason}; ${describeSuspensionMessage(suspensionMessage)}` }, suspensionMessage));
+          } else {
+            decisionRecorded = await recordSuspensionDecision(env.DB, { ...decision, human: true });
+          }
         }
         enforceKeycastState('suspend', pubkey, () => suspendUser(pubkey, 'moderation', env, moderator), ctx);
-        // Which message follows what the person was last told. A recorded end is stated only
-        // while automatic lifting is on (an end nothing will act on would be untrue), and the
-        // flag is set only after moderation-service confirms the DM was sent. If the person was
-        // told an end date, that date is withdrawn when this suspend has no end, or when lifting
-        // is off (nothing lifts automatically, so the told date no longer applies); this is
-        // gated by the flag, not the switch. Otherwise today's plain notice, no flag write.
+        // Which message follows what the person was last told: see suspendNotice, which the
+        // message preview also calls. The end_told write follows only a confirmed send.
         const db = env.DB;
-        if (db && replaced.recorded && endsAt && autoLiftEnabled(env)) {
-          const key = { pubkey, setAt: replaced.setAt, endsAt };
-          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', reason || 'Account suspended by moderator', ctx,
-            endsAt, () => markEndTold(db, key, 1));
-        } else if (db && replaced.recorded && replaced.endToldBefore && (endsAt === null || !autoLiftEnabled(env))) {
-          // The last clause restates what the branch order already implies, to keep the rule readable.
-          const key = { pubkey, setAt: replaced.setAt, endsAt };
-          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, ctx,
-            END_WITHDRAWN, () => markEndTold(db, key, 0));
-        } else {
-          notifyAccountState(env, pubkey, 'ACCOUNT_SUSPENDED', reason || 'Account suspended by moderator', ctx);
-        }
+        const notice = suspendNotice({
+          endsAt, recorded: Boolean(db) && replaced.recorded, endToldBefore: replaced.recorded && replaced.endToldBefore,
+          autoLift: autoLiftEnabled(env), reason: reason || 'Account suspended by moderator',
+          message: suspensionMessage, duration: suspensionDuration,
+        });
+        const told = notice.markTold;
+        const markTold = db && replaced.recorded && told !== undefined
+          ? () => markEndTold(db, { pubkey, setAt: replaced.setAt, endsAt }, told)
+          : undefined;
+        notifyAccountState(env, pubkey, notice.action, notice.reason, ctx, notice.end, markTold, notice.suspension);
         if (suspensionField !== undefined) {
-          suspensionResponse = { endsAt: recorded ? endsAt : null, recorded, decisionRecorded };
+          suspensionResponse = {
+            endsAt: recorded ? endsAt : null, recorded, decisionRecorded, ...(suspensionMessage && { messageRecorded }),
+          };
         }
         break;
       }
@@ -2706,9 +3021,20 @@ async function handleGetResolutionState(
   }
 }
 
+// A label source that cannot be chosen (schema setup or the certificate read
+// failed) fails the request with a 502, which the queue treats as unavailable.
+// It must not quietly become the relay: a request never switches sources on a
+// failure (#221). The answer is generic, never D1's error text; the log carries
+// the error's name only.
+function labelSourceFailure(error: unknown, corsHeaders: Record<string, string>): Response {
+  console.error('Resolving the label source failed:', errorNameOnly(error));
+  return jsonResponse({ success: false, error: 'Resolution label source unavailable' }, 502, corsHeaders);
+}
+
 // The label half of the same projection. /api/resolution-labels reads one page
-// of 500 and discloses the bound; this walks every page and returns only the
-// target keys the queue subtracts, so the bound stops being a date in the UI.
+// of 500 and discloses the bound; this reads every label (every relay page, or
+// Relay Manager's own copy) and returns only the target keys the queue
+// subtracts, so the bound stops being a date in the UI.
 // /api/resolution-labels stays as it is for a frontend deployed before this one.
 // Each target also carries `at`, its newest label's created_at (#324), beside
 // the type and value an older frontend reads.
@@ -2722,13 +3048,26 @@ async function handleGetResolutionLabelTargets(
     // what stops a timed-out page from being folded into the result as
     // "nothing older" -- which would hand the queue a short list of resolved
     // targets and un-hide handled work (#221).
-    const { targets, truncated, oldestCovered } = await readResolutionLabelTargets(env.RELAY_URL, await resolveLabelSigner(env));
+    const labelSigner = await resolveLabelSigner(env);
+    // Signer first: a missing key answers as before, ahead of any D1 work.
+    if (!labelSigner) throw new Error(SIGNER_UNAVAILABLE);
+    let labelSource: LabelSource;
+    // The same 502 boundary as the queue and resolved reads. Flag off: this
+    // route stays a pure relay read, as before, with no D1 step.
+    try {
+      if (env.DB && labelIndexReadsActive(env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC)) await ensureSchemaOnce(env.DB);
+      labelSource = await resolveLabelSource(env.DB, env.LABEL_INDEX_READS, env.LABEL_INDEX_SYNC, labelSigner);
+    } catch (error) {
+      return labelSourceFailure(error, corsHeaders);
+    }
+    const { targets, truncated, oldestCovered } = await readLabelTargets(labelSource, env.DB, env.RELAY_URL, labelSigner);
 
     return proxyJsonResponse({
       success: true,
       targets,
       truncated,
       oldest_covered: oldestCovered,
+      label_source: labelSource,
     }, 200, corsHeaders);
   } catch (error) {
     // 502, matching /api/resolution-labels: the frontend treats an errored
@@ -2763,18 +3102,14 @@ async function handleGetDecisions(
     // lowercase (#313). Widening it would also fold in a machine auto-hide row
     // written in uppercase before #315, which never hid the lowercase target
     // (see pendingReviewTargetStates).
-    const decisions = await env.DB.prepare(`
-      SELECT * FROM moderation_decisions
-      WHERE target_id = ?
-      ORDER BY created_at DESC, id DESC
-    `).bind(targetId).all();
+    const decisions = await readDecisionsWithMessages(env.DB, targetId);
 
     return new Response(JSON.stringify({
       success: true,
-      decisions: decisions.results || [],
+      decisions,
     }), {
       status: 200,
-      headers: { 'Content-Type': 'application/json', ...corsHeaders },
+      headers: { 'Content-Type': 'application/json', ...corsHeaders, 'Cache-Control': 'private, no-store' },
     });
   } catch (error) {
     console.error('Get decisions error:', error);
@@ -2970,30 +3305,22 @@ async function readRecordedAction(sha256: string, env: Env, headers: Record<stri
   return state.status.toUpperCase();
 }
 
-// Auth headers for calls to moderation-service: Bearer when SERVICE_API_TOKEN
-// is configured, CF Access otherwise. A misconfiguration is answered as the
-// 500 to return.
+// buildModerationServiceHeaders, with a misconfiguration answered as the 500 to return.
 async function moderationServiceHeaders(
   env: Env,
   corsHeaders: Record<string, string>
 ): Promise<Record<string, string> | Response> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-
-  if (env.SERVICE_API_TOKEN) {
-    const token = await resolveSecret(env.SERVICE_API_TOKEN);
-    if (!token) {
+  let headers: Record<string, string> | null;
+  try {
+    headers = await buildModerationServiceHeaders(env);
+  } catch (err) {
+    if (err instanceof ServiceTokenEmptyError) {
       return jsonResponse({ success: false, error: 'SERVICE_API_TOKEN binding exists but resolved to empty' }, 500, corsHeaders);
     }
-    headers['Authorization'] = `Bearer ${token}`;
-  } else {
-    const cfAccess = await getCfAccessCredentials(env);
-    if (!cfAccess) {
-      return jsonResponse({ success: false, error: 'CF_ACCESS credentials not configured' }, 500, corsHeaders);
-    }
-    headers['CF-Access-Client-Id'] = cfAccess.clientId;
-    headers['CF-Access-Client-Secret'] = cfAccess.clientSecret;
+    throw err;
+  }
+  if (!headers) {
+    return jsonResponse({ success: false, error: 'CF_ACCESS credentials not configured' }, 500, corsHeaders);
   }
   return headers;
 }
@@ -3628,20 +3955,30 @@ async function handleModerateMedia(
 }
 
 async function publishToRelay(
-  event: object,
+  event: { id: string },
   relayUrl: string
 ): Promise<{ success: boolean; error?: string }> {
   return new Promise((resolve) => {
     try {
       const ws = new WebSocket(relayUrl);
       let resolved = false;
+      // Answers once, before closing the socket: closing is cleanup, and a
+      // close that throws must not leave the publish unanswered.
+      const settle = (result: { success: boolean; error?: string }, close: boolean) => {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(timeout);
+        resolve(result);
+        if (!close) return;
+        try {
+          ws.close();
+        } catch (error) {
+          console.error('[publishToRelay] closing the socket failed:', errorNameOnly(error));
+        }
+      };
 
       const timeout = setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
-          ws.close();
-          resolve({ success: false, error: 'Timeout connecting to relay' });
-        }
+        settle({ success: false, error: 'Timeout connecting to relay' }, true);
       }, 10000);
 
       ws.addEventListener('open', () => {
@@ -3649,37 +3986,28 @@ async function publishToRelay(
       });
 
       ws.addEventListener('message', (msg) => {
+        let data: unknown;
         try {
-          const data = JSON.parse(msg.data as string);
-          if (data[0] === 'OK') {
-            clearTimeout(timeout);
-            resolved = true;
-            ws.close();
-            if (data[2] === true) {
-              resolve({ success: true });
-            } else {
-              resolve({ success: false, error: data[3] || 'Relay rejected event' });
-            }
-          }
+          data = JSON.parse(msg.data as string);
         } catch {
-          // Ignore parse errors for other messages
+          return; // Not JSON: not an answer to this publish.
         }
+        // NIP-01 sends ["OK", <event id>, <boolean>, <message>]. Accept an
+        // omitted message. Ignore malformed replies while waiting for the
+        // acknowledgment for this event.
+        if (!Array.isArray(data) || data[0] !== 'OK' || data[1] !== event.id
+          || typeof data[2] !== 'boolean' || (data[3] !== undefined && typeof data[3] !== 'string')) return;
+        settle(data[2]
+          ? { success: true }
+          : { success: false, error: data[3] || 'Relay rejected event' }, true);
       });
 
       ws.addEventListener('error', (_err) => {
-        if (!resolved) {
-          clearTimeout(timeout);
-          resolved = true;
-          resolve({ success: false, error: 'WebSocket error' });
-        }
+        settle({ success: false, error: 'WebSocket error' }, false);
       });
 
       ws.addEventListener('close', () => {
-        if (!resolved) {
-          clearTimeout(timeout);
-          resolved = true;
-          resolve({ success: false, error: 'Connection closed before OK received' });
-        }
+        settle({ success: false, error: 'Connection closed before OK received' }, false);
       });
     } catch (error) {
       resolve({ success: false, error: error instanceof Error ? error.message : 'Unknown error' });

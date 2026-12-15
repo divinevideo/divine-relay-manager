@@ -53,6 +53,7 @@ vi.mock('@/hooks/useReportContext', () => ({
     target: reportTarget.value ?? { type: 'pubkey', value: REPORTED_PUBKEY },
     thread: { event: undefined, ancestors: [], replies: [] },
     threadLoading: false,
+    accountCheck: 'confirmed',
     reportedUser: { profile: undefined, pubkey: REPORTED_PUBKEY, isFunnelcakeUser: false },
     userStats: undefined,
     isLoading: false,
@@ -125,6 +126,17 @@ const AUTO_HIDE_FAILED_ROW: ModerationDecision = {
   created_at: '2026-10-21 12:00:00',
 };
 
+const SUSPEND_ROW: ModerationDecision = {
+  id: 4,
+  target_type: 'pubkey',
+  target_id: REPORTED_PUBKEY,
+  action: 'suspend_user',
+  reason: 'Suspended by moderator, no end date; reason: harassment in DMs',
+  moderator_pubkey: MOD_PUBKEY,
+  created_at: new Date().toISOString(),
+  suspension_message: { reason: 'harassment_dms', note: 'Please stop.' },
+};
+
 function renderDetail(report: NostrEvent = REPORT) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -171,6 +183,18 @@ describe('ReportDetail on a target the worker has decided on', () => {
     expect(heading.closest('[class*="bg-green-50"]')).not.toBeNull();
   });
 
+  // The banner and the history below read the same row, so they must show it on the same date.
+  it('dates the Last action banner and the history row by the UTC time stored', async () => {
+    decisionsByTarget.value = { [REPORTED_PUBKEY]: [{ ...REVIEWED_ROW, created_at: '2026-10-22 02:00:00' }] };
+    const utcDay = new Date(Date.UTC(2026, 9, 22, 2)).toLocaleDateString();
+    expect(utcDay).not.toBe(new Date('2026-10-22 02:00:00').toLocaleDateString());
+
+    renderDetail();
+
+    expect(await screen.findByText(`Last action: reviewed on ${utcDay}`)).toBeInTheDocument();
+    expect(screen.getByText(utcDay)).toBeInTheDocument();
+  });
+
   it('does not call a post handled when its only auto-hide failed', async () => {
     reportTarget.value = { type: 'event', value: EVENT_ID };
     decisionsByTarget.value = { [EVENT_ID]: [AUTO_HIDE_FAILED_ROW] };
@@ -182,5 +206,24 @@ describe('ReportDetail on a target the worker has decided on', () => {
     expect(screen.queryByText(/Last action:/)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Reopen' })).not.toBeInTheDocument();
     expect(heading).not.toHaveClass('text-green-700');
+  });
+
+  // A suspension is recorded under the account, so a report about its video would not show it.
+  it('shows the account\'s history on a report about its post', async () => {
+    reportTarget.value = { type: 'event', value: EVENT_ID };
+    decisionsByTarget.value = { [REPORTED_PUBKEY]: [SUSPEND_ROW] };
+    renderDetail(EVENT_REPORT);
+    expect(await screen.findByText('Actions on this account (1)')).toBeInTheDocument();
+    expect(screen.getByText('Please stop.')).toBeInTheDocument();
+    // It is not the post's own history: the report is still waiting.
+    expect(screen.queryByText(/Already Handled/)).not.toBeInTheDocument();
+  });
+
+  it('shows it once on a report about the account, with the note', async () => {
+    decisionsByTarget.value = { [REPORTED_PUBKEY]: [SUSPEND_ROW] };
+    renderDetail();
+    expect(await screen.findByText('Already Handled (1 action)')).toBeInTheDocument();
+    expect(screen.getAllByText('Please stop.')).toHaveLength(1);
+    expect(screen.queryByText(/Actions on this account/)).not.toBeInTheDocument();
   });
 });

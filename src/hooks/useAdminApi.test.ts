@@ -19,6 +19,7 @@ const deleteDecisions = vi.hoisted(() => vi.fn());
 const fetchResolutionState = vi.hoisted(() => vi.fn());
 const fetchResolutionLabelTargets = vi.hoisted(() => vi.fn());
 const listSuspendedPubkeys = vi.hoisted(() => vi.fn());
+const previewSuspensionMessage = vi.hoisted(() => vi.fn());
 const bulkModerate = vi.hoisted(() => vi.fn());
 const getBulkKindCounts = vi.hoisted(() => vi.fn());
 const getBulkJobNotes = vi.hoisted(() => vi.fn());
@@ -26,12 +27,14 @@ const moderateMedia = vi.hoisted(() => vi.fn());
 const getAgeReviewBulkNotesJob = vi.hoisted(() => vi.fn());
 const fetchReportsNeedingAttention = vi.hoisted(() => vi.fn());
 const fetchResolvedReportsPage = vi.hoisted(() => vi.fn());
+const searchAgeReviewCases = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/adminApi', async (orig) => ({
   ...(await orig<typeof import('@/lib/adminApi')>()),
   deleteDecisions,
   fetchResolutionState,
   fetchResolutionLabelTargets,
   listSuspendedPubkeys,
+  previewSuspensionMessage,
   bulkModerate,
   getBulkKindCounts,
   getBulkJobNotes,
@@ -39,9 +42,19 @@ vi.mock('@/lib/adminApi', async (orig) => ({
   getAgeReviewBulkNotesJob,
   fetchReportsNeedingAttention,
   fetchResolvedReportsPage,
+  searchAgeReviewCases,
 }));
 
 describe('useAdminApi', () => {
+  it('forwards the account and the suspension to previewSuspensionMessage', () => {
+    const { result } = renderHook(() => useAdminApi());
+    const suspension = { duration: null, message: { reason: 'other' as const, note: 'Invented.' } };
+
+    result.current.previewSuspensionMessage('c'.repeat(64), suspension);
+
+    expect(previewSuspensionMessage).toHaveBeenCalledWith(API_URL, 'c'.repeat(64), suspension);
+  });
+
   // A dropped `from` turns a guarded restore into an unguarded one: the
   // worker only checks the file's current state when `from` arrives.
   it('forwards the expected current state to moderateMedia', () => {
@@ -51,6 +64,14 @@ describe('useAdminApi', () => {
 
     // The account, too: dropped, the worker's account check never runs.
     expect(moderateMedia).toHaveBeenCalledWith(API_URL, 'f'.repeat(64), 'SAFE', 'r', 'QUARANTINE', 'a'.repeat(64), { loginToken: 'tok' });
+  });
+
+  it('forwards the query to the age-review case search', () => {
+    const { result } = renderHook(() => useAdminApi());
+
+    result.current.searchAgeReviewCases('skater');
+
+    expect(searchAgeReviewCases).toHaveBeenCalledWith(API_URL, 'skater');
   });
 
   it("forwards the case id to the case's kept-notes read", () => {

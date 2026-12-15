@@ -57,6 +57,25 @@ describe('UnbanSuspensionDialog', () => {
     expect(screen.queryByText('This account is also suspended. Choose what happens to the suspension when the ban is lifted.')).not.toBeInTheDocument();
   });
 
+  // The report pane hasn't confirmed the account: Unban may lift the
+  // suspension or keep it as it is, but not drop an end it has.
+  describe('undo only', () => {
+    it('with an end, leaves out no end date', () => {
+      renderDialog({ record: record(FUTURE), undoOnly: true });
+      expect(optionLabels()).toEqual([`Resume until ${formatSuspensionEnd(FUTURE)}`, 'End the suspension now']);
+    });
+
+    it('with an end unknown, leaves out no end date', () => {
+      renderDialog({ record: undefined, undoOnly: true });
+      expect(optionLabels()).toEqual(['Resume the suspension as it is', 'End the suspension now']);
+    });
+
+    it('without an end, keeps no end date, which changes nothing', () => {
+      renderDialog({ record: record(null), undoOnly: true });
+      expect(optionLabels()).toEqual(['Keep suspended with no end date', 'End the suspension now']);
+    });
+  });
+
   it('with an end still ahead, offers resume until it first, then end now, then no end date', () => {
     renderDialog({ record: record(FUTURE) });
     expect(optionLabels()).toEqual([

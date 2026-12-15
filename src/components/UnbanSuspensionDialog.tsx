@@ -42,6 +42,11 @@ interface UnbanSuspensionDialogProps {
   /** Whether a passed end lifts on its own (useTimedSuspension's autoLift; false when unknown). */
   autoLift: boolean;
   /**
+   * The host hasn't confirmed this is the right account, so the choices only lift the
+   * suspension or keep it as it is: "no end date" is left out when it would drop an end.
+   */
+  undoOnly?: boolean;
+  /**
    * The dialog closes once this resolves, and stays open if it throws. `shownVersion` is
    * the version of the timer the options were built from: null when no timer was shown,
    * undefined when the timers are unknown (nothing was shown to compare against). The
@@ -65,9 +70,12 @@ const OPEN_ENDED: Option = { value: 'open_ended', label: 'Keep suspended with no
  * date" there would erase a real end.
  */
 function unbanOptions(
-  record: TimedSuspensionView | null | undefined, now: Date, autoLift: boolean,
+  record: TimedSuspensionView | null | undefined, now: Date, autoLift: boolean, undoOnly = false,
 ): { options: Option[]; endUnknown: boolean } {
-  const unknown = { options: [{ value: 'resume' as const, label: 'Resume the suspension as it is' }, END_NOW, OPEN_ENDED], endUnknown: true };
+  // Without an end, "no end date" keeps the suspension as it is. With one, or with
+  // one that may exist, it would extend it, which waits for a confirmed account.
+  const extend = undoOnly ? [] : [OPEN_ENDED];
+  const unknown = { options: [{ value: 'resume' as const, label: 'Resume the suspension as it is' }, END_NOW, ...extend], endUnknown: true };
   if (record === undefined) return unknown;
   const endsAt = record?.endsAt;
   if (!endsAt) return { options: [OPEN_ENDED, END_NOW], endUnknown: false };
@@ -79,7 +87,7 @@ function unbanOptions(
       ? { value: 'resume', label: 'Resume. The end date has passed, so it lifts at the next check' }
       // With automatic lifting off, nothing lifts it but a moderator's Unsuspend.
       : { value: 'resume', label: 'Resume. The end date has passed, so unsuspend to lift it' };
-  return { options: [resume, END_NOW, OPEN_ENDED], endUnknown: false };
+  return { options: [resume, END_NOW, ...extend], endUnknown: false };
 }
 
 export function UnbanSuspensionDialog(p: UnbanSuspensionDialogProps) {
@@ -93,7 +101,7 @@ export function UnbanSuspensionDialog(p: UnbanSuspensionDialogProps) {
   );
 }
 
-function UnbanForm({ onOpenChange, record, suspensionConfirmed, isPending, timersLoading, now, autoLift, onConfirm }: UnbanSuspensionDialogProps) {
+function UnbanForm({ onOpenChange, record, suspensionConfirmed, isPending, timersLoading, now, autoLift, undoOnly, onConfirm }: UnbanSuspensionDialogProps) {
   const ids = useId();
   // null until the moderator picks one. The record can arrive while the
   // dialog is open and change the options, so the default is worked out at
@@ -102,7 +110,7 @@ function UnbanForm({ onOpenChange, record, suspensionConfirmed, isPending, timer
   // Set once the worker refused a choice made against an older timer. It stays for the rest
   // of this opening, so the moderator knows why the options may now read differently.
   const [changed, setChanged] = useState(false);
-  const { options, endUnknown } = unbanOptions(record, now ?? new Date(), autoLift);
+  const { options, endUnknown } = unbanOptions(record, now ?? new Date(), autoLift, undoOnly);
   const selected = options.find((o) => o.value === picked)?.value ?? options[0].value;
   // A worker that predates listing the version sends none (undefined): nothing to compare.
   const shownVersion = record === undefined ? undefined : record === null ? null : record.version;

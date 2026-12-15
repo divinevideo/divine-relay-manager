@@ -8,11 +8,14 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } 
 import { ensureSchema } from '../src/db';
 import worker from '../src/index';
 import { REPORTS_PAGE_SIZE } from '../src/reports-filter';
+import { metaStatement, readMeta, runStatements } from '../src/report-index';
 import { getReportsNeedingAttention, getResolvedReportsPage } from '../src/reports-needing-attention';
+import { resolutionLabelStatements, signerFingerprint, type SignedLabel } from '../src/resolution-label-index';
 
 let mf: Miniflare;
 let DB: D1Database;
-const ctx = {} as ExecutionContext;
+// A runtime ctx always has waitUntil (surviveDisconnect registers with it).
+const ctx = { waitUntil: () => {} } as unknown as ExecutionContext;
 
 beforeAll(async () => {
   mf = new Miniflare({
@@ -49,6 +52,11 @@ type SeenFilter = { kinds?: number[]; authors?: string[]; limit?: number; until?
 function stubRelay(corpus: RelayEvent[], opts: { closeKind?: number } = {}) {
   const filters: SeenFilter[] = [];
   const sorted = [...corpus].sort((a, b) => b.created_at - a.created_at);
+  // A published event joins the corpus, as on a relay that stored it.
+  const store = (event: RelayEvent) => {
+    sorted.push(event);
+    sorted.sort((a, b) => b.created_at - a.created_at);
+  };
 
   class FakeWebSocket {
     private listeners = new Map<string, Array<(event: unknown) => void>>();
@@ -60,7 +68,15 @@ function stubRelay(corpus: RelayEvent[], opts: { closeKind?: number } = {}) {
       this.listeners.get(type)!.push(listener);
     }
     send(raw: string) {
-      const [, subId, filter] = JSON.parse(raw) as [string, string, SeenFilter];
+      const message = JSON.parse(raw) as unknown[];
+      // A publish: store and accept it, as the relay does.
+      if (message[0] === 'EVENT') {
+        const published = message[1] as RelayEvent;
+        store(published);
+        setTimeout(() => this.emit('message', { data: JSON.stringify(['OK', published.id, true, '']) }), 0);
+        return;
+      }
+      const [, subId, filter] = message as [string, string, SeenFilter];
       filters.push(filter);
       if (opts.closeKind !== undefined && filter.kinds?.includes(opts.closeKind)) {
         setTimeout(() => this.emit('message', { data: JSON.stringify(['CLOSED', subId, 'error: test']) }), 0);
@@ -764,5 +780,473 @@ describe('GET /api/reports/resolved', () => {
     );
 
     expect((body as { resolution_truncated: boolean }).resolution_truncated).toBe(true);
+  });
+});
+
+// One label source per request (LABEL_INDEX_READS). The index is chosen only with
+// the flag on AND labels_certified_at set; a failed read of the chosen source
+// fails the request and never falls back to the relay.
+describe('label source switch (LABEL_INDEX_READS), against real D1', () => {
+  const labelReqs = (filters: SeenFilter[]) => filters.filter(f => f.kinds?.includes(1985));
+
+  const toSigned = (e: RelayEvent): SignedLabel => ({
+    id: e.id, pubkey: e.pubkey!, created_at: e.created_at, kind: e.kind, tags: e.tags, content: '', sig: 'f'.repeat(128),
+  });
+  async function seedLabels(...events: RelayEvent[]) {
+    await runStatements(DB, resolutionLabelStatements(DB, events.map(toSigned), 'backfill', 1_700_000_000));
+  }
+  // Certified for `signer` (the worker's key unless a test says otherwise), with
+  // the row count the last complete walk recorded.
+  async function certify(on: boolean, count = 0, signer = LABEL_SIGNER) {
+    if (on) {
+      await runStatements(DB, [
+        metaStatement(DB, 'labels_certified_at', 1_700_000_000),
+        metaStatement(DB, 'labels_certified_count', count),
+        metaStatement(DB, 'labels_certified_signer', signerFingerprint(signer)),
+        metaStatement(DB, 'labels_last_ok_at', Math.floor(Date.now() / 1000)),
+      ]);
+    }
+  }
+  // The read flag as given; the sync switch on unless a test turns it off
+  // (null leaves it unset).
+  async function getWith(path: string, flag: string | undefined, db: D1Database = DB, sync: string | null = 'true') {
+    const e = {
+      ...(env() as object), DB: db,
+      ...(flag === undefined ? {} : { LABEL_INDEX_READS: flag }),
+      ...(sync === null ? {} : { LABEL_INDEX_SYNC: sync }),
+    } as never;
+    return worker.fetch(new Request(`https://api.example${path}`, { headers: { 'X-Admin-Key': 'test-admin-key' } }), e, ctx);
+  }
+  // A db whose reads of one table throw, leaving schema creation alone.
+  function failingReads(table: string): D1Database {
+    return new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            if (/^\s*SELECT/i.test(sql) && sql.includes(table)) throw new Error(`${table} unavailable`);
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  }
+
+  // A db whose inserts into one table throw.
+  function failingWrites(table: string): D1Database {
+    return new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            if (/^\s*INSERT/i.test(sql) && sql.includes(table)) throw new Error(`${table} write failed`);
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  }
+
+  type QueueBody = {
+    success: boolean; error?: string; events: RelayEvent[]; counts: unknown; label_source?: string;
+    targets?: Array<{ value: string }>; truncated?: boolean; oldest_covered?: number | null;
+  };
+
+  const corpus = () => [
+    report(1, 100, [['e', E(1)]]),
+    report(2, 99, [['e', E(2)]]),
+    report(3, 98, [['e', E(3)]]),
+    report(6, 95, [['p', P1]]),
+    label(1, 150, ['e', E(3)]),
+  ];
+
+  beforeEach(async () => {
+    await DB.exec('DELETE FROM resolution_labels');
+    await DB.exec('DELETE FROM report_index_meta');
+  });
+
+  it('with the flag off, the queue walks the relay and never reads label meta', async () => {
+    const filters = stubRelay(corpus());
+    await seedLabels(label(1, 150, ['e', E(3)]));
+    await certify(true);
+    const metaSpy = vi.spyOn(DB, 'prepare');
+
+    const body = await (await getWith('/api/reports?needs_attention=1', 'false')).json() as QueueBody;
+
+    expect(body.label_source).toBe('relay');
+    expect(labelReqs(filters).length).toBeGreaterThan(0);
+    expect(metaSpy.mock.calls.some(([sql]) => String(sql).includes('report_index_meta') && /SELECT/i.test(String(sql)))).toBe(false);
+  });
+
+  // Everything a certificate holds but labels_certified_at (a fresh last
+  // complete walk included), so only that predicate keeps the queue off the copy.
+  it('with the flag on but uncertified, the queue walks the relay', async () => {
+    const filters = stubRelay(corpus());
+    await seedLabels(label(1, 150, ['e', E(3)]));
+    await runStatements(DB, [
+      metaStatement(DB, 'labels_certified_count', 1),
+      metaStatement(DB, 'labels_certified_signer', signerFingerprint(LABEL_SIGNER)),
+      metaStatement(DB, 'labels_last_ok_at', Math.floor(Date.now() / 1000)),
+    ]);
+
+    const body = await (await getWith('/api/reports?needs_attention=1', 'true')).json() as QueueBody;
+
+    expect(body.label_source).toBe('relay');
+    expect(labelReqs(filters).length).toBeGreaterThan(0);
+  });
+
+  it('with the read flag on but the sync switch off, every label route reads the relay', async () => {
+    const filters = stubRelay(corpus());
+    await seedLabels(label(1, 150, ['e', E(3)]));
+    await certify(true);
+
+    for (const sync of [null, 'false']) {
+      for (const path of ['/api/reports?needs_attention=1', '/api/reports/resolved', '/api/resolution-label-targets']) {
+        const before = labelReqs(filters).length;
+        const body = await (await getWith(path, 'true', DB, sync)).json() as QueueBody;
+        expect(body.label_source, `${path} sync=${sync}`).toBe('relay');
+        expect(labelReqs(filters).length, `${path} sync=${sync}`).toBeGreaterThan(before);
+      }
+    }
+  });
+
+  // After a key rotation the certificate still names the old key, so every
+  // label route reads the relay until a walk certifies the copy for the new key.
+  it('a copy certified for another key: every label route reads the relay', async () => {
+    const filters = stubRelay(corpus());
+    await seedLabels(label(1, 150, ['e', E(3)]));
+    await certify(true, 0, 'c'.repeat(64));
+
+    for (const path of ['/api/reports?needs_attention=1', '/api/reports/resolved', '/api/resolution-label-targets']) {
+      const before = labelReqs(filters).length;
+      const res = await getWith(path, 'true');
+      const body = await res.json() as QueueBody;
+      expect(res.status, path).toBe(200);
+      expect(body.label_source, path).toBe('relay');
+      expect(labelReqs(filters).length, path).toBeGreaterThan(before);
+    }
+  });
+
+  // A certificate whose last complete walk is over two hours old is not used.
+  it('a stale certificate: every label route reads the relay', async () => {
+    const filters = stubRelay(corpus());
+    await seedLabels(label(1, 150, ['e', E(3)]));
+    await certify(true, 1);
+    await runStatements(DB, [metaStatement(DB, 'labels_last_ok_at', Math.floor(Date.now() / 1000) - 3 * 3600)]);
+
+    for (const path of ['/api/reports?needs_attention=1', '/api/reports/resolved', '/api/resolution-label-targets']) {
+      const before = labelReqs(filters).length;
+      const body = await (await getWith(path, 'true')).json() as QueueBody;
+      expect(body.label_source, path).toBe('relay');
+      expect(labelReqs(filters).length, path).toBeGreaterThan(before);
+    }
+  });
+
+  it('with the flag on and certified, the queue makes no relay label request', async () => {
+    const filters = stubRelay(corpus());
+    await seedLabels(label(1, 150, ['e', E(3)]));
+    await certify(true);
+
+    const body = await (await getWith('/api/reports?needs_attention=1', 'true')).json() as QueueBody;
+
+    expect(body.success).toBe(true);
+    expect(body.label_source).toBe('index');
+    expect(labelReqs(filters)).toEqual([]);
+    expect(body.events.map(e => e.id)).not.toContain(id(3));
+    expect(body.events.map(e => e.id).sort()).toEqual([id(1), id(2), id(6)].sort());
+  });
+
+  it('queue from the index selects the same events as the relay path for the same corpus', async () => {
+    stubRelay(corpus());
+    await seedLabels(label(1, 150, ['e', E(3)]));
+    await certify(true);
+
+    const viaRelay = await (await getWith('/api/reports?needs_attention=1', 'false')).json() as QueueBody;
+    const viaIndex = await (await getWith('/api/reports?needs_attention=1', 'true')).json() as QueueBody;
+
+    expect(viaRelay.label_source).toBe('relay');
+    expect(viaIndex.label_source).toBe('index');
+    expect(viaIndex.events).toEqual(viaRelay.events);
+    expect(viaIndex.counts).toEqual(viaRelay.counts);
+  });
+
+  // The D1 error's text stays in no response, on any of the three routes.
+  it('a failed index read answers 502 without the D1 error, and does not walk the relay', async () => {
+    const filters = stubRelay(corpus());
+    await certify(true);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    for (const path of ['/api/reports?needs_attention=1', '/api/reports/resolved', '/api/resolution-label-targets']) {
+      const res = await getWith(path, 'true', failingReads('resolution_labels'));
+      const body = await res.json() as QueueBody;
+      expect(res.status, path).toBe(502);
+      expect(body.success, path).toBe(false);
+      expect(body.error, path).toBe('Resolution label copy could not be read');
+    }
+    expect(labelReqs(filters)).toEqual([]);
+  });
+
+  // The answer names no D1 detail; the log carries the error's name only.
+  it('a failed meta read with the flag on answers a generic 502', async () => {
+    const filters = stubRelay(corpus());
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    for (const path of ['/api/reports?needs_attention=1', '/api/reports/resolved', '/api/resolution-label-targets']) {
+      const res = await getWith(path, 'true', failingReads('report_index_meta'));
+      const body = await res.json() as QueueBody;
+      expect(res.status, path).toBe(502);
+      expect(body, path).toEqual({ success: false, error: 'Resolution label source unavailable' });
+    }
+    expect(labelReqs(filters)).toEqual([]);
+    const logged = errors.mock.calls.flat().map(a => (a instanceof Error ? `${a.name} ${a.message}` : String(a))).join(' ');
+    expect(logged).toContain('Resolving the label source failed');
+    expect(logged).not.toContain('report_index_meta unavailable');
+  });
+
+  // Bad input is a 400 whatever the state of D1: the cursor is checked before
+  // the label source is chosen.
+  // A cursor of digits too large for an exact number would reach the relay as
+  // `until: null` (Infinity in JSON).
+  it('a resolved-history cursor beyond a safe integer answers 400 with no relay request', async () => {
+    const filters = stubRelay(corpus());
+    for (const flag of ['false', 'true']) {
+      const res = await getWith(`/api/reports/resolved?cursor=${'9'.repeat(310)}`, flag);
+      expect(res.status, flag).toBe(400);
+      expect(await res.json(), flag).toEqual({ success: false, error: 'cursor must be a unix timestamp in seconds' });
+    }
+    const atLimit = await getResolvedReportsPage(
+      new URLSearchParams({ cursor: String(Number.MAX_SAFE_INTEGER + 1) }), DB, 'wss://relay.divine.video', LABEL_SIGNER,
+    );
+    expect(atLimit.status).toBe(400);
+    expect(filters).toEqual([]);
+  });
+
+  it('a bad resolved-history cursor answers 400 even when the label source cannot be read', async () => {
+    stubRelay(corpus());
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const res = await getWith('/api/reports/resolved?cursor=invalid', 'true', failingReads('report_index_meta'));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ success: false, error: 'cursor must be a unix timestamp in seconds' });
+  });
+
+  // The copy now lacks a label the relay holds. Reading it would put that
+  // label's target back in the queue, so the copy stops counting as whole until
+  // the next complete reconcile walk proves it again.
+  // Whatever the switches say at publish time: a certificate kept through a
+  // sync-off period that missed a label would be read again, short, as soon as
+  // both switches are back on (within the two-hour freshness bound).
+  for (const [name, switches] of [
+    ['with both switches on', { LABEL_INDEX_READS: 'true', LABEL_INDEX_SYNC: 'true' }],
+    ['with both switches off, then back on', {}],
+  ] as const) {
+    it(`a failed label write at publish decertifies the copy ${name}, so the next queue read walks the relay`, async () => {
+      const filters = stubRelay(corpus());
+      await certify(true);
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const published = await worker.fetch(new Request('https://api.example/api/publish', {
+        method: 'POST',
+        headers: { 'X-Admin-Key': 'test-admin-key', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 1985, content: '',
+          tags: [['L', 'moderation/resolution'], ['l', 'reviewed', 'moderation/resolution'], ['p', P1]],
+        }),
+      }), { ...(env() as object), DB: failingWrites('resolution_labels'), ...switches } as never, ctx);
+
+      expect(published.status).toBe(200);
+      expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+      const targets = await (await getWith('/api/resolution-label-targets', 'true')).json() as QueueBody;
+      expect(targets.label_source).toBe('relay');
+      expect(targets.targets?.map(t => t.value)).toContain(P1);
+      const body = await (await getWith('/api/reports?needs_attention=1', 'true')).json() as QueueBody;
+      expect(body.label_source).toBe('relay');
+      expect(labelReqs(filters).length).toBeGreaterThan(0);
+      // The fallback recovers the label the copy missed: the report on its
+      // target counts as handled, and the rest of the queue is unchanged.
+      expect(body.events.map(e => e.id)).not.toContain(id(6));
+      expect(body.events.map(e => e.id).sort()).toEqual([id(1), id(2)].sort());
+    });
+  }
+
+  // With both switches off the label targets route is the relay read it was
+  // before: no schema step and no meta read, so a D1 that fails every call
+  // cannot turn it into a 502.
+  it('with both switches off, the label targets route never touches D1', async () => {
+    const filters = stubRelay(corpus());
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    // A fresh module: ensureSchemaOnce remembers success per isolate.
+    vi.resetModules();
+    const fresh = (await import('../src/index')).default;
+    const touched: string[] = [];
+    const brokenDb = new Proxy(DB, {
+      get(_target, prop) {
+        touched.push(String(prop));
+        return () => { throw new Error('D1 unavailable'); };
+      },
+    });
+    const e = { ...(env() as object), DB: brokenDb, LABEL_INDEX_READS: 'false', LABEL_INDEX_SYNC: 'false' } as never;
+
+    const res = await fresh.fetch(
+      new Request('https://api.example/api/resolution-label-targets', { headers: { 'X-Admin-Key': 'test-admin-key' } }), e, ctx,
+    );
+    const body = await res.json() as QueueBody;
+
+    expect(res.status).toBe(200);
+    expect(body.label_source).toBe('relay');
+    expect(labelReqs(filters).length).toBeGreaterThan(0);
+    expect(touched).toEqual([]);
+  });
+
+  // Schema setup runs inside the same 502 boundary as choosing the source: a
+  // setup failure is a label source that cannot be read, not a 500.
+  it('a failed schema step answers a generic 502 on the queue and resolved reads', async () => {
+    stubRelay(corpus());
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    // A fresh module: ensureSchemaOnce remembers success per isolate, and an
+    // earlier test in this file has already run it.
+    vi.resetModules();
+    const fresh = (await import('../src/index')).default;
+    const brokenSchema = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            if (/CREATE TABLE/i.test(sql)) throw new Error('schema setup failed');
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const e = { ...(env() as object), DB: brokenSchema, LABEL_INDEX_READS: 'true', LABEL_INDEX_SYNC: 'true' } as never;
+
+    for (const path of ['/api/reports?needs_attention=1', '/api/reports/resolved']) {
+      const res = await fresh.fetch(new Request(`https://api.example${path}`, { headers: { 'X-Admin-Key': 'test-admin-key' } }), e, ctx);
+      const body = await res.json() as QueueBody;
+      expect(res.status, path).toBe(502);
+      expect(body, path).toEqual({ success: false, error: 'Resolution label source unavailable' });
+    }
+  });
+
+  // A copy that holds fewer rows than its last complete walk counted, or a row
+  // the read cannot use, would give a short resolved set. The read fails loudly,
+  // the copy is decertified, and the next read walks the relay.
+  for (const [name, setUp] of [
+    ['a copy emptied after certification (table recreated)', async () => {
+      await seedLabels(label(1, 150, ['e', E(3)]));
+      await certify(true, 1);
+      await DB.exec('DELETE FROM resolution_labels');
+    }],
+    ["a copy with fewer of this key's rows than it was certified with", async () => {
+      await seedLabels(label(1, 150, ['e', E(3)], 'c'.repeat(64)), label(2, 151, ['e', E(2)], 'c'.repeat(64)));
+      await certify(true, 2);
+    }],
+    ['a stored row that cannot be read', async () => {
+      await seedLabels(label(1, 150, ['e', E(3)]));
+      await certify(true, 1);
+      await DB.exec("UPDATE resolution_labels SET event_json = '{'");
+    }],
+  ] as const) {
+    it(`${name} answers 502, decertifies, and the next read walks the relay`, async () => {
+      const filters = stubRelay(corpus());
+      await setUp();
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const res = await getWith('/api/reports?needs_attention=1', 'true');
+      expect(res.status).toBe(502);
+      expect(((await res.json()) as QueueBody).success).toBe(false);
+      expect(labelReqs(filters)).toEqual([]);
+      expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+
+      const next = await (await getWith('/api/reports?needs_attention=1', 'true')).json() as QueueBody;
+      expect(next.success).toBe(true);
+      expect(next.label_source).toBe('relay');
+      expect(labelReqs(filters).length).toBeGreaterThan(0);
+    });
+  }
+
+  // The request picks the index under this key's certificate; a walk by a
+  // rotated key then lands before the read, moving the certificate (and its
+  // count, here 0) to the other key. This key's rows are gone, so comparing them
+  // against the other key's count would pass and answer 200 with nothing
+  // resolved. The read sees the move in the same batch and fails instead.
+  it('a certificate that moves to another key mid-request answers 502, not a short set', async () => {
+    const filters = stubRelay(corpus());
+    await certify(true, 1);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    let moved = false;
+    const rotatesAfterSourcePick = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            const stmt = target.prepare(sql);
+            if (moved || !/^SELECT key, value FROM report_index_meta$/.test(sql.trim())) return stmt;
+            return new Proxy(stmt, {
+              get(s, p) {
+                if (p === 'all') {
+                  return async () => {
+                    const result = await s.all();
+                    moved = true;
+                    await runStatements(target, [
+                      metaStatement(target, 'labels_certified_signer', signerFingerprint('c'.repeat(64))),
+                      metaStatement(target, 'labels_certified_count', 0),
+                    ]);
+                    return result;
+                  };
+                }
+                const value = Reflect.get(s, p, s);
+                return typeof value === 'function' ? value.bind(s) : value;
+              },
+            });
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const res = await getWith('/api/reports?needs_attention=1', 'true', rotatesAfterSourcePick);
+
+    expect(moved).toBe(true);
+    expect(res.status).toBe(502);
+    expect(((await res.json()) as QueueBody).success).toBe(false);
+    expect(labelReqs(filters)).toEqual([]);
+    // The copy is whole for the key it now names: not decertified.
+    expect((await readMeta(DB)).labels_certified_at).toBe(1_700_000_000);
+  });
+
+  it('label targets route serves the index under the flag with no relay request', async () => {
+    const filters = stubRelay(corpus());
+    await seedLabels(label(1, 150, ['e', E(3)]));
+    await certify(true);
+
+    const body = await (await getWith('/api/resolution-label-targets', 'true')).json() as QueueBody;
+
+    expect(body.success).toBe(true);
+    expect(body.label_source).toBe('index');
+    expect(body.targets).toEqual([expect.objectContaining({ value: E(3) })]);
+    expect(body.truncated).toBe(false);
+    expect(body.oldest_covered).toBe(150);
+    expect(labelReqs(filters)).toEqual([]);
+  });
+
+  it('resolved history uses the same source as the queue', async () => {
+    const filters = stubRelay(corpus());
+    await seedLabels(label(1, 150, ['e', E(3)]));
+    await certify(true);
+
+    const { status, body } = await getResolvedReportsPage(
+      new URLSearchParams(), DB, 'wss://relay.divine.video', LABEL_SIGNER, undefined, 'index',
+    );
+    expect(status).toBe(200);
+    expect((body.events as RelayEvent[]).map(e => e.id)).toEqual([id(3)]);
+    expect(labelReqs(filters)).toEqual([]);
+
+    const viaRoute = await (await getWith('/api/reports/resolved', 'true')).json() as QueueBody;
+    expect(viaRoute.label_source).toBe('index');
+    expect(viaRoute.events.map(e => e.id)).toEqual([id(3)]);
+    expect(labelReqs(filters)).toEqual([]);
   });
 });

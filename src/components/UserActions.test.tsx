@@ -26,6 +26,7 @@ const api = vi.hoisted(() => ({
   unsuspendPubkey: vi.fn(),
   changeSuspensionEnd: vi.fn(),
   listTimedSuspensions: vi.fn(),
+  previewSuspensionMessage: vi.fn(),
   getActiveAgeReviewCase: vi.fn(),
   logDecision: vi.fn(),
 }));
@@ -68,6 +69,7 @@ function confirmSuspendDialog(length: string | null = '3', unit: 'days' | 'hours
     fireEvent.change(within(dialog).getByRole('combobox', { name: 'Unit' }), { target: { value: unit } });
     fireEvent.change(within(dialog).getByLabelText('Length'), { target: { value: length } });
   }
+  fireEvent.change(within(dialog).getByRole('combobox', { name: 'Reason' }), { target: { value: 'harassment_dms' } });
   fireEvent.click(within(dialog).getByRole('button', { name: 'Suspend' }));
 }
 function suspendThroughDialog(length: string | null = '3', unit: 'days' | 'hours' = 'days') {
@@ -98,6 +100,7 @@ beforeEach(() => {
   api.changeSuspensionEnd.mockResolvedValue({ endsAt: threeDaysOut(), decisionRecorded: true });
   api.listTimedSuspensions.mockResolvedValue({ suspensions: [], autoLift: true });
   api.getActiveAgeReviewCase.mockResolvedValue({ success: true, case: null });
+  api.previewSuspensionMessage.mockReturnValue(new Promise(() => {}));
   api.logDecision.mockResolvedValue(undefined);
 });
 
@@ -310,7 +313,7 @@ describe('UserActions', () => {
     }
     if (action === 'suspend') confirmSuspendDialog();
     const args = {
-      suspend: [expect.any(String), { value: 3, unit: 'days' }],
+      suspend: [expect.any(String), { value: 3, unit: 'days' }, { reason: 'harassment_dms' }],
       ban: [expect.any(String)],
       unsuspend: [],
       unban: [],
@@ -470,6 +473,21 @@ describe('UserActions', () => {
     expect(toast).toHaveBeenCalledWith(
       expect.objectContaining({ title: expect.stringMatching(/Age-restricted 2 media file\(s\) across 3 events/i) }),
     );
+  });
+
+  it('refreshes the account history after the bulk audit row is saved', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const historyKey = ['decisions', PUBKEY];
+    qc.setQueryData(historyKey, []);
+    let finishAudit!: () => void;
+    api.logDecision.mockImplementation(() => new Promise<void>(resolve => { finishAudit = resolve; }));
+    renderWithProvider(<UserActions pubkey={PUBKEY} />, qc);
+
+    fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'bulk_age_restrict' })));
+    expect(qc.getQueryState(historyKey)?.isInvalidated).toBe(false);
+    await act(async () => { finishAudit(); });
+    expect(qc.getQueryState(historyKey)?.isInvalidated).toBe(true);
   });
 
   it('counts an overflow marker as the issues it stands for', async () => {
@@ -1325,13 +1343,34 @@ describe('UserActions timed suspensions', () => {
     pubkey: PUBKEY, endsAt, status: 'active' as const, setBy: null, setAt: '2026-11-20T00:00:00.000Z', changedAt: null,
   });
 
+  describe('message preview', () => {
+    it('previews the message for this account in the suspend dialog', async () => {
+      renderWithProvider(<UserActions pubkey={PUBKEY} />, client());
+      fireEvent.click(screen.getByRole('button', { name: /^Suspend User/i }));
+      const dialog = screen.getByRole('dialog');
+      expect(within(dialog).getByRole('heading', { name: "Message they'll get" })).toBeInTheDocument();
+      fireEvent.change(within(dialog).getByLabelText('Length'), { target: { value: '3' } });
+      fireEvent.change(within(dialog).getByRole('combobox', { name: 'Reason' }), { target: { value: 'harassment_dms' } });
+      await waitFor(() => expect(api.previewSuspensionMessage).toHaveBeenCalledWith(
+        PUBKEY, { duration: { value: 3, unit: 'days' }, message: { reason: 'harassment_dms' } }), { timeout: 2000 });
+    });
+
+    it('shows no preview in the change end date dialog', async () => {
+      api.listTimedSuspensions.mockResolvedValue({ suspensions: [timer(threeDaysOut())], autoLift: true });
+      renderWithProvider(<UserActions pubkey={PUBKEY} isSuspended />, client());
+      fireEvent.click(await screen.findByRole('button', { name: 'Change end date' }));
+      const dialog = screen.getByRole('dialog');
+      expect(within(dialog).queryByRole('heading', { name: "Message they'll get" })).not.toBeInTheDocument();
+    });
+  });
+
   describe('Suspend', () => {
     it('Suspend -> 3 days -> Suspend sends the length, and the browser writes no suspend_user row', async () => {
       const endsAt = threeDaysOut();
       api.suspendPubkey.mockResolvedValue({ endsAt, recorded: true, decisionRecorded: true });
       renderWithProvider(<UserActions pubkey={PUBKEY} />, client());
       suspendThroughDialog('3', 'days');
-      await waitFor(() => expect(api.suspendPubkey).toHaveBeenCalledWith(PUBKEY, 'Suspended by moderator', { value: 3, unit: 'days' }));
+      await waitFor(() => expect(api.suspendPubkey).toHaveBeenCalledWith(PUBKEY, 'Suspended by moderator', { value: 3, unit: 'days' }, { reason: 'harassment_dms' }));
       await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: `User suspended until ${formatSuspensionEnd(endsAt)}` }));
       expect(api.logDecision).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'suspend_user' }));
       // The dialog closes once the suspend lands.
@@ -1342,7 +1381,7 @@ describe('UserActions timed suspensions', () => {
       api.suspendPubkey.mockResolvedValue({ endsAt: null, recorded: true, decisionRecorded: true });
       renderWithProvider(<UserActions pubkey={PUBKEY} />, client());
       suspendThroughDialog(null);
-      await waitFor(() => expect(api.suspendPubkey).toHaveBeenCalledWith(PUBKEY, 'Suspended by moderator', null));
+      await waitFor(() => expect(api.suspendPubkey).toHaveBeenCalledWith(PUBKEY, 'Suspended by moderator', null, { reason: 'harassment_dms' }));
       await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: 'User suspended, no end date' }));
     });
 
@@ -1404,7 +1443,7 @@ describe('UserActions timed suspensions', () => {
     // must not stand in for the new end when the re-read fails.
     it('shows the end as unavailable, not a stale answer, when the re-read after a suspend fails', async () => {
       const qc = client();
-      qc.setQueryData([...TIMED_SUSPENSIONS_KEY, 'https://api.test'], []);
+      qc.setQueryData([...TIMED_SUSPENSIONS_KEY, 'https://api.test'], { suspensions: [], autoLift: true });
       api.listTimedSuspensions.mockRejectedValue(new Error('worker down'));
       const tree = (isSuspended: boolean) => (
         <QueryClientProvider client={qc}><TooltipProvider><UserActions pubkey={PUBKEY} isSuspended={isSuspended} /></TooltipProvider></QueryClientProvider>
@@ -1415,6 +1454,162 @@ describe('UserActions timed suspensions', () => {
       rerender(tree(true)); // the host's status re-read lands
       expect(await screen.findByText('Suspended. End date unavailable')).toBeInTheDocument();
       expect(screen.queryByText('Suspended, no end date')).not.toBeInTheDocument();
+    });
+
+    describe('message to the person', () => {
+      const NOTE = 'Please stop replying to people who asked you not to.';
+      const suspendWithNote = () => {
+        fireEvent.click(screen.getByRole('button', { name: /^Suspend User/i }));
+        fireEvent.change(screen.getByRole('textbox', { name: /^Note to the person/ }), { target: { value: NOTE } });
+        confirmSuspendDialog(null);
+      };
+
+      it('sends the message, with the reason the relay stores unchanged', async () => {
+        renderWithProvider(<UserActions pubkey={PUBKEY} />, client());
+        suspendWithNote();
+        await waitFor(() => expect(api.suspendPubkey).toHaveBeenCalledWith(
+          PUBKEY, 'Suspended by moderator', null, { reason: 'harassment_dms', note: NOTE }));
+      });
+
+      it.each([
+        [400, 'invalid_suspension_message'],
+        [409, 'suspension_ending'],
+      ])('keeps the dialog open with the note after a %i %s', async (status, code) => {
+        api.suspendPubkey.mockRejectedValue(new ApiError('refused', status, 'x', code));
+        renderWithProvider(<UserActions pubkey={PUBKEY} />, client());
+        suspendWithNote();
+        await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to suspend user' })));
+        const dialog = screen.getByRole('dialog');
+        expect(within(dialog).getByRole('textbox', { name: /^Note to the person/ })).toHaveValue(NOTE);
+        await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Suspend' })).toBeEnabled());
+        expect(JSON.stringify(toast.mock.calls)).not.toContain(NOTE);
+      });
+
+      // The note alone can go unsaved: the decision row carries the other choices. Whatever
+      // else the toast has to say still comes first.
+      const unsaved = 'We couldn\'t confirm the note was saved in this account\'s history.';
+      it.each([
+        ['nothing else', { recorded: true, decisionRecorded: true }, { title: 'User suspended, no end date', description: unsaved }],
+        ['an unsaved decision', { recorded: true, decisionRecorded: false },
+          { title: 'Action applied; audit log not recorded', description: `User suspended, no end date. ${unsaved}` }],
+        ['an unsaved end', { recorded: false, decisionRecorded: true }, {
+          title: 'User suspended, but the end date could not be cleared',
+          description: `An earlier end date may still lift this suspension. Check its end date. ${unsaved}`,
+        }],
+      ])('says the save was not confirmed, beside %s', async (_name, outcome, expected) => {
+        api.suspendPubkey.mockResolvedValue({ endsAt: null, ...outcome, messageRecorded: false });
+        renderWithProvider(<UserActions pubkey={PUBKEY} />, client());
+        suspendWithNote();
+        await waitFor(() => expect(toast).toHaveBeenCalledWith(expected));
+        expect(toast).toHaveBeenCalledTimes(1);
+      });
+
+      it('says nothing of a note that was saved', async () => {
+        api.suspendPubkey.mockResolvedValue({ endsAt: null, recorded: true, decisionRecorded: true, messageRecorded: true });
+        renderWithProvider(<UserActions pubkey={PUBKEY} />, client());
+        suspendWithNote();
+        await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: 'User suspended, no end date' }));
+      });
+
+      it('says nothing of a note when none was written', async () => {
+        api.suspendPubkey.mockResolvedValue({ endsAt: null, recorded: true, decisionRecorded: true, messageRecorded: false });
+        renderWithProvider(<UserActions pubkey={PUBKEY} />, client());
+        suspendThroughDialog(null);
+        await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: 'User suspended, no end date' }));
+      });
+
+      // Radix keeps a closing dialog mounted while its exit animation runs. jsdom has no
+      // animations, so this reports one, as a browser would.
+      describe('while the dialog fades out', () => {
+        const dialogNode = () => document.querySelector('[role=dialog]');
+        beforeEach(() => {
+          const real = window.getComputedStyle.bind(window);
+          const spy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => new Proxy(real(el, pseudo), {
+            get: (style, key) => {
+              if (key === 'animationName') return el.getAttribute('data-state') === 'closed' ? 'exit' : 'enter';
+              const value = Reflect.get(style, key);
+              return typeof value === 'function' ? value.bind(style) : value;
+            },
+          }));
+          return () => spy.mockRestore();
+        });
+
+        it('does not suspend again', async () => {
+          renderWithProvider(<UserActions pubkey={PUBKEY} />, client());
+          suspendWithNote();
+          await waitFor(() => expect(dialogNode()).toHaveAttribute('data-state', 'closed'));
+          fireEvent.click(within(dialogNode() as HTMLElement).getByRole('button', { name: 'Suspend', hidden: true }));
+          await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+          expect(api.suspendPubkey).toHaveBeenCalledTimes(1);
+        });
+
+        it('never carries a note typed for one account into the next one\'s dialog', () => {
+          const qc = client();
+          const tree = (pk: string) => (
+            <QueryClientProvider client={qc}><TooltipProvider><UserActions pubkey={pk} /></TooltipProvider></QueryClientProvider>
+          );
+          const { rerender } = render(tree(PUBKEY));
+          fireEvent.click(screen.getByRole('button', { name: /^Suspend User/i }));
+          fireEvent.change(screen.getByRole('textbox', { name: /^Note to the person/ }), { target: { value: NOTE } });
+          rerender(tree('b'.repeat(64)));
+          expect(dialogNode()).toBeNull();
+          fireEvent.click(screen.getByRole('button', { name: /^Suspend User/i }));
+          expect(screen.getByRole('textbox', { name: /^Note to the person/ })).toHaveValue('');
+        });
+
+        it('starts a fresh draft when the same account is reopened during the exit animation', () => {
+          renderWithProvider(<UserActions pubkey={PUBKEY} />, client());
+          const trigger = screen.getByRole('button', { name: /^Suspend User/i });
+          fireEvent.click(trigger);
+          fireEvent.change(screen.getByRole('textbox', { name: /^Note to the person/ }), { target: { value: NOTE } });
+          fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+          expect(dialogNode()).toHaveAttribute('data-state', 'closed');
+          fireEvent.click(trigger);
+          expect(screen.getByRole('textbox', { name: /^Note to the person/ })).toHaveValue('');
+        });
+      });
+
+      it('discards the draft on an environment switch for the same account', () => {
+        const qc = client();
+        const tree = (env: string) => (
+          <AppContext.Provider value={{ config: { relayUrl: `wss://relay.${env}.test`, apiUrl: `https://api.${env}.test` } } as AppContextType}>
+            <QueryClientProvider client={qc}><TooltipProvider><UserActions pubkey={PUBKEY} /></TooltipProvider></QueryClientProvider>
+          </AppContext.Provider>
+        );
+        const { rerender } = render(tree('staging'));
+        fireEvent.click(screen.getByRole('button', { name: /^Suspend User/i }));
+        fireEvent.change(screen.getByRole('textbox', { name: /^Note to the person/ }), { target: { value: NOTE } });
+        rerender(tree('production'));
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+        rerender(tree('staging'));
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: /^Suspend User/i }));
+        expect(screen.getByRole('textbox', { name: /^Note to the person/ })).toHaveValue('');
+      });
+
+      describe('whether they are told when it ends', () => {
+        const line = /won't be told a length or end date/;
+        const openDialog = () => fireEvent.click(screen.getByRole('button', { name: /^Suspend User/i }));
+
+        it('says they are not while automatic lifting is off', async () => {
+          api.listTimedSuspensions.mockResolvedValue({ suspensions: [], autoLift: false });
+          renderWithProvider(<UserActions pubkey={PUBKEY} />, client());
+          openDialog();
+          expect(await screen.findByText(line)).toBeInTheDocument();
+        });
+
+        it.each([
+          ['it is on', () => api.listTimedSuspensions.mockResolvedValue({ suspensions: [], autoLift: true })],
+          ['that is not known', () => api.listTimedSuspensions.mockRejectedValue(new Error('down'))],
+        ])('claims nothing when %s', async (_name, arrange) => {
+          arrange();
+          const qc = client();
+          renderWithProvider(<UserActions pubkey={PUBKEY} />, qc);
+          openDialog();
+          await waitFor(() => expect(qc.getQueryState([...TIMED_SUSPENSIONS_KEY, 'https://api.test'])?.status).toMatch(/success|error/));
+          expect(screen.queryByText(line)).not.toBeInTheDocument();
+        });
+      });
     });
 
     it('cancelling the dialog suspends nothing', () => {
@@ -2119,5 +2314,36 @@ describe('UserActions suspend and cached banned-event reads', () => {
     await act(async () => { fail(new Error('timed out')); });
     await waitFor(() => expect(isBannedEventReadTainted(qc, API, EVENT)).toBe(true));
     expect(isBannedEventReadTainted(qc, OTHER, EVENT)).toBe(false);
+  });
+});
+
+// The report pane hides its account actions again when it moves to a report whose
+// post's author isn't confirmed. What the group tells the moderator stays.
+describe('UserActions with only undo offered', () => {
+  const group = () => screen.queryByRole('group', { name: 'Account actions' });
+
+  it.each([
+    ['lost track of', () => api.getBulkJobStatus.mockRejectedValue(new Error('Network connection lost')), 'Lost track of the bulk action'],
+    ['finished with problems', () => api.getBulkJobStatus.mockResolvedValue(doneJob('age-gate-all', { failures: ['enumeration:x:y'] })), /The job finished/],
+  ])('still shows a bulk job it %s', async (_, arrange, text) => {
+    arrange();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const tree = (undoOnly: boolean) => (
+      <QueryClientProvider client={qc}>
+        <TooltipProvider><UserActions pubkey={PUBKEY} undoOnly={undoOnly} /></TooltipProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(tree(false));
+    fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+    await screen.findByText(text);
+    rerender(tree(true));
+    expect(screen.getByText(text)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Age Restrict All/i })).not.toBeInTheDocument();
+  });
+
+  // Age Review owns that account's suspension, so there is no Unsuspend here.
+  it('shows no empty group for a suspended account reported as under 16', () => {
+    renderWithProvider(<UserActions pubkey={PUBKEY} undoOnly isSuspended context="report" reportCategory="NS-underageUser" />);
+    expect(group()).not.toBeInTheDocument();
   });
 });

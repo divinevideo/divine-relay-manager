@@ -185,16 +185,17 @@ describe('end_told flag store functions', () => {
     await force(PK, 'active');
     await setEndTold(PK, 1);
     const row = (await getSuspensionRecord(DB, PK))!;
-    await clearEndTold(DB, PK, '2099-01-01T00:00:00.000Z');
+    expect(await clearEndTold(DB, PK, '2099-01-01T00:00:00.000Z')).toBe(false);
     expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(1);
-    await clearEndTold(DB, PK, row.set_at);
+    expect(await clearEndTold(DB, PK, row.set_at)).toBe(true);
     expect((await getSuspensionRecord(DB, PK))!.end_told).toBe(0);
   });
 
   it('clearEndTold resolves without throwing when the database throws', async () => {
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     const broken = { prepare: () => { throw new Error('D1 down'); } } as unknown as D1Database;
-    await expect(clearEndTold(broken, PK, '2026-01-01T00:00:00.000Z')).resolves.toBeUndefined();
+    // True: a failed write does not show that the record was replaced.
+    await expect(clearEndTold(broken, PK, '2026-01-01T00:00:00.000Z')).resolves.toBe(true);
     expect(err).toHaveBeenCalled();
     err.mockRestore();
   });
@@ -410,9 +411,9 @@ describe('lift target (lift_suspended_at)', () => {
     expect(await target()).toBeNull();
   });
 
-  // The end-date route passes the suspended_at it read on the relay. A different one is a newer
+  // The end-date route passes the suspended_at it read on the relay. A later one is a newer
   // suspension the record never saw (its record write failed): the new end is for that one.
-  it('a same-period end change clears the target when the relay lists a different suspension', async () => {
+  it('a same-period end change clears the target when the relay lists a newer suspension', async () => {
     await force(PK, 'active');
     await setTarget('active');
     expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD, relaySuspendedAt: '2026-11-30T13:00:00.000Z' }))
@@ -420,15 +421,130 @@ describe('lift target (lift_suspended_at)', () => {
     expect(await target()).toBeNull();
   });
 
+  // Only a later suspended_at is a newer suspension. An earlier one is a list read still catching
+  // up and one that is not a time names nothing, so neither drops the target; the same time in
+  // another spelling is the same suspension.
   it.each([
     ['the same suspended_at', SA],
+    ['the same time in another spelling', '2026-11-30T12:00:00Z'],
     ['no suspended_at', null],
+    ['an earlier suspended_at', '2026-11-30T11:00:00.000Z'],
+    ['a suspended_at that is not a time', 'yesterday'],
   ])('a same-period end change keeps the target when the relay lists %s', async (_label, read) => {
     await force(PK, 'active');
     await setTarget('active');
     expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD, relaySuspendedAt: read }))
       .toMatchObject({ kind: 'changed', created: false });
     expect(await target()).toBe(SA);
+  });
+});
+
+// A stored target that is not a valid time can never be lifted conditionally (the tick fails it
+// closed and says to set the end date again), so a same-period end change clears it.
+describe('an invalid stored lift target', () => {
+  it.each([['not a time', 'garbage'], ['a day past the end of the month', '2026-11-31T12:00:00.000Z']])(
+    'a same-period end change clears a stored target that is %s', async (_label, bad) => {
+      await force(PK, 'active');
+      await DB.prepare('UPDATE timed_suspensions SET lift_suspended_at = ? WHERE pubkey = ?').bind(bad, PK).run();
+      expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD }))
+        .toMatchObject({ kind: 'changed', created: false });
+      expect((await getSuspensionRecord(DB, PK))!.lift_suspended_at).toBeNull();
+    });
+});
+
+// lift_sent_at records that the timer sent a conditional lift for the stored target, and
+// last_prompted_at when it last asked a moderator to lift by hand. Every moderator write that
+// starts a new period or changes the end (and so resets the attempts and the alert stamp)
+// forgets both: a lift sent before it is no longer evidence, and the new end is prompted afresh.
+describe('lift_sent_at and last_prompted_at', () => {
+  const SA = '2026-11-30T12:00:00.000Z';
+  const stamp = '2026-11-20T00:00:00.000Z';
+  const setSent = (status: string) => DB.prepare(
+    'UPDATE timed_suspensions SET status = ?, lift_suspended_at = ?, lift_sent_at = ?, last_prompted_at = ? WHERE pubkey = ?',
+  ).bind(status, SA, stamp, stamp, PK).run();
+  const stamps = async () => {
+    const row = (await getSuspensionRecord(DB, PK))!;
+    return { lift_sent_at: row.lift_sent_at, last_prompted_at: row.last_prompted_at };
+  };
+  const cleared = { lift_sent_at: null, last_prompted_at: null };
+
+  it('a moderator re-suspend clears both', async () => {
+    await force(PK, 'active');
+    await setSent('active');
+    expect((await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: END2, moderator: MOD2 })).recorded).toBe(true);
+    expect(await stamps()).toEqual(cleared);
+  });
+
+  it('a same-period end change clears both, keeping the target', async () => {
+    await force(PK, 'active');
+    await setSent('active');
+    expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD })).toMatchObject({ created: false });
+    expect(await stamps()).toEqual(cleared);
+    expect((await getSuspensionRecord(DB, PK))!.lift_suspended_at).toBe(SA);
+  });
+
+  it('a new period from Change end date clears both', async () => {
+    await force(PK, 'active');
+    await setSent('already_lifted');
+    expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD })).toMatchObject({ created: true });
+    expect(await stamps()).toEqual(cleared);
+  });
+});
+
+describe('the columns a lift fills in for its restore', () => {
+  const stamp = '2026-11-20T00:00:00.000Z';
+  const setNotice = (status: string) => DB.prepare(`UPDATE timed_suspensions SET status = ?, restore_notice = 'failed',
+    restore_notice_attempts = 1, restore_notice_at = ?, restore_notice_alerted_at = ?, lift_keycast_version = 7 WHERE pubkey = ?`)
+    .bind(status, stamp, stamp, PK).run();
+  const notice = async () => {
+    const row = (await getSuspensionRecord(DB, PK))!;
+    return {
+      restore_notice: row.restore_notice, restore_notice_attempts: row.restore_notice_attempts,
+      restore_notice_at: row.restore_notice_at, restore_notice_alerted_at: row.restore_notice_alerted_at,
+      lift_keycast_version: row.lift_keycast_version,
+    };
+  };
+  const cleared = { restore_notice: null, restore_notice_attempts: 0, restore_notice_at: null, restore_notice_alerted_at: null, lift_keycast_version: null };
+
+  it('a moderator re-suspend of a lifted row resets them, so no resend follows', async () => {
+    await force(PK, 'active');
+    await setNotice('lifted');
+    expect((await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: END2, moderator: MOD2 })).recorded).toBe(true);
+    expect(await notice()).toEqual(cleared);
+  });
+
+  it('a moderator re-suspend of a keycast_pending row resets them', async () => {
+    await force(PK, 'active');
+    await setNotice('keycast_pending');
+    expect((await replaceSuspensionRecord(DB, { pubkey: PK, endsAt: END2, moderator: MOD2 })).recorded).toBe(true);
+    expect(await notice()).toEqual(cleared);
+  });
+
+  it('a new period from Change end date on a lifted row resets them', async () => {
+    await force(PK, 'active');
+    await setNotice('lifted');
+    expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD })).toMatchObject({ created: true });
+    expect(await notice()).toEqual(cleared);
+  });
+
+  // The same suspension with a new end: the version belongs with the lift attempt that is forgotten.
+  it('Change end date on an active row forgets the Keycast version of an earlier lift attempt', async () => {
+    await force(PK, 'active');
+    await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
+    expect(await changeSuspensionEnd(DB, { pubkey: PK, endsAt: END2, moderator: MOD })).toMatchObject({ created: false });
+    expect((await getSuspensionRecord(DB, PK))!.lift_keycast_version).toBeNull();
+  });
+
+  it('casSuspensionRecord writes them', async () => {
+    await force(PK, 'active');
+    expect(await casSuspensionRecord(DB, PK, 3, {
+      restore_notice: 'sending', restore_notice_attempts: 1, restore_notice_at: stamp, restore_notice_alerted_at: stamp,
+      lift_keycast_version: 9,
+    })).toBe(true);
+    expect(await notice()).toEqual({
+      restore_notice: 'sending', restore_notice_attempts: 1, restore_notice_at: stamp, restore_notice_alerted_at: stamp,
+      lift_keycast_version: 9,
+    });
   });
 });
 

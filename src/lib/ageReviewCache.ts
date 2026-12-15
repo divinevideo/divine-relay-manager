@@ -8,6 +8,10 @@ import { TERMINAL_STATES, type AgeReviewCase } from "../../shared/age-review";
 export interface AgeReviewListParams {
   state?: string;
   age_band?: string;
+  /** A search (POST /api/age-review/search). It spans every state and band, so
+   * it carries no state or band and every case "belongs": an action updates
+   * its row in place rather than dropping it. */
+  q?: string;
 }
 
 /** Whether `c` belongs in a list fetched with `params` (client-side mirror

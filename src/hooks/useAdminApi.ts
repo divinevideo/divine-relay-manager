@@ -5,6 +5,7 @@ import { useMemo } from 'react';
 import { useAppContext } from '@/hooks/useAppContext';
 import * as adminApi from '@/lib/adminApi';
 import type { SuspensionDuration, UnbanSuspensionChoice } from '../../shared/suspension';
+import type { SuspensionMessage } from '../../shared/suspension-message';
 
 /**
  * Hook that provides admin API functions pre-bound to the current environment's apiUrl.
@@ -117,13 +118,13 @@ function buildAttributionApi(apiUrl: string, loginToken?: string) {
       adminApi.banEvent(apiUrl, eventId, reason, login),
     allowEvent: (eventId: string) =>
       adminApi.allowEvent(apiUrl, eventId, login),
-    // The choice, the shown timer version and the duration are forwarded as given:
+    // The choice, the shown timer version, the duration and the message are forwarded as given:
     // undefined sends no field; the version's null (no timer shown) and
     // suspendPubkey's null (an explicit open end) are sent.
     unbanPubkey: (pubkey: string, suspensionChoice?: UnbanSuspensionChoice, suspensionVersion?: number | null) =>
       adminApi.unbanPubkey(apiUrl, pubkey, { ...login, suspensionChoice, suspensionVersion }),
-    suspendPubkey: (pubkey: string, reason?: string, duration?: SuspensionDuration | null) =>
-      adminApi.suspendPubkey(apiUrl, pubkey, reason, { ...login, duration }),
+    suspendPubkey: (pubkey: string, reason?: string, duration?: SuspensionDuration | null, message?: SuspensionMessage) =>
+      adminApi.suspendPubkey(apiUrl, pubkey, reason, { ...login, duration, message }),
     changeSuspensionEnd: (pubkey: string, duration: SuspensionDuration) =>
       adminApi.changeSuspensionEnd(apiUrl, pubkey, duration, login),
     unsuspendPubkey: (pubkey: string) =>
@@ -202,6 +203,10 @@ function buildReadApi(apiUrl: string, relayUrl: string) {
     // Timed (auto-expiring) suspensions still in force.
     listTimedSuspensions: () => adminApi.listTimedSuspensions(apiUrl),
 
+    // The suspend dialog's message preview. A POST, but it writes nothing.
+    previewSuspensionMessage: (pubkey: string, suspension: Parameters<typeof adminApi.previewSuspensionMessage>[2]) =>
+      adminApi.previewSuspensionMessage(apiUrl, pubkey, suspension),
+
     // Server-side relay queries (replaces browser WebSocket for freshness)
     fetchReportsByTarget: (target: { event: string } | { pubkey: string }) =>
       adminApi.fetchReportsByTarget(apiUrl, target),
@@ -255,6 +260,8 @@ function buildReadApi(apiUrl: string, relayUrl: string) {
       adminApi.getAgeReviewFunnel(apiUrl, ageBand),
     getAgeReviewCaseCounts: (params?: { age_band?: string }) =>
       adminApi.getAgeReviewCaseCounts(apiUrl, params),
+    searchAgeReviewCases: (query: string) =>
+      adminApi.searchAgeReviewCases(apiUrl, query),
     getAgeReviewCase: (caseId: string) =>
       adminApi.getAgeReviewCase(apiUrl, caseId),
     getActiveAgeReviewCase: (pubkey: string) =>

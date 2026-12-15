@@ -1,0 +1,81 @@
+{
+  "stack": "node",
+  "instance": "standard-4",
+  "setup": [
+    "npm ci --ignore-scripts",
+    "npm --prefix worker ci --legacy-peer-deps --ignore-scripts"
+  ],
+  "checks": [
+    {
+      "name": "root-test",
+      "command": "npm run test",
+      "kind": "unit",
+      "timeoutMs": 300000
+    },
+    {
+      "name": "worker-typecheck",
+      "command": "npm --prefix worker run typecheck",
+      "paths": [
+        "worker/**",
+        "shared/**"
+      ],
+      "timeoutMs": 180000
+    },
+    {
+      "name": "worker-test",
+      "command": "npm --prefix worker run test:run",
+      "paths": [
+        "worker/**",
+        "shared/**"
+      ],
+      "kind": "unit",
+      "timeoutMs": 300000
+    }
+  ],
+  "rules": [
+    {
+      "path": ".coding-box/rules.md",
+      "paths": [
+        "src/**",
+        "worker/**",
+        "shared/**",
+        "eslint-rules/**",
+        "scripts/**",
+        "package.json",
+        "package-lock.json",
+        ".npmrc",
+        "eslint.config.js",
+        "vite.config.ts",
+        "tsconfig*.json"
+      ],
+      "description": "Root frontend and Cloudflare Worker Vitest/D1 setup, offline checks, and protected configs for divine-relay-manager."
+    }
+  ],
+  "protectedTestPaths": [
+    "package.json",
+    "package-lock.json",
+    ".npmrc",
+    "eslint.config.js",
+    "eslint-rules/**",
+    "vite.config.ts",
+    "tsconfig.json",
+    "tsconfig.app.json",
+    "tsconfig.node.json",
+    "tsconfig.shared.json",
+    "tsconfig.shared.test.json",
+    "scripts/check-shared-isolation.mjs",
+    "scripts/*.test.ts",
+    "src/test/**",
+    "src/**/*.test.ts",
+    "src/**/*.test.tsx",
+    "shared/**/*.test.ts",
+    "worker/package.json",
+    "worker/package-lock.json",
+    "worker/tsconfig.json",
+    "worker/tsconfig.test.json",
+    "worker/vitest*.config.ts",
+    "worker/src/test-helpers/**",
+    "worker/src/**/*.test.ts",
+    "worker/test/**/*.ts"
+  ]
+}

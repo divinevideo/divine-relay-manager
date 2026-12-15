@@ -441,6 +441,27 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     WHERE unbound_at IS NULL AND subject_id IN (
       SELECT subject_id FROM protected_minor_subjects WHERE classification_state = 'cleared')`).run();
 
+  // Keep clearance evidence with each case, on that case's existing retention
+  // schedule, so deleting registry history cannot revive an old exclusion.
+  try {
+    await db.prepare(`ALTER TABLE age_review_cases ADD COLUMN discovery_clearance_recorded INTEGER NOT NULL DEFAULT 0 CHECK (discovery_clearance_recorded IN (0, 1))`).run();
+  } catch (error) {
+    if (!String(error).includes('duplicate column name')) throw error;
+  }
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_protected_minor_pubkey_history
+    ON protected_minor_account_bindings(pubkey)`).run();
+  // Idempotent repair for retained clearances; a newer active lifecycle or a
+  // later approval must never inherit an older clearance marker.
+  await db.prepare(`UPDATE age_review_cases SET discovery_clearance_recorded = 1
+    WHERE discovery_clearance_recorded = 0 AND state = 'cleared'
+      AND EXISTS (SELECT 1 FROM protected_minor_account_bindings b
+        JOIN protected_minor_subjects s ON s.subject_id = b.subject_id
+        WHERE b.pubkey = age_review_cases.pubkey AND s.classification_state = 'cleared'
+          AND julianday(s.cleared_at) >= julianday(age_review_cases.updated_at))
+      AND NOT EXISTS (SELECT 1 FROM protected_minor_account_bindings b
+        JOIN protected_minor_subjects s ON s.subject_id = b.subject_id
+        WHERE b.pubkey = age_review_cases.pubkey AND s.classification_state = 'active')`).run();
+
   await db.prepare(`CREATE TABLE IF NOT EXISTS protected_minor_provisioning_tombstones (
     provisioning_operation_id TEXT PRIMARY KEY,
     kind TEXT NOT NULL CHECK (kind IN ('onboarding', 'replacement')),
@@ -535,11 +556,76 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     if (!String(error).includes('duplicate column name')) throw error;
   }
 
+  // What the moderator told the person when suspending them. Its own table because several reads
+  // select every column of moderation_decisions, the Zendesk sidebar's included, and only the
+  // account's own history should show the note. Retention deletes the note after a year. Keep in
+  // sync with migration 0027.
+  await db.prepare(`CREATE TABLE IF NOT EXISTS suspension_messages (
+    decision_id INTEGER PRIMARY KEY REFERENCES moderation_decisions(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL,
+    qualifier TEXT,
+    ban_warning INTEGER NOT NULL DEFAULT 0,
+    note TEXT
+  )`).run();
+
   // The relay suspension a lift targets, so the lift removes only that one. Keep in sync with migration 0024.
   try {
     await db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN lift_suspended_at TEXT`).run();
   } catch (error) {
     if (!String(error).includes('duplicate column name')) throw error;
+  }
+
+  // When the timer sent a conditional lift for the stored target, and when it last prompted a
+  // manual lift. Keep in sync with migration 0025 (same columns, same order, same copy).
+  try {
+    await db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN lift_sent_at TEXT`).run();
+  } catch (error) {
+    if (!String(error).includes('duplicate column name')) throw error;
+  }
+  // Check for the column without starting a write transaction on an upgraded database, and without
+  // reading error text to decide whether it is missing: every route behind ensureSchemaOnce fails if
+  // this throws. The read below succeeds on every call once the column exists. Only when it fails
+  // is the column list consulted (PRAGMA table_info, the statement form D1 documents as supported):
+  // a missing column is added, and any other failure is raised as it was. The one error text still
+  // matched is the duplicate-column swallow for a concurrent upgrade below, and it heals itself: if
+  // that wording ever differed, only that call would throw, and the next call's read would find the
+  // column the other worker added.
+  let promptColumnMissing = false;
+  try {
+    await db.prepare(`SELECT last_prompted_at FROM timed_suspensions LIMIT 0`).run();
+  } catch (probeError) {
+    const { results: columns } = await db.prepare(`PRAGMA table_info(timed_suspensions)`).all<{ name: string }>();
+    if (columns.some(column => column.name === 'last_prompted_at')) throw probeError;
+    promptColumnMissing = true;
+  }
+  if (promptColumnMissing) {
+    // Add and backfill in one transaction so a retry or concurrent caller sees both changes. A
+    // concurrent caller that added the column after the check fails this batch on the duplicate
+    // ALTER; its own copy then stands, and this batch's copy rolls back with it.
+    try {
+      await db.batch([
+        db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN last_prompted_at TEXT`),
+        db.prepare(`UPDATE timed_suspensions SET last_prompted_at = last_alerted_at WHERE last_alerted_at IS NOT NULL`),
+      ]);
+    } catch (upgradeError) {
+      if (!String(upgradeError).includes('duplicate column name: last_prompted_at')) throw upgradeError;
+    }
+  }
+
+  // What became of the timer's restored message for a lift, and the Keycast status_version the lift
+  // was based on. Keep in sync with migration 0028 (same columns, same order, same DDL).
+  for (const column of [
+    `restore_notice TEXT CHECK (restore_notice IS NULL OR restore_notice IN ('sending','sent','failed','unconfirmed','withheld'))`,
+    'restore_notice_attempts INTEGER NOT NULL DEFAULT 0',
+    'restore_notice_at TEXT',
+    'restore_notice_alerted_at TEXT',
+    'lift_keycast_version INTEGER',
+  ]) {
+    try {
+      await db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN ${column}`).run();
+    } catch (error) {
+      if (!String(error).includes('duplicate column name')) throw error;
+    }
   }
 
   // Relay Manager's own copy of reports, plus resolution labels. Keep in sync with migration 0022.

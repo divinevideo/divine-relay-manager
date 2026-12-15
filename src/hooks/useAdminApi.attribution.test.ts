@@ -217,6 +217,17 @@ describe('timed suspension arguments reach the request', () => {
     expect(JSON.parse(sentBodies()[0])).not.toHaveProperty('suspension');
   });
 
+  it('suspendPubkey sends the message beside the duration, and the note nowhere else', async () => {
+    const { result } = renderHook(() => useAdminApi());
+    const message = { reason: 'other', qualifier: 'follows_earlier', banWarning: true, note: 'Line one\n\nLine two' } as const;
+    await result.current.asModerator(TOKEN).suspendPubkey(PK, 'Suspended by moderator', null, message);
+    expect(JSON.parse(sentBodies()[0])).toEqual({
+      method: 'suspendpubkey', params: [PK, 'Suspended by moderator'], suspension: { duration: null, message },
+    });
+    expect(sentHeaders()[0][HEADER]).toBe(TOKEN);
+    expect(sentUrls()).toEqual([`${API_URL}/api/relay-rpc`]);
+  });
+
   it('unbanPubkey forwards the suspension choice', async () => {
     const { result } = renderHook(() => useAdminApi());
     await result.current.asModerator(TOKEN).unbanPubkey(PK, 'end_now');

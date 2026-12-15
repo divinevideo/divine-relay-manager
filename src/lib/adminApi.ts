@@ -20,12 +20,14 @@ import {
   extractMediaHashes as extractSharedMediaHashes,
   type MediaFiles,
 } from "../../shared/media-hashes";
-import type { AgeReviewCaseResponse } from "../../shared/age-review";
+import type { AgeReviewCaseResponse, AgeReviewSearchResponse } from "../../shared/age-review";
 import { REOPENED_ACTION, type HandlingRow } from "../../shared/handling";
 import type { SexualCase } from "../../shared/sexual-quarantine";
 import type {
   SuspensionDuration, TimedSuspensionList, TimedSuspensionView, UnbanSuspensionChoice, UnbanSuspensionState,
 } from "../../shared/suspension";
+import type { SuspensionMessage } from "../../shared/suspension-message";
+import { readPreviewFailure, type PreviewFailure, type SuspensionPreviewAnswer } from '../../shared/suspension-preview';
 import { handleLoginRefusal, isModeratorLoginRequired } from "./moderatorLoginRequired";
 import type {
   SuspendedAccountRequest,
@@ -259,13 +261,13 @@ async function apiRequest<T>(
   // `prompt`: whether a refused login raises the app's sign-in prompt. Defaults
   // to `mutates`, so writes do and reads do not. A POST that is a read (the
   // suspended-content viewer) passes false.
-  opts?: { timeoutMs?: number; prompt?: boolean } & LoginOpts
+  opts?: { timeoutMs?: number; prompt?: boolean; readOnly?: boolean } & LoginOpts
 ): Promise<T> {
   if (!apiUrl) {
     throw new ApiError('No relay selected. Go to Settings to choose an environment.');
   }
   const label = `Request to ${endpoint}`;
-  const mutates = method !== 'GET';
+  const mutates = method !== 'GET' && !opts?.readOnly;
   const prompt = opts?.prompt ?? mutates;
   const timeoutMs = opts?.timeoutMs ?? API_TIMEOUT_MS;
   const response = await fetchWithTimeout(`${apiUrl}${endpoint}`, {
@@ -618,8 +620,15 @@ export interface SuspendOutcome {
   /** The suspension record was written, including when the suspension has no end date. */
   recorded: boolean;
   decisionRecorded: boolean;
+  /**
+   * Whether the worker confirmed saving the message in the account's history.
+   * Independent of delivery. Absent when the request has no message or the worker predates this field.
+   */
+  messageRecorded?: boolean;
 }
 
+// `message` is what the person is told, and is sent only beside a duration. Its note goes
+// nowhere but suspension.message: the relay stores `params`.
 // `duration` undefined sends no `suspension` field (today's suspend); null sends
 // `{ duration: null }`, an explicit open end; a duration sets a timed suspension.
 // A response without `suspension` (a worker that predates timed suspensions)
@@ -628,20 +637,21 @@ export async function suspendPubkey(
   apiUrl: string,
   pubkey: string,
   reason?: string,
-  opts?: LoginOpts & { duration?: SuspensionDuration | null },
+  opts?: LoginOpts & { duration?: SuspensionDuration | null; message?: SuspensionMessage },
 ): Promise<SuspendOutcome> {
-  const { duration, ...login } = opts ?? {};
+  const { duration, message, ...login } = opts ?? {};
   const data = await postRelayRpc(apiUrl, {
     method: 'suspendpubkey',
     params: [pubkey, reason || 'Suspended via admin'],
-    ...(duration !== undefined && { suspension: { duration } }),
+    ...(duration !== undefined && { suspension: { duration, ...(message && { message }) } }),
   }, login);
-  const raw = data.suspension as { endsAt?: unknown; recorded?: unknown; decisionRecorded?: unknown } | undefined;
+  const raw = data.suspension as { endsAt?: unknown; recorded?: unknown; decisionRecorded?: unknown; messageRecorded?: unknown } | undefined;
   if (!raw || typeof raw !== 'object') return { endsAt: null, recorded: false, decisionRecorded: false };
   return {
     endsAt: typeof raw.endsAt === 'string' ? raw.endsAt : null,
     recorded: raw.recorded === true,
     decisionRecorded: raw.decisionRecorded === true,
+    ...(typeof raw.messageRecorded === 'boolean' && { messageRecorded: raw.messageRecorded }),
   };
 }
 
@@ -661,6 +671,33 @@ export async function changeSuspensionEnd(
     throw new ApiError(data.error || 'Could not change the suspension end');
   }
   return { endsAt: data.endsAt, decisionRecorded: data.decisionRecorded === true };
+}
+
+/**
+ * Asks the worker for the message a suspend with these choices would send. A read, so a login
+ * refusal raises no sign-in prompt. An answer that can't be read is a relay-manager error.
+ * A rejection is for previewFailureFrom to name.
+ */
+export async function previewSuspensionMessage(
+  apiUrl: string,
+  pubkey: string,
+  suspension: { duration: SuspensionDuration | null; message: SuspensionMessage },
+): Promise<SuspensionPreviewAnswer> {
+  const data = await apiRequest<unknown>(
+    apiUrl, '/api/suspensions/message-preview', 'POST', { pubkey, suspension }, { readOnly: true });
+  const { text, unavailable } = (typeof data === 'object' && data !== null ? data : {}) as { text?: unknown; unavailable?: unknown };
+  return typeof text === 'string' ? { text } : { unavailable: readPreviewFailure(unavailable) };
+}
+
+/**
+ * Names what went wrong when previewSuspensionMessage rejects. Takes only the status from the
+ * error, never its text: the moderator sends the result on.
+ */
+export function previewFailureFrom(error: unknown): PreviewFailure {
+  if (error instanceof ApiError && error.statusCode !== undefined) return { cause: 'worker_status', status: error.statusCode };
+  // An answer came, but it was not JSON, e.g. a sign-in page.
+  if (error instanceof SyntaxError) return { cause: 'internal' };
+  return { cause: 'worker_no_answer' };
 }
 
 export async function listTimedSuspensions(apiUrl: string): Promise<TimedSuspensionList> {
@@ -756,12 +793,29 @@ export async function fetchReportsByTarget(
 // lookup adds from outside the feed has no arrival here; the lookup carries
 // its own (fetchReportsByTarget), and the queue dates it by those.
 //
-// `truncated` means the worker's walk over the relay's reports stopped at its
-// page bound, so older reports may be missing. The response's `counts` are
-// deliberately not read: every number the queue shows is counted from the
-// rows it renders. Nor is `resolution_truncated`: the queue's own label read
-// (/api/resolution-label-targets) walks the same labels with the same pager
-// and cap, so it is truncated exactly when this is, and already says so.
+// `truncated` is about reports: the worker's walk over the relay's reports
+// stopped at its page bound, so older reports may be missing. Reports always
+// come from the relay, so the label source does not change it. The response's
+// `counts` are deliberately not read: every number the queue shows is counted
+// from the rows it renders. Nor is `resolution_truncated`, which is about
+// labels: the queue takes its label coverage from its own label poll
+// (/api/resolution-label-targets) and that poll's `truncated`. The feed and the
+// poll pick their label sources separately, per request, so around a source
+// change (a switch-on, a decertify, a recertify) they can differ for one cycle:
+// the feed built from Relay Manager's copy (never truncated) while the poll
+// walked a truncated relay, or the reverse. The reports flag is not affected.
+//
+// A label source that cannot be read answers 502. With nothing loaded yet the
+// queue shows its blocking error; on a later poll it keeps its last good data
+// and marks the source stale.
+//
+// Each request picks its label source on its own, so the queue and history can
+// differ whenever the source changes (a switch-on, a decertify, a recertify).
+// That is accepted, but not fail-safe: a label held only in the copy (the relay
+// no longer serves it) keeps its report out of the queue while the queue reads
+// the copy, and out of resolved history while history reads the relay. The
+// queue re-reads on its next poll, but loaded history pages are not re-read, so
+// such a report stays out of history until history is reloaded.
 export interface ReportsNeedingAttention {
   events: NostrEvent[];
   truncated: boolean;
@@ -1219,6 +1273,8 @@ export interface ModerationDecision {
   moderator_pubkey?: string;
   report_id?: string;
   created_at: string;
+  /** What the moderator chose to tell the person, on a suspend that came with a message. Only getDecisions returns it. */
+  suspension_message?: SuspensionMessage;
 }
 
 // Log a moderation decision
@@ -1863,6 +1919,16 @@ export async function getAgeReviewCases(
   if (params?.age_band) query.set('age_band', params.age_band);
   const qs = query.toString();
   return apiRequest<AgeReviewCasesResponse>(apiUrl, `/api/age-review/cases${qs ? `?${qs}` : ''}`, 'GET');
+}
+
+/** Server-side search over every age-review case by pubkey, npub or stored
+ * name (#446). Server-side because the case list is capped (#254). */
+export async function searchAgeReviewCases(
+  apiUrl: string,
+  query: string,
+): Promise<AgeReviewSearchResponse> {
+  // Put the search term in the body so request URLs do not contain case names or pubkeys.
+  return apiRequest<AgeReviewSearchResponse>(apiUrl, '/api/age-review/search', 'POST', { q: query }, { readOnly: true });
 }
 
 /** Per-state case counts for the age-review queue, server-computed over the

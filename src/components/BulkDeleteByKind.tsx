@@ -75,6 +75,9 @@ interface BulkDeleteByKindProps {
    *  account's events from every listing, so its counts read as zero. */
   isBanned?: boolean | null;
   isSuspended?: boolean | null;
+  /** Hide the button and close the dialog: the host hasn't confirmed this is the
+   *  right account. Kept mounted meanwhile, so a running job is still followed. */
+  withheld?: boolean;
 }
 
 // What the moderator confirmed when the job started: the count and the kind.
@@ -148,7 +151,7 @@ function describeOutcome(job: BulkJob, expected: ExpectedCount | undefined, cont
   };
 }
 
-export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorToken, isBanned, isSuspended }: BulkDeleteByKindProps) {
+export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorToken, isBanned, isSuspended, withheld = false }: BulkDeleteByKindProps) {
   const api = useAdminApi();
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -156,6 +159,7 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
 
   const [selectedKind, setSelectedKind] = useState<string>("34235"); // Default to Addressable Video
   const [dialogOpen, setDialogOpen] = useState(false);
+  if (withheld && dialogOpen) setDialogOpen(false);
   const [reason, setReason] = useState("");
   // True from the click until the enqueue settles, so a second click before
   // the enqueue shows as pending cannot start a second job.
@@ -266,6 +270,8 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
   const countError = countsQuery.error instanceof ApiError && countsQuery.error.code === "timeout"
     ? "Counting this account's events took too long. Close and reopen this dialog to try again. Delete is unavailable until the count loads."
     : `Could not count this account's events${countsQuery.error instanceof Error ? `: ${countsQuery.error.message}` : ""}. Delete is unavailable until the count loads.`;
+
+  if (withheld) return null;
 
   return (
     <AlertDialog open={dialogOpen} onOpenChange={setDialogOpen}>

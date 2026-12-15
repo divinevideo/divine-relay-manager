@@ -84,12 +84,16 @@ export async function pageResolutionLabels(
 
 export const SIGNER_UNAVAILABLE = 'Worker signing key unavailable: cannot verify resolution labels';
 
-// The one relay read for resolution-label targets: kind 1985, tagged
-// `moderation/resolution`. /api/resolution-label-targets (the client's label
-// source) and the worker's needs-attention and resolved-history reads (via
-// readResolutionKeys) all call this, so the reads that decide what a label
-// resolved cannot drift apart. The legacy
-// raw endpoint /api/resolution-labels queries the relay separately.
+// The relay read for resolution-label targets: kind 1985, tagged
+// `moderation/resolution`. It is one of two label sources. Each request picks
+// its source once (resolveLabelSource) and reads it through readLabelTargets,
+// which calls this for the relay and readLabelTargetsFromIndex for Relay
+// Manager's own copy. /api/resolution-label-targets and the needs-attention and
+// resolved-history reads (via readResolutionKeys) all go through readLabelTargets,
+// so they reduce labels the same way. Each request still picks its own source,
+// so two requests can read different ones around a switch-on, a decertify or a
+// recertify. The legacy raw endpoint /api/resolution-labels queries the relay
+// separately.
 //
 // Only labels signed by the worker's own key count (`signer`). Relay Manager
 // publishes every resolution label itself, so a label from any other account is

@@ -8,7 +8,7 @@ import { isHumanHandling } from '../../shared/handling';
 import { DURATION_ERROR, formatSuspensionEnd, suspensionEndsAt } from '../../shared/suspension';
 import { emptyManagementState, managementFake, suspension, type ManagementState } from '../src/test-helpers/management-fake';
 import { markEndTold, runTimedSuspensionTick } from '../src/timed-suspensions';
-import { liveSuspensionIo } from '../src/timed-suspensions-io';
+import { liveSuspensionIo, tickSuspensionIo } from '../src/timed-suspensions-io';
 
 const TEST_NSEC = 'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5';
 const PK = 'c3'.repeat(32);
@@ -256,8 +256,8 @@ describe('suspendpubkey with an end time', () => {
   });
 
   // F12's narrow race: the timer claims the row while the relay suspend is in flight. Its lift
-  // is conditional, so it normally will not lift this suspend, but it can when its relay read
-  // came after this suspend landed, so neither text promises it. The claim is left alone, the moderator gets the same 409 as
+  // is conditional, so it normally will not lift this suspend, but a suspend
+  // within a minute of the record's last change can be, so neither text promises it. The claim is left alone, the moderator gets the same 409 as
   // the pre-check, nothing is sent to the person or Keycast, the history says what happened,
   // and the team is alerted to check the account.
   it.each([
@@ -303,6 +303,56 @@ describe('suspendpubkey with an end time', () => {
     expect(fake.alerts[0]).toContain('restored message');
     expect(fake.alerts[0]).not.toContain('may undo');
     expect(errors.mock.calls.some(c => String(c[0]).includes('lifting') && String(c[0]).includes(PK))).toBe(true);
+  });
+});
+
+// A re-suspend over an overdue timer, whose new record the tick cannot see yet (or ever). The old
+// end date must not lift the new suspension.
+describe('a re-suspend the timer\'s record does not know about', () => {
+  const OLD = '2026-01-01T00:00:00.000Z';
+  const overdue = async () => {
+    await seedRecord('active', '2026-01-02T00:00:00.000Z');
+    await DB.prepare('UPDATE timed_suspensions SET set_at = ? WHERE pubkey = ?').bind(OLD, PK).run();
+  };
+  const tick = () => runTimedSuspensionTick(
+    { DB, ENVIRONMENT: 'test', TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'true' },
+    liveSuspensionIo(env(), async () => { throw new Error('the tick must not notify'); }),
+  );
+  const suspended = () => setup({ suspended: new Map([[PK, suspension('policy', OLD)]]), keycast: new Map([[PK, 'suspended']]) });
+
+  it('lands on the relay but answers an error: the old end date lifts nothing', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fake = suspended();
+    await overdue();
+    fake.state.before = { suspendpubkey: async () => {
+      fake.state.suspended.set(PK, suspension('policy', new Date().toISOString()));
+    } };
+    fake.state.fail = { suspendpubkey: true };
+    const res = await rpc({ method: 'suspendpubkey', params: [PK, 'policy'], suspension: { duration: THREE_DAYS } });
+    expect(res.status).toBe(400);
+
+    const summary = await tick();
+
+    expect(summary).toMatchObject({ lifted: 0, failed: 1 });
+    expect(fake.state.suspended.has(PK)).toBe(true);
+    expect(fake.keycastPuts).toEqual([]);
+  });
+
+  it('lands, then a whole tick runs before its record is saved: it stays suspended until the new end', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fake = suspended();
+    await overdue();
+    fake.state.before = { suspendpubkey: async () => {
+      fake.state.suspended.set(PK, suspension('policy', new Date().toISOString()));
+      await tick();
+    } };
+    const res = await rpc({ method: 'suspendpubkey', params: [PK, 'policy'], suspension: { duration: THREE_DAYS } });
+
+    expect(res.status).toBe(200);
+    // The fake suspends again when it answers, so the proof is that no lift was ever sent.
+    expect(fake.relayWrites().map(c => c.method)).toEqual(['suspendpubkey']);
+    expect(await record()).toMatchObject({ status: 'active', ends_at: (res.json.suspension as { endsAt: string }).endsAt });
+    expect(fake.keycastPuts.map(k => k.status)).toEqual(['suspended']);
   });
 });
 
@@ -441,6 +491,8 @@ describe('unsuspendpubkey and the timer', () => {
     expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_RESTORED', recipientPubkey: PK });
     expect('endsAt' in fake.notifies[0]).toBe(false);
     expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', actor: MOD }]);
+    // Unconditional: neither precondition rides on a moderator's restore.
+    expect(fake.keycastBodies.map(b => JSON.parse(b))).toEqual([{ status: 'active', actor: MOD }]);
     expect(fake.state.keycast.get(PK)).toBe('active');
   });
 
@@ -931,10 +983,10 @@ describe('unbanpubkey and a running suspension', () => {
     expect(await decisions()).toHaveLength(0);
   });
 
-  it('resume leaves an unchanged end alone: changed_by and changed_at stay as they were', async () => {
+  it.each([undefined, 'resume'])('resume leaves an unchanged end alone: changed_by and changed_at stay as they were (choice %s)', async (choice) => {
     suspendedSetup();
     await seedRecord('active', FUTURE_END);
-    await unban();
+    await unban(choice);
     const row = await DB.prepare('SELECT changed_by, changed_at FROM timed_suspensions WHERE pubkey = ?').bind(PK)
       .first<{ changed_by: string | null; changed_at: string | null }>();
     expect(row).toEqual({ changed_by: null, changed_at: null });
@@ -1104,6 +1156,88 @@ describe('unbanpubkey and a running suspension', () => {
     expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENSION_CHANGED', recipientPubkey: PK, endsAt: FUTURE_END });
   });
 
+  // An explicit Resume that tells the person an end date adopts the suspension the relay lists,
+  // even one the record predates: otherwise the timer would refuse to keep the date just told.
+  it.each([
+    ['an older lift target', '2026-11-30T12:00:00.000Z'],
+    ['no lift target', null],
+  ])('a resumed end is kept for a suspension newer than the record (%s)', async (_label, target) => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord('cancelled_ban', FUTURE_END, 0, target);
+    await DB.prepare('UPDATE timed_suspensions SET set_at = ? WHERE pubkey = ?').bind('2026-11-30T12:00:00.000Z', PK).run();
+    await unban('resume');
+    expect(fake.notifies).toEqual([expect.objectContaining({ endsAt: FUTURE_END })]);
+    const row = await DB.prepare('SELECT changed_by, changed_at FROM timed_suspensions').first<{ changed_by: string; changed_at: string }>();
+    expect(row!.changed_by).toBe(MOD);
+
+    const io = liveSuspensionIo(env(), async () => true);
+    const summary = await runTimedSuspensionTick({ DB, ENVIRONMENT: 'test', TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'true' }, io,
+      new Date(new Date(FUTURE_END).getTime() + 60_000));
+    expect(summary.lifted).toBe(1);
+    expect(fake.state.suspended.has(PK)).toBe(false);
+  });
+
+  const beforeTheSuspension = () =>
+    DB.prepare('UPDATE timed_suspensions SET set_at = ? WHERE pubkey = ?').bind('2026-11-30T12:00:00.000Z', PK).run();
+  const changedStamps = () => DB.prepare('SELECT changed_by, changed_at FROM timed_suspensions WHERE pubkey = ?').bind(PK).first();
+
+  // Nobody chose the old end for the newer suspension and the tick will refuse it, so the person is
+  // not told it, a date they were told is withdrawn, and neither the answer nor the history states it.
+  it.each([
+    ['cancelled_ban', 0], ['cancelled_ban', 1], ['active', 0], ['active', 1],
+  ])('a choice-less unban does not give the old end to a suspension newer than the record (%s, end_told %i)', async (status, endTold) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord(status, FUTURE_END, endTold);
+    await beforeTheSuspension();
+    const res = await unban();
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
+    expect(fake.notifies).toHaveLength(endTold);
+    if (endTold) {
+      expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENSION_CHANGED', endDateWithdrawn: true });
+      expect('endsAt' in fake.notifies[0]).toBe(false);
+    }
+    expect((await decisions()).map(d => d.reason)).toEqual(status === 'cancelled_ban'
+      ? ['Unbanned; suspension resumed with no end date (no choice sent; the ban had paused the timer)'] : []);
+    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, end_told: 0 });
+    expect(await changedStamps()).toEqual({ changed_by: null, changed_at: null });
+
+    const io = liveSuspensionIo(env(), async () => true);
+    const summary = await runTimedSuspensionTick({ DB, ENVIRONMENT: 'test', TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'true' }, io,
+      new Date(new Date(FUTURE_END).getTime() + 60_000));
+    expect(summary).toMatchObject({ lifted: 0, failed: 1 });
+    expect(fake.state.suspended.has(PK)).toBe(true);
+  });
+
+  // The stored target names the listed suspension, so the tick will lift it at this end.
+  it('a choice-less unban still tells the end when the lift target is the listed suspension, newer than the record', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord('active', FUTURE_END, 0, '2026-11-30T13:00:00.000Z');
+    await beforeTheSuspension();
+    const res = await unban();
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(fake.notifies).toEqual([expect.objectContaining({ endsAt: FUTURE_END })]);
+    expect(await record()).toMatchObject({ end_told: 1 });
+  });
+
+  it.each([
+    ['lifting is off', 'false', FUTURE_END, null],
+    ['the end has passed', 'true', PAST_END, null],
+    ['lifting is off and the target was not a valid time', 'false', FUTURE_END, '2026-11-31T12:00:00.000Z'],
+  ])('resume tells no date, so it does not adopt a suspension newer than the record: %s', async (_label, autoLift, endsAt, target) => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
+    await seedRecord('active', endsAt, 0, target);
+    await beforeTheSuspension();
+    const res = await rpc({ method: 'unbanpubkey', params: [PK], suspensionChoice: 'resume' }, envWithAutoLift(autoLift));
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
+    expect((await decisions()).map(d => d.reason)).toEqual(['Unbanned; suspension resumed with no end date']);
+    expect(fake.notifies).toEqual([]);
+    expect(await changedStamps()).toEqual({ changed_by: null, changed_at: null });
+  });
+
   it('resume keeps the lift target when the relay lists the same suspension', async () => {
     const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T12:00:00.000Z')]]) });
     await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
@@ -1112,6 +1246,92 @@ describe('unbanpubkey and a running suspension', () => {
     expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
     expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, lift_suspended_at: '2026-11-30T12:00:00.000Z' });
     expect(fake.notifies.map(n => n.action)).toEqual(['ACCOUNT_SUSPENSION_CHANGED']);
+  });
+
+  // Restarting a timer the ban had paused resets its attempts and alert stamp, so it also forgets
+  // a lift sent before the ban and the last manual-lift prompt. An active record whose older
+  // target is cleared for a newer suspension forgets the sent lift with it.
+  it.each([
+    ['cancelled_ban', '2026-11-30T12:00:00.000Z', { lift_sent_at: null, last_prompted_at: null }],
+    ['active', '2026-11-30T11:00:00.000Z', { lift_sent_at: null, last_prompted_at: '2026-11-20T00:00:00.000Z' }],
+  ])('resume of a %s record clears the stamps it no longer stands behind', async (status, target, expected) => {
+    suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T12:00:00.000Z')]]) });
+    await seedRecord(status, FUTURE_END, 0, target);
+    await DB.prepare('UPDATE timed_suspensions SET lift_sent_at = ?, last_prompted_at = ? WHERE pubkey = ?')
+      .bind('2026-11-20T00:00:00.000Z', '2026-11-20T00:00:00.000Z', PK).run();
+    await unban('resume');
+
+    expect(await DB.prepare('SELECT lift_sent_at, last_prompted_at FROM timed_suspensions WHERE pubkey = ?').bind(PK).first())
+      .toEqual(expected);
+  });
+
+  // This unban suspends in Keycast, which moves its status_version. A version kept from a lift
+  // attempted before would refuse the next one for nothing.
+  it.each([['cancelled_ban', 'resume'], ['active', 'resume'], ['active', undefined]] as const)(
+    'an unban that keeps the suspension of a %s record (choice %s) forgets the Keycast version of an earlier lift attempt', async (status, choice) => {
+      suspendedSetup();
+      await seedRecord(status, FUTURE_END);
+      await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
+      await unban(choice);
+      expect(await DB.prepare('SELECT status, lift_keycast_version FROM timed_suspensions WHERE pubkey = ?').bind(PK).first())
+        .toEqual({ status: 'active', lift_keycast_version: null });
+    });
+
+  // A stored target that is not a valid time can never be lifted conditionally (the tick fails it
+  // closed), so an explicit Resume clears it, as Change end date does, with its sent lift. The end
+  // is then told and reported as for any resumed suspension. A choice-less unban never chose that
+  // end, so it keeps the target (the tests below).
+  it('explicit resume clears a stored target that is not a valid time', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T12:00:00.000Z')]]) });
+    await seedRecord('active', FUTURE_END, 0, '2026-11-31T12:00:00.000Z');
+    await DB.prepare('UPDATE timed_suspensions SET lift_sent_at = ? WHERE pubkey = ?').bind('2026-11-20T00:00:00.000Z', PK).run();
+    const res = await unban('resume');
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(await DB.prepare('SELECT lift_suspended_at, lift_sent_at FROM timed_suspensions WHERE pubkey = ?').bind(PK).first())
+      .toEqual({ lift_suspended_at: null, lift_sent_at: null });
+    expect(fake.notifies.map(n => n.action)).toEqual(['ACCOUNT_SUSPENSION_CHANGED']);
+  });
+
+  it('a choice-less unban keeps an invalid target without assigning the old end date', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T12:00:00.000Z')]]) });
+    const invalidTarget = '2026-11-31T12:00:00.000Z';
+    await seedRecord('active', FUTURE_END, 0, invalidTarget);
+    const res = await unban();
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
+    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, lift_suspended_at: invalidTarget, end_told: 0 });
+    expect(fake.notifies).toEqual([]);
+  });
+
+  // The kept invalid target means the timer will not lift at that end, so a date the person was
+  // told will not hold: it is withdrawn, as for a kept newer target, and the target stays.
+  it('a choice-less unban that keeps an invalid target withdraws a told end date and clears end_told', async () => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T12:00:00.000Z')]]) });
+    const invalidTarget = '2026-11-31T12:00:00.000Z';
+    await seedRecord('active', FUTURE_END, 1, invalidTarget);
+    const res = await unban();
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: null });
+    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, lift_suspended_at: invalidTarget, end_told: 0 });
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0]).toMatchObject({
+      action: 'ACCOUNT_SUSPENSION_CHANGED', recipientPubkey: PK, reason: 'Suspension end date withdrawn', endDateWithdrawn: true,
+    });
+  });
+
+  // An earlier suspended_at than the target is a list read still catching up, not a newer
+  // suspension: the tick will still lift this timer at its end, so the target is kept and the
+  // end is told and reported as for the same suspension, with or without a choice.
+  it.each([['resume', 'resume'], ['a choice-less unban', undefined]])('%s keeps the lift target and tells the end when the relay lists an earlier suspended_at', async (_label, choice) => {
+    const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T11:00:00.000Z')]]) });
+    await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    const res = await unban(choice);
+
+    expect(res.json.suspension).toMatchObject({ state: 'resumed', endsAt: FUTURE_END });
+    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END, lift_suspended_at: '2026-11-30T12:00:00.000Z', end_told: 1 });
+    expect(fake.notifies).toHaveLength(1);
+    expect(fake.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENSION_CHANGED', recipientPubkey: PK, endsAt: FUTURE_END });
   });
 
   // No suspended_at listed (an empty value reads as none) names no other suspension, so it is
@@ -1128,7 +1348,7 @@ describe('unbanpubkey and a running suspension', () => {
   // A choice-less unban (allow_pubkey, Coop) never chose to adopt the old end date for a newer
   // suspension, so it keeps the older lift target for the tick to close as replaced and reports
   // no governing end date.
-  it('a choice-less unban keeps an older lift target when the relay lists a different suspension', async () => {
+  it('a choice-less unban keeps an older lift target when the relay lists a newer suspension', async () => {
     const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
     await seedRecord('active', FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
     const res = await unban();
@@ -1182,9 +1402,13 @@ describe('unbanpubkey and a running suspension', () => {
   // If a choice-less unban starts withdrawing a told date while a concurrent explicit resume
   // clears the stale target and re-announces the same date, the late withdrawal acknowledgement
   // must not erase end_told back to 0.
-  it('a late stale-target withdrawal acknowledgement does not clear end_told after an explicit resume adopts the date', async () => {
+  it.each([
+    ['an older lift target', '2026-11-30T12:00:00.000Z'],
+    ['no lift target, a record older than the suspension', null],
+  ])('a late withdrawal acknowledgement does not clear end_told after an explicit resume adopts the date (%s)', async (_label, target) => {
     const fake = suspendedSetup({ suspended: new Map([[PK, suspension('policy', '2026-11-30T13:00:00.000Z')]]) });
-    await seedRecord('active', FUTURE_END, 1, '2026-11-30T12:00:00.000Z');
+    await seedRecord('active', FUTURE_END, 1, target);
+    if (target === null) await beforeTheSuspension();
 
     const prevFetch = globalThis.fetch;
     let releaseFirstNotify!: () => void;
@@ -1342,6 +1566,76 @@ describe('unbanpubkey and a running suspension', () => {
     expect(await record()).toMatchObject({ status: 'cancelled_ban' });
     expect(fake.notifies).toHaveLength(0);
     expect(await decisions()).toHaveLength(0);
+  });
+
+  // The failed "end now" still suspends in Keycast, which moves its status_version, as the unbans
+  // that keep the suspension do. A version left from an earlier lift attempt would refuse the next
+  // lift's activate: the person is told they are restored while Keycast stays suspended.
+  const seedWithLiftVersion = async (status: string) => {
+    await seedRecord(status, FUTURE_END, 0, '2026-11-30T12:00:00.000Z');
+    await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
+  };
+  // Puts `around` in charge of the write that forgets the version.
+  const aroundForget = (around: (write: () => Promise<unknown>) => Promise<unknown>) => new Proxy(DB, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop);
+      if (prop !== 'prepare') return typeof v === 'function' ? v.bind(target) : v;
+      return (sql: string) => {
+        const statement = target.prepare(sql);
+        if (!/^\s*UPDATE timed_suspensions SET lift_keycast_version = NULL, version/.test(sql)) return statement;
+        return { bind: (...args: unknown[]) => ({ run: () => around(() => statement.bind(...args).run()) }) };
+      };
+    },
+  });
+
+  it.each(['active', 'cancelled_ban'])('end_now where the relay unsuspend fails forgets the Keycast version of a %s record, before Keycast is suspended', async (status) => {
+    const fake = suspendedSetup({ fail: { unsuspendpubkey: true } });
+    await seedWithLiftVersion(status);
+    const before = (await record())!;
+    const putsOnceForgotten: number[] = [];
+    const db = aroundForget(async (write) => {
+      const res = await write();
+      putsOnceForgotten.push(fake.keycastPuts.length);
+      return res;
+    });
+    const res = await call('POST', '/api/relay-rpc', { method: 'unbanpubkey', params: [PK], suspensionChoice: 'end_now' },
+      { ...(env() as object), DB: db });
+
+    expect(res.json.suspension).toMatchObject({ state: 'end_failed' });
+    // The version bump makes a tick that read the row before lose its claim.
+    expect(await record()).toEqual({ ...before, lift_keycast_version: null, version: before.version + 1 });
+    expect(putsOnceForgotten).toEqual([0]);
+    expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'suspended', actor: MOD }]);
+  });
+
+  it.each(['lifting', 'keycast_pending', 'lifted', 'already_lifted', 'cancelled_unsuspend'])(
+    'end_now where the relay unsuspend fails leaves a %s record untouched', async (status) => {
+      suspendedSetup({ fail: { unsuspendpubkey: true } });
+      await seedWithLiftVersion(status);
+      const before = await record();
+      const res = await unban('end_now');
+
+      expect(res.json.suspension).toMatchObject({ state: 'end_failed' });
+      expect(await record()).toEqual(before);
+    });
+
+  it('end_now where the relay unsuspend fails answers the same when the version cannot be forgotten', async () => {
+    suspendedSetup({ fail: { unsuspendpubkey: true } });
+    await seedWithLiftVersion('active');
+    const usual = await unban('end_now');
+
+    const fake = suspendedSetup({ fail: { unsuspendpubkey: true } });
+    await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let failed = 0;
+    const res = await call('POST', '/api/relay-rpc', { method: 'unbanpubkey', params: [PK], suspensionChoice: 'end_now' },
+      { ...(env() as object), DB: aroundForget(async () => { failed += 1; throw new Error('D1 down'); }) });
+
+    expect(failed).toBe(1);
+    expect(res.status).toBe(200);
+    expect(res).toEqual(usual);
+    expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'suspended', actor: MOD }]);
+    expect(logged.mock.calls.map(c => c.join(' ')).join('\n')).toContain(`forgetting the Keycast version failed for ${PK}`);
   });
 
   it.each(['resume', 'open_ended'])('%s while the timer is lifting (F7): nothing changes, no message, state unknown', async (choice) => {
@@ -1687,6 +1981,7 @@ describe('unbanpubkey with the timer version the dialog showed', () => {
   it.each(['resume', 'end_now', 'open_ended'])('%s racing the tick\'s ban cancel no longer strands the timer', async (choice) => {
     const fake = suspendedSetup();
     await seedRecord('active', PAST_END);
+    await DB.prepare('UPDATE timed_suspensions SET lift_keycast_version = 7 WHERE pubkey = ?').bind(PK).run();
     const tickCancels = () => DB.prepare(
       `UPDATE timed_suspensions SET status = 'cancelled_ban', version = version + 1 WHERE pubkey = ?`,
     ).bind(PK).run();
@@ -1694,7 +1989,8 @@ describe('unbanpubkey with the timer version the dialog showed', () => {
 
     expect(res.json.suspension).toMatchObject({ state: 'changed' });
     expect(fake.relayWrites().map(c => c.method)).toEqual(['unbanpubkey']);
-    expect(await record()).toMatchObject({ status: 'cancelled_ban', ends_at: PAST_END });
+    // This unban's Keycast suspend moves the version, so an earlier lift attempt's is forgotten.
+    expect(await record()).toMatchObject({ status: 'cancelled_ban', ends_at: PAST_END, lift_keycast_version: null });
     expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'suspended', actor: MOD }]);
     expect(fake.state.keycast.get(PK)).toBe('suspended');
 
@@ -1724,7 +2020,7 @@ describe('unbanpubkey with the timer version the dialog showed', () => {
     const failingCheck = new Proxy(moved, {
       get(target, prop) {
         if (prop !== 'prepare') return Reflect.get(target, prop);
-        return (sql: string) => (sql.includes('SET version = version + 1 WHERE pubkey = ? AND status IN')
+        return (sql: string) => (/^\s*UPDATE timed_suspensions SET lift_keycast_version = NULL, version/.test(sql)
           ? { bind: () => ({ run: async () => { throw new Error('D1 down'); } }) }
           : target.prepare(sql));
       },
@@ -1829,6 +2125,32 @@ describe('unbanpubkey with the timer version the dialog showed', () => {
   });
 });
 
+describe('an unban whose Keycast write fails', () => {
+  it('keeps the timer, and a manual Unsuspend restores the account', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const fake = suspendedSetup({ fail: { keycast_put: true } });
+    await seedRecord('active', FUTURE_END);
+    await unban('resume');
+    expect(fake.state.keycast.get(PK)).toBe('banned');
+
+    const io = liveSuspensionIo(env(), async () => true);
+    const due = new Date(FUTURE_END).getTime();
+    for (const m of [1, 6, 11]) {
+      await runTimedSuspensionTick({ DB, ENVIRONMENT: 'test', TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'true' }, io, new Date(due + m * 60_000));
+    }
+    expect(await record()).toMatchObject({ status: 'active', ends_at: FUTURE_END });
+    expect(fake.state.suspended.has(PK)).toBe(true);
+    expect(fake.alerts).toHaveLength(1);
+
+    fake.state.fail = {};
+    await rpc({ method: 'unsuspendpubkey', params: [PK, 'lifted by hand'] });
+    expect(fake.state.suspended.has(PK)).toBe(false);
+    expect(fake.state.keycast.get(PK)).toBe('active');
+    expect(await record()).toMatchObject({ status: 'cancelled_unsuspend' });
+  });
+});
+
 // ---------------------------------------------------------------------------
 // The timer's Keycast activate is conditional on Keycast still reading suspended, so a change
 // landing after the tick's reads is never written over (decision 2).
@@ -1851,11 +2173,62 @@ describe('the timer\'s conditional Keycast activate', () => {
     expect(summary).toMatchObject({ lifted: 1, failed: 0 });
     expect(fake.state.suspended.has(PK)).toBe(false);
     expect(fake.keycastPuts).toEqual([{ pubkey: PK, status: 'active', expected_status: 'suspended' }]);
+    // This fake Keycast reads without status_version (today's build): the status-only body.
+    expect(fake.keycastBodies).toEqual(['{"status":"active","expected_status":"suspended"}']);
     expect(fake.state.keycast.get(PK)).toBe('banned');
     expect(await record()).toMatchObject({ status: 'lifted' });
     // The restored message starts alongside the activate, so it still went out (a residual the
     // design accepts; the Keycast write no longer undoes the ban).
     expect(tickNotifies).toEqual(['ACCOUNT_RESTORED']);
+  });
+});
+
+describe('a late Keycast activate after a moderator re-suspend', () => {
+  it('a slow activate that lands after a moderator re-suspend leaves Keycast suspended', async () => {
+    const fake = setup({
+      suspended: new Map([[PK, suspension('policy')]]),
+      keycast: new Map([[PK, 'suspended']]),
+      keycastVersions: new Map([[PK, 5]]),
+    });
+    // Hold only the timer's activate; the moderator's own Keycast suspend goes straight through.
+    let release!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    let held: Promise<void> | undefined;
+    const heldBodies: unknown[] = [];
+    fake.state.holdKeycastPut = (body) => {
+      if (body.status !== 'active') return Promise.resolve();
+      heldBodies.push(body);
+      held = released;
+      return released;
+    };
+    await seedRecord('active', PAST_END);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const io = tickSuspensionIo(env() as never, async () => 'sent' as const, { noticeMs: 50, keycastWriteMs: 50 });
+
+    // Tick 1: the relay lift lands, the activate is still in flight when the tick stops waiting.
+    await runTimedSuspensionTick({ DB, ENVIRONMENT: 'test', TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'true' }, io);
+    expect(await record()).toMatchObject({ status: 'keycast_pending' });
+    expect(fake.state.suspended.has(PK)).toBe(false);
+    expect(heldBodies).toHaveLength(1);
+
+    // A moderator suspends the account again. Keycast already reads suspended, so only its
+    // status_version moves.
+    const res = await rpc({ method: 'suspendpubkey', params: [PK, 'policy'], suspension: { duration: { value: 3, unit: 'days' } } });
+    expect(res.status).toBe(200);
+    expect(fake.state.keycast.get(PK)).toBe('suspended');
+    expect(fake.state.keycastVersions!.get(PK)).toBe(6);
+
+    // The slow activate finally reaches Keycast.
+    release();
+    await held;
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    // The outcome first, so a dropped precondition fails on what the person would get.
+    expect(fake.state.keycast.get(PK)).toBe('suspended');
+    expect(fake.state.keycastVersions!.get(PK)).toBe(6);
+    expect(fake.state.suspended.has(PK)).toBe(true);
+    expect(heldBodies[0]).toEqual({ status: 'active', expected_status: 'suspended', expected_status_version: 5 });
   });
 });
 

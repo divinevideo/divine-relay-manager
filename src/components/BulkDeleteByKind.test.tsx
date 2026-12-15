@@ -809,3 +809,55 @@ describe('BulkDeleteByKind outcomes', () => {
     expect(panelTitle.parentElement).toHaveClass('border-destructive/50');
   });
 });
+
+// The report pane withholds it while it hasn't confirmed this is the right
+// account, and keeps it mounted so a job already running is still followed.
+describe('BulkDeleteByKind withheld', () => {
+  const qc = () => new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  function renderSwitchable(client: QueryClient) {
+    const view = (withheld: boolean) => (
+      <QueryClientProvider client={client}>
+        <BulkDeleteByKind pubkey={PUBKEY} getModeratorToken={() => MOD_TOKEN} withheld={withheld} />
+      </QueryClientProvider>
+    );
+    const { rerender, container } = render(view(false));
+    return { container, withhold: (withheld: boolean) => rerender(view(withheld)) };
+  }
+
+  it('renders nothing and reads no counts', () => {
+    const { container } = renderDialog({ withheld: true });
+    expect(container).toBeEmptyDOMElement();
+    expect(api.getBulkKindCounts).not.toHaveBeenCalled();
+  });
+
+  it('closes an open dialog, and does not bring it back when it is offered again', async () => {
+    const { withhold } = renderSwitchable(qc());
+    await openAndPickReactions();
+    withhold(true);
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Bulk Delete by Kind/i })).not.toBeInTheDocument();
+    withhold(false);
+    expect(screen.getByRole('button', { name: /Bulk Delete by Kind/i })).toBeInTheDocument();
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+
+  it('does not read the counts again while withheld', async () => {
+    const client = qc();
+    const { withhold } = renderSwitchable(client);
+    await openAndPickReactions();
+    expect(api.getBulkKindCounts).toHaveBeenCalledTimes(1);
+    withhold(true);
+    await act(async () => { await client.invalidateQueries(); });
+    expect(api.getBulkKindCounts).toHaveBeenCalledTimes(1);
+  });
+
+  it('still follows a job it started, to its end', async () => {
+    api.getBulkJobStatus.mockResolvedValueOnce(job({ status: 'running', eventsProcessed: 0 })).mockResolvedValue(job());
+    const { withhold } = renderSwitchable(qc());
+    await openAndPickReactions();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete 3 Reaction events' }));
+    await waitFor(() => expect(api.bulkModerate).toHaveBeenCalledTimes(1));
+    withhold(true);
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Bulk delete complete' })), { timeout: 4000 });
+  });
+});

@@ -31,6 +31,7 @@ const api = vi.hoisted(() => ({
   listTimedSuspensions: vi.fn(),
   changeSuspensionEnd: vi.fn(),
   getAccountStatus: vi.fn(),
+  getDecisions: vi.fn(async (): Promise<unknown[]> => []),
 }));
 const toast = vi.hoisted(() => vi.fn());
 const navigate = vi.hoisted(() => vi.fn());
@@ -1788,5 +1789,46 @@ describe('UserManagement paged Banned and Suspended lists', () => {
       type(search(), 'nomatchanywhere');
       await waitFor(() => expect(status).toHaveTextContent('No accounts match'));
     });
+  });
+});
+
+// A suspension's reason and note are recorded under the account, so this is where to read them.
+describe('UserManagement actions on the selected account', () => {
+  const row = { id: 1, target_type: 'pubkey', target_id: PUBKEY, created_at: new Date().toISOString() };
+
+  it('shows them, and reads them again after an action on the page', async () => {
+    vi.clearAllMocks();
+    onTestFinished(() => { api.getDecisions.mockImplementation(async () => []); });
+    api.getDecisions.mockResolvedValue([
+      { ...row, action: 'suspend_user', suspension_message: { reason: 'other', note: 'Please stop.' } },
+    ]);
+    api.callRelayRpc.mockImplementation((method: string) =>
+      Promise.resolve(method === 'listsuspendedpubkeys' ? [{ pubkey: PUBKEY }] : []));
+    api.unsuspendPubkey.mockResolvedValue(undefined);
+    renderWithProvider();
+    expect(await screen.findByText('Please stop.')).toBeInTheDocument();
+    expect(api.getDecisions).toHaveBeenCalledWith(PUBKEY);
+
+    fireEvent.mouseDown(screen.getByRole('tab', { name: /Suspended Users/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Unsuspend$/i }));
+    await waitFor(() => expect(api.getDecisions).toHaveBeenCalledTimes(2));
+  });
+
+  it('reads them again after an action even while the first read is still answering', async () => {
+    vi.clearAllMocks();
+    onTestFinished(() => { api.getDecisions.mockImplementation(async () => []); });
+    // The first read hangs, as one sent before the action and answering after it would.
+    api.getDecisions.mockImplementationOnce(() => new Promise(() => {}));
+    api.getDecisions.mockResolvedValue([{ ...row, action: 'unsuspend_user' }]);
+    api.callRelayRpc.mockImplementation((method: string) =>
+      Promise.resolve(method === 'listsuspendedpubkeys' ? [{ pubkey: PUBKEY }] : []));
+    api.unsuspendPubkey.mockResolvedValue(undefined);
+    renderWithProvider();
+    await waitFor(() => expect(api.getDecisions).toHaveBeenCalledTimes(1));
+
+    fireEvent.mouseDown(screen.getByRole('tab', { name: /Suspended Users/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Unsuspend$/i }));
+    expect(await screen.findByText('unsuspend user')).toBeInTheDocument();
+    expect(api.getDecisions).toHaveBeenCalledTimes(2);
   });
 });

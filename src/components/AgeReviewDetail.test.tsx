@@ -1181,12 +1181,13 @@ describe('AgeReviewDetail drops cached authored-content reads after a decision',
     );
 
     fireEvent.click(await screen.findByRole('button', { name: /Suspend User/i }));
-    // Suspend asks for a length first (timed suspensions).
+    // Suspend asks for a length and a reason first.
     const dialog = screen.getByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText('Length'), { target: { value: '3' } });
+    fireEvent.change(within(dialog).getByRole('combobox', { name: 'Reason' }), { target: { value: 'harassment_dms' } });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Suspend' }));
 
-    await waitFor(() => expect(suspendPubkey).toHaveBeenCalledWith('a'.repeat(64), 'Suspended by moderator', { value: 3, unit: 'days' }));
+    await waitFor(() => expect(suspendPubkey).toHaveBeenCalledWith('a'.repeat(64), 'Suspended by moderator', { value: 3, unit: 'days' }, { reason: 'harassment_dms' }));
     await waitFor(() => expect(queryClient.getQueryData(STATS_KEY)).toBeUndefined());
     // The embedded suspend goes through asModerator(token) like the case's own actions (#178).
     expect(tokensFor(moderatorApi, 'suspendPubkey')).toEqual([MOD_TOKEN]);

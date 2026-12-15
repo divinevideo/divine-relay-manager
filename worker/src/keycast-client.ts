@@ -89,9 +89,10 @@ async function resolveToken(binding: string | SecretStoreSecret | undefined): Pr
 
 async function callKeycast(
   pubkey: string,
-  body: { status: string; reason?: KeycastReason; expected_status?: 'suspended' },
+  body: { status: string; reason?: KeycastReason; expected_status?: 'suspended'; expected_status_version?: number },
   env: KeycastEnv,
   actor?: string,
+  signal?: AbortSignal,
 ): Promise<KeycastResult> {
   if (!env.KEYCAST_URL || !env.KEYCAST_SERVICE_TOKEN) {
     return { success: false, error: 'not configured' };
@@ -111,7 +112,9 @@ async function callKeycast(
   // keycast#279). A malformed actor is dropped (keycast 400s on it, which would
   // fail the whole status change) so keycast falls back to log-only. Mirrors
   // clearVerifiedMinor.
-  const payload: { status: string; reason?: KeycastReason; expected_status?: 'suspended'; actor?: string } = { ...body };
+  const payload: {
+    status: string; reason?: KeycastReason; expected_status?: 'suspended'; expected_status_version?: number; actor?: string;
+  } = { ...body };
   if (actor) {
     if (HEX_64.test(actor)) {
       payload.actor = actor;
@@ -121,6 +124,8 @@ async function callKeycast(
   }
 
   try {
+    // The caller may have given up during the token lookup; a late write could undo a newer change.
+    signal?.throwIfAborted();
     const res = await fetch(`${env.KEYCAST_URL}/api/admin/users/${pubkey}/status`, {
       method: 'PUT',
       headers: {
@@ -128,6 +133,7 @@ async function callKeycast(
         'Authorization': `Bearer ${token}`,
       },
       body: JSON.stringify(payload),
+      ...(signal && { signal }),
     });
 
     if (!res.ok) {
@@ -167,12 +173,18 @@ export async function unsuspendUser(
   pubkey: string,
   env: KeycastEnv,
   actor?: string,
-  opts?: { expectedStatus?: 'suspended' },
+  opts?: { expectedStatus?: 'suspended'; expectedVersion?: number | null; signal?: AbortSignal },
 ): Promise<KeycastResult> {
-  // Only the timer passes expectedStatus; moderator lifts stay unconditional.
-  const body: { status: string; expected_status?: 'suspended' } = { status: 'active' };
+  // Only the timer passes expectedStatus, expectedVersion and signal; moderator
+  // lifts stay unconditional and unlimited. expectedVersion is the status_version
+  // the timer read: Keycast refuses the write (409) if any status write landed
+  // since, including a re-suspend of an already suspended account. A Keycast
+  // build without status_version returns none, and the write falls back to the
+  // status-only precondition.
+  const body: { status: string; expected_status?: 'suspended'; expected_status_version?: number } = { status: 'active' };
   if (opts?.expectedStatus) body.expected_status = opts.expectedStatus;
-  return callKeycast(pubkey, body, env, actor);
+  if (typeof opts?.expectedVersion === 'number') body.expected_status_version = opts.expectedVersion;
+  return callKeycast(pubkey, body, env, actor, opts?.signal);
 }
 
 export async function banUser(pubkey: string, reason: KeycastReason, env: KeycastEnv, actor?: string): Promise<KeycastResult> {
@@ -288,6 +300,11 @@ export interface UserStatusResult {
   verified_minor_at?: string;
   /** Absent until Keycast ships the field; only an explicit boolean is carried. */
   email_unconfirmed?: boolean;
+  /**
+   * Counter Keycast bumps on every status write. Absent on Keycast builds without
+   * it; only a safe integer is carried, so a malformed value reads as absent.
+   */
+  status_version?: number;
   notFound?: boolean;
   error?: string;
 }
@@ -299,7 +316,7 @@ export interface UserStatusResult {
 export async function getUserStatus(
   pubkey: string,
   env: KeycastEnv,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; requireMinorClassification?: boolean; signal?: AbortSignal } = {},
 ): Promise<UserStatusResult> {
   if (!env.KEYCAST_URL || !env.KEYCAST_SERVICE_TOKEN) {
     return { success: false, error: 'not configured' };
@@ -312,9 +329,14 @@ export async function getUserStatus(
     return { success: false, error: 'not configured' };
   }
   try {
+    options.signal?.throwIfAborted();
+    const signal = options.timeoutMs !== undefined
+      ? AbortSignal.timeout(options.timeoutMs)
+      : options.signal;
     const res = await fetch(`${env.KEYCAST_URL}/api/admin/users/${pubkey}/status`, {
       headers: { 'Authorization': `Bearer ${token}` },
-      ...(options.timeoutMs !== undefined ? { signal: AbortSignal.timeout(options.timeoutMs) } : {}),
+      ...(signal ? { signal: options.signal && signal !== options.signal
+        ? AbortSignal.any([signal, options.signal]) : signal } : {}),
     });
     if (!res.ok) {
       const text = await res.text();
@@ -332,6 +354,10 @@ export async function getUserStatus(
       return { success: false, error: `${res.status}: ${text}` };
     }
     const data = await res.json() as Record<string, unknown>;
+    if (options.requireMinorClassification &&
+      (data.pubkey !== pubkey || typeof data.verified_minor !== 'boolean')) {
+      return { success: false, error: 'invalid classification response' };
+    }
     return {
       success: true,
       pubkey: typeof data.pubkey === 'string' ? data.pubkey : undefined,
@@ -341,6 +367,7 @@ export async function getUserStatus(
       verified_minor: data.verified_minor === true,
       verified_minor_at: typeof data.verified_minor_at === 'string' ? data.verified_minor_at : undefined,
       email_unconfirmed: typeof data.email_unconfirmed === 'boolean' ? data.email_unconfirmed : undefined,
+      ...(Number.isSafeInteger(data.status_version) ? { status_version: data.status_version as number } : {}),
     };
   } catch (err) {
     if (err instanceof Error && err.name === 'TimeoutError') {

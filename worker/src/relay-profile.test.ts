@@ -318,6 +318,112 @@ describe('queryRelay partial reads and late frames', () => {
     expect(res.events).toEqual([EVENT_A]);
   });
 
+  // NIP-01 frames are arrays. An object with the same numeric keys is not one,
+  // so it cannot end the read successfully: taken as EOSE, it would end it
+  // before the real events arrive, and a walk would read that as a confirmed
+  // empty page. The check is of the outer shape only.
+  it('ignores an object posing as EOSE', async () => {
+    const relay = scriptedRelay();
+    const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test');
+    await relay.ready;
+    relay.message({ 0: 'EOSE', 1: relay.subId });
+    relay.message(['EVENT', relay.subId, EVENT_A]);
+    relay.message(['EOSE', relay.subId]);
+
+    const res = await pending;
+    expect(res).toMatchObject({ success: true, complete: true });
+    expect(res.events).toEqual([EVENT_A]);
+  });
+
+  // A CLOSED for this subscription fails the read in either shape, and at
+  // once: ignoring an object CLOSED let a later EOSE confirm a page the relay
+  // had said it could not complete.
+  it('fails at once on an object CLOSED, and a later EOSE cannot confirm the read', async () => {
+    const relay = scriptedRelay();
+    const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test');
+    await relay.ready;
+    relay.message(['EVENT', relay.subId, EVENT_A]);
+    relay.message({ 0: 'CLOSED', 1: relay.subId, 2: 'error: could not complete query' });
+    relay.message(['EOSE', relay.subId]);
+
+    const res = await pending;
+    expect(res.success).toBe(false);
+    expect(res.error).toMatch(/could not complete query/);
+    expect(res.events).toEqual([EVENT_A]);
+  });
+
+  // An EVENT-shaped object still passes its payload through, as it always has:
+  // the caller verifies what arrives. Dropping it would turn a page holding
+  // that one event into a confirmed empty page.
+  it('passes the payload of an EVENT-shaped object through, then ends on an array EOSE', async () => {
+    const relay = scriptedRelay();
+    const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test');
+    await relay.ready;
+    relay.message({ 0: 'EVENT', 1: relay.subId, 2: EVENT_A });
+    relay.message(['EOSE', relay.subId]);
+
+    const res = await pending;
+    expect(res).toMatchObject({ success: true, complete: true });
+    expect(res.events).toEqual([EVENT_A]);
+  });
+
+  // A strict read (the label reconcile walk's) fails on a frame it cannot use:
+  // it may have held one of the events, and the EOSE after it would otherwise
+  // confirm the set without that event. Without `strict` such a frame is
+  // ignored, as before, so the EOSE still confirms the read.
+  describe('a frame the read cannot use', () => {
+    const unusable: Array<[string, (relay: ReturnType<typeof scriptedRelay>) => unknown, RegExp]> = [
+      ['truncated JSON', (relay) => JSON.stringify(['EVENT', relay.subId, LATE]).slice(0, 40), /not JSON text/],
+      ['a binary frame', (relay) => new TextEncoder().encode(JSON.stringify(['EVENT', relay.subId, LATE])).buffer, /not JSON text/],
+      ['JSON null', () => 'null', /neither a JSON array nor an object/],
+      ['a JSON string', (relay) => JSON.stringify(JSON.stringify(['EVENT', relay.subId, LATE])), /neither a JSON array nor an object/],
+      ['an EVENT for another subscription', () => JSON.stringify(['EVENT', 'another-sub', LATE]), /EVENT for another subscription/],
+    ];
+
+    it.each(unusable)('a strict read fails on %s, and the EOSE after it cannot confirm the read', async (_name, frame, error) => {
+      const relay = scriptedRelay();
+      const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test', { strict: true });
+      await relay.ready;
+      relay.message(['EVENT', relay.subId, EVENT_A]);
+      relay.emit('message', { data: frame(relay) });
+      relay.message(['EOSE', relay.subId]);
+
+      const res = await pending;
+      expect(res.success).toBe(false);
+      expect(res.complete).toBeUndefined();
+      expect(res.error).toMatch(error);
+      expect(res.events).toEqual([EVENT_A]);
+    });
+
+    it.each(unusable)('a read that is not strict ignores %s, as before', async (_name, frame) => {
+      const relay = scriptedRelay();
+      const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test');
+      await relay.ready;
+      relay.message(['EVENT', relay.subId, EVENT_A]);
+      relay.emit('message', { data: frame(relay) });
+      relay.message(['EOSE', relay.subId]);
+
+      const res = await pending;
+      expect(res).toMatchObject({ success: true, complete: true });
+      expect(res.events).toEqual([EVENT_A]);
+    });
+
+    // A relay may send these at any time; they carry no event.
+    it('a strict read still passes NOTICE and AUTH frames, and EVENT-shaped objects', async () => {
+      const relay = scriptedRelay();
+      const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test', { strict: true });
+      await relay.ready;
+      relay.message(['AUTH', 'challenge']);
+      relay.message(['NOTICE', 'slow down']);
+      relay.message({ 0: 'EVENT', 1: relay.subId, 2: EVENT_A });
+      relay.message(['EOSE', relay.subId]);
+
+      const res = await pending;
+      expect(res).toMatchObject({ success: true, complete: true });
+      expect(res.events).toEqual([EVENT_A]);
+    });
+  });
+
   it('hands back the events received before the read timed out', async () => {
     vi.useFakeTimers();
     const relay = scriptedRelay();
@@ -357,6 +463,64 @@ describe('queryRelay partial reads and late frames', () => {
     expect(res.success).toBe(false);
     expect(res.error).toBe('WebSocket error');
     expect(res.events).toEqual([EVENT_A]);
+  });
+});
+
+// A caller that buffers a whole page (the restart catch-up walk) can cap what
+// one read holds. The cap ends the read early, so it is never a confirmed
+// (EOSE) read: the caller decides what a partial page means.
+describe('queryRelay byte budget', () => {
+  const EVENT_B = { id: 'b'.repeat(64), kind: 1985 };
+  const EVENT_C = { id: 'c'.repeat(64), kind: 1985, created_at: 1234 };
+  const frameLength = (subId: string, event: object) => JSON.stringify(['EVENT', subId, event]).length;
+
+  it('stops at the event that would take the read past its budget and hangs up', async () => {
+    const relay = scriptedRelay();
+    // Room for exactly two event frames; the subscription id is only known
+    // once the REQ is sent, so the budget is measured on a stand-in id of the
+    // same shape and the three events have frames of equal length.
+    const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test', { byteBudget: 2 * frameLength(`query-${Date.now()}`, EVENT_A) });
+    await relay.ready;
+    relay.message(['EVENT', relay.subId, EVENT_A]);
+    relay.message(['EVENT', relay.subId, EVENT_B]);
+    relay.message(['EVENT', relay.subId, EVENT_C]);
+    relay.message(['EOSE', relay.subId]);
+
+    const res = await pending;
+    expect(res.success).toBe(false);
+    expect(res.byteBudgetReached).toBe(true);
+    expect(res.error).toMatch(/byte budget/i);
+    expect(res.events).toEqual([EVENT_A, EVENT_B]);
+    // The event it dropped: everything newer than it was kept.
+    expect(res.cutAt).toBe(1234);
+    const socket = vi.mocked(globalThis.WebSocket).mock.results[0].value as { close: ReturnType<typeof vi.fn> };
+    expect(socket.close).toHaveBeenCalled();
+  });
+
+  it('keeps the first event even when it alone is over the budget, so a page always moves', async () => {
+    const relay = scriptedRelay();
+    const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test', { byteBudget: 10 });
+    await relay.ready;
+    relay.message(['EVENT', relay.subId, EVENT_A]);
+    relay.message(['EVENT', relay.subId, EVENT_B]);
+
+    const res = await pending;
+    expect(res.byteBudgetReached).toBe(true);
+    expect(res.events).toEqual([EVENT_A]);
+  });
+
+  it('reads to EOSE as before when the events fit the budget', async () => {
+    const relay = scriptedRelay();
+    const pending = queryRelay({ kinds: [1985] }, 'wss://relay.test', { byteBudget: 1_000_000 });
+    await relay.ready;
+    relay.message(['EVENT', relay.subId, EVENT_A]);
+    relay.message(['EVENT', relay.subId, EVENT_B]);
+    relay.message(['EOSE', relay.subId]);
+
+    const res = await pending;
+    expect(res).toMatchObject({ success: true, complete: true });
+    expect(res.byteBudgetReached).toBeUndefined();
+    expect(res.events).toEqual([EVENT_A, EVENT_B]);
   });
 });
 
