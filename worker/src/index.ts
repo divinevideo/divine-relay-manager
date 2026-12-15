@@ -131,9 +131,10 @@ export { ReportWatcher } from './ReportWatcher';
 interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLoginEnv {
   NOSTR_NSEC: string | SecretStoreSecret;
   RELAY_URL: string;
-  // 'true' reads resolution labels from D1 instead of the relay, once labels_certified_at is set,
-  // only while LABEL_INDEX_SYNC is also 'true' (labelIndexReadsActive), and only while the
-  // last complete walk is under two hours old (resolveLabelSource).
+  // 'true' reads resolution labels from D1 instead of the relay, once labels_certified_at is set
+  // for the current signing key (labels_certified_signer), only while LABEL_INDEX_SYNC is also
+  // 'true' (labelIndexReadsActive), and only while the last complete walk is under two hours old
+  // (resolveLabelSource).
   LABEL_INDEX_READS?: string;
   // 'true' runs the hourly label backfill/reconcile that fills and certifies that copy.
   LABEL_INDEX_SYNC?: string;
