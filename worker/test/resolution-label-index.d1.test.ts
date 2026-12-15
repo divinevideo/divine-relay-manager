@@ -599,31 +599,39 @@ describe('label backfill and reconcile', () => {
       tags: [['L', 'moderation/resolution'], ['e', hex(target)], ...expirationTags],
     }, signerKey);
     const published = legacyLabel(1, [['expiration', String(expiresAt)]]);
-    const backfilled = legacyLabel(2, [['expiration'], ['expiration', `+${expiresAt}`]]);
+    const backfilled = legacyLabel(2, [['expiration', `+${expiresAt}`]]);
+    // Funnelcake's REQ reads go by the FIRST tag named expiration: with no
+    // value there, the relay never drops this label, so the copy keeps it too.
+    const valuelessFirst = legacyLabel(4, [['expiration'], ['expiration', String(expiresAt)]]);
+    // An unsigned parse refuses a minus sign, so this one never expires either.
+    // The relay's ingest refuses such a label outright, so this pins the parse.
+    const negative = legacyLabel(5, [['expiration', `-${expiresAt}`]]);
     const permanent = signed(3, expiresAt - 90);
     await recordResolutionLabel(DB, published, expiresAt - 60);
     await runLabelReconcile(env, expiresAt - 60, {
-      fetchPage: corpusFetch([published, backfilled, permanent]).fetchPage,
+      fetchPage: corpusFetch([published, backfilled, valuelessFirst, negative, permanent]).fetchPage,
     });
 
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       vi.setSystemTime((expiresAt - 1) * 1000);
       const before = await readLabelTargetsFromIndex(DB, WORKER_SIGNER);
-      expect(before.targets.map(t => t.value).sort()).toEqual([hex(1), hex(2), hex(300003)]);
+      expect(before.targets.map(t => t.value).sort()).toEqual([hex(1), hex(2), hex(4), hex(5), hex(300003)]);
       expect(before.oldestCovered).toBe(expiresAt - 120);
 
       vi.setSystemTime(expiresAt * 1000);
-      expect(await readLabelTargetsFromIndex(DB, WORKER_SIGNER)).toEqual({
-        targets: [{ type: 'event', value: hex(300003), at: permanent.created_at }],
-        truncated: false,
-        oldestCovered: permanent.created_at,
-      });
+      const after = await readLabelTargetsFromIndex(DB, WORKER_SIGNER);
+      expect(after.targets.sort((a, b) => a.value.localeCompare(b.value))).toEqual([
+        { type: 'event', value: hex(4), at: valuelessFirst.created_at },
+        { type: 'event', value: hex(5), at: negative.created_at },
+        { type: 'event', value: hex(300003), at: permanent.created_at },
+      ]);
+      expect(after).toMatchObject({ truncated: false, oldestCovered: valuelessFirst.created_at });
     } finally {
       vi.useRealTimers();
     }
-    expect(await rows()).toHaveLength(3);
-    expect((await readMeta(DB)).labels_certified_count).toBe(3);
+    expect(await rows()).toHaveLength(5);
+    expect((await readMeta(DB)).labels_certified_count).toBe(5);
   });
 
   // A doubt (a missed publish-time write, or a read that found the copy short)

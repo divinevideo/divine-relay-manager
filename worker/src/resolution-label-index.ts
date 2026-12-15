@@ -251,7 +251,8 @@ export const LABEL_COPY_OTHER_SIGNER =
  * the relay path uses; it does not reduce the target_event/target_pubkey columns,
  * which are lowercased and first-tag only and would drift from the relay path.
  * Older labels may carry NIP-40 expiration tags. They remain in the copy for
- * the certified count and stop contributing to targets or coverage at expiry.
+ * the certified count and stop contributing to targets or coverage when the
+ * relay stops returning them (labelExpired).
  *
  * Throws SIGNER_UNAVAILABLE for a null signer before any query. A D1 error
  * fails the read as LABEL_COPY_READ_FAILED, logging the error's name only, so
@@ -341,13 +342,22 @@ export async function readLabelTargetsFromIndex(
   return { targets: reduceLabelsToTargets(events, signer), truncated: false, oldestCovered };
 }
 
-// Funnelcake reads the first expiration tag with a value as a signed 64-bit
-// integer. JavaScript's Number parser would also accept spaces and exponents.
+// Expires a label when the relay stops returning it. Funnelcake's REQ reads
+// drop an event by the expiration_at column ClickHouse materializes (migration
+// 000022, copied into the relay read models): the value of the FIRST tag named
+// expiration, with a value or not, read as an unsigned integer
+// (toUInt64OrNull). So a valueless first expiration tag, or a first value that
+// is not digits (an optional leading +), never expires there, and never
+// expires here. Funnelcake's ingest check reads the first expiration tag that
+// has a value instead, but it only refuses a label already expired on arrival.
+// This holds for the one-tag filter both label reads send, which funnelcake
+// serves from its tag-target read model; a filter with a second tag would read
+// events_deduped, which parses the value differently (`+N` never expires there).
+// JavaScript's Number parser would also accept spaces and exponents.
 function labelExpired(event: ResolutionLabelEvent, nowSec: bigint): boolean {
-  const value = event.tags.find(tag => tag[0] === 'expiration' && tag.length >= 2)?.[1];
-  if (value === undefined || value.trim() !== value || !/^[+-]?\d+$/.test(value)) return false;
-  const expiresAt = BigInt(value);
-  return BigInt.asIntN(64, expiresAt) === expiresAt && expiresAt <= nowSec;
+  const value = event.tags.find(tag => tag[0] === 'expiration')?.[1];
+  if (value === undefined || !/^\+?\d+$/.test(value)) return false;
+  return BigInt(value) <= nowSec;
 }
 
 /**
