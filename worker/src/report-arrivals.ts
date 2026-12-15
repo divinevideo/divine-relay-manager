@@ -10,14 +10,14 @@ const WRITE_PROCESSED_CHUNK = 33;
 
 /**
  * How long a report may sit recorded but unprocessed before the retry runs it
- * again. Within one listener instance, the in-memory claim keeps a report it
- * is still handling from a second run, however long that handling takes (the
- * approved-minor Keycast lookup has no timeout, so a handling is not bounded
- * overall). The grace covers only the claim being pushed out of its 5,000-id
- * memory while a handling still runs. The bounded steps are NIP-86 calls of up
- * to 15 s each and a 3 s profile read, so ten minutes is many times a typical
- * slow handling, and with the five-minute cron a report the listener lost is
- * processed again within about a quarter of an hour.
+ * again. The retry skips any report whose handler is still running in this
+ * instance, however long it takes (the approved-minor Keycast lookup has no
+ * timeout), and after a restart nothing of the old handling is left running.
+ * So the grace is defence in depth, not the guard: it keeps a report out of
+ * the retry while its first handling would normally finish, which takes
+ * seconds (NIP-86 calls of up to 15 s each, a 3 s profile read). With the
+ * five-minute cron, a report the listener lost is processed again within
+ * about a quarter of an hour.
  */
 export const REPORT_PROCESSING_GRACE_SECONDS = 600;
 /**
@@ -26,6 +26,22 @@ export const REPORT_PROCESSING_GRACE_SECONDS = 600;
  * it stays small; a retry is needed only after an eviction or a failed stamp.
  */
 export const REPORT_RETRY_BATCH_SIZE = 10;
+/**
+ * Time between two retries of the same report. A report that is still
+ * unprocessed after a retry is usually one whose stamp failed or whose
+ * handling failed partway, often on a passing D1 or relay error; waiting half
+ * an hour gives that time to clear, and keeps a report that fails every time
+ * from taking a slot on every cron.
+ */
+export const REPORT_RETRY_BACKOFF_SECONDS = 1800;
+/**
+ * Retries per report before it is given up, with one alert to a person. Five
+ * tries half an hour apart span about two hours after the grace period, enough
+ * to ride out a passing outage. A report still failing after that has a cause
+ * that will not clear by itself, and every retry can add duplicate decision
+ * rows, so it goes to a person rather than retrying for ever.
+ */
+export const REPORT_RETRY_MAX_ATTEMPTS = 5;
 
 /**
  * The first-arrival write statements, chunked within D1's 100-parameter cap.
@@ -65,22 +81,55 @@ export async function markReportProcessed(db: D1Database, reportId: string, proc
 }
 
 /**
- * Reports recorded at or before `seenBy` and never stamped processed, oldest
- * first, with the stored copy of each. `event_json` is null when there is no
- * copy, or the copy was erased (a deletion or vanish): such a report is not
- * processed again.
+ * Reports to retry: recorded at or before `seenBy`, never stamped processed,
+ * tried fewer than REPORT_RETRY_MAX_ATTEMPTS times, and not tried since
+ * `triedBy`. Ones tried least come first, then the oldest, so a report that
+ * keeps failing goes behind one not yet tried. Each comes with its stored
+ * copy: `event_json` is null when there is no copy, or the copy was erased (a
+ * deletion or vanish), and such a report is not processed again.
  */
 export async function findUnprocessedReports(
   db: D1Database,
   seenBy: number,
+  triedBy: number,
   limit: number,
 ): Promise<Array<{ report_id: string; event_json: string | null }>> {
   const { results } = await db.prepare(`SELECT a.report_id AS report_id, i.event_json AS event_json
     FROM report_arrivals a
     LEFT JOIN report_index i ON i.report_id = a.report_id AND i.erased_at IS NULL
     WHERE a.processed_at IS NULL AND a.first_seen_at <= ?
-    ORDER BY a.first_seen_at LIMIT ?`).bind(seenBy, limit).all<{ report_id: string; event_json: string | null }>();
+      AND a.retry_attempts < ? AND (a.retry_last_at IS NULL OR a.retry_last_at <= ?)
+    ORDER BY a.retry_attempts, a.first_seen_at LIMIT ?`)
+    .bind(seenBy, REPORT_RETRY_MAX_ATTEMPTS, triedBy, limit)
+    .all<{ report_id: string; event_json: string | null }>();
   return results ?? [];
+}
+
+/** Counts one retry of a report, before its handler runs, so a retry that dies still counts. */
+export async function markRetryAttempt(db: D1Database, reportId: string, at: number): Promise<void> {
+  await db.prepare(`UPDATE report_arrivals SET retry_attempts = retry_attempts + 1, retry_last_at = ?
+    WHERE report_id = ? AND processed_at IS NULL`).bind(at, reportId).run();
+}
+
+/**
+ * Reports given up: still unprocessed after REPORT_RETRY_MAX_ATTEMPTS tries,
+ * the last at or before `triedBy` (so that try has had time to finish), and
+ * not yet alerted on.
+ */
+export async function findAbandonedReports(db: D1Database, triedBy: number, limit: number): Promise<string[]> {
+  const { results } = await db.prepare(`SELECT report_id FROM report_arrivals
+    WHERE processed_at IS NULL AND retry_attempts >= ? AND retry_alerted_at IS NULL AND retry_last_at <= ?
+    ORDER BY first_seen_at LIMIT ?`).bind(REPORT_RETRY_MAX_ATTEMPTS, triedBy, limit).all<{ report_id: string }>();
+  return (results ?? []).map(row => row.report_id);
+}
+
+/** Records that a person was alerted about these given-up reports, so the alert goes once. */
+export async function markRetryAlerted(db: D1Database, reportIds: readonly string[], at: number): Promise<void> {
+  for (let i = 0; i < reportIds.length; i += READ_CHUNK - 1) {
+    const chunk = reportIds.slice(i, i + READ_CHUNK - 1);
+    await db.prepare(`UPDATE report_arrivals SET retry_alerted_at = ? WHERE report_id IN (${chunk.map(() => '?').join(', ')})`)
+      .bind(at, ...chunk).run();
+  }
 }
 
 /** The first-arrival write as a statement, so a caller can batch it with others. */

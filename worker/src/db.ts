@@ -502,6 +502,10 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     try {
       await db.batch([
         db.prepare(`ALTER TABLE report_arrivals ADD COLUMN processed_at INTEGER`),
+        // The retry's attempt count, last attempt and give-up alert (see retryUnprocessedReports).
+        db.prepare(`ALTER TABLE report_arrivals ADD COLUMN retry_attempts INTEGER NOT NULL DEFAULT 0`),
+        db.prepare(`ALTER TABLE report_arrivals ADD COLUMN retry_last_at INTEGER`),
+        db.prepare(`ALTER TABLE report_arrivals ADD COLUMN retry_alerted_at INTEGER`),
         db.prepare(`UPDATE report_arrivals SET processed_at = first_seen_at WHERE processed_at IS NULL`),
       ]);
     } catch (upgradeError) {
@@ -509,7 +513,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     }
   }
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_report_arrivals_unprocessed
-    ON report_arrivals(first_seen_at) WHERE processed_at IS NULL`).run();
+    ON report_arrivals(retry_attempts, first_seen_at) WHERE processed_at IS NULL`).run();
 
   // Timed suspension records and their lift state machine. Keep in sync with migration 0021.
   await db.prepare(`CREATE TABLE IF NOT EXISTS timed_suspensions (

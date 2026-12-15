@@ -22,7 +22,12 @@ import {
   type CatchUpWindow,
 } from '../src/report-catchup';
 import { metaStatement, reportIndexRowStatements, type SignedReport } from '../src/report-index';
-import { REPORT_PROCESSING_GRACE_SECONDS, REPORT_RETRY_BATCH_SIZE } from '../src/report-arrivals';
+import {
+  REPORT_PROCESSING_GRACE_SECONDS,
+  REPORT_RETRY_BACKOFF_SECONDS,
+  REPORT_RETRY_BATCH_SIZE,
+  REPORT_RETRY_MAX_ATTEMPTS,
+} from '../src/report-arrivals';
 import { partialEnv } from '../src/test-helpers/partial-env';
 import { createQuarantineIO } from '../src/sexual-quarantine-io';
 import { sendReportIndexAlert } from '../src/report-index-alerts';
@@ -2319,12 +2324,194 @@ describe('a report recorded but never processed', () => {
     }
   }
 
-  async function startedWatcher() {
-    const w = await newWatcher();
+  async function startedWatcher(overrides: Partial<ReportWatcherEnv> = {}) {
+    const w = await newWatcher(overrides);
     await w.post('/start');
     await settle(w.pending);
     return w;
   }
+  const attempts = async (id: string) =>
+    (await DB.prepare('SELECT retry_attempts FROM report_arrivals WHERE report_id = ?').bind(id).first<{ retry_attempts: number }>())?.retry_attempts;
+  // A row the retry already tried `count` times, the last at `lastAt`.
+  const markTried = (id: string, count: number, lastAt: number) =>
+    DB.prepare('UPDATE report_arrivals SET retry_attempts = ?, retry_last_at = ? WHERE report_id = ?').bind(count, lastAt, id).run();
+
+  it('does not let reports still being handled hold back the ones behind them', async () => {
+    const w = await startedWatcher();
+    // A batch of live reports, all in flight: the first is in its ban, the
+    // rest wait behind it.
+    const live = Array.from({ length: REPORT_RETRY_BATCH_SIZE }, (_, i) => hex(0xd000 + i));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    onBan = async () => { await held; };
+    for (const target of live) relay.pushLive(minorsReport(target, nowSec()));
+    // They reach the ban gate in no fixed order; one is in its ban once any ban is sent.
+    await waitFor(() => live.some(target => bansFor(target).length === 1));
+    // Recorded just after them, so it sorts behind every one of them.
+    const behind = minorsReport(hex(0xd100), nowSec() - 900);
+    await seedUnprocessed(behind, nowSec() + 1);
+
+    const clock = shiftClock((REPORT_PROCESSING_GRACE_SECONDS + 120) * 1000);
+    let pass: Promise<unknown> | undefined;
+    try {
+      pass = cron(w);
+      const deadline = Date.now() + 2000;
+      while ((await attempts(behind.id)) !== 1) {
+        if (Date.now() > deadline) throw new Error('the report behind the in-flight ones was never tried');
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+    } finally {
+      release();
+      await pass;
+      clock.mockRestore();
+    }
+    expect(bansFor(hex(0xd100))).toHaveLength(1);
+  });
+
+  it('tries no more than a batch, even when the extra rows it read past an in-flight report are all due', async () => {
+    const w = await startedWatcher();
+    // One live report in flight, too new to be due itself, makes the read
+    // fetch one row more than a batch.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    onBan = async () => { await held; };
+    const liveTarget = hex(0xd500);
+    relay.pushLive(minorsReport(liveTarget, nowSec()));
+    await waitFor(() => bansFor(liveTarget).length === 1);
+    const due = Array.from({ length: REPORT_RETRY_BATCH_SIZE + 1 }, (_, i) => minorsReport(hex(0xd600 + i), nowSec() - 900));
+    for (const [i, report] of due.entries()) await seedUnprocessed(report, pastGrace() - i);
+
+    const pass = cron(w);
+    try {
+      // Once the first try is counted, the read (sized while the live report
+      // was in flight) is done; the tries then queue behind the held ban.
+      const deadline = Date.now() + 3000;
+      const triedCount = async () => (await DB.prepare(
+        `SELECT COUNT(*) AS n FROM report_arrivals WHERE retry_attempts > 0`,
+      ).first<{ n: number }>())?.n ?? 0;
+      while ((await triedCount()) < 1) {
+        if (Date.now() > deadline) throw new Error('the retry never started');
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+    } finally {
+      release();
+      await pass;
+    }
+    expect((await DB.prepare('SELECT COUNT(*) AS n FROM report_arrivals WHERE retry_attempts > 0').first<{ n: number }>())?.n)
+      .toBe(REPORT_RETRY_BATCH_SIZE);
+  });
+
+  it('tries a report it has not tried before ahead of ones that keep failing', async () => {
+    const w = await startedWatcher();
+    const failing = Array.from({ length: REPORT_RETRY_BATCH_SIZE }, (_, i) => minorsReport(hex(0xd200 + i), nowSec() - 900));
+    for (const [i, report] of failing.entries()) {
+      await seedUnprocessed(report, pastGrace() - 100 - i);
+      await markTried(report.id, 1, nowSec() - REPORT_RETRY_BACKOFF_SECONDS - 60);
+    }
+    const fresh = minorsReport(hex(0xd2ff), nowSec() - 900);
+    await seedUnprocessed(fresh, pastGrace());
+
+    await cron(w);
+    expect(bansFor(hex(0xd2ff))).toHaveLength(1);
+  });
+
+  it('counts a try of a report whose stored copy cannot be read, so such reports cannot hold the batch', async () => {
+    const w = await startedWatcher();
+    const unreadable = Array.from({ length: REPORT_RETRY_BATCH_SIZE }, (_, i) => minorsReport(hex(0xd700 + i), nowSec() - 900));
+    for (const [i, report] of unreadable.entries()) {
+      await seedUnprocessed(report, pastGrace() - 100 - i);
+      await DB.prepare(`UPDATE report_index SET event_json = '{' WHERE report_id = ?`).bind(report.id).run();
+    }
+    const behind = minorsReport(hex(0xd7ff), nowSec() - 900);
+    await seedUnprocessed(behind, pastGrace());
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await cron(w);
+      expect(await attempts(unreadable[0].id)).toBe(1);
+      // The unreadable ones now wait out their backoff, so the next cron reaches the one behind them.
+      await cron(w);
+    } finally {
+      errors.mockRestore();
+    }
+    expect(bansFor(hex(0xd7ff))).toHaveLength(1);
+  });
+
+  it('waits out the backoff before trying a report again', async () => {
+    const w = await startedWatcher();
+    const target = hex(0xd300);
+    const report = minorsReport(target, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+    await markTried(report.id, 1, nowSec() - 300);
+
+    await cron(w);
+    expect(bansFor(target)).toHaveLength(0);
+
+    const clock = shiftClock(REPORT_RETRY_BACKOFF_SECONDS * 1000);
+    try {
+      await cron(w);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(bansFor(target)).toHaveLength(1);
+    expect(await attempts(report.id)).toBe(2);
+  });
+
+  it('retries a report whose stamp keeps failing, then gives up with one alert', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const alerts = () => errors.mock.calls.filter(call => String(call[0]).startsWith('[ALERT] [report-index]'));
+    // Every stamp write fails; everything else works.
+    const stampFails = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => target.prepare(sql.startsWith('UPDATE report_arrivals SET processed_at = ? ')
+            ? 'UPDATE report_arrivals SET processed_at = no_such_column'
+            : sql);
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const w = await startedWatcher({ DB: stampFails });
+    const target = hex(0xd400);
+    const report = minorsReport(target, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+
+    const runAt = async (step: number) => {
+      const clock = shiftClock(step * (REPORT_RETRY_BACKOFF_SECONDS + 60) * 1000);
+      try {
+        await cron(w);
+      } finally {
+        clock.mockRestore();
+      }
+    };
+    for (let step = 0; step < REPORT_RETRY_MAX_ATTEMPTS; step++) {
+      await runAt(step);
+      expect(await attempts(report.id)).toBe(step + 1);
+    }
+    // The first attempt hid the target; later ones found it already hidden.
+    expect(bansFor(target)).toHaveLength(1);
+    expect(alerts()).toHaveLength(0);
+
+    // Inside the backoff after the last try, that try may still be finishing:
+    // no alert yet, and no further try.
+    const early = shiftClock(((REPORT_RETRY_MAX_ATTEMPTS - 1) * (REPORT_RETRY_BACKOFF_SECONDS + 60) + 120) * 1000);
+    try {
+      await cron(w);
+    } finally {
+      early.mockRestore();
+    }
+    expect(alerts()).toHaveLength(0);
+    expect(await attempts(report.id)).toBe(REPORT_RETRY_MAX_ATTEMPTS);
+
+    await runAt(REPORT_RETRY_MAX_ATTEMPTS);
+    expect(await attempts(report.id)).toBe(REPORT_RETRY_MAX_ATTEMPTS);
+    expect(alerts()).toHaveLength(1);
+    expect(String(alerts()[0][0])).toContain(report.id);
+
+    await runAt(REPORT_RETRY_MAX_ATTEMPTS + 1);
+    expect(alerts()).toHaveLength(1);
+    expect(await processedAt(report.id)).toBeNull();
+  }, 30_000);
 
   it('handles it on the next cron once the grace period has passed, and only once', async () => {
     const w = await startedWatcher();
@@ -2493,6 +2680,35 @@ describe('a report recorded but never processed', () => {
     expect(bansFor(second)).toHaveLength(0);
   });
 
+  it('keeps a report marked in flight when a second copy of it arrives during its handling', async () => {
+    const w = await startedWatcher();
+    const target = hex(0xbe);
+    const report = minorsReport(target, nowSec());
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    onBan = async () => { await held; };
+    relay.pushLive(report);
+    await waitFor(() => bansFor(target).length === 1);
+    // The second copy is turned away by the claim, and must not clear the
+    // first copy's in-flight mark on its way out.
+    relay.pushLive(report);
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    const clock = shiftClock((REPORT_PROCESSING_GRACE_SECONDS + 60) * 1000);
+    try {
+      const outcome = await Promise.race([
+        cron(w).then(() => 'returned'),
+        new Promise(resolve => setTimeout(() => resolve('waited on the live handling'), 2000)),
+      ]);
+      expect(outcome).toBe('returned');
+      expect(await attempts(report.id)).toBe(0);
+    } finally {
+      clock.mockRestore();
+      release();
+    }
+    await untilProcessed(report.id);
+  });
+
   it('skips a report the listener is still handling', async () => {
     const w = await startedWatcher();
     const target = hex(0xba);
@@ -2504,7 +2720,7 @@ describe('a report recorded but never processed', () => {
     await waitFor(() => bansFor(target).length === 1);
 
     // The live handling is still in its ban; past the grace period the cron
-    // finds the report unstamped, but the live path holds its claim, so the
+    // finds the report unstamped, but its handler is still running, so the
     // cron skips it rather than queue up behind the live handling.
     const clock = shiftClock((REPORT_PROCESSING_GRACE_SECONDS + 60) * 1000);
     try {
@@ -2519,5 +2735,61 @@ describe('a report recorded but never processed', () => {
     }
     await untilProcessed(report.id);
     expect(bansFor(target)).toHaveLength(1);
+  });
+
+  it('does not run a report alongside a live copy that arrives while the retry is counting its try', async () => {
+    // The retry's count write waits until the test lets it go.
+    let releaseCount!: () => void;
+    const countHeld = new Promise<void>((resolve) => { releaseCount = resolve; });
+    let countStarted = false;
+    const countWaits = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            const statement = target.prepare(sql);
+            if (!sql.startsWith('UPDATE report_arrivals SET retry_attempts')) return statement;
+            return {
+              bind: (...values: unknown[]) => ({
+                run: async () => {
+                  countStarted = true;
+                  await countHeld;
+                  return statement.bind(...values).run();
+                },
+              }),
+            };
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    // A fresh instance (as after a restart): nothing is claimed in memory.
+    const w = await startedWatcher({ DB: countWaits });
+    const target = hex(0xbf);
+    const report = minorsReport(target, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+    let releaseBan!: () => void;
+    const banHeld = new Promise<void>((resolve) => { releaseBan = resolve; });
+    onBan = async () => { await banHeld; };
+
+    const pass = cron(w);
+    try {
+      await waitFor(() => countStarted);
+      // A copy of the same report arrives live (a republish, say) and is in its ban.
+      relay.pushLive(report);
+      await waitFor(() => bansFor(target).length === 1);
+      releaseCount();
+      const outcome = await Promise.race([
+        pass.then(() => 'returned'),
+        new Promise(resolve => setTimeout(() => resolve('ran alongside the live handling'), 2000)),
+      ]);
+      expect(outcome).toBe('returned');
+      expect(bansFor(target)).toHaveLength(1);
+    } finally {
+      releaseCount();
+      releaseBan();
+      await pass;
+    }
+    await untilProcessed(report.id);
   });
 });

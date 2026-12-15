@@ -6,9 +6,14 @@ import { callNip86Rpc, type Nip86Env } from './nip86';
 import { ensureSchema } from './db';
 import {
   REPORT_PROCESSING_GRACE_SECONDS,
+  REPORT_RETRY_BACKOFF_SECONDS,
   REPORT_RETRY_BATCH_SIZE,
+  REPORT_RETRY_MAX_ATTEMPTS,
+  findAbandonedReports,
   findUnprocessedReports,
   markReportProcessed,
+  markRetryAlerted,
+  markRetryAttempt,
   reportArrivalStatements,
 } from './report-arrivals';
 import { metaStatement, readMeta, reportIndexRefStatements, reportIndexRowStatements, runStatements, type ReportIndexSource, type SignedReport } from './report-index';
@@ -225,6 +230,11 @@ export class ReportWatcher implements DurableObject {
   // report found both ways is handled once. In memory only: after a restart,
   // report_arrivals and report_index carry the same guarantee.
   private claimedReportIds = new Map<string, number>();
+  // Reports whose handler is running right now, by id, counted so a second
+  // delivery of the same id cannot clear the first one's mark. The retry skips
+  // these; a claim alone only says the id was taken once, not that its
+  // handling is still going.
+  private inFlightReportIds = new Map<string, number>();
   // One catch-up pass at a time: the connect and the cron can both ask.
   private catchUpInFlight: Promise<CatchUpSummary> | null = null;
   // While a catch-up pass runs: report ids that took an automated hide action
@@ -1373,12 +1383,27 @@ export class ReportWatcher implements DurableObject {
   }
 
   /**
-   * Handle a kind 1984 report event
+   * Handle a kind 1984 report event, marked in flight while it runs.
    */
   private async handleReportEvent(
     event: ReportEvent,
     // preClaimed: catch-up already claimed this id.
     opts: { source?: ReportIndexSource; preClaimed?: boolean; sideEffects?: boolean } = {},
+  ): Promise<void> {
+    const key = canonicalHex64(event.id) ?? String(event.id);
+    this.inFlightReportIds.set(key, (this.inFlightReportIds.get(key) ?? 0) + 1);
+    try {
+      await this.processReportEvent(event, opts);
+    } finally {
+      const left = (this.inFlightReportIds.get(key) ?? 1) - 1;
+      if (left > 0) this.inFlightReportIds.set(key, left);
+      else this.inFlightReportIds.delete(key);
+    }
+  }
+
+  private async processReportEvent(
+    event: ReportEvent,
+    opts: { source?: ReportIndexSource; preClaimed?: boolean; sideEffects?: boolean },
   ): Promise<void> {
     const { source = 'live', sideEffects = true, preClaimed = false } = opts;
     // The live path claims before any await, so a report catch-up is handling
@@ -1535,10 +1560,17 @@ export class ReportWatcher implements DurableObject {
   }
 
   /**
-   * Runs the handler again on reports recorded but never stamped processed, past the grace
-   * period: the listener was evicted between recording a report and finishing
-   * its handler, or the stamp failed. Oldest first, a batch per call. Never
+   * Runs the handler again on reports recorded but never stamped processed,
+   * past the grace period: the listener was evicted between recording a report
+   * and finishing its handler, or the stamp failed. A batch per call. Never
    * throws.
+   *
+   * Nothing can hold the batch back for good. A report whose handler is still
+   * running is skipped, and the read fetches that many extra rows so the
+   * batch stays full. Each try is counted before the handler runs, reports
+   * tried least go first, a report is tried again only after
+   * REPORT_RETRY_BACKOFF_SECONDS, and after REPORT_RETRY_MAX_ATTEMPTS tries it
+   * is given up and a person is alerted once (alertAbandonedReports).
    *
    * A re-run must not act twice, and relies on the handler's own checks: a
    * target already auto-hidden is skipped (isAlreadyAutoHidden), as is one a
@@ -1547,37 +1579,71 @@ export class ReportWatcher implements DurableObject {
    * report does not move the count; the sexual quarantine keeps per-report
    * markers in storage; and age-review intake opens no case while the account
    * has an active one, nor (with its report guard) one this report already
-   * opened or joined. A report created in a deliberate stop gets no
-   * automation, as in catch-up. The id is claimed first, so a report this
-   * instance is still handling is skipped, and so is one already retried here
-   * whose stamp failed: that waits for a restart rather than re-running on
-   * every cron.
+   * opened or was attached to. A report created in a deliberate stop gets no
+   * automation, as in catch-up.
    */
   private async retryUnprocessedReports(db: D1Database): Promise<void> {
+    const now = Math.floor(Date.now() / 1000);
+    await this.alertAbandonedReports(db, now);
     let rows: Awaited<ReturnType<typeof findUnprocessedReports>>;
     try {
-      rows = await findUnprocessedReports(db, Math.floor(Date.now() / 1000) - REPORT_PROCESSING_GRACE_SECONDS, REPORT_RETRY_BATCH_SIZE);
+      rows = await findUnprocessedReports(
+        db,
+        now - REPORT_PROCESSING_GRACE_SECONDS,
+        now - REPORT_RETRY_BACKOFF_SECONDS,
+        REPORT_RETRY_BATCH_SIZE + this.inFlightReportIds.size,
+      );
     } catch (error) {
       console.error('[ReportWatcher] Could not read unprocessed reports:', error);
       return;
     }
+    let tried = 0;
     for (const row of rows) {
-      if (!this.running) return;
+      if (tried >= REPORT_RETRY_BATCH_SIZE || !this.running) return;
+      if (this.inFlightReportIds.has(row.report_id)) continue;
       try {
+        // Counted first, before the stored copy is even read: a try whose write
+        // fails is not run, and one that dies partway (a copy that will not
+        // parse included) still counts toward the cap.
+        await markRetryAttempt(db, row.report_id, now);
+        tried += 1;
         const report = row.event_json === null ? null : JSON.parse(row.event_json) as SignedReport;
         if (!report || canonicalHex64(report.id) !== row.report_id) {
           // No stored copy (none was kept, or it was erased): nothing to handle.
           console.warn('[ReportWatcher] Unprocessed report has no stored copy; marking it processed');
-          await markReportProcessed(db, row.report_id, Math.floor(Date.now() / 1000));
+          await markReportProcessed(db, row.report_id, now);
           continue;
         }
-        if (!this.claimReport(report.id)) continue;
+        this.claimReport(report.id);
         const handlerEnabled = reportHandlerEnabled(report.created_at, await this.currentStoppedPeriods());
+        // Checked again after the last await, with no await between this and
+        // the handler marking itself in flight: a live copy that arrived while
+        // this try was being counted is already running, so this one does not.
+        if (this.inFlightReportIds.has(row.report_id)) continue;
         console.log('[ReportWatcher] Processing a report that was recorded but never processed');
         await this.handleReportEvent(report, { source: 'catchup', preClaimed: true, sideEffects: handlerEnabled });
       } catch (error) {
         console.error('[ReportWatcher] Retry of an unprocessed report failed:', error);
       }
+    }
+  }
+
+  /** One alert for reports the retry has given up on, so a person reviews them. Never throws. */
+  private async alertAbandonedReports(db: D1Database, now: number): Promise<void> {
+    try {
+      const ids = await findAbandonedReports(db, now - REPORT_RETRY_BACKOFF_SECONDS, 20);
+      if (ids.length === 0) return;
+      await sendReportIndexAlert(
+        this.env,
+        `${ids.length === 1 ? 'A report was' : `${ids.length} reports were`} recorded but could not be processed after `
+        + `${REPORT_RETRY_MAX_ATTEMPTS} tries, so auto-hide and age-review intake may not have run for `
+        + `${ids.length === 1 ? 'it' : 'them'}, and nothing will retry them. They still show in the moderator queue: `
+        + 'review them by hand. Report ids: '
+        + `${ids.join(', ')}`,
+      );
+      await markRetryAlerted(db, ids, now);
+    } catch (error) {
+      console.error('[ReportWatcher] Could not alert about given-up reports:', error);
     }
   }
 
