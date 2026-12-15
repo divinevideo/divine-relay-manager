@@ -155,6 +155,15 @@ export interface ReportEvent {
   created_at: number;
   sig?: string;
 }
+
+interface ReportHandlingOptions {
+  source?: ReportIndexSource;
+  /** Catch-up or retry already claimed this report. */
+  preClaimed?: boolean;
+  sideEffects?: boolean;
+  retry?: boolean;
+}
+
 export type { AutoHideConfig, AutoHideTier } from '../../shared/autohide';
 
 type StoredAutoHideTier = Omit<AutoHideTier, 'kind'> & { kind?: string };
@@ -1388,8 +1397,7 @@ export class ReportWatcher implements DurableObject {
    */
   private async handleReportEvent(
     event: ReportEvent,
-    // preClaimed: catch-up already claimed this id.
-    opts: { source?: ReportIndexSource; preClaimed?: boolean; sideEffects?: boolean } = {},
+    opts: ReportHandlingOptions = {},
   ): Promise<void> {
     const key = canonicalHex64(event.id) ?? String(event.id);
     this.inFlightReportIds.set(key, (this.inFlightReportIds.get(key) ?? 0) + 1);
@@ -1404,7 +1412,7 @@ export class ReportWatcher implements DurableObject {
 
   private async processReportEvent(
     event: ReportEvent,
-    opts: { source?: ReportIndexSource; preClaimed?: boolean; sideEffects?: boolean },
+    opts: ReportHandlingOptions,
   ): Promise<void> {
     const { source = 'live', sideEffects = true, preClaimed = false } = opts;
     // The live path claims before any await, so a report catch-up is handling
@@ -1475,7 +1483,7 @@ export class ReportWatcher implements DurableObject {
       }
     }
 
-    if (sideEffects) await this.runReportSideEffects(event, category, targetEventId, targetPubkeyTag);
+    if (sideEffects) await this.runReportSideEffects(event, category, targetEventId, targetPubkeyTag, opts.retry ? db : undefined);
 
     // Processed, whatever the side effects decided: a ban the relay rejected is
     // logged and left to moderators, never retried. Only a report recorded
@@ -1503,11 +1511,17 @@ export class ReportWatcher implements DurableObject {
     category: string,
     targetEventId: string | null,
     targetPubkeyTag: string[] | undefined,
+    retryDb?: D1Database,
   ): Promise<void> {
     // Process auto-hide if enabled and category qualifies
     if (targetEventId) {
       try {
-        await this.processAutoHide(event, category, targetEventId);
+        // If eviction followed a recorded rejection, resume age review without
+        // sending the failed ban again.
+        const failedHide = retryDb && await retryDb.prepare(`SELECT 1 FROM moderation_decisions
+          WHERE report_id = ? AND target_type = 'event' AND target_id = ? AND action = ? LIMIT 1`)
+          .bind(event.id, targetEventId, AUTO_HIDE_ACTION.failed).first();
+        if (!failedHide) await this.processAutoHide(event, category, targetEventId);
       } catch (error) {
         console.error('[ReportWatcher] Auto-hide processing failed:', error);
       }
@@ -1641,7 +1655,7 @@ export class ReportWatcher implements DurableObject {
         this.claimReport(reportId, 'retry');
         const handlerEnabled = reportHandlerEnabled(report.created_at, stoppedPeriods);
         console.log('[ReportWatcher] Processing a report that was recorded but never processed');
-        await this.handleReportEvent(report, { source: 'catchup', preClaimed: true, sideEffects: handlerEnabled });
+        await this.handleReportEvent(report, { source: 'catchup', preClaimed: true, sideEffects: handlerEnabled, retry: true });
       } catch (error) {
         console.error('[ReportWatcher] Retry of an unprocessed report failed:', error);
       }

@@ -2724,6 +2724,26 @@ describe('a report recorded but never processed', () => {
     expect(bansFor(target)).toHaveLength(1);
   });
 
+  it('finishes age review after a restart without resending a recorded failed ban', async () => {
+    const w = await startedWatcher();
+    const target = hex(0xb32);
+    const pubkey = getPublicKey(generateSecretKey());
+    const report = signed(
+      [['e', target, 'sexual_minors'], ['p', pubkey], ['report', 'NS-underageUser'], ['client', 'diVine']],
+      nowSec() - 900,
+    );
+    await seedUnprocessed(report, pastGrace());
+    await DB.prepare(`INSERT INTO moderation_decisions (target_type, target_id, action, reason, moderator_pubkey, report_id)
+      VALUES ('event', ?, 'auto_hide_failed', 'relay rejected the ban', 'automated', ?)`).bind(target, report.id).run();
+
+    await cron(w);
+
+    expect(bansFor(target)).toHaveLength(0);
+    expect(await DB.prepare('SELECT report_id FROM age_review_cases WHERE pubkey = ?').bind(pubkey)
+      .first('report_id')).toBe(report.id);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+  });
+
   it('retries a failed live stamp without running moderation again', async () => {
     let failStamp = true;
     const stampFailsOnce = new Proxy(DB, {
