@@ -1606,6 +1606,72 @@ describe('label backfill and reconcile', () => {
     expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
   });
 
+  // A relay frame the walk cannot decode: page one carries a label, then a
+  // second label's EVENT frame cut short, then a valid EOSE. A read that
+  // dropped the cut frame would confirm the page without that label, and the
+  // walk would certify, or refresh, a copy lacking it. The reconcile reads each
+  // page strictly, so the page fails and the EOSE after it confirms nothing.
+  describe('a relay frame the walk cannot decode', () => {
+    const newest = signed(1, 3000);
+    const cut = signed(2, 2000);
+    function stubCutFrameRelay() {
+      class CutFrameRelay {
+        private listeners = new Map<string, Array<(event: unknown) => void>>();
+        constructor(_url: string) { setTimeout(() => this.emit('open', {}), 0); }
+        addEventListener(type: string, listener: (event: unknown) => void) {
+          if (!this.listeners.has(type)) this.listeners.set(type, []);
+          this.listeners.get(type)!.push(listener);
+        }
+        send(raw: string) {
+          const [verb, subId] = JSON.parse(raw) as [string, string];
+          if (verb !== 'REQ') return;
+          setTimeout(() => {
+            this.emit('message', { data: JSON.stringify(['EVENT', subId, newest]) });
+            this.emit('message', { data: JSON.stringify(['EVENT', subId, cut]).slice(0, 100) });
+            this.emit('message', { data: JSON.stringify(['EOSE', subId]) });
+          }, 0);
+        }
+        close() { /* no-op */ }
+        private emit(type: string, event: unknown) {
+          for (const handler of this.listeners.get(type) || []) handler(event);
+        }
+      }
+      vi.stubGlobal('WebSocket', CutFrameRelay as never);
+    }
+
+    it('fails the page, so the first walk does not certify the copy', async () => {
+      stubCutFrameRelay();
+
+      const result = await runLabelReconcile(env, NOW);
+
+      expect(result).toEqual({ complete: false, seen: 0, added: 0, certifiedNow: false });
+      expect(await rows()).toEqual([]);
+      expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+    });
+
+    it('fails the page, so a walk over a certified copy does not refresh its certificate', async () => {
+      await recordResolutionLabel(DB, newest, NOW - 7200);
+      await runStatements(DB, [
+        metaStatement(DB, 'labels_certified_at', NOW - 7200),
+        metaStatement(DB, 'labels_certified_count', 1),
+        metaStatement(DB, 'labels_certified_signer', signerFingerprint(WORKER_SIGNER)),
+        metaStatement(DB, 'labels_last_ok_at', NOW - 3600),
+      ]);
+      stubCutFrameRelay();
+
+      const result = await runLabelReconcile(env, NOW);
+
+      expect(result.complete).toBe(false);
+      expect(result.certifiedNow).toBe(false);
+      const meta = await readMeta(DB);
+      // As for any failed walk, the certificate is left to go stale.
+      expect(meta.labels_certified_at).toBe(NOW - 7200);
+      expect(meta.labels_last_ok_at).toBe(NOW - 3600);
+      expect(meta.labels_certified_count).toBe(1);
+      expect((await rows()).map(r => r.label_id)).toEqual([newest.id]);
+    });
+  });
+
   it('does nothing while the sync switch is off', async () => {
     const filters = stubRelay([signed(1, 3001)]);
     for (const flag of [undefined, 'false', 'TRUE']) {

@@ -522,7 +522,9 @@ export function labelReconcileWalkOptions(relayUrl: string, signer: string): Wal
     // not bytes; see the plan's accepted gaps.
     // The filter's author and namespace, checked again on every frame, so a
     // relay that does not apply them can neither put another key's label in
-    // the copy nor steer the walk with one.
+    // the copy nor steer the walk with one. A matcher also makes each page a
+    // strict read: a frame the walk cannot decode fails the page, so an EOSE
+    // after it cannot certify a copy that lacks the label it held.
     matches: frame => isFromSignerInNamespace(frame, signer),
   };
 }

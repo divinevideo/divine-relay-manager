@@ -30,9 +30,12 @@ export interface WalkOptions {
   // rows the filter does select. Counted as offFilter. A frame newer than the
   // page's `until` is outside the filter too, and so is a frame reusing an id
   // already seen that fails the check. With a matcher the walk also rejects
-  // repeated ids within a page and treats a full page with nothing new as
-  // stuck (`stuck_page`). Without a matcher the existing kind-only walk rules
-  // apply and the result has no offFilter.
+  // repeated ids within a page, treats a full page with nothing new as
+  // stuck (`stuck_page`), and reads each page strictly (queryRelay's `strict`):
+  // a frame it cannot decode, or an EVENT for another subscription, fails the
+  // page rather than being dropped before an EOSE confirms it. Without a
+  // matcher the existing kind-only walk rules apply and the result has no
+  // offFilter.
   matches?: (frame: unknown) => boolean;
   // Test seam. The default asks the relay and throws on an unconfirmed read,
   // except one cut short by pageByteBudget, which it returns as a CutShortPage.
@@ -84,11 +87,13 @@ export interface WalkRefusals {
 // walk (#186) rather than shortening it.
 // A read cut short by the byte budget is not a failure: it is the newest part
 // of the page, and the walk reads on from it (see CutShortPage).
-function defaultFetchPage(relayUrl: string, pageTimeoutMs: number, pageByteBudget: number | undefined) {
+function defaultFetchPage(relayUrl: string, pageTimeoutMs: number, pageByteBudget: number | undefined, strict: boolean) {
   return async (filter: Record<string, unknown>): Promise<unknown[] | CutShortPage> => {
-    const result = await queryRelay(filter, relayUrl, pageByteBudget === undefined
-      ? { timeoutMs: pageTimeoutMs }
-      : { timeoutMs: pageTimeoutMs, byteBudget: pageByteBudget });
+    const result = await queryRelay(filter, relayUrl, {
+      timeoutMs: pageTimeoutMs,
+      ...(pageByteBudget === undefined ? {} : { byteBudget: pageByteBudget }),
+      ...(strict ? { strict: true } : {}),
+    });
     if (result.byteBudgetReached) {
       return { events: result.events || [], byteBudgetReached: true, ...(result.cutAt !== undefined ? { cutAt: result.cutAt } : {}) };
     }
@@ -140,7 +145,8 @@ export async function walkRelayEvents<T extends { id: string; created_at: number
   opts: WalkOptions,
   onPage: (events: T[], nextUntil: number, refused: WalkRefusals) => Promise<void>,
 ): Promise<WalkResult> {
-  const fetchPage = opts.fetchPage ?? defaultFetchPage(opts.relayUrl, opts.pageTimeoutMs, opts.pageByteBudget);
+  const fetchPage = opts.fetchPage
+    ?? defaultFetchPage(opts.relayUrl, opts.pageTimeoutMs, opts.pageByteBudget, opts.matches !== undefined);
   // Ids of events that verified. A rejected copy is remembered separately (by its
   // whole content) so a tampered copy neither counts as new on every page nor
   // shadows a genuine copy of the same id arriving later.

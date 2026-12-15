@@ -319,6 +319,20 @@ describe('walkRelayEvents', () => {
     query.mockRestore();
   });
 
+  // The label reconcile is the walk with a matcher. A frame it cannot decode
+  // fails its page rather than being dropped before the EOSE confirms it.
+  it('asks queryRelay for a strict read when the walk has a matcher', async () => {
+    const query = vi.spyOn(relayProfile, 'queryRelay').mockResolvedValue({ success: true, events: [] });
+    try {
+      await walkRelayEvents<NostrEvent>({
+        relayUrl: 'wss://relay.invalid', filter: {}, kind: 1984, pageSize: 5, maxPages: 1, pageTimeoutMs: 12_345, matches: () => true,
+      }, async () => {});
+      expect(query.mock.calls[0][2]).toEqual({ timeoutMs: 12_345, strict: true });
+    } finally {
+      query.mockRestore();
+    }
+  });
+
   it('ends complete when a same-second burst is split across the last page boundary', async () => {
     const corpus = [signed(1010), signed(1011), signed(1012), signed(1000), signed(1000), signed(1000)];
     const { fetchPage } = relayOver(corpus);
