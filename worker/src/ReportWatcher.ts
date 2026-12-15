@@ -10,7 +10,7 @@ import {
   REPORT_RETRY_BATCH_SIZE,
   REPORT_RETRY_MAX_ATTEMPTS,
   findAbandonedReports,
-  findUnprocessedReports,
+  findUnprocessedReportIds,
   markReportProcessed,
   markRetryAlerted,
   markRetryAttempt,
@@ -1596,9 +1596,9 @@ export class ReportWatcher implements DurableObject {
   private async retryUnprocessedReports(db: D1Database): Promise<void> {
     const now = Math.floor(Date.now() / 1000);
     await this.alertAbandonedReports(db, now);
-    let rows: Awaited<ReturnType<typeof findUnprocessedReports>>;
+    let reportIds: string[];
     try {
-      rows = await findUnprocessedReports(
+      reportIds = await findUnprocessedReportIds(
         db,
         now - REPORT_PROCESSING_GRACE_SECONDS,
         now - REPORT_RETRY_BACKOFF_SECONDS,
@@ -1609,25 +1609,25 @@ export class ReportWatcher implements DurableObject {
       return;
     }
     let tried = 0;
-    for (const row of rows) {
+    for (const reportId of reportIds) {
       if (tried >= REPORT_RETRY_BATCH_SIZE || !this.running) return;
-      if (this.inFlightReportIds.has(row.report_id)) continue;
+      if (this.inFlightReportIds.has(reportId)) continue;
       try {
-        // Counted first, before the stored copy is even read: a try whose write
-        // fails is not run, and one that dies partway (a copy that will not
-        // parse included) still counts toward the cap. Not counted, and not
-        // run, when a live copy stamped it processed since the read.
-        if (!await markRetryAttempt(db, row.report_id, now)) continue;
+        // Count the attempt and read the current copy together. A parse failure
+        // counts toward the cap. A report already stamped by a live handler
+        // does not count or run.
+        const row = await markRetryAttempt(db, reportId, now);
+        if (!row) continue;
         tried += 1;
         const report = row.event_json === null ? null : JSON.parse(row.event_json) as SignedReport;
-        if (!report || canonicalHex64(report.id) !== row.report_id) {
+        if (!report || canonicalHex64(report.id) !== reportId) {
           // No stored copy (none was kept, or it was erased): nothing to handle.
           console.warn('[ReportWatcher] Unprocessed report has no stored copy; marking it processed');
-          await markReportProcessed(db, row.report_id, now);
+          await markReportProcessed(db, reportId, now);
           continue;
         }
         const claimedNow = this.claimReport(report.id);
-        if (claimedNow) this.retryClaimedReportIds.add(row.report_id);
+        if (claimedNow) this.retryClaimedReportIds.add(reportId);
         const handlerEnabled = reportHandlerEnabled(report.created_at, await this.currentStoppedPeriods());
         // Checked again after the last await, with no await between this and
         // the handler marking itself in flight: a live copy that arrived while
@@ -1639,14 +1639,14 @@ export class ReportWatcher implements DurableObject {
         // stopped listener runs nothing anyway, and the earlier one is not kept.
         if (!this.running) {
           if (claimedNow) this.unclaimReport(report.id);
-          await refundRetryAttempt(db, row.report_id);
+          await refundRetryAttempt(db, reportId);
           return;
         }
-        if (this.inFlightReportIds.has(row.report_id)) continue;
+        if (this.inFlightReportIds.has(reportId)) continue;
         // Claimed here by the live path or catch-up, which ran its handler to
         // the end in this instance: not run again (its ban may have failed,
         // and a second run would send it again).
-        if (!this.retryClaimedReportIds.has(row.report_id)) continue;
+        if (!this.retryClaimedReportIds.has(reportId)) continue;
         console.log('[ReportWatcher] Processing a report that was recorded but never processed');
         await this.handleReportEvent(report, { source: 'catchup', preClaimed: true, sideEffects: handlerEnabled });
       } catch (error) {

@@ -2762,6 +2762,27 @@ describe('a report recorded but never processed', () => {
     expect(await processedAt(report.id)).toEqual(expect.any(Number));
   });
 
+  it('does not use a report copy erased while an earlier retry is running', async () => {
+    const w = await startedWatcher();
+    const firstTarget = hex(0xb61);
+    await seedUnprocessed(minorsReport(firstTarget, nowSec() - 900), pastGrace() - 1);
+    const erasedTarget = hex(0xb62);
+    const erased = minorsReport(erasedTarget, nowSec() - 900);
+    await seedUnprocessed(erased, pastGrace());
+    onBan = async ([target]) => {
+      if (target === firstTarget) {
+        await DB.prepare("UPDATE report_index SET erased_at = ?, erased_reason = 'deleted', event_json = NULL WHERE report_id = ?")
+          .bind(nowSec(), erased.id).run();
+      }
+    };
+
+    await cron(w);
+
+    expect(bansFor(firstTarget)).toHaveLength(1);
+    expect(bansFor(erasedTarget)).toHaveLength(0);
+    expect(await processedAt(erased.id)).toEqual(expect.any(Number));
+  });
+
   it('marks a report with no stored copy processed without running the handler', async () => {
     const w = await startedWatcher();
     const report = minorsReport(hex(0xbb), nowSec() - 900);
@@ -2937,11 +2958,11 @@ describe('a report recorded but never processed', () => {
             if (!sql.startsWith('UPDATE report_arrivals SET retry_attempts')) return statement;
             return {
               bind: (...values: unknown[]) => ({
-                run: async () => {
-                  const result = afterWrite ? await statement.bind(...values).run() : undefined;
+                first: async () => {
+                  const result = afterWrite ? await statement.bind(...values).first() : undefined;
                   state.started = true;
                   await held;
-                  return result ?? statement.bind(...values).run();
+                  return afterWrite ? result : statement.bind(...values).first();
                 },
               }),
             };

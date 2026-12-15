@@ -84,36 +84,40 @@ export async function markReportProcessed(db: D1Database, reportId: string, proc
  * Reports to retry: recorded at or before `seenBy`, never stamped processed,
  * tried fewer than REPORT_RETRY_MAX_ATTEMPTS times, and not tried since
  * `triedBy`. Ones tried least come first, then the oldest, so a report that
- * keeps failing goes behind one not yet tried. Each comes with its stored
- * copy: `event_json` is null when there is no copy, or the copy was erased (a
- * deletion or vanish), and such a report is not processed again.
+ * keeps failing goes behind one not yet tried. Only read IDs here. The same
+ * batch may still be running when one of these reports is erased.
  */
-export async function findUnprocessedReports(
+export async function findUnprocessedReportIds(
   db: D1Database,
   seenBy: number,
   triedBy: number,
   limit: number,
-): Promise<Array<{ report_id: string; event_json: string | null }>> {
-  const { results } = await db.prepare(`SELECT a.report_id AS report_id, i.event_json AS event_json
-    FROM report_arrivals a
-    LEFT JOIN report_index i ON i.report_id = a.report_id AND i.erased_at IS NULL
-    WHERE a.processed_at IS NULL AND a.first_seen_at <= ?
-      AND a.retry_attempts < ? AND (a.retry_last_at IS NULL OR a.retry_last_at <= ?)
-    ORDER BY a.retry_attempts, a.first_seen_at LIMIT ?`)
+): Promise<string[]> {
+  const { results } = await db.prepare(`SELECT report_id FROM report_arrivals
+    WHERE processed_at IS NULL AND first_seen_at <= ?
+      AND retry_attempts < ? AND (retry_last_at IS NULL OR retry_last_at <= ?)
+    ORDER BY retry_attempts, first_seen_at LIMIT ?`)
     .bind(seenBy, REPORT_RETRY_MAX_ATTEMPTS, triedBy, limit)
-    .all<{ report_id: string; event_json: string | null }>();
-  return results ?? [];
+    .all<{ report_id: string }>();
+  return (results ?? []).map(row => row.report_id);
 }
 
 /**
  * Counts one retry of a report, before its handler runs, so a retry that dies
- * still counts. False when the report was stamped processed since it was read
- * (a live copy finished it): nothing was counted, and it must not run.
+ * still counts. Reads the current copy in the same statement. An erased or
+ * missing copy has null event_json. If a live handler already stamped the
+ * report processed, no attempt is counted and no row is returned.
  */
-export async function markRetryAttempt(db: D1Database, reportId: string, at: number): Promise<boolean> {
-  const result = await db.prepare(`UPDATE report_arrivals SET retry_attempts = retry_attempts + 1, retry_last_at = ?
-    WHERE report_id = ? AND processed_at IS NULL`).bind(at, reportId).run();
-  return (result.meta?.changes ?? 0) > 0;
+export async function markRetryAttempt(
+  db: D1Database,
+  reportId: string,
+  at: number,
+): Promise<{ event_json: string | null } | null> {
+  return db.prepare(`UPDATE report_arrivals SET retry_attempts = retry_attempts + 1, retry_last_at = ?
+    WHERE report_id = ? AND processed_at IS NULL
+    RETURNING (SELECT event_json FROM report_index
+      WHERE report_index.report_id = report_arrivals.report_id AND erased_at IS NULL) AS event_json`)
+    .bind(at, reportId).first<{ event_json: string | null }>();
 }
 
 /** Gives back a counted try whose handler never ran (the listener was stopped first). */
