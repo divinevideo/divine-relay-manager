@@ -502,8 +502,12 @@ export async function readLabelTargets(
 export const LABEL_RECONCILE_PAGE_TIMEOUT_MS = 60000;
 export const LABEL_RECONCILE_INTERVAL_SECONDS = 3600;
 // How old the last complete walk may be for the copy to be read: two hourly
-// runs, so one failed or doubted run does not send reads to the relay, and a
-// short copy is used for about two hours at most.
+// runs, so a short copy is used for about two hours at most. One failed run
+// still sends reads to the relay for a while: labels_last_ok_at is a run's
+// scheduled time, so two runs on, the copy is stale until that run's walk,
+// which follows the cron's other jobs, completes. A doubt sends reads to the
+// relay at once (decertifyLabelIndex), until a later complete walk certifies
+// the copy again.
 export const LABEL_FRESHNESS_SECONDS = 2 * LABEL_RECONCILE_INTERVAL_SECONDS;
 // A doubt stamped this long before a walk started still stops that walk
 // certifying. It covers two lags: doubts and walks run in different isolates,
