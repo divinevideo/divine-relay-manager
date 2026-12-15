@@ -2505,7 +2505,7 @@ async function createAgeReviewTicket(
   }
   if (!env.DB) return null;
 
-  const subject = `Age review: parental verification needed [${caseId}]`;
+  const subject = `Age review: account may belong to someone under 16 [${caseId}]`;
   const outreachBody = buildParentOutreachBody(identity, env.NIP05_DOMAIN);
   const customFields = buildAgeReviewCustomFields(env, deadlineAt);
 
