@@ -349,7 +349,7 @@ export async function readLabelTargetsFromIndex(
     throw new Error(LABEL_COPY_UNREADABLE);
   }
 
-  return { targets: reduceLabelsToTargets(events, signer), truncated: false, oldestCovered };
+  return { targets: reduceLabelsToTargets(events, signerHex), truncated: false, oldestCovered };
 }
 
 // Expires a label when the relay stops returning it. Funnelcake's REQ reads

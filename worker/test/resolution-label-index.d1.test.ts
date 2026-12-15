@@ -287,6 +287,16 @@ describe('readLabelTargetsFromIndex', () => {
     expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
   });
 
+  // resolveLabelSource reads a signer in either case (signerFingerprint), so the
+  // read must too: rows are stored and checked under the lowercase key.
+  it('reads the same set for the signer in either case', async () => {
+    await seed([label(1), label(2)]);
+    await certifyWith(2);
+    const lower = await readLabelTargetsFromIndex(DB, SIGNER);
+    expect(lower.targets).toHaveLength(4);
+    expect(await readLabelTargetsFromIndex(DB, SIGNER.toUpperCase())).toEqual(lower);
+  });
+
   it('a certified copy with no recorded count fails the read and decertifies', async () => {
     await DB.exec("DELETE FROM report_index_meta WHERE key = 'labels_certified_count'");
     vi.spyOn(console, 'error').mockImplementation(() => {});
