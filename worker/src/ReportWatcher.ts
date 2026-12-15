@@ -1660,7 +1660,7 @@ export class ReportWatcher implements DurableObject {
     try {
       const ids = await findAbandonedReports(db, now - REPORT_RETRY_BACKOFF_SECONDS, 20);
       if (ids.length === 0) return;
-      await sendReportIndexAlert(
+      const delivered = await sendReportIndexAlert(
         this.env,
         `${ids.length === 1 ? 'A report was' : `${ids.length} reports were`} recorded but could not be processed after `
         + `${REPORT_RETRY_MAX_ATTEMPTS} tries, so auto-hide and age-review intake may not have run for `
@@ -1668,7 +1668,7 @@ export class ReportWatcher implements DurableObject {
         + 'review them by hand. Report ids: '
         + `${ids.join(', ')}`,
       );
-      await markRetryAlerted(db, ids, now);
+      if (delivered) await markRetryAlerted(db, ids, now);
     } catch (error) {
       console.error('[ReportWatcher] Could not alert about given-up reports:', error);
     }

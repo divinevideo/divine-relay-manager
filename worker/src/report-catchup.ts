@@ -296,7 +296,7 @@ export interface CatchUpDeps {
   otherReachFloor(nowSec: number): Promise<number>;
   /** False once the watcher is stopped: the pass halts before the next report it would claim. */
   isRunning(): boolean;
-  alert(text: string): Promise<void>;
+  alert(text: string): Promise<unknown>;
   nowMs(): number;
 }
 

@@ -249,6 +249,7 @@ async function waitFor(condition: () => boolean, timeoutMs = 5000): Promise<void
 
 let nip86: Array<{ method: string; params: unknown[] }> = [];
 let webhookPosts: Array<{ text: string }> = [];
+let webhookStatus = 200;
 // Runs inside the NIP-86 fetch for banevent, before it answers.
 let onBan: ((params: unknown[]) => Promise<void>) | undefined;
 
@@ -258,7 +259,7 @@ function stubFetch() {
     const body = JSON.parse(String(init?.body ?? (input instanceof Request ? await input.text() : '{}')));
     if (url === WEBHOOK_URL) {
       webhookPosts.push(body);
-      return new Response('ok');
+      return new Response(null, { status: webhookStatus });
     }
     if (url === MANAGEMENT_URL) {
       nip86.push({ method: body.method, params: body.params });
@@ -286,6 +287,7 @@ beforeEach(async () => {
   relay.reset();
   nip86 = [];
   webhookPosts = [];
+  webhookStatus = 200;
   onBan = undefined;
   vi.stubGlobal('WebSocket', FakeSocket);
   stubFetch();
@@ -2602,6 +2604,29 @@ describe('a report recorded but never processed', () => {
     expect(alerts()).toHaveLength(1);
     expect(await processedAt(report.id)).toBeNull();
   }, 30_000);
+
+  it('tries the give-up alert again if the configured webhook rejected it', async () => {
+    const w = await startedWatcher({ SLACK_WEBHOOK_URL: WEBHOOK_URL });
+    const report = minorsReport(hex(0xd401), nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+    await markTried(report.id, REPORT_RETRY_MAX_ATTEMPTS, nowSec() - REPORT_RETRY_BACKOFF_SECONDS - 60);
+    const alertedAt = async () => (await DB.prepare('SELECT retry_alerted_at FROM report_arrivals WHERE report_id = ?')
+      .bind(report.id).first<{ retry_alerted_at: number | null }>())?.retry_alerted_at;
+
+    webhookStatus = 503;
+    await cron(w);
+    expect(webhookPosts).toHaveLength(1);
+    expect(await alertedAt()).toBeNull();
+
+    webhookStatus = 200;
+    await cron(w);
+    expect(webhookPosts).toHaveLength(2);
+    expect(webhookPosts[1].text).toContain(report.id);
+    expect(await alertedAt()).toEqual(expect.any(Number));
+
+    await cron(w);
+    expect(webhookPosts).toHaveLength(2);
+  });
 
   it('handles it on the next cron once the grace period has passed, and only once', async () => {
     const w = await startedWatcher();
