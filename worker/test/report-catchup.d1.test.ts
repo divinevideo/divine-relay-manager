@@ -2923,8 +2923,9 @@ describe('a report recorded but never processed', () => {
     await untilProcessed(report.id);
   });
 
-  // The retry's count write waits until the test lets it go.
-  function countHeldDb() {
+  // The retry's count write waits until the test lets it go: before it
+  // reaches D1, or with afterWrite, after it has landed.
+  function countHeldDb({ afterWrite = false } = {}) {
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
     const state = { started: false, release, db: DB as D1Database };
@@ -2937,9 +2938,10 @@ describe('a report recorded but never processed', () => {
             return {
               bind: (...values: unknown[]) => ({
                 run: async () => {
+                  const result = afterWrite ? await statement.bind(...values).run() : undefined;
                   state.started = true;
                   await held;
-                  return statement.bind(...values).run();
+                  return result ?? statement.bind(...values).run();
                 },
               }),
             };
@@ -2975,6 +2977,8 @@ describe('a report recorded but never processed', () => {
       // A copy of the same report arrives live and is handled to the end.
       relay.pushLive(report);
       await untilProcessed(report.id);
+      // Let the live handler leave (and clear its in-flight mark) before the count lands.
+      await new Promise(resolve => setTimeout(resolve, 20));
     } finally {
       count.release();
       await pass;
@@ -3001,5 +3005,80 @@ describe('a report recorded but never processed', () => {
     }
     expect(bansFor(target)).toHaveLength(0);
     expect(await processedAt(report.id)).toBeNull();
+    // The try never ran, so it is given back and does not count toward giving up.
+    expect(await attempts(report.id)).toBe(0);
+
+    // Nor does the claim it took stay: a live copy after the next start is handled.
+    await w.post('/start');
+    await settle(w.pending);
+    relay.pushLive(report);
+    await untilProcessed(report.id);
+    expect(bansFor(target)).toHaveLength(1);
+  });
+
+  it('does not run a report that a live copy claimed and finished after the retry counted its try', async () => {
+    const count = countHeldDb({ afterWrite: true });
+    // A fresh instance (as after a restart): nothing is claimed in memory.
+    const w = await startedWatcher({ DB: count.db });
+    const target = hex(0xc6);
+    const report = minorsReport(target, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+    // The live ban fails, so no hide is on record for a second run to find.
+    onBan = async () => { throw new Error('relay rejected the ban'); };
+
+    const pass = cron(w);
+    try {
+      // The retry's count has landed; a live copy now claims the report and
+      // is handled to the end before the retry goes on.
+      await waitFor(() => count.started);
+      relay.pushLive(report);
+      await untilProcessed(report.id);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    } finally {
+      count.release();
+      await pass;
+    }
+    expect(bansFor(target)).toHaveLength(1);
+  });
+
+  it('runs a report again in the same instance when its own earlier try died partway', async () => {
+    // The retry's first try cannot record the report, so its handler throws
+    // before any side effect; the next try, past the backoff, runs it.
+    let recordFails = false;
+    const recordFailsOnce = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'batch') {
+          return async (statements: D1PreparedStatement[]) => {
+            if (recordFails) {
+              recordFails = false;
+              throw new Error('D1 unavailable');
+            }
+            return target.batch(statements);
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const w = await startedWatcher({ DB: recordFailsOnce });
+    const target = hex(0xc7);
+    const report = minorsReport(target, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    recordFails = true;
+    await cron(w);
+    expect(await attempts(report.id)).toBe(1);
+    expect(bansFor(target)).toHaveLength(0);
+
+    const clock = shiftClock((REPORT_RETRY_BACKOFF_SECONDS + 60) * 1000);
+    try {
+      await cron(w);
+    } finally {
+      clock.mockRestore();
+      errors.mockRestore();
+    }
+    expect(bansFor(target)).toHaveLength(1);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
   });
 });

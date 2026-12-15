@@ -14,6 +14,7 @@ import {
   markReportProcessed,
   markRetryAlerted,
   markRetryAttempt,
+  refundRetryAttempt,
   reportArrivalStatements,
 } from './report-arrivals';
 import { metaStatement, readMeta, reportIndexRefStatements, reportIndexRowStatements, runStatements, type ReportIndexSource, type SignedReport } from './report-index';
@@ -235,6 +236,11 @@ export class ReportWatcher implements DurableObject {
   // these; a claim alone only says the id was taken once, not that its
   // handling is still going.
   private inFlightReportIds = new Map<string, number>();
+  // Reports the retry itself claimed in this instance, which a later try may
+  // run again. Any other claim means the live path or catch-up here already
+  // ran the handler (or is running it), so the retry leaves the report alone.
+  // A subset of claimedReportIds, pruned with it.
+  private retryClaimedReportIds = new Set<string>();
   // One catch-up pass at a time: the connect and the cron can both ask.
   private catchUpInFlight: Promise<CatchUpSummary> | null = null;
   // While a catch-up pass runs: report ids that took an automated hide action
@@ -1192,14 +1198,19 @@ export class ReportWatcher implements DurableObject {
     this.claimedReportIds.set(key, Date.now());
     if (this.claimedReportIds.size > CLAIMED_REPORT_IDS_CAP) {
       const oldest = this.claimedReportIds.keys().next().value;
-      if (oldest !== undefined) this.claimedReportIds.delete(oldest);
+      if (oldest !== undefined) {
+        this.claimedReportIds.delete(oldest);
+        this.retryClaimedReportIds.delete(oldest);
+      }
     }
     return true;
   }
 
-  /** Releases an in-memory claim when catch-up failed to record the report in D1. */
+  /** Releases an in-memory claim taken for a report that was then not handled. */
   private unclaimReport(id: string): void {
-    this.claimedReportIds.delete(canonicalHex64(id) ?? String(id));
+    const key = canonicalHex64(id) ?? String(id);
+    this.claimedReportIds.delete(key);
+    this.retryClaimedReportIds.delete(key);
   }
 
   private get activeDb(): D1Database | undefined {
@@ -1615,14 +1626,27 @@ export class ReportWatcher implements DurableObject {
           await markReportProcessed(db, row.report_id, now);
           continue;
         }
-        this.claimReport(report.id);
+        const claimedNow = this.claimReport(report.id);
+        if (claimedNow) this.retryClaimedReportIds.add(row.report_id);
         const handlerEnabled = reportHandlerEnabled(report.created_at, await this.currentStoppedPeriods());
         // Checked again after the last await, with no await between this and
         // the handler marking itself in flight: a live copy that arrived while
         // this try was being counted is already running, so this one does not.
-        // A stop that landed meanwhile ends the retry, as at the top of the loop.
-        if (!this.running) return;
+        // A stop that landed meanwhile ends the retry, as at the top of the
+        // loop, and gives back what this try took: nothing ran, so the try
+        // does not count toward giving up, and a live copy after the next
+        // start is not turned away by this claim. The backoff stamp stays: a
+        // stopped listener runs nothing anyway, and the earlier one is not kept.
+        if (!this.running) {
+          if (claimedNow) this.unclaimReport(report.id);
+          await refundRetryAttempt(db, row.report_id);
+          return;
+        }
         if (this.inFlightReportIds.has(row.report_id)) continue;
+        // Claimed here by the live path or catch-up, which ran its handler to
+        // the end in this instance: not run again (its ban may have failed,
+        // and a second run would send it again).
+        if (!this.retryClaimedReportIds.has(row.report_id)) continue;
         console.log('[ReportWatcher] Processing a report that was recorded but never processed');
         await this.handleReportEvent(report, { source: 'catchup', preClaimed: true, sideEffects: handlerEnabled });
       } catch (error) {

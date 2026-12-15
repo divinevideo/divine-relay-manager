@@ -116,6 +116,12 @@ export async function markRetryAttempt(db: D1Database, reportId: string, at: num
   return (result.meta?.changes ?? 0) > 0;
 }
 
+/** Gives back a counted try whose handler never ran (the listener was stopped first). */
+export async function refundRetryAttempt(db: D1Database, reportId: string): Promise<void> {
+  await db.prepare(`UPDATE report_arrivals SET retry_attempts = retry_attempts - 1
+    WHERE report_id = ? AND processed_at IS NULL AND retry_attempts > 0`).bind(reportId).run();
+}
+
 /**
  * Reports given up: still unprocessed after REPORT_RETRY_MAX_ATTEMPTS tries,
  * the last at or before `triedBy` (so that try has had time to finish), and
