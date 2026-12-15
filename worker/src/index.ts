@@ -1440,7 +1440,9 @@ export default {
     }
 
     // Resume restart catch-up windows a connect could not finish (a failed
-    // page waits out the attempt interval). After the D1 jobs (only the label
+    // page waits out the attempt interval). When no window needs a pass, the
+    // same call retries reports recorded but never processed, and alerts once
+    // on any it has given up on (#458). After the D1 jobs (only the label
     // reconcile follows): a pass can read many relay pages, and age-review
     // deadlines, retention, the suspension tick and the report copy cleanup
     // must not wait on it. Its own try/catch.

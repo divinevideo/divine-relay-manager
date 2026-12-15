@@ -105,10 +105,15 @@ export async function findUnprocessedReports(
   return results ?? [];
 }
 
-/** Counts one retry of a report, before its handler runs, so a retry that dies still counts. */
-export async function markRetryAttempt(db: D1Database, reportId: string, at: number): Promise<void> {
-  await db.prepare(`UPDATE report_arrivals SET retry_attempts = retry_attempts + 1, retry_last_at = ?
+/**
+ * Counts one retry of a report, before its handler runs, so a retry that dies
+ * still counts. False when the report was stamped processed since it was read
+ * (a live copy finished it): nothing was counted, and it must not run.
+ */
+export async function markRetryAttempt(db: D1Database, reportId: string, at: number): Promise<boolean> {
+  const result = await db.prepare(`UPDATE report_arrivals SET retry_attempts = retry_attempts + 1, retry_last_at = ?
     WHERE report_id = ? AND processed_at IS NULL`).bind(at, reportId).run();
+  return (result.meta?.changes ?? 0) > 0;
 }
 
 /**

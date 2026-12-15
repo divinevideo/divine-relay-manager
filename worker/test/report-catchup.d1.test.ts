@@ -2613,8 +2613,46 @@ describe('a report recorded but never processed', () => {
     expect(bansFor(target)).toHaveLength(1);
     expect(await processedAt(report.id)).toEqual(expect.any(Number));
 
+    // Past the backoff too, so only the processed stamp keeps it from a second run.
+    const logs = freshLogs();
+    const clock = shiftClock((REPORT_RETRY_BACKOFF_SECONDS + 60) * 1000);
+    try {
+      await cron(w);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(retryRuns(logs)).toBe(0);
+    expect(bansFor(target)).toHaveLength(1);
+  });
+
+  it('does not let reports already processed take a retry slot', async () => {
+    const w = await startedWatcher();
+    // Processed reports recorded before the unprocessed one, so they would sort first.
+    for (let i = 0; i < REPORT_RETRY_BATCH_SIZE; i++) {
+      const done = minorsReport(hex(0xc200 + i), nowSec() - 900);
+      await seedUnprocessed(done, pastGrace() - 100 - i);
+      await DB.prepare('UPDATE report_arrivals SET processed_at = ? WHERE report_id = ?').bind(nowSec(), done.id).run();
+    }
+    const target = hex(0xc2ff);
+    await seedUnprocessed(minorsReport(target, nowSec() - 900), pastGrace());
+
     await cron(w);
     expect(bansFor(target)).toHaveLength(1);
+  });
+
+  it('stamps a stored copy whose id is not the report it is filed under, without running it', async () => {
+    const w = await startedWatcher();
+    const report = minorsReport(hex(0xc3), nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+    const other = minorsReport(hex(0xc4), nowSec() - 900);
+    await DB.prepare('UPDATE report_index SET event_json = ? WHERE report_id = ?').bind(JSON.stringify(other), report.id).run();
+    const warnings = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    await cron(w);
+    expect(bansFor(hex(0xc3))).toHaveLength(0);
+    expect(bansFor(hex(0xc4))).toHaveLength(0);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+    warnings.mockRestore();
   });
 
   it('leaves it alone inside the grace period', async () => {
@@ -2665,11 +2703,15 @@ describe('a report recorded but never processed', () => {
     const pubkey = getPublicKey(generateSecretKey());
     const report = underageReport(pubkey, nowSec() - 900);
     await seedUnprocessed(report, pastGrace());
+    // The active case came from another report, so only the active-case check stops intake.
     await DB.prepare(`INSERT INTO age_review_cases (id, pubkey, report_id, suspected_age_band, state, allowed_resolution, created_via)
-      VALUES (?, ?, ?, 'age_13_15', 'open_reported', 'parent_video_or_email', 'report')`).bind(crypto.randomUUID(), pubkey, report.id).run();
+      VALUES (?, ?, ?, 'age_13_15', 'open_reported', 'parent_video_or_email', 'report')`).bind(crypto.randomUUID(), pubkey, hex(0xc5)).run();
 
+    const logs = freshLogs();
     await cron(w);
     expect(await allRows(`SELECT id FROM age_review_cases WHERE pubkey = '${pubkey}'`)).toHaveLength(1);
+    // Intake stopped at the active case, before any lookup for a new one.
+    expect(logs.mock.calls.filter((call: unknown[]) => String(call[0]).includes('Active age review case already exists'))).toHaveLength(1);
     expect(await processedAt(report.id)).toEqual(expect.any(Number));
   });
 
@@ -2839,6 +2881,8 @@ describe('a report recorded but never processed', () => {
         new Promise(resolve => setTimeout(() => resolve('waited on the live handling'), 2000)),
       ]);
       expect(outcome).toBe('returned');
+      // Skipped before its try was counted.
+      expect(await attempts(report.id)).toBe(0);
     } finally {
       clock.mockRestore();
       release();
@@ -2848,11 +2892,43 @@ describe('a report recorded but never processed', () => {
   });
 
   it('does not run a report alongside a live copy that arrives while the retry is counting its try', async () => {
-    // The retry's count write waits until the test lets it go.
-    let releaseCount!: () => void;
-    const countHeld = new Promise<void>((resolve) => { releaseCount = resolve; });
-    let countStarted = false;
-    const countWaits = new Proxy(DB, {
+    const count = countHeldDb();
+    // A fresh instance (as after a restart): nothing is claimed in memory.
+    const w = await startedWatcher({ DB: count.db });
+    const target = hex(0xbf);
+    const report = minorsReport(target, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+    let releaseBan!: () => void;
+    const banHeld = new Promise<void>((resolve) => { releaseBan = resolve; });
+    onBan = async () => { await banHeld; };
+
+    const pass = cron(w);
+    try {
+      await waitFor(() => count.started);
+      // A copy of the same report arrives live (a republish, say) and is in its ban.
+      relay.pushLive(report);
+      await waitFor(() => bansFor(target).length === 1);
+      count.release();
+      const outcome = await Promise.race([
+        pass.then(() => 'returned'),
+        new Promise(resolve => setTimeout(() => resolve('ran alongside the live handling'), 2000)),
+      ]);
+      expect(outcome).toBe('returned');
+      expect(bansFor(target)).toHaveLength(1);
+    } finally {
+      count.release();
+      releaseBan();
+      await pass;
+    }
+    await untilProcessed(report.id);
+  });
+
+  // The retry's count write waits until the test lets it go.
+  function countHeldDb() {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const state = { started: false, release, db: DB as D1Database };
+    state.db = new Proxy(DB, {
       get(target, prop) {
         if (prop === 'prepare') {
           return (sql: string) => {
@@ -2861,8 +2937,8 @@ describe('a report recorded but never processed', () => {
             return {
               bind: (...values: unknown[]) => ({
                 run: async () => {
-                  countStarted = true;
-                  await countHeld;
+                  state.started = true;
+                  await held;
                   return statement.bind(...values).run();
                 },
               }),
@@ -2873,33 +2949,57 @@ describe('a report recorded but never processed', () => {
         return typeof value === 'function' ? value.bind(target) : value;
       },
     });
+    return state;
+  }
+  // console.log is already spied (and silenced) for every test; start this count from zero.
+  const freshLogs = () => {
+    const logs = vi.spyOn(console, 'log');
+    logs.mockClear();
+    return logs;
+  };
+  const retryRuns = (logs: ReturnType<typeof freshLogs>) =>
+    logs.mock.calls.filter((call: unknown[]) => call[0] === '[ReportWatcher] Processing a report that was recorded but never processed').length;
+
+  it('does not run a report that a live copy finished while the retry was counting its try', async () => {
+    const count = countHeldDb();
     // A fresh instance (as after a restart): nothing is claimed in memory.
-    const w = await startedWatcher({ DB: countWaits });
-    const target = hex(0xbf);
+    const w = await startedWatcher({ DB: count.db });
+    const target = hex(0xc0);
     const report = minorsReport(target, nowSec() - 900);
     await seedUnprocessed(report, pastGrace());
-    let releaseBan!: () => void;
-    const banHeld = new Promise<void>((resolve) => { releaseBan = resolve; });
-    onBan = async () => { await banHeld; };
+    const logs = freshLogs();
 
     const pass = cron(w);
     try {
-      await waitFor(() => countStarted);
-      // A copy of the same report arrives live (a republish, say) and is in its ban.
+      await waitFor(() => count.started);
+      // A copy of the same report arrives live and is handled to the end.
       relay.pushLive(report);
-      await waitFor(() => bansFor(target).length === 1);
-      releaseCount();
-      const outcome = await Promise.race([
-        pass.then(() => 'returned'),
-        new Promise(resolve => setTimeout(() => resolve('ran alongside the live handling'), 2000)),
-      ]);
-      expect(outcome).toBe('returned');
-      expect(bansFor(target)).toHaveLength(1);
+      await untilProcessed(report.id);
     } finally {
-      releaseCount();
-      releaseBan();
+      count.release();
       await pass;
     }
-    await untilProcessed(report.id);
+    expect(retryRuns(logs)).toBe(0);
+    expect(await attempts(report.id)).toBe(0);
+    expect(bansFor(target)).toHaveLength(1);
+  });
+
+  it('does not run a report once the listener is stopped while the retry is counting its try', async () => {
+    const count = countHeldDb();
+    const w = await startedWatcher({ DB: count.db });
+    const target = hex(0xc1);
+    const report = minorsReport(target, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+
+    const pass = cron(w);
+    try {
+      await waitFor(() => count.started);
+      await w.post('/stop');
+    } finally {
+      count.release();
+      await pass;
+    }
+    expect(bansFor(target)).toHaveLength(0);
+    expect(await processedAt(report.id)).toBeNull();
   });
 });

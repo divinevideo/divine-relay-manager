@@ -1604,8 +1604,9 @@ export class ReportWatcher implements DurableObject {
       try {
         // Counted first, before the stored copy is even read: a try whose write
         // fails is not run, and one that dies partway (a copy that will not
-        // parse included) still counts toward the cap.
-        await markRetryAttempt(db, row.report_id, now);
+        // parse included) still counts toward the cap. Not counted, and not
+        // run, when a live copy stamped it processed since the read.
+        if (!await markRetryAttempt(db, row.report_id, now)) continue;
         tried += 1;
         const report = row.event_json === null ? null : JSON.parse(row.event_json) as SignedReport;
         if (!report || canonicalHex64(report.id) !== row.report_id) {
@@ -1619,6 +1620,8 @@ export class ReportWatcher implements DurableObject {
         // Checked again after the last await, with no await between this and
         // the handler marking itself in flight: a live copy that arrived while
         // this try was being counted is already running, so this one does not.
+        // A stop that landed meanwhile ends the retry, as at the top of the loop.
+        if (!this.running) return;
         if (this.inFlightReportIds.has(row.report_id)) continue;
         console.log('[ReportWatcher] Processing a report that was recorded but never processed');
         await this.handleReportEvent(report, { source: 'catchup', preClaimed: true, sideEffects: handlerEnabled });
