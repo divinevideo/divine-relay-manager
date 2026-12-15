@@ -2971,6 +2971,32 @@ describe('a report recorded but never processed', () => {
     expect(await processedAt(erased.id)).toEqual(expect.any(Number));
   });
 
+  it('times each try when it starts, not when its batch started', async () => {
+    const w = await startedWatcher();
+    const slowTarget = hex(0xb63);
+    await seedUnprocessed(minorsReport(slowTarget, nowSec() - 900), pastGrace() - 1);
+    const later = minorsReport(hex(0xb64), nowSec() - 900);
+    await seedUnprocessed(later, pastGrace());
+    // The first report's handling takes ten minutes.
+    let clock: ReturnType<typeof shiftClock> | undefined;
+    let slowDoneAt = 0;
+    onBan = async ([target]) => {
+      if (target !== slowTarget) return;
+      clock = shiftClock(600_000);
+      slowDoneAt = nowSec();
+    };
+
+    try {
+      await cron(w);
+    } finally {
+      clock?.mockRestore();
+    }
+
+    expect(slowDoneAt).toBeGreaterThan(0);
+    expect(await DB.prepare('SELECT retry_last_at FROM report_arrivals WHERE report_id = ?').bind(later.id)
+      .first<number>('retry_last_at')).toBeGreaterThanOrEqual(slowDoneAt);
+  });
+
   it('marks a report with no stored copy processed without running the handler', async () => {
     const w = await startedWatcher();
     const report = minorsReport(hex(0xbb), nowSec() - 900);

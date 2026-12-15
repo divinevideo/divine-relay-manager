@@ -1625,11 +1625,14 @@ export class ReportWatcher implements DurableObject {
     for (const reportId of reportIds) {
       if (tried >= REPORT_RETRY_BATCH_SIZE || !this.running) return;
       if (this.inFlightReportIds.has(reportId)) continue;
+      // Timed when this try starts: earlier reports in the batch can take a
+      // while, and the backoff and give-up alert count from this try.
+      const triedAt = Math.floor(Date.now() / 1000);
       try {
         // Count the attempt and read the current copy together. A parse failure
         // counts toward the cap. A report already stamped by a live handler
         // does not count or run.
-        const row = await markRetryAttempt(db, reportId, now);
+        const row = await markRetryAttempt(db, reportId, triedAt);
         if (!row) continue;
         tried += 1;
         const stoppedPeriods = await this.currentStoppedPeriods();
@@ -1653,7 +1656,7 @@ export class ReportWatcher implements DurableObject {
         if (!report || report.kind !== 1984 || canonicalHex64(report.id) !== reportId || !verifyEvent(report)) {
           // A missing, erased or invalid copy cannot authorize moderation.
           console.warn('[ReportWatcher] Unprocessed report has no valid stored copy; marking it processed');
-          await markReportProcessed(db, reportId, now);
+          await markReportProcessed(db, reportId, triedAt);
           continue;
         }
         this.claimReport(reportId, 'retry');
