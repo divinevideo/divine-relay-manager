@@ -2779,7 +2779,7 @@ describe('a report recorded but never processed', () => {
       get(target, prop) {
         if (prop === 'prepare') {
           return (sql: string) => {
-            if (failLookup && sql.includes("WHERE report_id = ? AND target_type = 'event' AND target_id = ? AND action = ?")) {
+            if (failLookup && sql.includes("WHERE report_id = ? AND target_type = 'event' AND target_id = ? AND action IN")) {
               failLookup = false;
               throw new Error('D1 unavailable');
             }
@@ -2857,6 +2857,33 @@ describe('a report recorded but never processed', () => {
     await cron(w);
     expect(bansFor(target)).toHaveLength(0);
     expect(await processedAt(report.id)).toEqual(expect.any(Number));
+  });
+
+  it.each(['auto_hidden', 'auto_hide_unresolved'])('preserves a raw allow on retry after %s', async (action) => {
+    const w = await startedWatcher();
+    const target = hex(0xb41);
+    const createdAt = nowSec() - 900;
+    const report = minorsReport(target, createdAt);
+    await seedUnprocessed(report, pastGrace());
+    await DB.prepare(`INSERT INTO moderation_decisions (target_type, target_id, action, reason, moderator_pubkey, report_id)
+      VALUES ('event', ?, ?, 'sexual_minors', 'automated', ?)`).bind(target, action, report.id).run();
+    if (action === 'auto_hide_unresolved') w.data.set(`event-visibility:${target}`, 'unresolved-hide');
+    const allow = await w.watcher.fetch(new Request('https://do/event-visibility', {
+      method: 'POST',
+      body: JSON.stringify({ eventId: target, relayAction: 'allow' }),
+    }));
+    expect(await allow.json()).toMatchObject({ success: true });
+    expect(nip86).toContainEqual({ method: 'allowevent', params: [target] });
+
+    await cron(w);
+    expect(bansFor(target)).toHaveLength(0);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+
+    const distinctReport = minorsReport(target, createdAt + 1);
+    await seedUnprocessed(distinctReport, pastGrace());
+    await cron(w);
+    expect(bansFor(target)).toHaveLength(1);
+    expect(await processedAt(distinctReport.id)).toEqual(expect.any(Number));
   });
 
   it('opens no second case while the account already has an active one', async () => {

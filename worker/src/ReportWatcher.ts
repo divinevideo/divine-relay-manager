@@ -1484,12 +1484,15 @@ export class ReportWatcher implements DurableObject {
     }
 
     if (sideEffects) {
-      // Finish age review after a recorded rejection. If the lookup fails,
-      // leave the retry unstamped so it can check again before acting.
-      const failedHide = opts.retry && db && targetEventId && await db.prepare(`SELECT 1 FROM moderation_decisions
-        WHERE report_id = ? AND target_type = 'event' AND target_id = ? AND action = ? LIMIT 1`)
-        .bind(event.id, targetEventId, AUTO_HIDE_ACTION.failed).first();
-      await this.runReportSideEffects(event, category, failedHide ? null : targetEventId, targetPubkeyTag);
+      // Finish age review after a recorded ban outcome. An accepted ban
+      // belongs to this report even if a moderator later issued a raw allow
+      // or its visibility outcome was unresolved.
+      // On a lookup failure, leave the retry unstamped for another attempt.
+      const recordedHideOutcome = opts.retry && db && targetEventId && await db.prepare(`SELECT 1 FROM moderation_decisions
+        WHERE report_id = ? AND target_type = 'event' AND target_id = ? AND action IN (?, ?, ?, ?, ?) LIMIT 1`)
+        .bind(event.id, targetEventId, AUTO_HIDE_ACTION.hidden, AUTO_HIDE_ACTION.failed, AUTO_HIDE_ACTION.unresolved,
+          AUTO_HIDE_ACTION.restoreFailed, AUTO_HIDE_ACTION.reversed).first();
+      await this.runReportSideEffects(event, category, recordedHideOutcome ? null : targetEventId, targetPubkeyTag);
     }
 
     // Processed, whatever the side effects decided: a ban the relay rejected is
