@@ -3,6 +3,8 @@
 
 import { errorNameOnly } from './error-name';
 
+const ALERT_TIMEOUT_MS = 5_000;
+
 export interface ReportIndexAlertEnv {
   SLACK_WEBHOOK_URL?: string;
   ENVIRONMENT?: string;
@@ -17,6 +19,7 @@ export async function sendReportIndexAlert(env: ReportIndexAlertEnv, text: strin
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: `:rotating_light: [${env.ENVIRONMENT ?? 'unknown'}] ${text}` }),
+      signal: AbortSignal.timeout(ALERT_TIMEOUT_MS),
     });
     if (res.ok) return true;
     console.error(`[report-index] Alert webhook returned ${res.status}`);

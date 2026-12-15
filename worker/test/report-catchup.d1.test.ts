@@ -2628,6 +2628,35 @@ describe('a report recorded but never processed', () => {
     expect(webhookPosts).toHaveLength(2);
   });
 
+  it('processes due reports when the give-up webhook times out', async () => {
+    const w = await startedWatcher({ SLACK_WEBHOOK_URL: WEBHOOK_URL });
+    const abandoned = minorsReport(hex(0xd402), nowSec() - 900);
+    await seedUnprocessed(abandoned, pastGrace());
+    await markTried(abandoned.id, REPORT_RETRY_MAX_ATTEMPTS, nowSec() - REPORT_RETRY_BACKOFF_SECONDS - 60);
+    const due = minorsReport(hex(0xd403), nowSec() - 900);
+    await seedUnprocessed(due, pastGrace());
+
+    const timeoutSignal = AbortSignal.abort(new DOMException('Webhook timed out', 'TimeoutError'));
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => ms === 5_000 ? timeoutSignal : timeout(ms));
+    const fetchMock = vi.mocked(fetch);
+    const fetchStub = fetchMock.getMockImplementation()!;
+    let webhookSignal: AbortSignal | null | undefined;
+    fetchMock.mockImplementation(async (input, init) => {
+      if (String(input) !== WEBHOOK_URL) return fetchStub(input, init);
+      webhookSignal = init?.signal;
+      webhookSignal?.throwIfAborted();
+      return new Response(null, { status: 200 });
+    });
+
+    await cron(w);
+
+    expect(webhookSignal).toBe(timeoutSignal);
+    expect(await processedAt(due.id)).toEqual(expect.any(Number));
+    expect(await DB.prepare('SELECT retry_alerted_at FROM report_arrivals WHERE report_id = ?').bind(abandoned.id)
+      .first('retry_alerted_at')).toBeNull();
+  });
+
   it('handles it on the next cron once the grace period has passed, and only once', async () => {
     const w = await startedWatcher();
     const target = hex(0xb1);
