@@ -34,7 +34,6 @@ import { ageReviewNotesJobId, autoDeletePendingWarning, bulkLegStoppedWarning, M
 import { suspendUser, unsuspendUser, banUser, clearVerifiedMinor, setVerifiedMinor, createMinorAccount, HEX_64, type KeycastEnv, type KeycastReason, type KeycastResult } from './keycast-client';
 import { suspendPubkey, unsuspendPubkey, banPubkey, type BanPubkeyResult, type SecretStoreSecret } from './nip86';
 import { buildAgeReviewIdentityBlock, buildClaimedParentName, toNpub } from './report-note';
-import { fetchAccountIdentity } from './relay-profile';
 import {
   approvalRegistryStatements,
   convergeProjection,
@@ -1488,56 +1487,6 @@ export async function handleCreateMinorAccount(
 // Mobile-facing endpoints (behind NIP-98 user auth)
 // ---------------------------------------------------------------------------
 
-/** Opens the same private 13–15 consent review used by the email path.
- * A voluntary application is not a moderator-imposed restriction or approval.
- * The conditional insert runs atomically so retried starts reuse one case.
- */
-export async function handleStartGreenlight(
-  userPubkey: string,
-  env: AgeReviewEnv,
-  corsHeaders: Record<string, string>,
-): Promise<Response> {
-  if (!env.DB) return json({ success: false, error: 'Database not configured' }, 503, corsHeaders);
-  // A moderator may restrict this case, and suspension hides the profile, so
-  // capture a readable identifier while it is visible, as the report path does.
-  // An existing case captured when it opened. Null unless the relay answered.
-  const lookup = await getActiveAgeReviewCase(userPubkey, env)
-    ? null
-    : await fetchAccountIdentity(userPubkey, env.RELAY_URL).catch(() => ({ completed: false, profile: null }));
-  const identity = lookup?.profile;
-  const identityCapturedAt = lookup?.completed ? new Date().toISOString() : null;
-  const result = await env.DB.prepare(`INSERT INTO age_review_cases
-    (id, pubkey, suspected_age_band, state, allowed_resolution, created_via, greenlight_requested_at,
-     account_name, account_nip05, account_vine_username, identity_captured_at)
-    SELECT ?, ?, 'age_13_15', 'open_reported', 'parent_video_or_email', 'greenlight_application', datetime('now'), ?, ?, ?, ?
-    WHERE NOT EXISTS (SELECT 1 FROM age_review_cases WHERE pubkey = ?
-      AND state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')}))`)
-    .bind(crypto.randomUUID(), userPubkey, identity?.name ?? null, identity?.nip05 ?? null, identity?.vineUsername ?? null,
-      identityCapturedAt, userPubkey, ...TERMINAL_STATES).run();
-  // A report case may have opened during the lookup. Keep this capture if it has none.
-  if (result.meta?.changes === 0 && identityCapturedAt) {
-    await env.DB.prepare(`UPDATE age_review_cases
-      SET account_name = ?, account_nip05 = ?, account_vine_username = ?, identity_captured_at = ?
-      WHERE pubkey = ? AND state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')}) AND identity_captured_at IS NULL`)
-      .bind(identity?.name ?? null, identity?.nip05 ?? null, identity?.vineUsername ?? null, identityCapturedAt,
-        userPubkey, ...TERMINAL_STATES).run();
-  }
-  // A report may already exist before a moderator has reviewed it. Attach
-  // the family's request to that case rather than replacing the report or
-  // creating a second active case. Existing restricted cases are untouched.
-  await env.DB.prepare(`UPDATE age_review_cases SET greenlight_requested_at = COALESCE(greenlight_requested_at, datetime('now'))
-    WHERE pubkey = ? AND state = 'open_reported' AND moderator_pubkey IS NULL AND moderation_started_at IS NULL
-      AND suspected_age_band = 'age_13_15' AND allowed_resolution = 'parent_video_or_email'`)
-    .bind(userPubkey).run();
-  const reviewCase = await getActiveAgeReviewCase(userPubkey, env);
-  if (!reviewCase || reviewCase.suspected_age_band !== 'age_13_15' || reviewCase.allowed_resolution !== 'parent_video_or_email'
-      || (reviewCase.state === 'open_reported' && !isVoluntaryGreenlightCase(reviewCase))) {
-    return json({ success: false, error: 'This account already has a different age-review process; contact support' }, 409, corsHeaders);
-  }
-  const status = await handleGetModerationStatus(userPubkey, env, corsHeaders);
-  return json(await status.json(), result.meta?.changes === 1 ? 201 : 200, corsHeaders);
-}
-
 function isVoluntaryGreenlightCase(reviewCase: AgeReviewCase): boolean {
   return (reviewCase.greenlight_requested_at != null || reviewCase.created_via === 'greenlight_application')
     && reviewCase.moderator_pubkey === null
@@ -1579,10 +1528,13 @@ export async function handleGetModerationStatus(
     'submitted_for_review',
     'needs_follow_up',
   ];
+  // A family's own Greenlight application that no moderator has looked at is
+  // no longer surfaced either. Greenlight intake is retired (2026-12-15), so
+  // showing it would invite a consent submission the app can no longer make;
+  // it waits in the moderator queue like any unreviewed report.
   const activeCase = await env.DB.prepare(`
     SELECT * FROM age_review_cases
-    WHERE pubkey = ? AND (state IN (${RESTRICTED_STATES.map(() => '?').join(',')})
-      OR ((greenlight_requested_at IS NOT NULL OR created_via = 'greenlight_application') AND state = 'open_reported'))
+    WHERE pubkey = ? AND state IN (${RESTRICTED_STATES.map(() => '?').join(',')})
     ORDER BY created_at DESC LIMIT 1
   `).bind(userPubkey, ...RESTRICTED_STATES).first<AgeReviewCase>();
 
@@ -1608,6 +1560,9 @@ export async function handleGetModerationStatus(
   return json(status, 200, corsHeaders);
 }
 
+// Not routed since Divine Greenlight was retired (2026-12-15): index.ts answers
+// this path with 410 before reaching here. Kept until the consent-upload code
+// below is removed with it, since the two share the parent ticket helpers.
 export async function handleParentContact(
   request: Request,
   caseId: string,
@@ -1720,6 +1675,11 @@ export async function handleParentContact(
   return json({ success: true }, 200, corsHeaders);
 }
 
+// Not routed since Divine Greenlight was retired (2026-12-15): index.ts answers
+// this path with 410 before reaching here. Kept, with its tests, until the
+// consent-upload code is removed as a unit; the retention and legal-hold tests
+// for clips already stored build their fixtures through it.
+//
 // The clip lives in a private R2 bucket (see consent-video.ts), so the old
 // 50 MB Zendesk attachment ceiling no longer applies. Leave 2 MB for
 // multipart overhead, count the stream while parsing, and never buffer the
@@ -2342,10 +2302,13 @@ function buildAccountIdentityHtml(
 }
 
 /**
- * The first message a parent or guardian receives. It leads with what we need
- * from them rather than asking them to confirm who they are: a reply that only
- * says "yes" tells us nothing, and anyone who is not the parent cannot produce
- * the video regardless.
+ * The first message a parent or guardian receives.
+ *
+ * Divine Greenlight is retired (2026-12-15): Divine accounts are for people 16
+ * and older. So this no longer asks for a consent video or describes a 13-15
+ * route. It states the policy, keeps the 16+ reply path, and tells the family
+ * a parent or guardian can hold their own account. Its only callers are the
+ * parent-contact and parent-consent handlers, which are no longer routed.
  *
  * One template covers both bands this path can reach. It carries no age-band
  * label because the same message is sent to a 13-15 case and to someone
@@ -2372,34 +2335,22 @@ export function buildParentOutreachBody(
     '<p>Hello,</p>',
     '',
     '<p>An account on Divine was flagged as possibly belonging to someone under 16. ' +
-      'Where permitted by law, teens aged 13 to 15 can use Divine through Divine Greenlight, ' +
-      'with a parent or guardian who is aware and involved.</p>',
+      'Divine accounts are for people 16 and older.</p>',
     ...(identityHtml ? ['', identityHtml] : []),
     '',
-    '<p>To keep the account open, reply to this email with a short private video that shows:</p>',
+    '<p>If the account holder is 16 or older, reply to this email and tell us. ' +
+      'We will take another look.</p>',
     '',
-    '<ul>',
-    '  <li>the teen</li>',
-    '  <li>a parent or guardian speaking on camera</li>',
-    '  <li>that the teen is between 13 and 15</li>',
-    '  <li>that the teen has permission to use Divine</li>',
-    '  <li>that the parent or guardian knows about the account and will supervise its use</li>',
-    '  <li>the country or countries where you live</li>',
-    '</ul>',
+    '<p>If the account holder is under 16, the account will be deleted. ' +
+      'A parent or guardian can hold their own Divine account and use it with their family.</p>',
     '',
-    '<p>You can attach the video or include a private link to it.</p>',
+    '<p>Please reply within 15 days. If we do not hear back, the account will be deleted.</p>',
     '',
-    '<p><strong>Please do NOT send government IDs, payment details, school or medical records, ' +
-      'or passwords.</strong> We only need the short video.</p>',
+    '<p><strong>Please do not send government IDs, payment details, school or medical records, ' +
+      'or passwords.</strong></p>',
     '',
-    '<p>Please reply within 15 days. If we do not hear from you, your child&#39;s account will be deleted.</p>',
-    '',
-    '<p>If you are the account holder and you are 16 or older, reply and tell us that. ' +
-      'No video needed, and we will take another look.</p>',
-    '',
-    '<p>If you have questions about this request, or want tips on supporting your family&#39;s ' +
-      'healthy use of social media, visit our <a href="https://divine.video/family">For Families page</a>. ' +
-      'Read <a href="https://divine.video/kids">how accounts work for kids on Divine</a>.</p>',
+    '<p>If you have questions, or want tips on supporting your family&#39;s healthy use of social media, ' +
+      'visit our <a href="https://divine.video/family">For Families page</a>.</p>',
     '',
     '<p>You can also reply directly to this email with any questions.</p>',
     '',

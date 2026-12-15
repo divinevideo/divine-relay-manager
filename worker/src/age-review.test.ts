@@ -3460,12 +3460,27 @@ describe('handleParentContact Zendesk integration', () => {
 // -- parent outreach copy -----------------------------------------------------
 
 describe('buildParentOutreachBody', () => {
-  it('leads with what we need rather than asking who they are', () => {
+  // Greenlight is retired (2026-12-15): Divine accounts are for people 16 and
+  // older. The message must not invite consent or describe the 13-15 route.
+  it('states the 16+ policy and the family-account alternative', () => {
     const html = buildParentOutreachBody();
-    expect(html).toContain('reply to this email with a short private video');
-    // The message this replaces asked only for a confirmation, which parents
-    // answered with "yes" -- worthless as consent. That ask must not survive.
-    expect(html).not.toContain('confirm you are the parent or legal guardian');
+    expect(html).toContain('possibly belonging to someone under 16');
+    expect(html).toContain('Divine accounts are for people 16 and older.');
+    expect(html).toContain('A parent or guardian can hold their own Divine account and use it with their family.');
+  });
+
+  it('does not invite consent or mention Greenlight', () => {
+    const html = buildParentOutreachBody();
+    for (const phrase of ['Greenlight', 'consent', 'permission', 'private video', 'the video', '13 to 15', 'between 13 and 15', 'supervise']) {
+      expect(html).not.toContain(phrase);
+    }
+  });
+
+  it('keeps the 16+ reply path, the deadline, and the do-not-send warning', () => {
+    const html = buildParentOutreachBody();
+    expect(html).toContain('If the account holder is 16 or older, reply to this email and tell us.');
+    expect(html).toContain('Please reply within 15 days.');
+    expect(html).toContain('Please do not send government IDs');
   });
 
   it('carries no age-band label, so one template serves both bands', () => {
@@ -3473,26 +3488,12 @@ describe('buildParentOutreachBody', () => {
     for (const label of ['13-15', '16+ (claimed)', 'Under 13', 'age range']) {
       expect(html).not.toContain(label);
     }
-    expect(html).toContain('possibly belonging to someone under 16');
   });
 
-  it('states the video requirements, the deadline, and the 16+ path', () => {
-    const html = buildParentOutreachBody();
-    expect(html).toContain('a parent or guardian speaking on camera');
-    // divine.video/kids and /age-review both require the age statement. This
-    // email is the primary instruction channel now, so dropping it here sends
-    // families back for a second video -- the round trip this copy exists to end.
-    expect(html).toContain('that the teen is between 13 and 15');
-    expect(html).toContain('the country or countries where you live');
-    expect(html).toContain('Please do NOT send government IDs');
-    expect(html).toContain('Please reply within 15 days');
-    expect(html).toContain('you are 16 or older');
-  });
-
-  it('links the family and kids pages as anchors, not bare URLs', () => {
+  it('links the family page as an anchor, not a bare URL, and drops the kids page', () => {
     const html = buildParentOutreachBody();
     expect(html).toContain('<a href="https://divine.video/family">For Families page</a>');
-    expect(html).toContain('<a href="https://divine.video/kids">how accounts work for kids on Divine</a>');
+    expect(html).not.toContain('divine.video/kids');
   });
 
   it('names the account so the parent knows which one this is about', () => {

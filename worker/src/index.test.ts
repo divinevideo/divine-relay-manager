@@ -23,21 +23,6 @@ const TEST_PUBKEY = getPublicKey(nip19.decode(TEST_NSEC).data as Uint8Array);
 
 const ctx = {} as ExecutionContext;
 
-describe('parent-consent payload auth wiring', () => {
-  afterEach(() => vi.restoreAllMocks());
-
-  it('passes only the signed body digest to the upload handler', async () => {
-    const handler = vi.spyOn(ageReview, 'handleParentConsent').mockResolvedValue(new Response('{}'));
-    const url = 'https://worker.test/v1/minor-review-cases/case-1/parent-consent';
-    const digest = 'a'.repeat(64);
-    const signed = finalizeEvent({ kind: 27235, content: '', created_at: Math.floor(Date.now() / 1000),
-      tags: [['u', url], ['method', 'POST'], ['payload', digest]],
-    }, generateSecretKey());
-    await worker.fetch(new Request(url, { method: 'POST', headers: { Authorization: 'Nostr ' + btoa(JSON.stringify(signed)) }, body: 'upload' }), env, ctx);
-    expect(handler).toHaveBeenCalledWith(expect.any(Request), 'case-1', signed.pubkey, env, expect.anything(), digest);
-  });
-});
-
 describe('account-status route', () => {
   afterEach(() => vi.restoreAllMocks());
 
@@ -4355,19 +4340,19 @@ describe('bulk relay-query integrity (/api/reports, /api/resolution-labels)', ()
   });
 });
 
-describe('starting Greenlight requires the account’s NIP-98 identity', () => {
+describe('the retired Greenlight start still requires the account’s NIP-98 identity', () => {
   const url = 'https://api-relay-prod.divine.video/v1/minor-review-cases/greenlight';
   it('rejects an unauthenticated start', async () => {
     const response = await worker.fetch(new Request(url, { method: 'POST', body: '{}' }), {} as never, ctx);
     expect(response.status).toBe(401);
   });
-  it('authenticates a valid start before reporting unavailable storage', async () => {
+  it('authenticates a valid start before refusing it as retired', async () => {
     const event = finalizeEvent({ kind: 27235, content: '',
       tags: [['u', url], ['method', 'POST']], created_at: Math.floor(Date.now() / 1000),
     }, generateSecretKey());
     const response = await worker.fetch(new Request(url, { method: 'POST', body: '{}',
       headers: { Authorization: 'Nostr ' + btoa(JSON.stringify(event)) },
     }), {} as never, ctx);
-    expect(response.status).toBe(503);
+    expect(response.status).toBe(410);
   });
 });
