@@ -1085,10 +1085,12 @@ export default {
         return handleFunnelcakeProxy(path, env, corsHeaders);
       }
 
-      // Server-side relay queries for reports and resolution labels.
+      // Server-side reads for reports and resolution labels.
       // Replaces browser-side WebSocket queries that served stale data due to
-      // nostrify NPool connection caching. The worker opens a fresh WebSocket
+      // nostrify NPool connection caching. A relay read opens a fresh WebSocket
       // per request via queryRelay(), so every poll gets current data.
+      // Resolution labels may come from Relay Manager's own copy instead
+      // (resolveLabelSource).
       if (path === '/api/reports' && request.method === 'GET') {
         const mode = reportsMode(url.searchParams);
         if (mode.kind === 'needs-attention') {
@@ -3029,8 +3031,9 @@ function labelSourceFailure(error: unknown, corsHeaders: Record<string, string>)
 }
 
 // The label half of the same projection. /api/resolution-labels reads one page
-// of 500 and discloses the bound; this walks every page and returns only the
-// target keys the queue subtracts, so the bound stops being a date in the UI.
+// of 500 and discloses the bound; this reads every label (every relay page, or
+// Relay Manager's own copy) and returns only the target keys the queue
+// subtracts, so the bound stops being a date in the UI.
 // /api/resolution-labels stays as it is for a frontend deployed before this one.
 // Each target also carries `at`, its newest label's created_at (#324), beside
 // the type and value an older frontend reads.

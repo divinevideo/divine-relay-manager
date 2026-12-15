@@ -114,7 +114,8 @@ describe('useResolvedHistory', () => {
   });
 });
 
-// A failed read re-runs the worker's whole relay walk, and the relay keeps an
+// A failed read re-runs the worker's relay reads (a page of reports, and every
+// label unless the worker reads its own label copy), and the relay keeps an
 // abandoned query running, so it is asked once; the footer's Try again is the
 // recovery. The client inherits React Query's default retry (unlike wrapper(),
 // which turns it off), so removing `retry: false` from the hook makes this go red.

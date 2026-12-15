@@ -600,9 +600,10 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     return () => { mountedRef.current = false; };
   }, []);
 
-  // Reports and resolution labels fetched via server-side relay query through
-  // the worker. Replaces browser-side WebSocket (nostrify NPool) which served
-  // stale cached data. The worker opens a fresh WebSocket per request.
+  // Reports and resolution labels fetched through the worker. Replaces
+  // browser-side WebSocket (nostrify NPool) which served stale cached data. The
+  // worker opens a fresh relay WebSocket per request, or reads resolution
+  // labels from its own copy (label_source).
   //
   // None of the queue's reads carry `placeholderData: prev => prev`. After an
   // environment switch it seeded the new environment's empty query with the
@@ -719,9 +720,10 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // The resolution sources are subtractive: these labels HIDE work already
   // handled, so a failed fetch makes the queue bigger and wrong rather than
   // smaller and safe (#221). NOT retried: a retry re-runs the worker's whole
-  // relay walk, and the relay keeps running an abandoned query for up to 30s,
-  // so retrying a slow read doubles the database load. The 60s poll and the
-  // blocked pane's Retry button are the recovery paths.
+  // relay walk unless the worker reads its own label copy, and the relay keeps
+  // running an abandoned query for up to 30s, so retrying a slow read doubles
+  // the database load. The 60s poll and the blocked pane's Retry button are the
+  // recovery paths.
   const {
     data: labelsResult,
     error: labelsError,
@@ -748,7 +750,8 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     // labels until its next poll.
     refetchInterval: 60 * 1000,
     retry: false,
-    // As for the feed: a full relay walk, so never on window focus.
+    // As for the feed: a full relay walk unless the worker reads its own
+    // label copy, so never on window focus.
     refetchOnWindowFocus: false,
   });
   const labelTargets = labelsResult?.targets;

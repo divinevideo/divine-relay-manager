@@ -143,7 +143,8 @@ export interface PagingOptions {
 }
 
 // Everything the worker knows about which targets are handled: decisions and
-// auto-hide states from D1, resolution labels from the relay.
+// auto-hide states from D1, resolution labels from the source the request
+// chose (labelSource: the relay, or Relay Manager's own copy in D1).
 // getAutoHideStates returns newest first, which pendingReviewTargetKeys needs.
 //
 // The handling map comes from the same handlingByTarget the screen runs over

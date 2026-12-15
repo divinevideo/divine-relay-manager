@@ -160,9 +160,9 @@ describe('the queue reads the needs-attention feed', () => {
   });
 
   it('re-reads resolution labels once a minute', async () => {
-    // The label read walks every page of resolution labels, so it keeps its
-    // 60s poll; a moderator's own label clears through invalidation, not this
-    // poll.
+    // The label read can walk every page of resolution labels on the relay,
+    // so it keeps its 60s poll; a moderator's own label clears through
+    // invalidation, not this poll.
     stubWorker({});
     renderQueue();
     await screen.findByText(nip19.noteEncode(OPEN_EVENT));
