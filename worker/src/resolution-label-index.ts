@@ -244,6 +244,8 @@ export const LABEL_COPY_UNREADABLE =
 export const LABEL_COPY_READ_FAILED = 'Resolution label copy could not be read';
 export const LABEL_COPY_OTHER_SIGNER =
   'Resolution label copy is now certified for another signing key; reads use the relay';
+export const LABEL_COPY_DECERTIFIED =
+  'Resolution label copy was decertified during the read; reads use the relay until the next reconcile';
 
 /**
  * Reads the signer's resolution-label targets from this table instead of walking
@@ -266,7 +268,8 @@ export const LABEL_COPY_OTHER_SIGNER =
  * reads the relay and the next complete reconcile walk repairs and recertifies it:
  *  - fewer rows for this signer than labels_certified_count, the signer's row
  *    count at the last complete walk (rows are never deleted, so it only grows).
- *    Catches a table emptied or recreated. A missing count is a doubt too.
+ *    Catches a table emptied or recreated. A missing count is a doubt too,
+ *    while the certificate is still set (with it gone, see below).
  *  - a row whose event_json does not parse, or is not the label the row names
  *    (isReadableStoredLabel): the row's label would be dropped from the set.
  *
@@ -274,7 +277,10 @@ export const LABEL_COPY_OTHER_SIGNER =
  * signer. resolveLabelSource checked that earlier in the request, but a walk by
  * a rotated key can land between the two, and the count then describes the
  * other key's rows. That fails the read without decertifying: the copy is whole
- * for the key it names.
+ * for the key it names. Likewise a decertify can land between the two (another
+ * request's failed copy write, say): it clears the certificate and its count
+ * together, so the read fails as decertified, without decertifying again or
+ * logging a short copy it did not see.
  *
  * The log lines carry counts only (no ids: relay-manager is public).
  */
@@ -292,7 +298,7 @@ export async function readLabelTargetsFromIndex(
   try {
     [metaResult, rowsResult] = await db.batch([
       db.prepare(
-        `SELECT key, value FROM report_index_meta WHERE key IN ('labels_certified_count', 'labels_certified_signer')`,
+        `SELECT key, value FROM report_index_meta WHERE key IN ('labels_certified_at', 'labels_certified_count', 'labels_certified_signer')`,
       ),
       db.prepare('SELECT label_id, event_json FROM resolution_labels WHERE signer_pubkey = ?').bind(signerHex),
     ]);
@@ -306,6 +312,10 @@ export async function readLabelTargetsFromIndex(
   if (meta.get('labels_certified_signer') !== signerFingerprint(signer)) {
     console.error('[label-index] the copy is now certified for another signing key; failing the read');
     throw new Error(LABEL_COPY_OTHER_SIGNER);
+  }
+  if (typeof meta.get('labels_certified_at') !== 'number') {
+    console.error('[label-index] the copy was decertified during the read; failing the read');
+    throw new Error(LABEL_COPY_DECERTIFIED);
   }
 
   const certifiedCount = meta.get('labels_certified_count');

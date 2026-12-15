@@ -11,6 +11,7 @@ import {
 import {
   claimLabelReconcile,
   decertifyLabelIndex,
+  LABEL_COPY_DECERTIFIED,
   LABEL_COPY_OTHER_SIGNER,
   LABEL_COPY_SHORT,
   LABEL_COPY_UNREADABLE,
@@ -291,6 +292,31 @@ describe('readLabelTargetsFromIndex', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     await expect(readLabelTargetsFromIndex(DB, SIGNER)).rejects.toThrow(LABEL_COPY_SHORT);
     expect((await readMeta(DB)).labels_certified_at).toBeUndefined();
+  });
+
+  // A request picks the index, then another request's decertify (a failed copy
+  // write, say) lands before this read: the certificate and its count go
+  // together. That is no short copy, so the read fails as decertified without
+  // decertifying again, which would move the doubt stamp later.
+  it('a copy decertified after the request chose it fails the read without decertifying again', async () => {
+    await seed([label(1)]);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(1_800_000_000 * 1000);
+      expect(await decertifyLabelIndex(DB)).toBe(true);
+      vi.setSystemTime(1_800_000_002 * 1000);
+      // This describe restores no mocks between tests, so start the count here.
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+      errors.mockClear();
+
+      await expect(readLabelTargetsFromIndex(DB, SIGNER)).rejects.toThrow(LABEL_COPY_DECERTIFIED);
+
+      expect((await readMeta(DB)).labels_doubt_at).toBe(1_800_000_000);
+      const logged = errors.mock.calls.map(c => c.map(String).join(' '));
+      expect(logged).toEqual(['[label-index] the copy was decertified during the read; failing the read']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // A request picks the index under this key's certificate, then a walk by a
