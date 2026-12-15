@@ -2580,7 +2580,7 @@ describe('a report recorded but never processed', () => {
       await runAt(step);
       expect(await attempts(report.id)).toBe(step + 1);
     }
-    // The first attempt hid the target; later ones found it already hidden.
+    // The first attempt hid the target; later attempts only retried the stamp.
     expect(bansFor(target)).toHaveLength(1);
     expect(alerts()).toHaveLength(0);
 
@@ -2721,6 +2721,43 @@ describe('a report recorded but never processed', () => {
     } finally {
       clock.mockRestore();
     }
+    expect(bansFor(target)).toHaveLength(1);
+  });
+
+  it('retries a failed live stamp without running moderation again', async () => {
+    let failStamp = true;
+    const stampFailsOnce = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'prepare') {
+          return (sql: string) => {
+            if (failStamp && sql.startsWith('UPDATE report_arrivals SET processed_at = ? ')) {
+              failStamp = false;
+              return target.prepare('UPDATE report_arrivals SET processed_at = no_such_column');
+            }
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const w = await startedWatcher({ DB: stampFailsOnce });
+    onBan = async () => { throw new Error('relay rejected the ban'); };
+    const target = hex(0xb31);
+    const report = minorsReport(target, nowSec());
+    relay.pushLive(report);
+    await waitFor(() => !failStamp);
+    await untilHandlerLeft(w, report.id);
+    expect(await processedAt(report.id)).toBeNull();
+
+    const clock = shiftClock((REPORT_PROCESSING_GRACE_SECONDS + 60) * 1000);
+    try {
+      await cron(w);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+    expect(await attempts(report.id)).toBe(1);
     expect(bansFor(target)).toHaveLength(1);
   });
 
@@ -2994,7 +3031,7 @@ describe('a report recorded but never processed', () => {
         if (prop === 'prepare') {
           return (sql: string) => {
             const statement = target.prepare(sql);
-            if (!sql.startsWith('UPDATE report_arrivals SET retry_attempts')) return statement;
+            if (!sql.startsWith('UPDATE report_arrivals SET retry_attempts = retry_attempts + 1')) return statement;
             return {
               bind: (...values: unknown[]) => ({
                 first: async () => {

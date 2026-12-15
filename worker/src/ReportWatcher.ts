@@ -230,17 +230,12 @@ export class ReportWatcher implements DurableObject {
   // Every report id the live path or catch-up has taken in this instance, so a
   // report found both ways is handled once. In memory only: after a restart,
   // report_arrivals and report_index carry the same guarantee.
-  private claimedReportIds = new Map<string, number>();
+  private claimedReportIds = new Map<string, 'handler' | 'retry' | 'needs-stamp'>();
   // Reports whose handler is running right now, by id, counted so a second
   // delivery of the same id cannot clear the first one's mark. The retry skips
   // these; a claim alone only says the id was taken once, not that its
   // handling is still going.
   private inFlightReportIds = new Map<string, number>();
-  // Reports the retry itself claimed in this instance, which a later try may
-  // run again. Any other claim means the live path or catch-up here already
-  // ran the handler (or is running it), so the retry leaves the report alone.
-  // A subset of claimedReportIds, pruned with it.
-  private retryClaimedReportIds = new Set<string>();
   // One catch-up pass at a time: the connect and the cron can both ask.
   private catchUpInFlight: Promise<CatchUpSummary> | null = null;
   // While a catch-up pass runs: report ids that took an automated hide action
@@ -1192,25 +1187,20 @@ export class ReportWatcher implements DurableObject {
   }
 
   /** True the first time an id is claimed in this instance. */
-  private claimReport(id: string): boolean {
+  private claimReport(id: string, source: 'handler' | 'retry' = 'handler'): boolean {
     const key = canonicalHex64(id) ?? String(id);
     if (this.claimedReportIds.has(key)) return false;
-    this.claimedReportIds.set(key, Date.now());
+    this.claimedReportIds.set(key, source);
     if (this.claimedReportIds.size > CLAIMED_REPORT_IDS_CAP) {
       const oldest = this.claimedReportIds.keys().next().value;
-      if (oldest !== undefined) {
-        this.claimedReportIds.delete(oldest);
-        this.retryClaimedReportIds.delete(oldest);
-      }
+      if (oldest !== undefined) this.claimedReportIds.delete(oldest);
     }
     return true;
   }
 
   /** Releases an in-memory claim taken for a report that was then not handled. */
   private unclaimReport(id: string): void {
-    const key = canonicalHex64(id) ?? String(id);
-    this.claimedReportIds.delete(key);
-    this.retryClaimedReportIds.delete(key);
+    this.claimedReportIds.delete(canonicalHex64(id) ?? String(id));
   }
 
   private get activeDb(): D1Database | undefined {
@@ -1490,15 +1480,20 @@ export class ReportWatcher implements DurableObject {
     // Processed, whatever the side effects decided: a ban the relay rejected is
     // logged and left to moderators, never retried. Only a report recorded
     // and then never stamped (the listener was evicted in between, or this
-    // write failed) is processed again, by retryUnprocessedReports. Non-critical:
-    // a missing stamp costs a re-run, which the handler's own checks keep from
-    // acting twice.
+    // write failed) is picked up by retryUnprocessedReports. A handler still
+    // remembered by this listener only needs its stamp written again.
     if (db && recorded) {
-      try {
-        await markReportProcessed(db, canonicalHex64(event.id) ?? event.id, Math.floor(Date.now() / 1000));
-      } catch (error) {
-        console.error('[ReportWatcher] Failed to stamp report processed:', error);
-      }
+      await this.stampReportProcessed(db, canonicalHex64(event.id) ?? event.id);
+    }
+  }
+
+  private async stampReportProcessed(db: D1Database, reportId: string): Promise<void> {
+    try {
+      await markReportProcessed(db, reportId, Math.floor(Date.now() / 1000));
+      if (this.claimedReportIds.get(reportId) === 'needs-stamp') this.claimedReportIds.set(reportId, 'handler');
+    } catch (error) {
+      if (this.claimedReportIds.has(reportId)) this.claimedReportIds.set(reportId, 'needs-stamp');
+      console.error('[ReportWatcher] Failed to stamp report processed:', error);
     }
   }
 
@@ -1619,6 +1614,23 @@ export class ReportWatcher implements DurableObject {
         const row = await markRetryAttempt(db, reportId, now);
         if (!row) continue;
         tried += 1;
+        const stoppedPeriods = await this.currentStoppedPeriods();
+        // A stop may land while the attempt is counted. Give it back so it
+        // does not count toward giving up. The backoff time stays.
+        if (!this.running) {
+          await refundRetryAttempt(db, reportId);
+          return;
+        }
+        // A live copy may have started while the attempt was counted.
+        if (this.inFlightReportIds.has(reportId)) continue;
+        const claim = this.claimedReportIds.get(reportId);
+        if (claim === 'needs-stamp') {
+          await this.stampReportProcessed(db, reportId);
+          continue;
+        }
+        // A normal handler already ran here. Only incomplete retry handlers
+        // and reports this listener has never claimed can run again.
+        if (claim === 'handler') continue;
         const report = row.event_json === null ? null : JSON.parse(row.event_json) as SignedReport;
         if (!report || report.kind !== 1984 || canonicalHex64(report.id) !== reportId || !verifyEvent(report)) {
           // A missing, erased or invalid copy cannot authorize moderation.
@@ -1626,27 +1638,8 @@ export class ReportWatcher implements DurableObject {
           await markReportProcessed(db, reportId, now);
           continue;
         }
-        const claimedNow = this.claimReport(report.id);
-        if (claimedNow) this.retryClaimedReportIds.add(reportId);
-        const handlerEnabled = reportHandlerEnabled(report.created_at, await this.currentStoppedPeriods());
-        // Checked again after the last await, with no await between this and
-        // the handler marking itself in flight: a live copy that arrived while
-        // this try was being counted is already running, so this one does not.
-        // A stop that landed meanwhile ends the retry, as at the top of the
-        // loop, and gives back what this try took: nothing ran, so the try
-        // does not count toward giving up, and a live copy after the next
-        // start is not turned away by this claim. The backoff stamp stays: a
-        // stopped listener runs nothing anyway, and the earlier one is not kept.
-        if (!this.running) {
-          if (claimedNow) this.unclaimReport(report.id);
-          await refundRetryAttempt(db, reportId);
-          return;
-        }
-        if (this.inFlightReportIds.has(reportId)) continue;
-        // Claimed here by the live path or catch-up, which ran its handler to
-        // the end in this instance: not run again (its ban may have failed,
-        // and a second run would send it again).
-        if (!this.retryClaimedReportIds.has(reportId)) continue;
+        this.claimReport(reportId, 'retry');
+        const handlerEnabled = reportHandlerEnabled(report.created_at, stoppedPeriods);
         console.log('[ReportWatcher] Processing a report that was recorded but never processed');
         await this.handleReportEvent(report, { source: 'catchup', preClaimed: true, sideEffects: handlerEnabled });
       } catch (error) {
