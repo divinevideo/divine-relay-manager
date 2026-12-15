@@ -2655,6 +2655,20 @@ describe('a report recorded but never processed', () => {
     warnings.mockRestore();
   });
 
+  it('does not run a stored copy whose signature no longer verifies', async () => {
+    const w = await startedWatcher();
+    const target = hex(0xc41);
+    const report = minorsReport(target, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+    await DB.prepare('UPDATE report_index SET event_json = ? WHERE report_id = ?')
+      .bind(JSON.stringify({ ...report, sig: '0'.repeat(128) }), report.id).run();
+
+    await cron(w);
+
+    expect(bansFor(target)).toHaveLength(0);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+  });
+
   it('leaves it alone inside the grace period', async () => {
     const w = await startedWatcher();
     const target = hex(0xb2);

@@ -1620,9 +1620,9 @@ export class ReportWatcher implements DurableObject {
         if (!row) continue;
         tried += 1;
         const report = row.event_json === null ? null : JSON.parse(row.event_json) as SignedReport;
-        if (!report || canonicalHex64(report.id) !== reportId) {
-          // No stored copy (none was kept, or it was erased): nothing to handle.
-          console.warn('[ReportWatcher] Unprocessed report has no stored copy; marking it processed');
+        if (!report || report.kind !== 1984 || canonicalHex64(report.id) !== reportId || !verifyEvent(report)) {
+          // A missing, erased or invalid copy cannot authorize moderation.
+          console.warn('[ReportWatcher] Unprocessed report has no valid stored copy; marking it processed');
           await markReportProcessed(db, reportId, now);
           continue;
         }
