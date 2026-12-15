@@ -1,9 +1,9 @@
 // Real-D1 (Miniflare SQLite) validation that the report_arrivals migrations and ensureSchema agree,
 // and that adding the processed stamp marks every report already seen as processed, once.
-import { readFileSync } from 'node:fs';
 import { Miniflare } from 'miniflare';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { ensureSchema } from '../src/db';
+import { loadSchemaMigrations, schemaSql } from './d1-schema-helpers';
 
 // Append each later migration that touches report_arrivals here.
 const MIGRATIONS = ['0020_report_arrivals.sql', '0026_report_arrivals_processed.sql'];
@@ -26,36 +26,6 @@ beforeAll(async () => {
 });
 afterAll(async () => { await mf?.dispose(); });
 
-// sqlite_master.sql retains source formatting. Keep quoted text verbatim because
-// whitespace, punctuation and comment markers inside it can change the schema.
-const quotedSql = /'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]/.source;
-const commentsOrQuotedSql = new RegExp(`${quotedSql}|--[^\\n]*|/\\*[\\s\\S]*?\\*/`, 'g');
-const sqlSpace = '[ \\t\\r\\n\\f]';
-const layoutOrQuotedSql = new RegExp(`${quotedSql}|${sqlSpace}*([(),])${sqlSpace}*|(${sqlSpace}+)`, 'g');
-
-const normalizeSql = (sql: string) =>
-  sql
-    .replace(commentsOrQuotedSql, part => part.startsWith('--') || part.startsWith('/*') ? ' ' : part)
-    .replace(layoutOrQuotedSql, (part, punctuation, space) => punctuation ?? (space ? ' ' : part))
-    .replace(/^ | $/g, '');
-
-const loadMigrations = async (db: D1Database, files: string[] = MIGRATIONS) => {
-  for (const f of files) {
-    const sql = readFileSync(new URL(`../migrations/${f}`, import.meta.url), 'utf8');
-    await db.batch(sql.replace(/^\s*--.*$/gm, '').split(';').map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
-  }
-};
-
-// Objects defined in a database, keyed type:name. With `onlyTables` the result is limited to those tables and
-// their indexes. SQLite internals (sqlite_*) and Miniflare/D1 bookkeeping (_cf_*) are never schema under test.
-const schemaSql = async (d: D1Database, onlyTables?: string[]) => {
-  const rows = (await d.prepare(`SELECT type, name, tbl_name, sql FROM sqlite_master
-    WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\'
-    ORDER BY name`).all()).results as { type: string; name: string; tbl_name: string; sql: string }[];
-  return new Map(rows.filter(r => !onlyTables || onlyTables.includes(r.tbl_name))
-    .map(r => [`${r.type}:${r.name}`, normalizeSql(r.sql)]));
-};
-
 const withFresh = async (fn: (db: D1Database) => Promise<void>) => {
   const fresh = new Miniflare(miniflareOptions);
   try {
@@ -69,7 +39,7 @@ const processedAt = async (db: D1Database, id: string) =>
 describe('report_arrivals schema', () => {
   it('migrations and ensureSchema create identical normalized DDL for report_arrivals', async () => {
     await withFresh(async (db2) => {
-      await loadMigrations(db2);
+      await loadSchemaMigrations(db2, MIGRATIONS);
       const fromMigration = await schemaSql(db2);
       const fromEnsure = await schemaSql(DB, ['report_arrivals']);
       expect([...fromMigration.keys()]).toEqual(
@@ -80,7 +50,7 @@ describe('report_arrivals schema', () => {
 
   it('ensureSchema marks every report already seen as processed when it adds the column', async () => {
     await withFresh(async (db2) => {
-      await loadMigrations(db2, [MIGRATIONS[0]]);
+      await loadSchemaMigrations(db2, [MIGRATIONS[0]]);
       await db2.prepare('INSERT INTO report_arrivals (report_id, first_seen_at) VALUES (?, ?), (?, ?)')
         .bind('old-a', 100, 'old-b', 200).run();
       await ensureSchema(db2);
@@ -91,16 +61,16 @@ describe('report_arrivals schema', () => {
 
   it('the migration marks every report already seen as processed', async () => {
     await withFresh(async (db2) => {
-      await loadMigrations(db2, [MIGRATIONS[0]]);
+      await loadSchemaMigrations(db2, [MIGRATIONS[0]]);
       await db2.prepare('INSERT INTO report_arrivals (report_id, first_seen_at) VALUES (?, ?)').bind('old-a', 100).run();
-      await loadMigrations(db2, [MIGRATIONS[1]]);
+      await loadSchemaMigrations(db2, [MIGRATIONS[1]]);
       expect(await processedAt(db2, 'old-a')).toBe(100);
     });
   });
 
   it('a backfill that fails leaves no column behind, so the next ensureSchema adds it and stamps history', async () => {
     await withFresh(async (db2) => {
-      await loadMigrations(db2, [MIGRATIONS[0]]);
+      await loadSchemaMigrations(db2, [MIGRATIONS[0]]);
       await db2.prepare('INSERT INTO report_arrivals (report_id, first_seen_at) VALUES (?, ?)').bind('old-a', 100).run();
       // The first upgrade's backfill fails (a transient D1 error, say); the
       // column must not land without it.
@@ -213,7 +183,7 @@ describe('report_arrivals schema', () => {
 
   it('a later ensureSchema leaves a report that is still unprocessed unstamped', async () => {
     await withFresh(async (db2) => {
-      await loadMigrations(db2, [MIGRATIONS[0]]);
+      await loadSchemaMigrations(db2, [MIGRATIONS[0]]);
       await ensureSchema(db2);
       await db2.prepare('INSERT INTO report_arrivals (report_id, first_seen_at) VALUES (?, ?)').bind('new-a', 300).run();
       await ensureSchema(db2);
