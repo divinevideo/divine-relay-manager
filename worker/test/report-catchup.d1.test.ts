@@ -2835,12 +2835,16 @@ describe('a report recorded but never processed', () => {
     await untilHandlerLeft(w, report.id);
     expect(await processedAt(report.id)).toBeNull();
 
+    const logs = freshLogs();
     const clock = shiftClock((REPORT_PROCESSING_GRACE_SECONDS + 60) * 1000);
     try {
       await cron(w);
     } finally {
       clock.mockRestore();
     }
+    // The recorded rejection alone would stop a second ban, so check the
+    // handler did not run at all.
+    expect(retryRuns(logs)).toBe(0);
     expect(await processedAt(report.id)).toEqual(expect.any(Number));
     expect(await attempts(report.id)).toBe(1);
     expect(bansFor(target)).toHaveLength(1);
@@ -2884,6 +2888,31 @@ describe('a report recorded but never processed', () => {
     await cron(w);
     expect(bansFor(target)).toHaveLength(1);
     expect(await processedAt(distinctReport.id)).toEqual(expect.any(Number));
+  });
+
+  it('finishes age review after a raw allow without banning again for a recorded hide', async () => {
+    const w = await startedWatcher();
+    const target = hex(0xb42);
+    const pubkey = getPublicKey(generateSecretKey());
+    const report = signed(
+      [['e', target, 'sexual_minors'], ['p', pubkey], ['report', 'NS-underageUser'], ['client', 'diVine']],
+      nowSec() - 900,
+    );
+    await seedUnprocessed(report, pastGrace());
+    await DB.prepare(`INSERT INTO moderation_decisions (target_type, target_id, action, reason, moderator_pubkey, report_id)
+      VALUES ('event', ?, 'auto_hidden', 'sexual_minors', 'automated', ?)`).bind(target, report.id).run();
+    const allow = await w.watcher.fetch(new Request('https://do/event-visibility', {
+      method: 'POST',
+      body: JSON.stringify({ eventId: target, relayAction: 'allow' }),
+    }));
+    expect(await allow.json()).toMatchObject({ success: true });
+
+    await cron(w);
+
+    expect(bansFor(target)).toHaveLength(0);
+    expect(await DB.prepare('SELECT report_id FROM age_review_cases WHERE pubkey = ?').bind(pubkey)
+      .first('report_id')).toBe(report.id);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
   });
 
   it('opens no second case while the account already has an active one', async () => {
@@ -3267,6 +3296,7 @@ describe('a report recorded but never processed', () => {
     await seedUnprocessed(report, pastGrace());
     // The live ban fails, so no hide is on record for a second run to find.
     onBan = async () => { throw new Error('relay rejected the ban'); };
+    const logs = freshLogs();
 
     const pass = cron(w);
     try {
@@ -3280,6 +3310,9 @@ describe('a report recorded but never processed', () => {
       count.release();
       await pass;
     }
+    // The recorded rejection alone would stop a second ban, so check the
+    // retry did not run the handler at all.
+    expect(retryRuns(logs)).toBe(0);
     expect(bansFor(target)).toHaveLength(1);
   });
 
