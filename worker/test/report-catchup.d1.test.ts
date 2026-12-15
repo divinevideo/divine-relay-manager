@@ -2673,6 +2673,26 @@ describe('a report recorded but never processed', () => {
     expect(await processedAt(report.id)).toEqual(expect.any(Number));
   });
 
+  it('opens no second case for a report whose case a moderator has since closed', async () => {
+    // The first run opened this report's case and the listener stopped before
+    // stamping it; a moderator closed the case before the retry. With no
+    // active case on the account, only the report's link to its closed case
+    // keeps intake from opening another.
+    const w = await startedWatcher();
+    const pubkey = getPublicKey(generateSecretKey());
+    const report = underageReport(pubkey, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+    const closedCase = crypto.randomUUID();
+    await DB.prepare(`INSERT INTO age_review_cases (id, pubkey, reporter_pubkey, report_id, suspected_age_band, state,
+      allowed_resolution, created_via, closed_at)
+      VALUES (?, ?, ?, ?, 'age_13_15', 'cleared', 'parent_video_or_email', 'report', datetime('now'))`)
+      .bind(closedCase, pubkey, report.pubkey, report.id).run();
+
+    await cron(w);
+    expect(await allRows(`SELECT id FROM age_review_cases WHERE pubkey = '${pubkey}'`)).toEqual([{ id: closedCase }]);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+  });
+
   it('runs no automation for a report created while the listener was deliberately stopped', async () => {
     const w = await startedWatcher();
     const target = hex(0xb5);
