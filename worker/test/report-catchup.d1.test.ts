@@ -2953,6 +2953,13 @@ describe('a report recorded but never processed', () => {
     });
     return state;
   }
+  // Until no handler for this report is running in the listener. The live
+  // handler clears its in-flight mark after its stamp, which a test can see in
+  // D1 first, so polling the stamp alone leaves the mark to timing.
+  async function untilHandlerLeft(w: Awaited<ReturnType<typeof newWatcher>>, id: string) {
+    const inFlight = (w.watcher as unknown as { inFlightReportIds: Map<string, number> }).inFlightReportIds;
+    await waitFor(() => !inFlight.has(id));
+  }
   // console.log is already spied (and silenced) for every test; start this count from zero.
   const freshLogs = () => {
     const logs = vi.spyOn(console, 'log');
@@ -2977,8 +2984,8 @@ describe('a report recorded but never processed', () => {
       // A copy of the same report arrives live and is handled to the end.
       relay.pushLive(report);
       await untilProcessed(report.id);
-      // Let the live handler leave (and clear its in-flight mark) before the count lands.
-      await new Promise(resolve => setTimeout(resolve, 20));
+      // The live handler has left (its in-flight mark is cleared) before the count lands.
+      await untilHandlerLeft(w, report.id);
     } finally {
       count.release();
       await pass;
@@ -3033,7 +3040,7 @@ describe('a report recorded but never processed', () => {
       await waitFor(() => count.started);
       relay.pushLive(report);
       await untilProcessed(report.id);
-      await new Promise(resolve => setTimeout(resolve, 20));
+      await untilHandlerLeft(w, report.id);
     } finally {
       count.release();
       await pass;
