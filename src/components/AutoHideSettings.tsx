@@ -319,9 +319,9 @@ export function AgeReviewSettings() {
       <CardContent className="space-y-4">
         <div className="flex items-center justify-between">
           <div>
-            <Label>Auto-delete on deny/expire</Label>
+            <Label>Auto-delete on deny or under-13 expiry</Label>
             <p className="text-xs text-muted-foreground">
-              Automatically delete all events and media when an age review case is denied or expires.
+              Automatically delete all events and media when a moderator denies an age review case, or when an under-13 case expires. Other expired cases go to a moderator instead.
             </p>
           </div>
           <Switch

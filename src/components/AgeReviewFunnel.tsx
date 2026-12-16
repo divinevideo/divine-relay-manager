@@ -95,7 +95,7 @@ export function AgeReviewFunnel() {
       label: "Denied / expired",
       value: data.moderation.denied_expired,
       sub: "moderation",
-      tip: "13-15 case denied, or the 15-day consent clock lapsed.",
+      tip: "13-15 case denied. Before December 16, 2026, this also counted cases closed when their 15-day clock lapsed; expired 13-15 cases now go to a moderator.",
       criteria: "D1 · band age_13_15 · state denied_closed",
     },
   ];
