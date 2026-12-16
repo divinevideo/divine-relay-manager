@@ -3212,6 +3212,66 @@ describe('a report recorded but never processed', () => {
     expect(await caseFor(pubkey)).toBe(report.id);
   });
 
+  it('leaves a live report for a retry when a timing-out retry was opening its account\'s case', async () => {
+    const w = await startedWatcher(keycastEnv);
+    const pubkey = getPublicKey(generateSecretKey());
+    const retried = underageReport(pubkey, nowSec() - 900);
+    await seedUnprocessed(retried, pastGrace());
+    // The retry's Keycast lookup waits until the test runs its time limit out.
+    const limits: AbortController[] = [];
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      if (ms !== REPORT_RETRY_KEYCAST_TIMEOUT_MS) return realTimeout(ms);
+      const limit = new AbortController();
+      limits.push(limit);
+      return limit.signal;
+    });
+    let keycastAnswers = false;
+    let retryWaiting = false;
+    const fetchMock = vi.mocked(fetch);
+    const fetchStub = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (!url.startsWith(KEYCAST_URL)) return fetchStub(input, init);
+      if (keycastAnswers) return Response.json({ pubkey: url.split('/')[6], verified_minor: false });
+      retryWaiting = true;
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      });
+    });
+
+    const pass = cron(w);
+    await waitFor(() => retryWaiting);
+    // A live report for the same account, which also asks for a hide.
+    const target = hex(0xb69);
+    const live = signed(
+      [['e', target, 'sexual_minors'], ['p', pubkey], ['report', 'NS-underageUser'], ['client', 'diVine']],
+      nowSec(),
+    );
+    relay.pushLive(live);
+    await waitFor(() => bansFor(target).length === 1);
+    await untilHandlerLeft(w, live.id);
+    limits.at(-1)?.abort(new DOMException('timed out', 'TimeoutError'));
+    await pass;
+
+    expect(await caseFor(pubkey)).toBeNull();
+    expect(await processedAt(retried.id)).toBeNull();
+    expect(await processedAt(live.id)).toBeNull();
+
+    keycastAnswers = true;
+    const clock = shiftClock((REPORT_RETRY_BACKOFF_SECONDS + 60) * 1000);
+    try {
+      await cron(w);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(await caseFor(pubkey)).toEqual(expect.any(String));
+    expect(await processedAt(live.id)).toEqual(expect.any(Number));
+    expect(await processedAt(retried.id)).toEqual(expect.any(Number));
+    // Its hide already ran live and is not sent again.
+    expect(bansFor(target)).toHaveLength(1);
+  });
+
   it('marks a report with no stored copy processed without running the handler', async () => {
     const w = await startedWatcher();
     const report = minorsReport(hex(0xbb), nowSec() - 900);

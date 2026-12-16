@@ -1493,7 +1493,15 @@ export class ReportWatcher implements DurableObject {
         WHERE report_id = ? AND target_type = 'event' AND target_id = ? AND action IN (?, ?, ?, ?, ?) LIMIT 1`)
         .bind(event.id, targetEventId, AUTO_HIDE_ACTION.hidden, AUTO_HIDE_ACTION.failed, AUTO_HIDE_ACTION.unresolved,
           AUTO_HIDE_ACTION.restoreFailed, AUTO_HIDE_ACTION.reversed).first();
-      await this.runReportSideEffects(event, category, recordedHideOutcome ? null : targetEventId, targetPubkeyTag, opts.retry === true);
+      const ageReviewDeferred = await this.runReportSideEffects(
+        event, category, recordedHideOutcome ? null : targetEventId, targetPubkeyTag, opts.retry === true);
+      // Another report was opening this account's case and may not finish (a
+      // retry's Keycast lookup can time out). Leave this one unstamped, and
+      // claimed as a retry so the retry runs it again rather than skipping it.
+      if (ageReviewDeferred) {
+        this.claimedReportIds.set(canonicalHex64(event.id) ?? event.id, 'retry');
+        return;
+      }
     }
 
     // Processed, whatever the side effects decided: a ban the relay rejected is
@@ -1501,8 +1509,9 @@ export class ReportWatcher implements DurableObject {
     // and then never stamped (the listener was evicted in between, or this
     // write failed) is picked up by retryUnprocessedReports. A handler still
     // remembered by this listener only needs its stamp written again.
-    // The one exception: a retry whose Keycast lookup timed out throws before
-    // here, so it is tried again (runReportSideEffects).
+    // Two exceptions return or throw before here, so they are tried again: a
+    // retry whose Keycast lookup timed out (runReportSideEffects), and a report
+    // whose age-review intake another report for the account was running.
     if (db && recorded) {
       await this.stampReportProcessed(db, canonicalHex64(event.id) ?? event.id);
     }
@@ -1521,7 +1530,8 @@ export class ReportWatcher implements DurableObject {
   /**
    * Auto-hide, then age-review intake. Each logs its own failure and never
    * throws, except a retry whose Keycast lookup timed out, which is left
-   * unprocessed for its next try.
+   * unprocessed for its next try. Returns true when intake was skipped because
+   * another report for the same account was already in it.
    */
   private async runReportSideEffects(
     event: ReportEvent,
@@ -1529,7 +1539,7 @@ export class ReportWatcher implements DurableObject {
     targetEventId: string | null,
     targetPubkeyTag: string[] | undefined,
     retry = false,
-  ): Promise<void> {
+  ): Promise<boolean> {
     // Process auto-hide if enabled and category qualifies
     if (targetEventId) {
       try {
@@ -1549,7 +1559,8 @@ export class ReportWatcher implements DurableObject {
     if (isUnderageReport && targetPubkeyTag && !reportedPubkey) {
       console.log('[ReportWatcher] Report p tag is not a 64-character hex id, skipping age review');
     }
-    if (isUnderageReport && reportedPubkey && !this.pendingAgeReviewPubkeys.has(reportedPubkey)) {
+    if (isUnderageReport && reportedPubkey && this.pendingAgeReviewPubkeys.has(reportedPubkey)) return true;
+    if (isUnderageReport && reportedPubkey) {
       this.pendingAgeReviewPubkeys.add(reportedPubkey);
       try {
         await this.createAgeReviewCase(event, reportedPubkey, retry);
@@ -1561,6 +1572,7 @@ export class ReportWatcher implements DurableObject {
         this.pendingAgeReviewPubkeys.delete(reportedPubkey);
       }
     }
+    return false;
   }
 
   private canBatchCatchUpReport(event: ReportEvent, handlerEnabled: boolean): boolean {
