@@ -104,9 +104,21 @@ async function isApprovedMinor(
     console.warn(`${logPrefix} Protected-minor registry check failed; falling back to keycast:`, err);
   }
   const limit = keycastTimeoutMs === undefined ? undefined : AbortSignal.timeout(keycastTimeoutMs);
-  const keycastStatus = await getUserStatus(pubkey, env, limit ? { signal: limit } : {});
+  const lookup = getUserStatus(pubkey, env, limit ? { signal: limit } : {});
+  const keycastStatus = limit ? await withinLimit(lookup, limit) : await lookup;
   if (!keycastStatus.success && limit?.aborted) throw new KeycastLookupTimeoutError();
   return keycastStatus.success && keycastStatus.verified_minor === true ? 'keycast' : null;
+}
+
+// The signal only cancels the request. getUserStatus first awaits the Secrets
+// Store token, which nothing cancels, so race the whole lookup: a stalled or
+// late-failing token read ends the lookup as a timeout when the limit runs out.
+// The limit is created just before the lookup starts, so it cannot have run out yet.
+function withinLimit<T>(lookup: Promise<T>, limit: AbortSignal): Promise<T> {
+  const timedOut = new Promise<never>((_, reject) => {
+    limit.addEventListener('abort', () => reject(new KeycastLookupTimeoutError()), { once: true });
+  });
+  return Promise.race([lookup, timedOut]);
 }
 
 async function attachReportToFamilyApplication(

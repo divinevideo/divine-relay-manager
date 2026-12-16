@@ -3111,6 +3111,93 @@ describe('a report recorded but never processed', () => {
     expect(await processedAt(report.id)).toEqual(expect.any(Number));
   });
 
+  // Production binds the Keycast token through the Secrets Store, whose get()
+  // runs before the request. 'stall' never answers, 'late' fails once the
+  // retry's time limit has run out, 'early' fails while time is left, and
+  // 'slow' answers only after a retry's limit would have run out.
+  function secretStoreToken(mode: 'stall' | 'late' | 'early' | 'slow') {
+    const limits: AbortController[] = [];
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      if (ms !== REPORT_RETRY_KEYCAST_TIMEOUT_MS) return realTimeout(ms);
+      const limit = new AbortController();
+      limits.push(limit);
+      return limit.signal;
+    });
+    const timeOut = () => limits.at(-1)?.abort(new DOMException('timed out', 'TimeoutError'));
+    const binding = {
+      get: () => new Promise<string>((resolve, reject) => {
+        if (mode === 'early') return reject(new Error('secrets store unavailable'));
+        queueMicrotask(() => {
+          timeOut();
+          if (mode === 'late') reject(new Error('secrets store unavailable'));
+          if (mode === 'slow') resolve('keycast-token');
+        });
+      }),
+    };
+    const fetchMock = vi.mocked(fetch);
+    const fetchStub = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (!url.startsWith(KEYCAST_URL)) return fetchStub(input, init);
+      return Response.json({ pubkey: url.split('/')[6], verified_minor: false });
+    });
+    return { KEYCAST_URL, KEYCAST_SERVICE_TOKEN: binding };
+  }
+
+  it('bounds a stalled Secrets Store token lookup in a retry', async () => {
+    const w = await startedWatcher(secretStoreToken('stall'));
+    const pubkey = getPublicKey(generateSecretKey());
+    const stalled = underageReport(pubkey, nowSec() - 900);
+    await seedUnprocessed(stalled, pastGrace() - 1);
+    const dueTarget = hex(0xb67);
+    await seedUnprocessed(minorsReport(dueTarget, nowSec() - 900), pastGrace());
+
+    await cron(w);
+
+    // The report behind it in the same batch still ran.
+    expect(bansFor(dueTarget)).toHaveLength(1);
+    expect(await caseFor(pubkey)).toBeNull();
+    expect(await processedAt(stalled.id)).toBeNull();
+    expect(await attempts(stalled.id)).toBe(1);
+  });
+
+  it('treats a token lookup that fails after a retry ran out of time as no answer', async () => {
+    const w = await startedWatcher(secretStoreToken('late'));
+    const pubkey = getPublicKey(generateSecretKey());
+    const report = underageReport(pubkey, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+
+    await cron(w);
+
+    expect(await caseFor(pubkey)).toBeNull();
+    expect(await processedAt(report.id)).toBeNull();
+    expect(await attempts(report.id)).toBe(1);
+  });
+
+  it('opens a case as before when the token lookup fails before a retry runs out of time', async () => {
+    const w = await startedWatcher(secretStoreToken('early'));
+    const pubkey = getPublicKey(generateSecretKey());
+    const report = underageReport(pubkey, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+
+    await cron(w);
+
+    expect(await caseFor(pubkey)).toBe(report.id);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+  });
+
+  it('waits out a slow Secrets Store token lookup on the live path', async () => {
+    await startedWatcher(secretStoreToken('slow'));
+    const pubkey = getPublicKey(generateSecretKey());
+    const report = underageReport(pubkey, nowSec());
+
+    relay.pushLive(report);
+    await untilProcessed(report.id);
+
+    expect(await caseFor(pubkey)).toBe(report.id);
+  });
+
   it('gives the live Keycast lookup no time limit', async () => {
     await startedWatcher(keycastEnv);
     const pubkey = getPublicKey(generateSecretKey());
