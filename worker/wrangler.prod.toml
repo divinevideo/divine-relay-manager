@@ -91,7 +91,8 @@ secret_name = "ZENDESK_AGE_REVIEW_WEBHOOK_SECRET"
 # effect only while LABEL_INDEX_SYNC is also "true" and the copy is certified
 # (labels_certified_at, set by the label backfill's first complete walk);
 # otherwise every request walks the relay. See docs/superpowers/plans/2026-12-14-label-index-reads.md.
-LABEL_INDEX_READS = "false"
+# On in production from rollout step 3, after the hourly copy was certified.
+LABEL_INDEX_READS = "true"
 # Run the hourly label backfill/reconcile that fills this worker's D1 copy and,
 # after its first complete walk, certifies it (labels_certified_at). Off: no
 # hourly walk, and every request reads the relay whatever LABEL_INDEX_READS says.
@@ -100,8 +101,7 @@ LABEL_INDEX_READS = "false"
 # certificate is kept, but with no walk to refresh it, it goes stale within two
 # hours (labels_last_ok_at); from then on reads use the relay until a complete
 # walk runs. See docs/superpowers/plans/2026-12-14-label-index-reads.md.
-# On in production from rollout step 2; reads stay on the relay until
-# LABEL_INDEX_READS is turned on separately.
+# On in production from rollout step 2.
 LABEL_INDEX_SYNC = "true"
 RELAY_URL = "wss://relay.divine.video"
 ENVIRONMENT = "production"
