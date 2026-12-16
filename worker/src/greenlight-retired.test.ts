@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { finalizeEvent, generateSecretKey } from 'nostr-tools';
 import worker from './index';
 import * as consentVideo from './consent-video';
-import { GREENLIGHT_RETIRED_CODE, GREENLIGHT_RETIRED_MESSAGE } from './greenlight-retired';
 
 const ctx = {} as ExecutionContext;
 const HOST = 'https://api-relay-prod.divine.video';
@@ -57,28 +56,31 @@ describe('retired Greenlight intake routes', () => {
     it('answers a signed request with 410 and the stable retirement body', async () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch');
       const { env, prepare, r2 } = trapEnv();
-      const res = await worker.fetch(new Request(url, {
+      const request = new Request(url, {
         method: 'POST',
         headers: { Authorization: signedHeader(url, 'a'.repeat(64)), 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: 'parent@example.com' }),
-      }), env as never, ctx);
+      });
+      const res = await worker.fetch(request, env as never, ctx);
 
       expect(res.status).toBe(410);
       expect(await res.json()).toEqual({
         success: false,
-        error: GREENLIGHT_RETIRED_MESSAGE,
-        code: GREENLIGHT_RETIRED_CODE,
+        error: 'Divine no longer accepts Greenlight applications. Accounts are for people 16 and older.',
+        code: 'greenlight_retired',
       });
+      expect(request.bodyUsed).toBe(false);
       // No case row, no stored clip, no Zendesk ticket or email, no relay lookup.
       expect(prepare).not.toHaveBeenCalled();
       for (const method of Object.values(r2)) expect(method).not.toHaveBeenCalled();
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
-    it('still refuses an unsigned request with 401, as before retirement', async () => {
+    it('still refuses an unsigned request with 401 and the NIP-98 health marker', async () => {
       const { env, prepare } = trapEnv();
       const res = await worker.fetch(new Request(url, { method: 'POST', body: '{}' }), env as never, ctx);
       expect(res.status).toBe(401);
+      expect(await res.text()).toContain('expected: Nostr');
       expect(prepare).not.toHaveBeenCalled();
     });
 
