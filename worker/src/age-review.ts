@@ -2723,7 +2723,7 @@ async function createAgeReviewInternalTicket(
     }),
     '',
     'This ticket was created automatically when a moderator restricted the account.',
-    'It will be updated if a parent/guardian email is provided or the case is resolved.',
+    'It will be updated if the account holder gives a contact email for a 16+ claim, or when the case is resolved.',
   ].join('\n');
 
   const customFields = buildAgeReviewCustomFields(env, deadlineAt);
