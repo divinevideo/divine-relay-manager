@@ -3480,6 +3480,9 @@ describe('buildParentOutreachBody', () => {
     const html = buildParentOutreachBody();
     expect(html).toContain('If the account holder is 16 or older, reply to this email and tell us.');
     expect(html).toContain('Please reply within 15 days.');
+    // After 15 days a person reviews the account; nothing closes on its own.
+    expect(html).toContain('If we do not hear back by then, Divine&#39;s team will review the account and decide what happens to it.');
+    expect(html).not.toContain('If we do not hear back, the account will be deleted');
     expect(html).toContain('Please do not send government IDs');
   });
 

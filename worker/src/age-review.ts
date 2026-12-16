@@ -2350,7 +2350,7 @@ export function buildParentOutreachBody(
     '<p>If the account holder is under 16, the account will be deleted. ' +
       'A parent or guardian can hold their own Divine account and use it with their family.</p>',
     '',
-    '<p>Please reply within 15 days. If we do not hear back, the account will be deleted.</p>',
+    '<p>Please reply within 15 days. If we do not hear back by then, Divine&#39;s team will review the account and decide what happens to it.</p>',
     '',
     '<p><strong>Please do not send government IDs, payment details, school or medical records, ' +
       'or passwords.</strong></p>',
