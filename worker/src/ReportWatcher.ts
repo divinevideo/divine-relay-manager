@@ -196,7 +196,7 @@ const DELIBERATE_STOP_KEY = 'report-watcher-deliberate-stop';
 const START_AFTER_STOP_KEY = 'report-watcher-start-after-stop';
 
 /** Report ids claimed by the live path or catch-up, kept in insertion order up to this many. */
-const CLAIMED_REPORT_IDS_CAP = 5000;
+export const CLAIMED_REPORT_IDS_CAP = 5000;
 
 /** Thrown from the replay's ingest when the watcher stopped mid-replay. */
 class ReplayStopped extends Error {}
@@ -1498,8 +1498,11 @@ export class ReportWatcher implements DurableObject {
       // Another report was opening this account's case and may not finish (a
       // retry's Keycast lookup can time out). Leave this one unstamped, and
       // claimed as a retry so the retry runs it again rather than skipping it.
+      // A claim evicted meanwhile is not put back: that would grow the list
+      // past its cap, and the retry already runs an unclaimed report.
       if (ageReviewDeferred) {
-        this.claimedReportIds.set(canonicalHex64(event.id) ?? event.id, 'retry');
+        const reportId = canonicalHex64(event.id) ?? event.id;
+        if (this.claimedReportIds.has(reportId)) this.claimedReportIds.set(reportId, 'retry');
         return;
       }
     }

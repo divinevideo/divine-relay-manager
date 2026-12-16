@@ -5,7 +5,7 @@ import { Miniflare } from 'miniflare';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { finalizeEvent, generateSecretKey, getPublicKey, type Event as NostrEvent } from 'nostr-tools';
 import { ensureSchema } from '../src/db';
-import { ReportWatcher, type ReportWatcherEnv } from '../src/ReportWatcher';
+import { CLAIMED_REPORT_IDS_CAP, ReportWatcher, type ReportWatcherEnv } from '../src/ReportWatcher';
 import {
   CATCHUP_CLOCK_MARGIN_SECONDS,
   CATCHUP_MAX_D1_QUERIES_PER_PASS,
@@ -3269,6 +3269,72 @@ describe('a report recorded but never processed', () => {
     expect(await processedAt(live.id)).toEqual(expect.any(Number));
     expect(await processedAt(retried.id)).toEqual(expect.any(Number));
     // Its hide already ran live and is not sent again.
+    expect(bansFor(target)).toHaveLength(1);
+  });
+
+  it('a live report left for a retry after its claim was evicted keeps the claim list within its cap', async () => {
+    const w = await startedWatcher(keycastEnv);
+    const watcher = w.watcher as unknown as {
+      claimedReportIds: Map<string, string>;
+      claimReport(id: string): boolean;
+    };
+    const pubkey = getPublicKey(generateSecretKey());
+    const retried = underageReport(pubkey, nowSec() - 900);
+    await seedUnprocessed(retried, pastGrace());
+    const limits: AbortController[] = [];
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      if (ms !== REPORT_RETRY_KEYCAST_TIMEOUT_MS) return realTimeout(ms);
+      const limit = new AbortController();
+      limits.push(limit);
+      return limit.signal;
+    });
+    let keycastAnswers = false;
+    let retryWaiting = false;
+    const fetchMock = vi.mocked(fetch);
+    const fetchStub = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (!url.startsWith(KEYCAST_URL)) return fetchStub(input, init);
+      if (keycastAnswers) return Response.json({ pubkey: url.split('/')[6], verified_minor: false });
+      retryWaiting = true;
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      });
+    });
+
+    const pass = cron(w);
+    await waitFor(() => retryWaiting);
+    const target = hex(0xb6a);
+    // While the live handler is mid-flight, a flood of other reports evicts
+    // its claim, and the list sits at its cap.
+    onBan = async (params) => {
+      if (params[0] !== target) return;
+      for (let i = 0; i < CLAIMED_REPORT_IDS_CAP; i++) watcher.claimReport(hex(0x100000 + i));
+    };
+    const live = signed(
+      [['e', target, 'sexual_minors'], ['p', pubkey], ['report', 'NS-underageUser'], ['client', 'diVine']],
+      nowSec(),
+    );
+    relay.pushLive(live);
+    await waitFor(() => bansFor(target).length === 1);
+    await untilHandlerLeft(w, live.id);
+    onBan = undefined;
+    expect(watcher.claimedReportIds.size).toBeLessThanOrEqual(CLAIMED_REPORT_IDS_CAP);
+    limits.at(-1)?.abort(new DOMException('timed out', 'TimeoutError'));
+    await pass;
+    expect(await processedAt(live.id)).toBeNull();
+
+    // With no claim left, the next retry still runs the live report.
+    keycastAnswers = true;
+    const clock = shiftClock((REPORT_RETRY_BACKOFF_SECONDS + 60) * 1000);
+    try {
+      await cron(w);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(await caseFor(pubkey)).toEqual(expect.any(String));
+    expect(await processedAt(live.id)).toEqual(expect.any(Number));
     expect(bansFor(target)).toHaveLength(1);
   });
 
