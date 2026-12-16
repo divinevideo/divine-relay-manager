@@ -3061,8 +3061,9 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     }
   }
 
-  // Auto-close expired cases and ban via Keycast.
-  // only auto-close cases the moderator actually RESTRICTED and that are
+  // Expired restricted cases. Only an under-13 case is closed and banned here
+  // (see below); every other expired case goes to a moderator instead.
+  // Only cases the moderator actually RESTRICTED and that are
   // still awaiting a user/parent response. This deliberately excludes
   // open_reported / under_moderator_review (never restricted -- a single
   // unsolicited report must not auto-ban an account no human confirmed) and
@@ -3079,6 +3080,38 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
       AND datetime(deadline_at) < datetime('now')
   `).bind(...ACCOUNT_RESTRICTED_AGE_REVIEW_STATES).all<AgeReviewCase>();
 
+  // A deadline passing is not evidence of age: a 16+ account holder may have
+  // appealed through support, which does not pause the clock. So since
+  // 2026-12-16 an expired 13-15 or claimed 16+ case is not closed, banned or
+  // deleted. It moves to needs_follow_up, which keeps the account suspended
+  // (only a clear lifts it) and leaves its protection state alone, and the
+  // moderator decides through the usual deny or clear. Its deadline stays in
+  // the past, so the queue lists it first as Expired, and the needs-action
+  // alert below fires this tick. Under-13 cases keep the automatic close:
+  // Divine's published policy commits to closing an under-13 account and
+  // deleting its data within 15 days of learning the holder's age.
+  const autoClosing: AgeReviewCase[] = [];
+  for (const row of expired.results) {
+    if (row.suspected_age_band === 'under_13') {
+      autoClosing.push(row);
+      continue;
+    }
+    try {
+      const moved = await env.DB.prepare(`
+        UPDATE age_review_cases
+        SET state = 'needs_follow_up', last_alerted_at = NULL,
+            updated_at = datetime('now'), version = version + 1
+        WHERE id = ?1 AND version = ?2
+      `).bind(row.id, row.version).run();
+      console.log(moved.meta?.changes === 1
+        ? '[age-review] Expired case sent to a moderator for review'
+        : '[age-review] Skipped expired case modified concurrently');
+    } catch (error) {
+      // The case stays restricted, so the next tick tries again.
+      console.error('[age-review] Failed to send an expired case to a moderator; the next tick retries it:', error);
+    }
+  }
+
   // Two passes: every expired case is closed and banned first, and only then
   // auto-deleted (see the second pass for why).
   const closedRows: AgeReviewCase[] = [];
@@ -3086,14 +3119,14 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
   // (keepAutoDeletePending). Read once for the tick; if it cannot be read, no
   // line is kept, and the second pass reads the config again for each case.
   let keepPending = false;
-  if (expired.results.length > 0) {
+  if (autoClosing.length > 0) {
     try {
       keepPending = (await getAgeReviewConfig(env.DB)).auto_delete_on_deny;
     } catch (error) {
       console.error('[age-review] Could not read the age-review config; no pending auto-delete lines this tick:', error);
     }
   }
-  for (const row of expired.results) {
+  for (const row of autoClosing) {
     // CAS on the version we read so the cron doesn't auto-close (and then
     // ban/delete) a case a moderator is concurrently acting on. If the row
     // changed since the SELECT above, skip it -- the moderator's action wins and
@@ -3325,13 +3358,14 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     }
   }
 
-  if (expired.results.length > 0 && env.SLACK_WEBHOOK_URL) {
-    await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired', expired.results);
+  if (autoClosing.length > 0 && env.SLACK_WEBHOOK_URL) {
+    await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired', autoClosing);
   }
 
   // Expired but NOT auto-closable: non-terminal cases the cron deliberately does
   // not auto-close (never restricted, e.g. open_reported / under_moderator_review,
-  // or the user already responded, e.g. submitted_for_review / needs_follow_up).
+  // the user already responded, e.g. submitted_for_review, or an expired case
+  // the pass above just sent to a moderator as needs_follow_up).
   // Without this they would silently sit past deadline -- out of the approaching
   // window and out of the auto-close set -- so alert (throttled to 12h) to keep a
   // human in the loop.
@@ -3367,7 +3401,7 @@ async function sendSlackAlert(
   const header = alertType === 'approaching'
     ? `${emoji} ${cases.length} age review case(s) approaching deadline`
     : alertType === 'expired'
-      ? `${emoji} ${cases.length} age review case(s) expired`
+      ? `${emoji} ${cases.length} under-13 age review case(s) expired and closed`
       : `${emoji} ${cases.length} age review case(s) past deadline awaiting moderator action`;
 
   const lines = cases.map(c => {

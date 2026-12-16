@@ -1368,7 +1368,8 @@ export default {
         console.error('[scheduled] Failed to clean up pre-auth nonces:', error);
       }
 
-      // Check age review deadlines and auto-close expired cases
+      // Check age review deadlines: send expired cases to a moderator, and
+      // close expired under-13 cases
       try {
         await ensureSchemaOnce(env.DB);
         await checkAgeReviewDeadlines(env);

@@ -1390,7 +1390,7 @@ describe('Relay pubkey enforcement wiring', () => {
   it('logs an expiry ban whose content removal was not confirmed, rather than as sent', async () => {
     vi.mocked(banPubkey).mockResolvedValueOnce({ success: true, contentRemovalUnconfirmed: true, relayError: 'timed out' });
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const expiredCase = makeCase({ state: 'restricted_pending_user_response', deadline_at: new Date(Date.now() - 1000).toISOString() });
+    const expiredCase = makeCase({ state: 'restricted_pending_user_response', suspected_age_band: 'under_13', deadline_at: new Date(Date.now() - 1000).toISOString() });
     const db = {
       prepare: vi.fn().mockImplementation((sql: string) => ({
         first: vi.fn().mockResolvedValue(null),
@@ -1411,7 +1411,7 @@ describe('Relay pubkey enforcement wiring', () => {
   });
 
   it('cron auto-close bans the pubkey at the relay on expiry', async () => {
-    const expiredCase = makeCase({ state: 'restricted_pending_user_response', deadline_at: new Date(Date.now() - 1000).toISOString() });
+    const expiredCase = makeCase({ state: 'restricted_pending_user_response', suspected_age_band: 'under_13', deadline_at: new Date(Date.now() - 1000).toISOString() });
     const db = {
       prepare: vi.fn().mockImplementation((sql: string) => ({
         first: vi.fn().mockResolvedValue(null), // config -> default
@@ -2140,7 +2140,7 @@ describe('checkAgeReviewDeadlines', () => {
   it('auto-closes expired cases and syncs Zendesk', async () => {
     const expiredCase = makeCase({
       deadline_at: new Date(Date.now() - 1000).toISOString(),
-      state: 'restricted_pending_user_response',
+      state: 'restricted_pending_user_response', suspected_age_band: 'under_13',
       zendesk_ticket_id: 55,
     });
     const runMock = vi.fn().mockResolvedValue({ meta: { changes: 1 } });
@@ -2194,7 +2194,7 @@ describe('checkAgeReviewDeadlines', () => {
   it("keeps an expired case's auto-delete notes under the version the close wrote", async () => {
     const expiredCase = makeCase({
       deadline_at: new Date(Date.now() - 1000).toISOString(),
-      state: 'restricted_pending_user_response',
+      state: 'restricted_pending_user_response', suspected_age_band: 'under_13',
       version: 6,
     });
     const notes = [{ kind: 'not-owned', sha256: 'f'.repeat(64), owner: 'b'.repeat(64) }];
@@ -2224,7 +2224,7 @@ describe('checkAgeReviewDeadlines', () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     const expiredCase = makeCase({
       deadline_at: new Date(Date.now() - 1000).toISOString(),
-      state: 'restricted_pending_user_response',
+      state: 'restricted_pending_user_response', suspected_age_band: 'under_13',
       version: 6,
     });
     vi.mocked(runBulkModeration).mockRejectedValueOnce(new Error('Relay query timed out before EOSE'));
@@ -2254,7 +2254,7 @@ describe('checkAgeReviewDeadlines', () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     const expiredCase = makeCase({
       deadline_at: new Date(Date.now() - 1000).toISOString(),
-      state: 'restricted_pending_user_response',
+      state: 'restricted_pending_user_response', suspected_age_band: 'under_13',
       version: 6,
     });
     const notes = [{ kind: 'not-owned', sha256: 'f'.repeat(64), owner: 'b'.repeat(64) }];
@@ -2331,7 +2331,7 @@ describe('checkAgeReviewDeadlines', () => {
   const CRON_CLOSE_NOTE = 'Auto-closed: deadline expired with no response';
 
   it("sends an expired case's Keycast ban, minor-flag clear and relay ban before its auto-delete", async () => {
-    const expiredCase = makeCase({ deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response' });
+    const expiredCase = makeCase({ deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response', suspected_age_band: 'under_13' });
     vi.mocked(runBulkModeration).mockClear();
     vi.mocked(banPubkey).mockClear();
 
@@ -2346,7 +2346,7 @@ describe('checkAgeReviewDeadlines', () => {
 
   it("sends an expired case's Keycast ban, minor-flag clear and relay ban when its auto-delete throws", async () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const expiredCase = makeCase({ deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response' });
+    const expiredCase = makeCase({ deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response', suspected_age_band: 'under_13' });
     vi.mocked(runBulkModeration).mockClear().mockRejectedValueOnce(new Error('Too many subrequests.'));
     vi.mocked(banPubkey).mockClear();
 
@@ -2360,7 +2360,7 @@ describe('checkAgeReviewDeadlines', () => {
   });
 
   it("sends every expired case's bans before any auto-delete in the tick", async () => {
-    const expired = { deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response' as const };
+    const expired = { deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response' as const, suspected_age_band: 'under_13' as const };
     const first = makeCase({ ...expired, id: 'case-1', pubkey: 'a'.repeat(64) });
     const second = makeCase({ ...expired, id: 'case-2', pubkey: 'c'.repeat(64) });
     vi.mocked(runBulkModeration).mockClear();
@@ -2379,7 +2379,7 @@ describe('checkAgeReviewDeadlines', () => {
   // touches it, and the next tick re-evaluates it.
   it('skips, in both passes, an expired case whose close lost the CAS', async () => {
     const logs = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const expired = { deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response' as const };
+    const expired = { deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response' as const, suspected_age_band: 'under_13' as const };
     const first = makeCase({ ...expired, id: 'case-1', pubkey: 'a'.repeat(64) });
     const second = makeCase({ ...expired, id: 'case-2', pubkey: 'c'.repeat(64) });
     vi.mocked(runBulkModeration).mockClear();
@@ -2400,7 +2400,7 @@ describe('checkAgeReviewDeadlines', () => {
   // cases closed before it their auto-delete.
   it('still auto-deletes, and keeps the notes of, the cases closed before a close that throws', async () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const expired = { deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response' as const };
+    const expired = { deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response' as const, suspected_age_band: 'under_13' as const };
     const first = makeCase({ ...expired, id: 'case-1', pubkey: 'a'.repeat(64) });
     const second = makeCase({ ...expired, id: 'case-2', pubkey: 'c'.repeat(64) });
     const notes = [{ kind: 'not-owned', sha256: 'f'.repeat(64), owner: 'b'.repeat(64) }];
@@ -2415,7 +2415,7 @@ describe('checkAgeReviewDeadlines', () => {
         return { meta: { changes: 1 } };
       },
       // The close did not commit: the case still reads restricted.
-      reread: async () => ({ state: 'restricted_pending_user_response', version: 0, resolution_note: null }),
+      reread: async () => ({ state: 'restricted_pending_user_response', suspected_age_band: 'under_13', version: 0, resolution_note: null }),
     });
 
     await checkAgeReviewDeadlines(makeEnv(db));
@@ -2431,7 +2431,7 @@ describe('checkAgeReviewDeadlines', () => {
   // A write can fail after it committed. The case is re-read once, and carried
   // on as closed only if the cron's own close is what landed.
   describe('a close that throws', () => {
-    const expired = { deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response' as const };
+    const expired = { deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response' as const, suspected_age_band: 'under_13' as const };
     const first = makeCase({ ...expired, id: 'case-1', pubkey: 'a'.repeat(64), version: 4 });
     const second = makeCase({ ...expired, id: 'case-2', pubkey: 'c'.repeat(64) });
     const throwsFor = (id: string) => async (caseId: string) => {
@@ -2470,7 +2470,7 @@ describe('checkAgeReviewDeadlines', () => {
     const RETRIES = '[age-review] Failed to auto-close expired case; the next tick retries it:';
     const CHANGED = '[age-review] Close threw and the case has since changed; skipped:';
     it.each([
-      ['still restricted', { state: 'restricted_pending_user_response', version: 5, resolution_note: CRON_CLOSE_NOTE }, RETRIES],
+      ['still restricted', { state: 'restricted_pending_user_response', suspected_age_band: 'under_13', version: 5, resolution_note: CRON_CLOSE_NOTE }, RETRIES],
       ['closed at another version', { state: 'denied_closed', version: 6, resolution_note: CRON_CLOSE_NOTE }, CHANGED],
       ["closed by a moderator's own deny", { state: 'denied_closed', version: 5, resolution_note: 'Denied: no parental consent' }, CHANGED],
       ['gone', null, CHANGED],
@@ -2518,7 +2518,7 @@ describe('checkAgeReviewDeadlines', () => {
   // its auto-delete has run, so a case screen shows a delete the run never
   // reached (it does not retry it).
   describe('the pending auto-delete line', () => {
-    const expired = { deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response' as const };
+    const expired = { deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response' as const, suspected_age_band: 'under_13' as const };
     const first = makeCase({ ...expired, id: 'case-1', pubkey: 'a'.repeat(64) });
     const second = makeCase({ ...expired, id: 'case-2', pubkey: 'c'.repeat(64) });
     const jobOf = (c: AgeReviewCase) => `age-review:${c.id}:${c.version + 1}:denied_closed`;
@@ -2662,7 +2662,7 @@ describe('checkAgeReviewDeadlines', () => {
     ['minor-flag clear', () => vi.mocked(clearVerifiedMinor).mockRejectedValueOnce(new Error('keycast unreachable'))],
   ])("still runs an expired case's auto-delete when its %s throws", async (_label, arrange) => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const expiredCase = makeCase({ deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response' });
+    const expiredCase = makeCase({ deadline_at: new Date(Date.now() - 1000).toISOString(), state: 'restricted_pending_user_response', suspected_age_band: 'under_13' });
     vi.mocked(runBulkModeration).mockClear();
     vi.mocked(banPubkey).mockClear();
     arrange();
@@ -2678,7 +2678,7 @@ describe('checkAgeReviewDeadlines', () => {
 
     const expiredCase = makeCase({
       deadline_at: new Date(Date.now() - 1000).toISOString(),
-      state: 'restricted_pending_user_response',
+      state: 'restricted_pending_user_response', suspected_age_band: 'under_13',
     });
     const runMock = vi.fn().mockResolvedValue({ meta: { changes: 1 } });
 

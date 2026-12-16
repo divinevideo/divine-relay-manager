@@ -74,7 +74,7 @@ describe('a 16+ claim through parent-contact on a claimed 16+ case', () => {
     expect(fetchSpy.mock.calls.some(([input]) => String(input).includes('/tickets/42'))).toBe(true);
   });
 
-  it('is not closed by the deadline cron once paused, while an unpaused expired case is', async () => {
+  it('is left alone by the deadline cron once paused, while an unpaused expired case goes to a moderator', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -86,7 +86,7 @@ describe('a 16+ claim through parent-contact on a claimed 16+ case', () => {
 
     await checkAgeReviewDeadlines(partialEnv<AgeReviewEnv>({ DB }));
 
-    expect((await row(control))?.state).toBe('denied_closed');
+    expect((await row(control))?.state).toBe('needs_follow_up');
     expect((await row(claimed))?.state).toBe('restricted_pending_support_email');
   });
 });
