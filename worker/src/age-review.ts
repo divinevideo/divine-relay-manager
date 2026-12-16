@@ -3401,7 +3401,7 @@ async function sendSlackAlert(
   const header = alertType === 'approaching'
     ? `${emoji} ${cases.length} age review case(s) approaching deadline`
     : alertType === 'expired'
-      ? `${emoji} ${cases.length} under-13 age review case(s) expired and closed`
+      ? `${emoji} ${cases.length} under-13 age review case(s) expired`
       : `${emoji} ${cases.length} age review case(s) past deadline awaiting moderator action`;
 
   const lines = cases.map(c => {
