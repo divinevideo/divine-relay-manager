@@ -2415,7 +2415,7 @@ describe('checkAgeReviewDeadlines', () => {
         return { meta: { changes: 1 } };
       },
       // The close did not commit: the case still reads restricted.
-      reread: async () => ({ state: 'restricted_pending_user_response', suspected_age_band: 'under_13', version: 0, resolution_note: null }),
+      reread: async () => ({ state: 'restricted_pending_user_response', version: 0, resolution_note: null }),
     });
 
     await checkAgeReviewDeadlines(makeEnv(db));
@@ -2470,7 +2470,7 @@ describe('checkAgeReviewDeadlines', () => {
     const RETRIES = '[age-review] Failed to auto-close expired case; the next tick retries it:';
     const CHANGED = '[age-review] Close threw and the case has since changed; skipped:';
     it.each([
-      ['still restricted', { state: 'restricted_pending_user_response', suspected_age_band: 'under_13', version: 5, resolution_note: CRON_CLOSE_NOTE }, RETRIES],
+      ['still restricted', { state: 'restricted_pending_user_response', version: 5, resolution_note: CRON_CLOSE_NOTE }, RETRIES],
       ['closed at another version', { state: 'denied_closed', version: 6, resolution_note: CRON_CLOSE_NOTE }, CHANGED],
       ["closed by a moderator's own deny", { state: 'denied_closed', version: 5, resolution_note: 'Denied: no parental consent' }, CHANGED],
       ['gone', null, CHANGED],

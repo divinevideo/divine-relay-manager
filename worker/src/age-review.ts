@@ -2314,7 +2314,8 @@ function buildAccountIdentityHtml(
  * and older. So this no longer asks for a consent video or describes a 13-15
  * route. It states the policy, keeps the 16+ reply path, and tells the family
  * a parent or guardian can hold their own account. Its only callers are the
- * parent-contact and parent-consent handlers, which are no longer routed.
+ * parent-contact handler, routed only for a claimed 16+ case, and the
+ * parent-consent handler, which is no longer routed.
  *
  * One template covers both bands this path can reach. It carries no age-band
  * label because the same message is sent to a 13-15 case and to someone
@@ -3067,8 +3068,9 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
   // still awaiting a user/parent response. This deliberately excludes
   // open_reported / under_moderator_review (never restricted -- a single
   // unsolicited report must not auto-ban an account no human confirmed) and
-  // submitted_for_review / needs_follow_up (the user already responded -- a
-  // moderator must act, the clock must not auto-deny them).
+  // submitted_for_review (the user already responded) and needs_follow_up (a
+  // moderator must act, including on a case the pass below moved there at
+  // expiry); the clock must not auto-deny them.
   // compare via datetime() so the ISO-8601 (`...T...Z`) deadline_at is
   // parsed rather than lexically compared against datetime('now') (space form),
   // which otherwise delays expiry until the next UTC midnight.
