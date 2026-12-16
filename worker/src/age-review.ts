@@ -1564,9 +1564,11 @@ export async function handleGetModerationStatus(
   return json(status, 200, corsHeaders);
 }
 
-// Not routed since Divine Greenlight was retired (2026-12-15): index.ts answers
-// this path with 410 before reaching here. Kept until the consent-upload code
-// below is removed with it, since the two share the parent ticket helpers.
+// Since Divine Greenlight was retired (2026-12-15), index.ts routes here only
+// for a case marked as a claimed 16+ account (age_16_plus_claimed). That branch
+// pauses the clock and moves the case to restricted_pending_support_email, so a
+// 16+ account holder can stop the automatic close. Every other case gets 410
+// before reaching here, so the 13-15 parental-consent branch below is unreachable.
 export async function handleParentContact(
   request: Request,
   caseId: string,

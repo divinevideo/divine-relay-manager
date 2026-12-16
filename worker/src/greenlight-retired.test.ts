@@ -4,6 +4,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { finalizeEvent, generateSecretKey } from 'nostr-tools';
 import worker from './index';
 import * as consentVideo from './consent-video';
+import * as ageReview from './age-review';
+import { parentContactCaseId } from './greenlight-retired';
+
+// The schema bootstrap is not under test here; the D1 trap below must see only
+// the statements the routes themselves issue.
+vi.mock('./db', async (importOriginal) => ({
+  ...await importOriginal<typeof import('./db')>(),
+  ensureSchema: vi.fn(async () => {}),
+}));
 
 const ctx = {} as ExecutionContext;
 const HOST = 'https://api-relay-prod.divine.video';
@@ -24,16 +33,24 @@ function signedHeader(url: string, payloadHash?: string): string {
   return 'Nostr ' + btoa(JSON.stringify(event));
 }
 
-// Every binding these routes used to touch, each one throwing or recording, so
-// a 410 that still wrote a row, stored a clip or sent mail fails the test.
-function trapEnv() {
-  const prepare = vi.fn(() => { throw new Error('D1 must not be touched'); });
+// The only statement any retired route may issue: parent-contact reads the
+// case's band to tell a 16+ contact email from a parent's.
+const BAND_LOOKUP = 'SELECT suspected_age_band FROM age_review_cases WHERE id = ? AND pubkey = ?';
+
+// D1 throws on any other statement, so a 410 that still wrote a row fails.
+// R2 records calls instead of throwing, and fetch rejects, so a stored clip,
+// a Zendesk ticket or an email fails the assertions without leaving the test.
+function trapEnv(band = 'age_13_15') {
+  const prepare = vi.fn((sql: string) => {
+    if (sql !== BAND_LOOKUP) throw new Error(`D1 must not run: ${sql}`);
+    return { bind: () => ({ first: async () => ({ suspected_age_band: band }) }) };
+  });
   const r2 = {
     head: vi.fn(), put: vi.fn(), get: vi.fn(), delete: vi.fn(), createMultipartUpload: vi.fn(),
   };
   return {
     env: {
-      DB: { prepare, batch: prepare, exec: prepare },
+      DB: { prepare, batch: vi.fn(), exec: vi.fn() },
       CONSENT_VIDEO_BUCKET: r2,
       ZENDESK_SUBDOMAIN: 'test',
       ZENDESK_EMAIL: 'agent@test.com',
@@ -71,7 +88,8 @@ describe('retired Greenlight intake routes', () => {
       });
       expect(request.bodyUsed).toBe(false);
       // No case row, no stored clip, no Zendesk ticket or email, no relay lookup.
-      expect(prepare).not.toHaveBeenCalled();
+      // Parent-contact reads the band and nothing else; the others read nothing.
+      expect(prepare.mock.calls.map(([sql]) => sql)).toEqual(parentContactCaseId(path) ? [BAND_LOOKUP] : []);
       for (const method of Object.values(r2)) expect(method).not.toHaveBeenCalled();
       expect(fetchSpy).not.toHaveBeenCalled();
     });
@@ -105,6 +123,28 @@ describe('retired Greenlight intake routes', () => {
       }), env as never, ctx);
       expect(res.status).toBe(410);
     }
+  });
+});
+
+describe('parent-contact on a claimed 16+ case', () => {
+  it('still reaches the contact handler, which pauses the response clock', async () => {
+    const handler = vi.spyOn(ageReview, 'handleParentContact')
+      .mockResolvedValue(new Response('{"success":true}', { status: 200 }));
+    const { env } = trapEnv('age_16_plus_claimed');
+    const url = `${HOST}/v1/minor-review-cases/case-1/parent-contact`;
+    const res = await worker.fetch(new Request(url, {
+      method: 'POST', headers: { Authorization: signedHeader(url) }, body: '{"email":"me@example.com"}',
+    }), env as never, ctx);
+    expect(res.status).toBe(200);
+    expect(handler).toHaveBeenCalledWith(expect.any(Request), 'case-1', expect.any(String), expect.anything(), expect.anything());
+  });
+
+  it('answers 503 rather than 410 when the case cannot be read', async () => {
+    const url = `${HOST}/v1/minor-review-cases/case-1/parent-contact`;
+    const res = await worker.fetch(new Request(url, {
+      method: 'POST', headers: { Authorization: signedHeader(url) }, body: '{}',
+    }), {} as never, ctx);
+    expect(res.status).toBe(503);
   });
 });
 

@@ -1,5 +1,6 @@
 // ABOUTME: Divine Greenlight intake is retired (16+ accounts only, 2026-12-15).
-// ABOUTME: The app's start, parent-contact and parent-consent routes answer 410.
+// ABOUTME: The app's start, parent-contact and parent-consent routes answer 410,
+// ABOUTME: except parent-contact on a case marked as a claimed 16+ account.
 
 export const GREENLIGHT_RETIRED_CODE = 'greenlight_retired';
 export const GREENLIGHT_RETIRED_MESSAGE =
@@ -24,4 +25,22 @@ export function greenlightRetiredResponse(corsHeaders: Record<string, string>): 
     JSON.stringify({ success: false, error: GREENLIGHT_RETIRED_MESSAGE, code: GREENLIGHT_RETIRED_CODE }),
     { status: 410, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
   );
+}
+
+/** The case id of a parent-contact path, or null for any other path. */
+export function parentContactCaseId(path: string): string | null {
+  if (!path.startsWith(CASES_PREFIX) || !path.endsWith('/parent-contact')) return null;
+  const caseId = path.slice(CASES_PREFIX.length, -'/parent-contact'.length);
+  return caseId && !caseId.includes('/') ? caseId : null;
+}
+
+/**
+ * Whether this account's own open case is marked as a claimed 16+ account.
+ * Parent-contact on such a case gives a contact email for the 16+ claim and
+ * asks for no consent, so it still runs. Every other case gets 410.
+ */
+export async function isClaimed16PlusCase(db: D1Database, caseId: string, pubkey: string): Promise<boolean> {
+  const row = await db.prepare('SELECT suspected_age_band FROM age_review_cases WHERE id = ? AND pubkey = ?')
+    .bind(caseId, pubkey).first<{ suspected_age_band: string }>();
+  return row?.suspected_age_band === 'age_16_plus_claimed';
 }

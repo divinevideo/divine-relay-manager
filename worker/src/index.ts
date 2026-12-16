@@ -47,6 +47,7 @@ import {
   handleUpdateAgeReviewCase,
   handleCreateMinorAccount,
   handleGetModerationStatus,
+  handleParentContact,
   handleAgeReviewReplyWebhook,
   checkAgeReviewDeadlines,
   sendDbUnavailableAlert,
@@ -73,7 +74,7 @@ import { resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
 import { runRetentionDisposal } from './retention';
 import { errorNameOnly } from './error-name';
 import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
-import { greenlightRetiredResponse, isRetiredGreenlightIntakePath } from './greenlight-retired';
+import { greenlightRetiredResponse, isClaimed16PlusCase, isRetiredGreenlightIntakePath, parentContactCaseId } from './greenlight-retired';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
 import { secretsMatch } from './secret-compare';
@@ -780,9 +781,22 @@ export default {
       // still check the NIP-98 signature first, so an unsigned probe gets the
       // same 401 it always did, and a signed one gets 410. Nothing is read,
       // stored or sent on these paths.
+      //
+      // One exception: on a case a moderator marked as a claimed 16+ account,
+      // parent-contact is how the account holder gives a contact email, which
+      // pauses the response clock until a person reviews the claim. That branch
+      // asks for no consent, so it stays open. The band is read before the body.
       if (request.method === 'POST' && isRetiredGreenlightIntakePath(path)) {
         const authResult = await verifyNip98Auth(request, request.url, getNip98AllowedHosts(env));
         if (!authResult.valid || !authResult.pubkey) return jsonResponse({ success: false, error: authResult.error ?? 'Unauthorized' }, 401, corsHeaders);
+        const contactCaseId = parentContactCaseId(path);
+        if (contactCaseId) {
+          if (!env.DB) return jsonResponse({ success: false, error: 'Database not configured' }, 503, corsHeaders);
+          await ensureSchemaOnce(env.DB);
+          if (await isClaimed16PlusCase(env.DB, contactCaseId, authResult.pubkey)) {
+            return handleParentContact(request, contactCaseId, authResult.pubkey, env, corsHeaders);
+          }
+        }
         return greenlightRetiredResponse(corsHeaders);
       }
 
