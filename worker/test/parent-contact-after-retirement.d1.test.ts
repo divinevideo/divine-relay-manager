@@ -148,13 +148,16 @@ describe('a 16+ contact that lands while the deadline cron is mid-tick', () => {
     const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
     await DB.prepare('UPDATE age_review_cases SET deadline_at = ? WHERE id = ?').bind(new Date(Date.now() - 864e5).toISOString(), id).run();
     // The contact lands after the cron read the case and before its move runs.
+    // Its status is checked after the tick: an assertion thrown in here would
+    // be swallowed by the cron's catch around the move.
+    let contactStatus: number | undefined;
     const db = new Proxy(DB, {
       get(target, prop) {
         const value = Reflect.get(target, prop);
         if (prop !== 'prepare') return typeof value === 'function' ? value.bind(target) : value;
         return (sql: string) => (sql.includes("SET state = 'needs_follow_up'")
           ? { bind: (...args: unknown[]) => ({ run: async () => {
-            expect((await contact(id)).status).toBe(200);
+            contactStatus = (await contact(id)).status;
             return target.prepare(sql).bind(...args).run();
           } }) }
           : target.prepare(sql));
@@ -163,6 +166,7 @@ describe('a 16+ contact that lands while the deadline cron is mid-tick', () => {
 
     await checkAgeReviewDeadlines(partialEnv<AgeReviewEnv>({ DB: db }));
 
+    expect(contactStatus).toBe(200);
     expect(await row(id)).toMatchObject({ state: 'restricted_pending_support_email', clock_paused: 1 });
   });
 });

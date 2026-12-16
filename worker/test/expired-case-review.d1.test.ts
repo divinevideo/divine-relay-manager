@@ -193,8 +193,12 @@ describe('when sending an expired case to a moderator does not land', () => {
   });
 });
 
-describe('the expired-and-closed Slack alert', () => {
-  it('lists only the under-13 cases it closes', async () => {
+describe('the under-13 expiry Slack alert', () => {
+  const sentBodies = (slack: { mock: { calls: unknown[][] } }) =>
+    slack.mock.calls.map(([, init]) => String((init as RequestInit).body))
+      .filter(b => b.includes('under-13 age review case(s) expired'));
+
+  it('lists only the under-13 cases, and does not claim they were closed', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok', { status: 200 }));
     await insert('expired', 'age_13_15');
@@ -202,10 +206,20 @@ describe('the expired-and-closed Slack alert', () => {
 
     await checkAgeReviewDeadlines({ ...env, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
 
-    const closed = slack.mock.calls.map(([, init]) => String((init as RequestInit).body))
-      .filter(b => b.includes('under-13 age review case(s) expired'));
-    expect(closed).toHaveLength(1);
-    expect(closed[0]).toContain('under_13');
-    expect(closed[0]).not.toContain('age_13_15');
+    const alerts = sentBodies(slack);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain('under_13');
+    expect(alerts[0]).not.toContain('age_13_15');
+    expect(alerts[0]).not.toContain('expired and closed');
+  });
+
+  it('is not sent on a tick where only a 13-15 case expires', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok', { status: 200 }));
+    await insert('expired', 'age_13_15');
+
+    await checkAgeReviewDeadlines({ ...env, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
+
+    expect(sentBodies(slack)).toHaveLength(0);
   });
 });
