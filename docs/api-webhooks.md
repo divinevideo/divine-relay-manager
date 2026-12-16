@@ -67,7 +67,7 @@ database binding is unavailable receives:
 The database-unavailable response is deliberately fail-open and contains no case.
 Clients must not interpret it as proof that an earlier restriction was cleared.
 
-A surfaced minor-review case receives:
+A restricted account with a surfaced minor-review case can receive:
 
 ```json
 {
@@ -76,7 +76,7 @@ A surfaced minor-review case receives:
     "id": "case-id",
     "state": "restricted_pending_user_response",
     "suspectedAgeBand": "age_13_15",
-    "allowedResolution": "parent_video_or_email",
+    "allowedResolution": "support_review_only",
     "instructions": null,
     "supportEmail": "contact@divine.video",
     "moderationConversationPubkey": null,
@@ -91,6 +91,8 @@ A surfaced minor-review case receives:
   }
 }
 ```
+
+Unreviewed Greenlight applications stay in the moderator queue and return the active response without a case. A voluntary case with consent already submitted can still return `active` with its case. Cases that previously offered parent video or email now return `support_review_only` so the mobile app can offer its existing support appeal. The stored case state and deadline are preserved.
 
 `responseDeadline.clock` has these stable values:
 
@@ -108,6 +110,22 @@ milliseconds as `YYYY-MM-DDTHH:mm:ss.sssZ`. `deadlineAt` is non-null only for
 to classify the deadline and is present for every valid response calculation.
 Clients should use it to offset the device clock before deriving display text
 from `deadlineAt`, and must use `clock` to decide whether a countdown applies.
+
+### Retired Greenlight intake
+
+- `POST /v1/minor-review-cases/greenlight`
+- `POST /v1/minor-review-cases/{id}/parent-contact`
+- `POST /v1/minor-review-cases/{id}/parent-consent`
+
+All three routes require NIP-98 authentication. Unauthenticated requests receive HTTP 401. Authenticated requests receive HTTP 410 without reading the request body or submitting any data.
+
+```json
+{
+  "success": false,
+  "error": "Divine no longer accepts Greenlight applications. Accounts are for people 16 and older.",
+  "code": "greenlight_retired"
+}
+```
 
 ---
 
