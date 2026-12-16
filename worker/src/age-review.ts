@@ -1628,7 +1628,7 @@ export async function handleParentContact(
             WHEN suspected_age_band = 'age_16_plus_claimed' THEN 'restricted_pending_support_email'
             ELSE state
           END,
-          updated_at = datetime('now')
+          updated_at = datetime('now'), version = version + 1
       WHERE id = ?
     `).bind(body.email, caseId).run();
   } else {
@@ -1649,7 +1649,7 @@ export async function handleParentContact(
             WHEN suspected_age_band = 'age_16_plus_claimed' THEN 'restricted_pending_support_email'
             ELSE state
           END,
-          updated_at = datetime('now')
+          updated_at = datetime('now'), version = version + 1
       WHERE id = ?
     `).bind(body.email, now.toISOString(), remainingDays, caseId).run();
   }

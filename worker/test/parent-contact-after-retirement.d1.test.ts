@@ -140,3 +140,29 @@ describe('moderation status for restricted cases after retirement', () => {
     });
   });
 });
+
+describe('a 16+ contact that lands while the deadline cron is mid-tick', () => {
+  it('is not overwritten by the move to a moderator, which would leave the case paused and unalerted', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+    await DB.prepare('UPDATE age_review_cases SET deadline_at = ? WHERE id = ?').bind(new Date(Date.now() - 864e5).toISOString(), id).run();
+    // The contact lands after the cron read the case and before its move runs.
+    const db = new Proxy(DB, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop);
+        if (prop !== 'prepare') return typeof value === 'function' ? value.bind(target) : value;
+        return (sql: string) => (sql.includes("SET state = 'needs_follow_up'")
+          ? { bind: (...args: unknown[]) => ({ run: async () => {
+            expect((await contact(id)).status).toBe(200);
+            return target.prepare(sql).bind(...args).run();
+          } }) }
+          : target.prepare(sql));
+      },
+    });
+
+    await checkAgeReviewDeadlines(partialEnv<AgeReviewEnv>({ DB: db }));
+
+    expect(await row(id)).toMatchObject({ state: 'restricted_pending_support_email', clock_paused: 1 });
+  });
+});
