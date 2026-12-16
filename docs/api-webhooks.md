@@ -100,7 +100,7 @@ Unreviewed Greenlight applications stay in the moderator queue and return the ac
 |-------|---------|
 | `running` | The user-response window is active. `deadlineAt` is present. |
 | `paused` | The response window applies but is suspended. `pausedAt` and `remainingDaysWhenPaused` are present; `deadlineAt` is null because the stored deadline is stale until resume. |
-| `expired` | The response deadline has passed but the scheduled closure has not completed yet. `deadlineAt` is present. |
+| `expired` | The response deadline has passed and the server has not acted on it yet. On its next run, the deadline check closes an under-13 case and sends any other case to a moderator (the case moves to `needs_follow_up`, whose clock is `not_applicable`). Clients must not promise a closure. `deadlineAt` is present. |
 | `not_applicable` | The case state does not currently require a timed user response. Case timing fields are null. |
 | `unknown` | Stored timing data is missing, malformed, or inconsistent. Case timing fields are null; clients must not invent a default deadline. |
 
