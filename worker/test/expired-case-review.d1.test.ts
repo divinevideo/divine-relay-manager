@@ -149,3 +149,63 @@ describe('a case paused by a 16+ contact email', () => {
     expect(await row('paused')).toEqual(before);
   });
 });
+
+// The move to a moderator is what keeps a 13-15 or 16+ account from being
+// banned at expiry, so its failure and race paths must not fall through to
+// the under-13 close.
+describe('when sending an expired case to a moderator does not land', () => {
+  const MOVE = "SET state = 'needs_follow_up'";
+  // Runs onMove just before the cron's move statement, which then runs as written.
+  function interceptMove(onMove: () => Promise<void>): D1Database {
+    return new Proxy(DB, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop);
+        if (prop !== 'prepare') return typeof value === 'function' ? value.bind(target) : value;
+        return (sql: string) => (sql.includes(MOVE)
+          ? { bind: (...args: unknown[]) => ({ run: async () => { await onMove(); return target.prepare(sql).bind(...args).run(); } }) }
+          : target.prepare(sql));
+      },
+    });
+  }
+
+  it("keeps a moderator's concurrent clear rather than reopening the case", async () => {
+    await insert('expired', 'age_13_15');
+    const db = interceptMove(async () => {
+      await DB.prepare("UPDATE age_review_cases SET state = 'cleared', version = version + 1 WHERE id = 'expired'").run();
+    });
+
+    await checkAgeReviewDeadlines(partialEnv<AgeReviewEnv>({ DB: db }));
+
+    expect(await row('expired')).toMatchObject({ state: 'cleared', version: 3 });
+  });
+
+  it('leaves the case restricted and unbanned when the move throws, and still closes an under-13 case that tick', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await insert('expired', 'age_13_15');
+    await insert('u13', 'under_13');
+    const db = interceptMove(async () => { throw new Error('D1 write failed'); });
+
+    await checkAgeReviewDeadlines(partialEnv<AgeReviewEnv>({ DB: db }));
+
+    expect(await row('expired')).toMatchObject({ state: 'restricted_pending_user_response', version: 2 });
+    expect((await row('u13'))?.state).toBe('denied_closed');
+    expect(vi.mocked(banUser).mock.calls.map(([pubkey]) => pubkey)).toEqual([(await row('u13'))?.pubkey]);
+  });
+});
+
+describe('the expired-and-closed Slack alert', () => {
+  it('lists only the under-13 cases it closes', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok', { status: 200 }));
+    await insert('expired', 'age_13_15');
+    await insert('u13', 'under_13');
+
+    await checkAgeReviewDeadlines({ ...env, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
+
+    const closed = slack.mock.calls.map(([, init]) => String((init as RequestInit).body))
+      .filter(b => b.includes('under-13 age review case(s) expired'));
+    expect(closed).toHaveLength(1);
+    expect(closed[0]).toContain('under_13');
+    expect(closed[0]).not.toContain('age_13_15');
+  });
+});
