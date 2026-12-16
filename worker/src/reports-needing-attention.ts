@@ -10,7 +10,8 @@ import {
   type HandlingEntry, type HandlingLabel, type HandlingRow, type ReportStatus,
 } from '../../shared/handling';
 import { getAutoHideStates, getHandlingRows } from './resolution-state';
-import { readResolutionLabelTargets, SIGNER_UNAVAILABLE } from './resolution-labels';
+import { SIGNER_UNAVAILABLE } from './resolution-labels';
+import { readLabelTargets, type LabelSource } from './resolution-label-index';
 import { readReportArrivals } from './report-arrivals';
 import { REPORT_KIND, REPORTS_MAX_PAGES, REPORTS_PAGE_SIZE } from './reports-filter';
 
@@ -162,7 +163,8 @@ export interface PagingOptions {
 }
 
 // Everything the worker knows about which targets are handled: decisions and
-// auto-hide states from D1, resolution labels from the relay.
+// auto-hide states from D1, resolution labels from the source the request
+// chose (labelSource: the relay, or Relay Manager's own copy in D1).
 // getAutoHideStates returns newest first, which pendingReviewTargetKeys needs.
 //
 // The handling map comes from the same handlingByTarget the screen runs over
@@ -173,10 +175,11 @@ export async function readResolutionKeys(
   relayUrl: string,
   labelSigner: string | null,
   labelsPaging?: PagingOptions,
+  labelSource: LabelSource = 'relay',
 ): Promise<ResolutionKeys> {
   const [autoHideStates, labels, handlingRows] = await Promise.all([
     getAutoHideStates(db),
-    readResolutionLabelTargets(relayUrl, labelSigner, labelsPaging),
+    readLabelTargets(labelSource, db, relayUrl, labelSigner, labelsPaging),
     getHandlingRows(db),
   ]);
   return {
@@ -245,7 +248,7 @@ export async function getReportsNeedingAttention(
   // The pubkey resolution labels must be signed by, or null when it could not
   // be resolved (no label is then trusted). See readResolutionLabelTargets.
   labelSigner: string | null,
-  opts?: { reportsPaging?: PagingOptions; labelsPaging?: PagingOptions },
+  opts?: { reportsPaging?: PagingOptions; labelsPaging?: PagingOptions; labelSource?: LabelSource },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   if (!db) return failure(503, 'Database not configured');
   const reportsPageSize = opts?.reportsPaging?.pageSize ?? REPORTS_PAGE_SIZE;
@@ -262,7 +265,7 @@ export async function getReportsNeedingAttention(
         relayPageFetcher<RelayReport>(relayUrl, { kinds: [REPORT_KIND] }, reportsPageSize),
         { pageSize: reportsPageSize, maxPages: reportsMaxPages },
       ).then(async paged => ({ reports: paged, arrivals: await readArrivalsFor(db, paged.events) })),
-      readResolutionKeys(db, relayUrl, labelSigner, opts?.labelsPaging),
+      readResolutionKeys(db, relayUrl, labelSigner, opts?.labelsPaging, opts?.labelSource),
     ]);
     const handling = handlingFor(keys, reports.events);
     const { events, counts, handledBefore } = selectReportsNeedingAttention(
@@ -295,6 +298,8 @@ export async function getReportsNeedingAttention(
         // The label walk stopped early: some handled targets may appear.
         resolution_truncated: keys.labelsTruncated,
         oldest_covered: reports.oldestCovered,
+        // Which source decided the resolved set, so a switch-on is visible.
+        label_source: opts?.labelSource ?? 'relay',
       },
     };
   } catch (error) {
@@ -344,6 +349,20 @@ export async function getReportsForTarget(
 export const RESOLVED_PAGE_DEFAULT = 200;
 export const RESOLVED_PAGE_MAX = 500;
 
+/**
+ * The resolved page's 400: a cursor that is not whole unix seconds, or is too
+ * large to be one exactly (it would reach the relay as `until: null`). The route
+ * checks it before choosing the label source, so bad input answers 400 whatever
+ * the state of D1; getResolvedReportsPage checks it again for direct callers.
+ */
+export function resolvedPageInputError(params: URLSearchParams): { status: number; body: Record<string, unknown> } | null {
+  const cursorParam = params.get('cursor');
+  if (cursorParam !== null && (!/^\d+$/.test(cursorParam) || !Number.isSafeInteger(Number(cursorParam)))) {
+    return failure(400, 'cursor must be a unix timestamp in seconds');
+  }
+  return null;
+}
+
 // GET /api/reports/resolved?cursor=<unix seconds>&limit=<n>. One page of
 // resolved history, fetched only when a moderator asks for it.
 //
@@ -370,13 +389,13 @@ export async function getResolvedReportsPage(
   // Test-only: lets a fixture shrink the label walk to exercise
   // resolution_truncated without a large corpus. The route never passes this.
   labelsPaging?: PagingOptions,
+  labelSource?: LabelSource,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   if (!db) return failure(503, 'Database not configured');
 
+  const inputError = resolvedPageInputError(params);
+  if (inputError) return inputError;
   const cursorParam = params.get('cursor');
-  if (cursorParam !== null && !/^\d+$/.test(cursorParam)) {
-    return failure(400, 'cursor must be a unix timestamp in seconds');
-  }
   // As in getReportsNeedingAttention: fail before any relay walk or data read.
   // The route checks first; this is the backstop for direct callers.
   if (!labelSigner) return failure(502, SIGNER_UNAVAILABLE);
@@ -390,7 +409,7 @@ export async function getResolvedReportsPage(
     const [{ page, arrivals }, keys] = await Promise.all([
       relayPageFetcher<RelayReport>(relayUrl, { kinds: [REPORT_KIND] }, limit)(cursor)
         .then(async fetched => ({ page: fetched, arrivals: await readArrivalsFor(db, fetched) })),
-      readResolutionKeys(db, relayUrl, labelSigner, labelsPaging),
+      readResolutionKeys(db, relayUrl, labelSigner, labelsPaging, labelSource),
     ]);
 
     const handling = handlingFor(keys, page);
@@ -451,6 +470,7 @@ export async function getResolvedReportsPage(
         // New beside the fields above (#324), shaped as the feed's: the
         // screen dates these rows by the arrival this page was filtered by.
         report_arrivals: arrivalsOf(events, arrivals),
+        label_source: labelSource ?? 'relay',
       },
     };
   } catch (error) {
