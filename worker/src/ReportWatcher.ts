@@ -8,6 +8,7 @@ import {
   REPORT_PROCESSING_GRACE_SECONDS,
   REPORT_RETRY_BACKOFF_SECONDS,
   REPORT_RETRY_BATCH_SIZE,
+  REPORT_RETRY_KEYCAST_TIMEOUT_MS,
   REPORT_RETRY_MAX_ATTEMPTS,
   findAbandonedReports,
   findUnprocessedReportIds,
@@ -52,7 +53,7 @@ import { AUTOMATED_MODERATOR } from '../../shared/automated-decision';
 import { isLowerHex64 } from './hex';
 import { canonicalHex64 } from '../../shared/hex-id';
 import { type KeycastEnv } from './keycast-client';
-import { openReportedAgeReviewCase } from './reported-age-review';
+import { KeycastLookupTimeoutError, openReportedAgeReviewCase } from './reported-age-review';
 import { SexualQuarantine, OutsideVideoScope, ConfirmedAbsentTarget, TargetEvidenceLimit, QuarantineConflict, adultSexualCategory, type QuarantineSnapshot } from './sexual-quarantine';
 import { createQuarantineIO, type SexualQuarantineEnv } from './sexual-quarantine-io';
 import { replayAdultReports, replayReachFloor, reportCategory } from './sexual-report-replay';
@@ -1492,7 +1493,7 @@ export class ReportWatcher implements DurableObject {
         WHERE report_id = ? AND target_type = 'event' AND target_id = ? AND action IN (?, ?, ?, ?, ?) LIMIT 1`)
         .bind(event.id, targetEventId, AUTO_HIDE_ACTION.hidden, AUTO_HIDE_ACTION.failed, AUTO_HIDE_ACTION.unresolved,
           AUTO_HIDE_ACTION.restoreFailed, AUTO_HIDE_ACTION.reversed).first();
-      await this.runReportSideEffects(event, category, recordedHideOutcome ? null : targetEventId, targetPubkeyTag);
+      await this.runReportSideEffects(event, category, recordedHideOutcome ? null : targetEventId, targetPubkeyTag, opts.retry === true);
     }
 
     // Processed, whatever the side effects decided: a ban the relay rejected is
@@ -1500,6 +1501,8 @@ export class ReportWatcher implements DurableObject {
     // and then never stamped (the listener was evicted in between, or this
     // write failed) is picked up by retryUnprocessedReports. A handler still
     // remembered by this listener only needs its stamp written again.
+    // The one exception: a retry whose Keycast lookup timed out throws before
+    // here, so it is tried again (runReportSideEffects).
     if (db && recorded) {
       await this.stampReportProcessed(db, canonicalHex64(event.id) ?? event.id);
     }
@@ -1515,12 +1518,17 @@ export class ReportWatcher implements DurableObject {
     }
   }
 
-  /** Auto-hide, then age-review intake. Each logs its own failure and never throws. */
+  /**
+   * Auto-hide, then age-review intake. Each logs its own failure and never
+   * throws, except a retry whose Keycast lookup timed out, which is left
+   * unprocessed for its next try.
+   */
   private async runReportSideEffects(
     event: ReportEvent,
     category: string,
     targetEventId: string | null,
     targetPubkeyTag: string[] | undefined,
+    retry = false,
   ): Promise<void> {
     // Process auto-hide if enabled and category qualifies
     if (targetEventId) {
@@ -1544,8 +1552,10 @@ export class ReportWatcher implements DurableObject {
     if (isUnderageReport && reportedPubkey && !this.pendingAgeReviewPubkeys.has(reportedPubkey)) {
       this.pendingAgeReviewPubkeys.add(reportedPubkey);
       try {
-        await this.createAgeReviewCase(event, reportedPubkey);
+        await this.createAgeReviewCase(event, reportedPubkey, retry);
       } catch (error) {
+        // A retry whose Keycast lookup timed out stays unprocessed for its next try.
+        if (error instanceof KeycastLookupTimeoutError) throw error;
         console.error('[ReportWatcher] Age review case creation failed:', error);
       } finally {
         this.pendingAgeReviewPubkeys.delete(reportedPubkey);
@@ -2321,7 +2331,7 @@ export class ReportWatcher implements DurableObject {
     return `event-visibility:${eventId}`;
   }
 
-  private async createAgeReviewCase(event: ReportEvent, reportedPubkey: string): Promise<void> {
+  private async createAgeReviewCase(event: ReportEvent, reportedPubkey: string, retry = false): Promise<void> {
     // Every case lookup is by lowercase pubkey (#313). handleReportEvent
     // lowercases the tag; this holds any other caller to the same form.
     if (!isLowerHex64(reportedPubkey)) {
@@ -2351,6 +2361,7 @@ export class ReportWatcher implements DurableObject {
       { kind: 'report', reportEventId: event.id, reporterPubkey: event.pubkey },
       (decision) => this.logDecision(decision),
       '[ReportWatcher]',
+      retry ? { keycastTimeoutMs: REPORT_RETRY_KEYCAST_TIMEOUT_MS } : {},
     );
   }
 

@@ -311,8 +311,9 @@ export interface UserStatusResult {
 
 // No timeout by default. ReportWatcher's approved-minor fallback reads any failed
 // lookup as "not an approved minor", so a timeout there could open a deadline case
-// on a protected minor; it waits for an answer. Display callers, which can say
-// "unavailable", pass a timeout.
+// on a protected minor; it waits for an answer. Its retry path passes its own
+// limit and treats running past it as no answer at all (reported-age-review.ts).
+// Display callers, which can say "unavailable", pass a timeout.
 export async function getUserStatus(
   pubkey: string,
   env: KeycastEnv,

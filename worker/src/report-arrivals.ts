@@ -42,6 +42,14 @@ export const REPORT_RETRY_BACKOFF_SECONDS = 1800;
  * rows, so it goes to a person rather than retrying for ever.
  */
 export const REPORT_RETRY_MAX_ATTEMPTS = 5;
+/**
+ * Time a retry waits for Keycast's answer on whether a reported account is an
+ * approved minor. The retry runs in the catch-up slot, so a stalled lookup
+ * would hold back every later retry and catch-up. Ten tries at this limit stay
+ * well under the five-minute cron. A timeout leaves the report for its next
+ * try. The live listener has no limit, as before.
+ */
+export const REPORT_RETRY_KEYCAST_TIMEOUT_MS = 5_000;
 
 /**
  * The first-arrival write statements, chunked within D1's 100-parameter cap.

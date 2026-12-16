@@ -27,6 +27,7 @@ import {
   REPORT_PROCESSING_GRACE_SECONDS,
   REPORT_RETRY_BACKOFF_SECONDS,
   REPORT_RETRY_BATCH_SIZE,
+  REPORT_RETRY_KEYCAST_TIMEOUT_MS,
   REPORT_RETRY_MAX_ATTEMPTS,
 } from '../src/report-arrivals';
 import { partialEnv } from '../src/test-helpers/partial-env';
@@ -3024,6 +3025,104 @@ describe('a report recorded but never processed', () => {
     expect(slowDoneAt).toBeGreaterThan(0);
     expect(await DB.prepare('SELECT retry_last_at FROM report_arrivals WHERE report_id = ?').bind(later.id)
       .first<number>('retry_last_at')).toBeGreaterThanOrEqual(slowDoneAt);
+  });
+
+  const KEYCAST_URL = 'https://keycast.test';
+  const keycastEnv = { KEYCAST_URL, KEYCAST_SERVICE_TOKEN: 'keycast-token' };
+  const caseFor = (pubkey: string) =>
+    DB.prepare('SELECT report_id FROM age_review_cases WHERE pubkey = ?').bind(pubkey).first('report_id');
+  // Keycast's status endpoint. 'stall' never answers; the retry's time limit
+  // is made to run out as soon as the request is waiting.
+  function stubKeycast(initial: 'stall' | 'ok' | 'error') {
+    const state = { answer: initial, calls: 0, signals: [] as Array<AbortSignal | undefined> };
+    const limits: AbortController[] = [];
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      if (ms !== REPORT_RETRY_KEYCAST_TIMEOUT_MS) return realTimeout(ms);
+      const limit = new AbortController();
+      limits.push(limit);
+      return limit.signal;
+    });
+    const fetchMock = vi.mocked(fetch);
+    const fetchStub = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (!url.startsWith(KEYCAST_URL)) return fetchStub(input, init);
+      state.calls += 1;
+      const signal = init?.signal ?? undefined;
+      state.signals.push(signal);
+      if (state.answer === 'ok') return Response.json({ pubkey: url.split('/')[6], verified_minor: false });
+      if (state.answer === 'error') return new Response('unavailable', { status: 500 });
+      return new Promise<Response>((_, reject) => {
+        signal?.addEventListener('abort', () => reject(signal.reason));
+        queueMicrotask(() => limits.at(-1)?.abort(new DOMException('timed out', 'TimeoutError')));
+      });
+    });
+    return state;
+  }
+
+  it('bounds a stalled Keycast lookup in a retry, and tries that report again after the backoff', async () => {
+    const w = await startedWatcher(keycastEnv);
+    const pubkey = getPublicKey(generateSecretKey());
+    const stalled = underageReport(pubkey, nowSec() - 900);
+    await seedUnprocessed(stalled, pastGrace() - 1);
+    const dueTarget = hex(0xb65);
+    await seedUnprocessed(minorsReport(dueTarget, nowSec() - 900), pastGrace());
+    const keycast = stubKeycast('stall');
+
+    await cron(w);
+
+    expect(keycast.calls).toBe(1);
+    // The report behind it in the same batch still ran.
+    expect(bansFor(dueTarget)).toHaveLength(1);
+    expect(await processedAt(stalled.id)).toBeNull();
+    expect(await attempts(stalled.id)).toBe(1);
+    expect(await caseFor(pubkey)).toBeNull();
+
+    // The catch-up slot is free again: the next cron handles a newly due report.
+    const nextTarget = hex(0xb66);
+    await seedUnprocessed(minorsReport(nextTarget, nowSec() - 900), pastGrace());
+    await cron(w);
+    expect(bansFor(nextTarget)).toHaveLength(1);
+    expect(await attempts(stalled.id)).toBe(1);
+
+    keycast.answer = 'ok';
+    const clock = shiftClock((REPORT_RETRY_BACKOFF_SECONDS + 60) * 1000);
+    try {
+      await cron(w);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(await caseFor(pubkey)).toBe(stalled.id);
+    expect(await processedAt(stalled.id)).toEqual(expect.any(Number));
+  }, 15_000);
+
+  it('opens a case as before when Keycast answers a retry with an error', async () => {
+    const w = await startedWatcher(keycastEnv);
+    const pubkey = getPublicKey(generateSecretKey());
+    const report = underageReport(pubkey, nowSec() - 900);
+    await seedUnprocessed(report, pastGrace());
+    const keycast = stubKeycast('error');
+
+    await cron(w);
+
+    expect(keycast.calls).toBe(1);
+    expect(await caseFor(pubkey)).toBe(report.id);
+    expect(await processedAt(report.id)).toEqual(expect.any(Number));
+  });
+
+  it('gives the live Keycast lookup no time limit', async () => {
+    await startedWatcher(keycastEnv);
+    const pubkey = getPublicKey(generateSecretKey());
+    const keycast = stubKeycast('ok');
+    const report = underageReport(pubkey, nowSec());
+
+    relay.pushLive(report);
+    await untilProcessed(report.id);
+
+    expect(keycast.calls).toBe(1);
+    expect(keycast.signals[0]).toBeUndefined();
+    expect(await caseFor(pubkey)).toBe(report.id);
   });
 
   it('marks a report with no stored copy processed without running the handler', async () => {

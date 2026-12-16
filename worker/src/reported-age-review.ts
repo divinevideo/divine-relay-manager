@@ -50,6 +50,18 @@ export type ReportedAgeReviewResult =
   // the insert.
   | { outcome: 'exists'; caseId: string | null };
 
+/**
+ * Keycast did not answer within the caller's time limit, so whether the
+ * account is an approved minor is unknown. No case is opened: a normal case
+ * could put a deadline on a protected minor. The caller retries later.
+ */
+export class KeycastLookupTimeoutError extends Error {
+  constructor() {
+    super('Keycast status lookup timed out');
+    this.name = 'KeycastLookupTimeoutError';
+  }
+}
+
 function caseReportId(source: ReportedAgeReviewSource): string | null {
   return source.kind === 'report' ? source.reportEventId : null;
 }
@@ -84,13 +96,16 @@ async function isApprovedMinor(
   env: ReportedAgeReviewEnv,
   pubkey: string,
   logPrefix: string,
+  keycastTimeoutMs?: number,
 ): Promise<'registry' | 'keycast' | null> {
   try {
     if (await resolveByPubkey(db, pubkey)) return 'registry';
   } catch (err) {
     console.warn(`${logPrefix} Protected-minor registry check failed; falling back to keycast:`, err);
   }
-  const keycastStatus = await getUserStatus(pubkey, env);
+  const limit = keycastTimeoutMs === undefined ? undefined : AbortSignal.timeout(keycastTimeoutMs);
+  const keycastStatus = await getUserStatus(pubkey, env, limit ? { signal: limit } : {});
+  if (!keycastStatus.success && limit?.aborted) throw new KeycastLookupTimeoutError();
   return keycastStatus.success && keycastStatus.verified_minor === true ? 'keycast' : null;
 }
 
@@ -123,6 +138,8 @@ async function attachReportToFamilyApplication(
  *
  * Throws when a D1 read or write fails, so the caller decides whether that is
  * retried (the private-report route) or logged (ReportWatcher).
+ * With `keycastTimeoutMs`, a Keycast lookup that runs past it throws
+ * KeycastLookupTimeoutError and opens no case.
  */
 export async function openReportedAgeReviewCase(
   db: D1Database,
@@ -131,6 +148,7 @@ export async function openReportedAgeReviewCase(
   source: ReportedAgeReviewSource,
   logDecision: (decision: ReportedAgeReviewDecision) => Promise<boolean>,
   logPrefix: string,
+  options: { keycastTimeoutMs?: number } = {},
 ): Promise<ReportedAgeReviewResult> {
   // A restart can replay a report after its arrival write failed. Check its
   // original case before attaching it to any active family application.
@@ -160,7 +178,7 @@ export async function openReportedAgeReviewCase(
 
   // Auto-clear: an approved minor (registry or keycast) is recorded as already cleared
   try {
-    const approvedVia = await isApprovedMinor(db, env, reportedPubkey, logPrefix);
+    const approvedVia = await isApprovedMinor(db, env, reportedPubkey, logPrefix, options.keycastTimeoutMs);
     if (approvedVia) {
       const caseId = crypto.randomUUID();
       // Capture here too. This case opens already cleared, so nothing hides the
@@ -201,6 +219,7 @@ export async function openReportedAgeReviewCase(
       return { outcome: 'auto_cleared', caseId };
     }
   } catch (err) {
+    if (err instanceof KeycastLookupTimeoutError) throw err;
     console.warn(`${logPrefix} Approved-minor check failed; proceeding with normal case:`, err);
   }
 
