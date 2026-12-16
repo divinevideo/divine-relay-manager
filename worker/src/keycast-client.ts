@@ -372,7 +372,9 @@ export async function getUserStatus(
     };
   } catch (err) {
     if (err instanceof Error && err.name === 'TimeoutError') {
-      console.warn(`[keycast] status lookup timed out after ${options.timeoutMs}ms`);
+      console.warn(options.timeoutMs !== undefined
+        ? `[keycast] status lookup timed out after ${options.timeoutMs}ms`
+        : '[keycast] status lookup timed out at the caller\'s deadline');
     }
     const msg = err instanceof Error ? err.message : String(err);
     return { success: false, error: msg };
