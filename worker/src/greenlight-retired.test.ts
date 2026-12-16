@@ -71,7 +71,7 @@ describe('retired Greenlight intake routes', () => {
     const url = HOST + path;
 
     it('answers a signed request with 410 and the stable retirement body', async () => {
-      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));
       const { env, prepare, r2 } = trapEnv();
       const request = new Request(url, {
         method: 'POST',
@@ -123,6 +123,35 @@ describe('retired Greenlight intake routes', () => {
       }), env as never, ctx);
       expect(res.status).toBe(410);
     }
+  });
+});
+
+describe('NIP-98 checks on the retired routes', () => {
+  // The app signs for the canonical public host; the worker accepts that only
+  // for hosts named in NIP98_PUBLIC_HOST_ALLOWLIST.
+  const PUBLIC = 'https://api.divine.video';
+
+  describe.each(RETIRED_ROUTES)('POST %s', (path) => {
+    it('refuses a header whose signature does not verify', async () => {
+      const { env, prepare } = trapEnv();
+      const event = JSON.parse(atob(signedHeader(HOST + path).slice('Nostr '.length)));
+      event.sig = (event.sig[0] === '0' ? '1' : '0') + event.sig.slice(1);
+      const res = await worker.fetch(new Request(HOST + path, {
+        method: 'POST', headers: { Authorization: 'Nostr ' + btoa(JSON.stringify(event)) }, body: '{}',
+      }), env as never, ctx);
+      expect(res.status).toBe(401);
+      expect(prepare).not.toHaveBeenCalled();
+    });
+
+    it('accepts a signature for an allowlisted public host and refuses one for any other host', async () => {
+      const { env } = trapEnv();
+      const allowlisted = { ...env, NIP98_PUBLIC_HOST_ALLOWLIST: 'api.divine.video' };
+      const send = (signedFor: string) => worker.fetch(new Request(HOST + path, {
+        method: 'POST', headers: { Authorization: signedHeader(signedFor + path) }, body: '{}',
+      }), allowlisted as never, ctx);
+      expect((await send(PUBLIC)).status).toBe(410);
+      expect((await send('https://elsewhere.example')).status).toBe(401);
+    });
   });
 });
 
