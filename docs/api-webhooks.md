@@ -119,6 +119,8 @@ from `deadlineAt`, and must use `clock` to decide whether a countdown applies.
 
 All three routes require NIP-98 authentication. Unauthenticated requests receive HTTP 401. Authenticated requests receive HTTP 410 without reading the request body or submitting any data.
 
+One exception: `parent-contact` on the caller's own case whose `suspectedAgeBand` is `age_16_plus_claimed` still works as before. It takes `{ "email": "..." }`, pauses the response clock, and moves the case to `restricted_pending_support_email`. The case's band is read before the body, so every other case gets the 410 without the body being read.
+
 ```json
 {
   "success": false,
