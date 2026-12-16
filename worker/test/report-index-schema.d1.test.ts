@@ -1,8 +1,8 @@
 // Real-D1 (Miniflare SQLite) validation of the report index and resolution label tables.
-import { readFileSync } from 'node:fs';
 import { Miniflare } from 'miniflare';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { ensureSchema } from '../src/db';
+import { loadSchemaMigrations, normalizeSql, schemaSql } from './d1-schema-helpers';
 
 const TABLES = ['report_index', 'report_index_refs', 'report_index_meta', 'resolution_labels'];
 
@@ -24,34 +24,6 @@ beforeAll(async () => {
 });
 afterAll(async () => { await mf?.dispose(); });
 
-// sqlite_master.sql retains source formatting. Keep quoted text verbatim because
-// whitespace, punctuation and comment markers inside it can change the schema.
-const quotedSql = /'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]/.source;
-const commentsOrQuotedSql = new RegExp(`${quotedSql}|--[^\\n]*|/\\*[\\s\\S]*?\\*/`, 'g');
-const sqlSpace = '[ \\t\\r\\n\\f]';
-const layoutOrQuotedSql = new RegExp(`${quotedSql}|${sqlSpace}*([(),])${sqlSpace}*|(${sqlSpace}+)`, 'g');
-
-const normalizeSql = (sql: string) =>
-  sql
-    .replace(commentsOrQuotedSql, part => part.startsWith('--') || part.startsWith('/*') ? ' ' : part)
-    .replace(layoutOrQuotedSql, (part, punctuation, space) => punctuation ?? (space ? ' ' : part))
-    .replace(/^ | $/g, '');
-
-const loadMigration = async (db: D1Database) => {
-  const sql = readFileSync(new URL('../migrations/0022_report_index.sql', import.meta.url), 'utf8');
-  await db.batch(sql.replace(/^\s*--.*$/gm, '').split(';').map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
-};
-
-// Objects defined in a database, keyed type:name. With `onlyTables` the result is limited to those tables and
-// their indexes. SQLite internals (sqlite_*) and Miniflare/D1 bookkeeping (_cf_*) are never schema under test.
-const schemaSql = async (d: D1Database, onlyTables?: string[]) => {
-  const rows = (await d.prepare(`SELECT type, name, tbl_name, sql FROM sqlite_master
-    WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\'
-    ORDER BY name`).all()).results as { type: string; name: string; tbl_name: string; sql: string }[];
-  return new Map(rows.filter(r => !onlyTables || onlyTables.includes(r.tbl_name))
-    .map(r => [`${r.type}:${r.name}`, normalizeSql(r.sql)]));
-};
-
 const insertReport = (source: string, hidden: string | null = null) =>
   DB.prepare(`INSERT INTO report_index (report_id, created_at, reporter_pubkey, source, indexed_at, hidden_reason)
     VALUES (?, 1, 'a', ?, 1, ?)`).bind(`r-${Math.random()}`, source, hidden).run();
@@ -69,7 +41,7 @@ describe('report index schema', () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
       const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      await loadMigration(db2);
+      await loadSchemaMigrations(db2, ['0022_report_index.sql']);
       // A fresh DB holds only the migration's objects, so the migration side is unfiltered: a table added only
       // to the migration shows up here. ensureSchema also creates unrelated tables, so that side is limited to
       // the tables the migration defines. The maps must then match exactly in both directions.

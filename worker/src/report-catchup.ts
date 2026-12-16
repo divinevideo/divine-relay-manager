@@ -52,7 +52,10 @@ export const CATCHUP_MIN_ATTEMPT_INTERVAL_MS = 270_000;
 // After a pass with no failed page: a floor, so a reconnect storm (each
 // connect adds a window and asks for a pass while the heartbeat is frozen)
 // cannot drive a pass per connect. The pass re-walks windows added while it
-// ran, so a connect during a pass does not wait for the cron.
+// walks, so a connect then does not wait for the cron. A connect that lands
+// while a call with no walk is retrying unprocessed reports (ReportWatcher's
+// retryUnprocessedReports, which holds the same gate) does: its window waits
+// for the next cron, up to five minutes.
 export const CATCHUP_SUCCESS_INTERVAL_MS = 30_000;
 export const CATCHUP_MAX_PENDING_WINDOWS = 8;
 export const AUTO_ACTION_BURST_THRESHOLD = 10;
@@ -293,7 +296,7 @@ export interface CatchUpDeps {
   otherReachFloor(nowSec: number): Promise<number>;
   /** False once the watcher is stopped: the pass halts before the next report it would claim. */
   isRunning(): boolean;
-  alert(text: string): Promise<void>;
+  alert(text: string): Promise<unknown>;
   nowMs(): number;
 }
 
