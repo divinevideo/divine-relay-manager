@@ -1547,7 +1547,11 @@ export async function handleGetModerationStatus(
       id: activeCase.id,
       state: activeCase.state,
       suspectedAgeBand: activeCase.suspected_age_band,
-      allowedResolution: activeCase.allowed_resolution,
+      // The app uses this field to decide whether to offer the consent screen.
+      // Legacy cases keep their stored resolution and use the support appeal.
+      allowedResolution: activeCase.allowed_resolution === 'parent_video_or_email'
+        ? 'support_review_only'
+        : activeCase.allowed_resolution,
       instructions: null,
       supportEmail: 'contact@divine.video',
       moderationConversationPubkey: null,

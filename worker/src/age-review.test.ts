@@ -1531,7 +1531,7 @@ describe('handleGetModerationStatus', () => {
     expect(body.minorReviewCase.id).toBe('case-1');
     expect(body.minorReviewCase.state).toBe('restricted_pending_user_response');
     expect(body.minorReviewCase.suspectedAgeBand).toBe('age_13_15');
-    expect(body.minorReviewCase.allowedResolution).toBe('parent_video_or_email');
+    expect(body.minorReviewCase.allowedResolution).toBe('support_review_only');
     expect(body.minorReviewCase.responseDeadline).toEqual({
       clock: 'running',
       serverNow: '2026-08-26T12:00:00.000Z',

@@ -1,5 +1,5 @@
 import { Miniflare } from 'miniflare';
-import { DEADLINE_DAYS, type AgeReviewCase } from '../../shared/age-review';
+import { DEADLINE_DAYS, type AgeReviewCase, type ModerationStatusResponse } from '../../shared/age-review';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensureSchema } from '../src/db';
 import { handleGetModerationStatus, handleUpdateAgeReviewCase, type AgeReviewEnv } from '../src/age-review';
@@ -9,15 +9,6 @@ import { seedGreenlightApplication } from '../src/test-helpers/greenlight-case';
 // Greenlight intake is retired (2026-12-15): the app can no longer start an
 // application or submit consent. Applications opened before then stay in D1 and
 // are decided by a moderator like any other age-review case.
-
-type StatusResponse = {
-  restriction: { status: string };
-  minorReviewCase?: {
-    id: string;
-    state: string;
-    responseDeadline: { clock: string };
-  };
-};
 
 let mf: Miniflare;
 let DB: D1Database;
@@ -34,8 +25,8 @@ afterAll(async () => { await mf.dispose(); });
 beforeEach(async () => { await DB.prepare('DELETE FROM age_review_cases').run(); });
 afterEach(() => { vi.restoreAllMocks(); });
 
-async function status(pubkey = owner): Promise<StatusResponse> {
-  return await (await handleGetModerationStatus(pubkey, env, {})).json() as StatusResponse;
+async function status(pubkey = owner): Promise<ModerationStatusResponse> {
+  return await (await handleGetModerationStatus(pubkey, env, {})).json() as ModerationStatusResponse;
 }
 
 function patch(id: string, body: Record<string, unknown>, moderator?: string) {
@@ -76,6 +67,28 @@ describe('moderation status for a Greenlight application opened before retiremen
     await seedGreenlightApplication(DB, other);
     expect(await status()).toEqual({ restriction: { status: 'active' } });
   });
+
+  it.each(['restricted_pending_user_response', 'restricted_pending_parental_consent'] as const)(
+    'offers the support appeal for %s while keeping the stored case',
+    async (state) => {
+      const id = await seedGreenlightApplication(DB, owner);
+      const deadline = new Date(Date.now() + 864e5).toISOString();
+      await DB.prepare('UPDATE age_review_cases SET state = ?, deadline_at = ? WHERE id = ?')
+        .bind(state, deadline, id).run();
+
+      expect(await status()).toMatchObject({
+        restriction: { status: 'restricted_minor_review' },
+        minorReviewCase: {
+          id,
+          state,
+          allowedResolution: 'support_review_only',
+          responseDeadline: { clock: 'running', deadlineAt: deadline },
+        },
+      });
+      expect(await DB.prepare('SELECT state, allowed_resolution, deadline_at FROM age_review_cases WHERE id = ?')
+        .bind(id).first()).toEqual({ state, allowed_resolution: 'parent_video_or_email', deadline_at: deadline });
+    },
+  );
 });
 
 describe('moderating a Greenlight application opened before retirement', () => {
