@@ -1507,9 +1507,10 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                       // The undo is its own action, by whoever clicks it.
                       // Only the restore call is guarded: a throw from the success
                       // handling below must not be reported as a failed restore.
+                      let undo: ModeratorApi;
                       let result: Awaited<ReturnType<ModeratorApi['restoreEvent']>>;
                       try {
-                        const undo = api.asModerator(getModeratorToken()); // take the login at the click
+                        undo = api.asModerator(getModeratorToken()); // take the login at the click
                         result = await undo.restoreEvent(eventId, 'Deletion undone by moderator');
                       } catch (error) {
                         // Without this the rejection is unhandled and the moderator
@@ -1522,6 +1523,14 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         });
                         return;
                       }
+                      // Detached like the delete's row, so it never holds up the restore.
+                      logAudit(undo, {
+                        targetType: 'event',
+                        targetId: eventId,
+                        action: 'restore_event',
+                        reason: 'Deletion undone by moderator',
+                        reportId: report?.id,
+                      });
                       rereadRestoredPost(eventId);
                       handleActionComplete();
                       toast(result.recorded === true && result.reconciled !== false

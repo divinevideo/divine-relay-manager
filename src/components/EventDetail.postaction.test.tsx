@@ -369,6 +369,107 @@ describe('EventDetail restore routing', () => {
   });
 });
 
+// A ban or delete from the event viewer writes a decision row, as unban and
+// restore already did (#182). The row is written after the action lands, and a
+// failed write leaves the action standing: it is noted on every toast the
+// action raises, since the app shows one toast at a time.
+describe('EventDetail audit log for ban and delete (#182)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    modStatus.isUserBanned = false;
+    modStatus.isEventGone = false;
+    api.banPubkey.mockResolvedValue({ unconfirmed: null });
+    api.deleteEvent.mockResolvedValue(undefined);
+    api.logDecision.mockResolvedValue(undefined);
+    api.verifyPubkeyBanned.mockResolvedValue(true);
+    api.verifyEventDeleted.mockResolvedValue(true);
+  });
+
+  it('a ban writes a ban_user row with the token taken at the click, even after an account switch mid-ban', async () => {
+    let release!: () => void;
+    api.banPubkey.mockReturnValue(new Promise((resolve) => { release = () => resolve({ unconfirmed: null }); }));
+
+    renderDetail();
+    await banTheUser();
+    await waitFor(() => expect(api.banPubkey).toHaveBeenCalled());
+    session.token = 'other-account-token';
+    await act(async () => { release(); });
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith({
+      targetType: 'pubkey',
+      targetId: REPORTED_PUBKEY,
+      action: 'ban_user',
+      reason: 'Banned from event viewer',
+    }));
+    expect(tokensFor(moderatorApi, 'logDecision')).toEqual([MOD_TOKEN]);
+  });
+
+  it('a ban that fails writes no row', async () => {
+    api.banPubkey.mockRejectedValue(new Error('relay refused'));
+
+    renderDetail();
+    await banTheUser();
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(banFailureToast(new Error('relay refused'))));
+    expect(api.logDecision).not.toHaveBeenCalled();
+  });
+
+  it('a ban whose audit write fails still stands, with the note on every toast', async () => {
+    api.logDecision.mockRejectedValue(new Error('D1 unavailable'));
+
+    renderDetail();
+    await banTheUser();
+
+    await waitFor(() => expect(screen.getByText('User ban verified - pubkey is in banned list')).toBeInTheDocument());
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'User banned; audit log not recorded' }));
+    expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'Ban Verified; audit log not recorded' }));
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ variant: 'destructive' }));
+  });
+
+  it('a delete writes a delete_event row with the token taken at the click, even after an account switch mid-delete', async () => {
+    let release!: () => void;
+    api.deleteEvent.mockReturnValue(new Promise<void>((resolve) => { release = resolve; }));
+
+    renderDetail();
+    await banTheEvent();
+    await waitFor(() => expect(api.deleteEvent).toHaveBeenCalled());
+    session.token = 'other-account-token';
+    await act(async () => { release(); });
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith({
+      targetType: 'event',
+      targetId: EVENT.id,
+      action: 'delete_event',
+      reason: 'Deleted from event viewer',
+    }));
+    expect(tokensFor(moderatorApi, 'logDecision')).toEqual([MOD_TOKEN]);
+  });
+
+  it('a delete that fails writes no row', async () => {
+    api.deleteEvent.mockRejectedValue(new Error('relay refused'));
+
+    renderDetail();
+    await banTheEvent();
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to delete event' })));
+    expect(api.logDecision).not.toHaveBeenCalled();
+  });
+
+  it('a delete whose audit write fails still stands, with the note on every toast', async () => {
+    api.logDecision.mockRejectedValue(new Error('D1 unavailable'));
+
+    renderDetail();
+    await banTheEvent();
+
+    await waitFor(() => expect(
+      screen.getByText('Event deletion verified - no longer accessible on relay'),
+    ).toBeInTheDocument());
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event deleted; audit log not recorded' }));
+    expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'Deletion Verified; audit log not recorded' }));
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to delete event' }));
+  });
+});
+
 // A ban or unban ends in the check that treats the account status from before
 // it as unconfirmed until it answers; a plain Re-check would keep the
 // pre-action status on screen as confirmed while the live check runs. A delete

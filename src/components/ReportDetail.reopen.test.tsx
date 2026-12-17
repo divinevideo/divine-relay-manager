@@ -240,6 +240,56 @@ describe('ReportDetail recent-post delete undo', () => {
     expect(tokensFor(moderatorApi, 'restoreEvent')).toEqual(['undo-token']);
   });
 
+  // #182: the Undo restored the post but wrote no decision row, so the log
+  // still showed the post deleted and named nobody for the restore.
+  it('the toast Undo writes a restore_event row with the token taken at the undo click (#182)', async () => {
+    api.deleteEvent.mockResolvedValue({ success: true });
+    api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    renderDetail();
+
+    const undo = await deleteRecentPost();
+    session.token = 'undo-token';
+    await act(undo);
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith({
+      targetType: 'event',
+      targetId: '7'.repeat(64),
+      action: 'restore_event',
+      reason: 'Deletion undone by moderator',
+      reportId: REPORT.id,
+    }));
+    // The delete's row, then the undo's, each by whoever clicked.
+    expect(tokensFor(moderatorApi, 'logDecision')).toEqual([MOD_TOKEN, 'undo-token']);
+  });
+
+  it('a failed Undo writes no restore row (#182)', async () => {
+    api.deleteEvent.mockResolvedValue({ success: true });
+    api.restoreEvent.mockRejectedValue(new Error('relay unreachable'));
+    renderDetail();
+
+    const undo = await deleteRecentPost();
+    await act(undo);
+
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to restore event' }));
+    expect(api.logDecision).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'restore_event' }));
+  });
+
+  it('an Undo whose audit write fails still restores, and says the log missed it (#182)', async () => {
+    api.deleteEvent.mockResolvedValue({ success: true });
+    api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    renderDetail();
+
+    const undo = await deleteRecentPost();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'delete_event' })));
+    api.logDecision.mockRejectedValue(new Error('D1 unavailable'));
+    await act(undo);
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: 'Action applied; audit log not recorded' }));
+    expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'restore_event' }));
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event restored' }));
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to restore event' }));
+  });
+
   // #448: the Undo handler had no catch, so a failed restore was an unhandled
   // rejection with no toast and the moderator thought the post was back.
   it('warns that the post may still be deleted when Undo fails (#448)', async () => {

@@ -86,6 +86,11 @@ interface EventDetailProps {
 // "not applied" is a statement we are entitled to make.
 const VERIFICATION_INCONCLUSIVE = 'Verification failed - could not check status';
 
+// A ban or delete raises a second toast once its check answers, and the app
+// shows one toast at a time, so a failed audit write is noted on both.
+const withAuditNote = (title: string, auditRecorded: boolean) =>
+  auditRecorded ? title : `${title}; audit log not recorded`;
+
 // Extract URLs from content
 function extractUrls(content: string): string[] {
   const urlRegex = /(https?:\/\/[^\s<>"{}|\\^`[\]]+)/g;
@@ -581,13 +586,27 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       const env = restoreEnvironment; // the environment the action ran in
       const outcome = await runHidingAction(queryClient, pubkey, env, () => act.banPubkey(pubkey, reason));
-      return { pubkey, outcome };
+      // The ban has landed, so a failed audit write must not fail the mutation:
+      // that would read as a failed ban and invite a retry.
+      let auditRecorded = true;
+      try {
+        await act.logDecision({
+          targetType: 'pubkey',
+          targetId: pubkey,
+          action: 'ban_user',
+          reason,
+        });
+      } catch (error) {
+        auditRecorded = false;
+        console.warn('[EventDetail] ban audit log failed', error);
+      }
+      return { pubkey, outcome, auditRecorded };
     },
-    onSuccess: async ({ pubkey, outcome }) => {
+    onSuccess: async ({ pubkey, outcome, auditRecorded }) => {
       queryClient.invalidateQueries({ queryKey: ['banned-users'] });
       // Re-reads the account lists itself, from after the action.
       moderationStatus.recheckAfterAction();
-      toast({ title: "User banned", description: "Verifying..." });
+      toast({ title: withAuditNote("User banned", auditRecorded), description: "Verifying..." });
       setConfirmBan(false);
 
       // Verify the ban worked
@@ -607,8 +626,8 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
         // A note means banPubkey already found this ban on the list, so it
         // outranks a second check that can wobble under the same slow relay.
         const note = banSuccessNote(outcome);
-        toast(note ? { title: "User banned", description: note } : {
-          title: verified ? "Ban Verified" : "Verification Warning",
+        toast(note ? { title: withAuditNote("User banned", auditRecorded), description: note } : {
+          title: withAuditNote(verified ? "Ban Verified" : "Verification Warning", auditRecorded),
           description: verified
             ? "User is confirmed banned on relay"
             : "Could not confirm ban - check relay manually",
@@ -634,12 +653,25 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
     mutationFn: async ({ eventId, reason }: { eventId: string; reason: string }) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       await act.deleteEvent(eventId, reason);
-      return eventId;
+      // As for a ban, above: the delete stands even if the audit write fails.
+      let auditRecorded = true;
+      try {
+        await act.logDecision({
+          targetType: 'event',
+          targetId: eventId,
+          action: 'delete_event',
+          reason,
+        });
+      } catch (error) {
+        auditRecorded = false;
+        console.warn('[EventDetail] delete audit log failed', error);
+      }
+      return { eventId, auditRecorded };
     },
-    onSuccess: async (eventId) => {
+    onSuccess: async ({ eventId, auditRecorded }) => {
       queryClient.invalidateQueries({ queryKey: ['relay-events'] });
       moderationStatus.recheckAfterContentAction();
-      toast({ title: "Event deleted", description: "Verifying..." });
+      toast({ title: withAuditNote("Event deleted", auditRecorded), description: "Verifying..." });
       setConfirmDelete(false);
 
       // Verify the deletion worked
@@ -657,7 +689,7 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
               : 'Warning: Event may still be accessible on relay',
         });
         toast({
-          title: verified ? "Deletion Verified" : "Verification Warning",
+          title: withAuditNote(verified ? "Deletion Verified" : "Verification Warning", auditRecorded),
           description: verified
             ? "Event is confirmed deleted from relay"
             : "Event may still be accessible - check relay manually",
