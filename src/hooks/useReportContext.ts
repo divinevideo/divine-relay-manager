@@ -9,7 +9,7 @@ import { useThread } from "@/hooks/useThread";
 import { useUserStats } from "@/hooks/useUserStats";
 import { useAppContext } from "@/hooks/useAppContext";
 import type { NostrEvent } from "@nostrify/nostrify";
-import { getReportTagId, getReportTarget } from "../../shared/report-target";
+import { getReportTag, getReportTagId, getReportTarget } from "../../shared/report-target";
 import { rememberPostAuthor, usePostAuthor } from "@/lib/postAuthors";
 
 // How long the pane waits to learn who wrote the post before it says it
@@ -25,7 +25,8 @@ function getReportedPubkey(event: NostrEvent): string | null {
 }
 
 function getRelayHint(event: NostrEvent): string | undefined {
-  const eTag = event.tags.find(t => t[0] === 'e');
+  // From the tag the target came from, so the hint is for that post (#160).
+  const eTag = getReportTag(event, 'e');
   // e-tag format: ["e", <event-id>, <relay-url>, <marker>, ...]
   // relay hint is at index 2 if it looks like a relay URL
   const hint = eTag?.[2];

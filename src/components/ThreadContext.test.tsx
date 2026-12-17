@@ -244,3 +244,14 @@ describe('ThreadContext report-tag fallback account', () => {
     expect(screen.getByText('not-a-key')).toBeInTheDocument();
   });
 });
+
+describe('ThreadContext report-tag fallback relay hint', () => {
+  it("shows the target's e tag hint when a malformed e tag comes first", () => {
+    renderThread({
+      reportedEvent: null,
+      reportTags: [['e', 'junk', 'wss://a.example'], ['e', 'ab'.repeat(32), 'wss://b.example']],
+    });
+    expect(screen.getByText('wss://b.example')).toBeInTheDocument();
+    expect(screen.queryByText('wss://a.example')).not.toBeInTheDocument();
+  });
+});

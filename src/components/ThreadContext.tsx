@@ -16,7 +16,7 @@ import { useState, type ReactNode } from "react";
 import type { NostrEvent } from "@nostrify/nostrify";
 import { getProfileUrl, getPublicEventUrl } from "@/lib/constants";
 import type { FetchSource } from "@/hooks/useThread";
-import { getReportTagId } from "../../shared/report-target";
+import { getReportTag, getReportTagId } from "../../shared/report-target";
 import type { GoneCause } from "@/lib/goneCause";
 
 interface ThreadContextProps {
@@ -201,11 +201,14 @@ function PostCard({
 function ReportTagsFallback({ reportTags, targetEventId }: { reportTags?: string[][], targetEventId?: string }) {
   if (!reportTags || reportTags.length === 0) return null;
 
+  // The relay hint is for the post the report names, so it comes from the
+  // tag the target came from (#160). The category marker stays on the first
+  // e tag, where shared/report-classification reads a report's category.
+  const targetTag = getReportTag({ tags: reportTags }, 'e');
+  const relayHint = targetTag?.[2] && (targetTag[2].startsWith('wss://') || targetTag[2].startsWith('ws://')) ? targetTag[2] : null;
   const eTag = reportTags.find(t => t[0] === 'e');
-  const relayHint = eTag?.[2] && (eTag[2].startsWith('wss://') || eTag[2].startsWith('ws://')) ? eTag[2] : null;
   const marker = eTag?.[2] && !eTag[2].startsWith('ws') ? eTag[2] : eTag?.[3];
-  // Chosen as the queue chooses a report's account (#160). The relay hint and
-  // marker above are still read from the first e tag, not the target's.
+  // Chosen as the queue chooses a report's account (#160).
   const reportedPubkey = getReportTagId({ tags: reportTags }, 'p');
 
   return (

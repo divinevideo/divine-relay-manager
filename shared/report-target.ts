@@ -35,7 +35,7 @@ export function getReportTarget(event: { tags?: unknown }): ReportTarget | null 
 // hexTagFilterValues; a mixed-case tag is never asked for).
 export function getWrittenReportTarget(event: { tags?: unknown }): ReportTarget | null {
   for (const [name, type] of [['e', 'event'], ['p', 'pubkey']] as const) {
-    const tag = chosenTag(event, name);
+    const tag = getReportTag(event, name);
     if (tag) return { type, value: tag[1] };
   }
   return null;
@@ -49,8 +49,9 @@ export function isStringTag(tag: unknown): tag is string[] {
 }
 
 // The tag of that name a report is read by: the first holding a valid 64-hex
-// id, else the first of that name.
-function chosenTag(event: { tags?: unknown }, name: 'e' | 'p'): string[] | undefined {
+// id, else the first of that name. Read a tag's other fields (a relay hint)
+// from this one, so they describe the same post or account as the target.
+export function getReportTag(event: { tags?: unknown }, name: 'e' | 'p'): string[] | undefined {
   const tags: unknown[] = Array.isArray(event.tags) ? event.tags : [];
   const named = tags.filter((t): t is string[] => isStringTag(t) && t[0] === name);
   return named.find(t => canonicalHex64(t[1]) !== null) ?? named[0];
@@ -61,7 +62,7 @@ function chosenTag(event: { tags?: unknown }, name: 'e' | 'p'): string[] | undef
 // list's reported sets, so none of them reads a different tag than the queue.
 // Lowercased when a 64-hex id, else as written; null with no tag of that name.
 export function getReportTagId(event: { tags?: unknown }, name: 'e' | 'p'): string | null {
-  const tag = chosenTag(event, name);
+  const tag = getReportTag(event, name);
   if (!tag) return null;
   return canonicalHex64(tag[1]) ?? tag[1];
 }

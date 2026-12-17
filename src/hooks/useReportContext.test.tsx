@@ -261,3 +261,13 @@ describe('the queue, the report pane and the crash fallback agree on a report', 
     expect(group.authorPubkey).toBe(ids.pubkey?.toLowerCase());
   });
 });
+
+// The relay hint belongs to the post the report names, so it is read from the
+// tag the target came from (#160 review), not from an earlier malformed one.
+describe('useReportContext relay hint', () => {
+  it("comes from the target's e tag when a malformed e tag comes first", () => {
+    const hostile: NostrEvent = { ...report, tags: [['e', 'junk', 'wss://a.example'], ['e', 'ab'.repeat(32), 'wss://b.example']] };
+    const { result } = renderHook(() => useReportContext(hostile), { wrapper });
+    expect(result.current.relayHint).toBe('wss://b.example');
+  });
+});
