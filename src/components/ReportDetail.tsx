@@ -1528,6 +1528,8 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                       // The undo is its own action, by whoever clicks it.
                       // Only the restore call is guarded: a throw from the success
                       // handling below must not be reported as a failed restore.
+                      // Taken at the click: once it settles, its entry is dropped.
+                      const deleteWrites = deleteAuditWrites.current.get(eventId);
                       let undo: ModeratorApi;
                       let result: Awaited<ReturnType<ModeratorApi['restoreEvent']>>;
                       try {
@@ -1549,7 +1551,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                       // awaited rather than left to logAudit: the app shows one
                       // toast at a time, so its own audit toast would replace
                       // this result's. The restore stands if the write fails.
-                      const deleteRecorded = (await deleteAuditWrites.current.get(eventId)) !== false;
+                      const deleteRecorded = (await deleteWrites) !== false;
                       let auditRecorded = true;
                       try {
                         await undo.logDecision({

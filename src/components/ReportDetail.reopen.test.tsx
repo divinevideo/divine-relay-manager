@@ -377,6 +377,32 @@ describe('ReportDetail recent-post delete undo', () => {
     });
   });
 
+  // The delete row's settle drops its entry, so the Undo must take it at the
+  // click, not after the restore.
+  it('an Undo carries the note when the delete row fails while the restore runs (#182)', async () => {
+    api.deleteEvent.mockResolvedValue({ success: true });
+    let finishRestore!: () => void;
+    api.restoreEvent.mockReturnValue(new Promise((resolve) => {
+      finishRestore = () => resolve({ success: true, recorded: true, reconciled: true });
+    }));
+    let failDeleteRow!: () => void;
+    api.logDecision.mockReturnValueOnce(new Promise<void>((_resolve, reject) => {
+      failDeleteRow = () => reject(new Error('D1 unavailable'));
+    }));
+    renderDetail();
+
+    const undo = await deleteRecentPost();
+    const undone = undo();
+    await waitFor(() => expect(api.restoreEvent).toHaveBeenCalled());
+    await act(async () => { failDeleteRow(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await act(async () => { finishRestore(); await undone; });
+
+    expect(toast).toHaveBeenLastCalledWith({
+      title: 'Event restored',
+      description: 'Earlier delete not recorded in the audit log',
+    });
+  });
+
   it('an Undo after two deletes carries the note when the first row failed while both were pending (#182)', async () => {
     api.deleteEvent.mockResolvedValue({ success: true });
     api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
