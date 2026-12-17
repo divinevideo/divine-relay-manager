@@ -125,23 +125,29 @@ and has no asset binding.
 Deploy the Worker first, then the frontend back-to-back, because the two version independently
 and there is no version negotiation between them:
 
-```bash
-# 1. Worker (staging, verify, then prod)
-cd worker
-npx wrangler deploy --config wrangler.staging.toml
-npx wrangler deploy --config wrangler.prod.toml
+1. Install the Worker lockfile's Wrangler, then deploy and verify the staging Worker:
 
-# 2. Frontend (Cloudflare Pages)
-npx vite build
-npx wrangler pages deploy dist --project-name divine-relay-admin --branch main
+```bash
+(cd worker && npm ci --legacy-peer-deps && npx --no-install wrangler deploy --config wrangler.staging.toml)
+```
+
+2. Once staging is verified, deploy the production Worker, build the frontend from the repo root
+   with local overrides blanked, and deploy Pages (chained with `&&` so any failure stops the
+   sequence):
+
+```bash
+(cd worker && npx --no-install wrangler deploy --config wrangler.prod.toml) && \
+  VITE_RELAY_URL= VITE_WORKER_URL= VITE_LOCAL_RELAY_URL= VITE_LOCAL_API_URL= VITE_ADMIN_API_KEY= npm run build && \
+  (cd worker && npx --no-install wrangler pages deploy ../dist --project-name divine-relay-admin --branch main)
 ```
 
 Bulk moderation depends on a Cloudflare Queue that must exist before the first Worker deploy —
-see `DEPLOYMENT.md` for queue creation, deploy ordering, and rollback details.
+see `DEPLOYMENT.md` for automatic deploys, queue creation, deploy ordering, and rollback details.
 
 CI (`.github/workflows/test.yml`) runs the root test suite plus the Worker typecheck and tests
-on every push and pull request to `main`. A separate workflow enforces Conventional Commit PR
-titles.
+on pull requests and manual dispatches. Pushes to `main` run the same suite through
+`.github/workflows/deploy.yml` before deploying staging, production, and Pages. A separate
+workflow enforces Conventional Commit PR titles.
 
 ---
 
