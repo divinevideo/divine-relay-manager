@@ -65,7 +65,7 @@ const STATE_LABELS: Record<AgeReviewState, string> = {
   open_reported: "Open — Reported",
   under_moderator_review: "Under Moderator Review",
   restricted_pending_user_response: "Restricted — Pending User Response",
-  restricted_pending_parental_consent: "Restricted — Pending Parental Consent",
+  restricted_pending_parental_consent: "Restricted — Pending Parental Consent (Greenlight retired)",
   restricted_pending_support_email: "Restricted — Pending Support Email",
   submitted_for_review: "Submitted for Review",
   needs_follow_up: "Needs Follow-up",
@@ -695,7 +695,13 @@ export function AgeReviewDetail({ caseData: c }: Props) {
             </a>
           </div>
           {(c.created_via === 'greenlight_application' || c.greenlight_requested_at) && (
-            <p className="text-xs text-muted-foreground">Family requested Greenlight</p>
+            <p className="text-xs text-muted-foreground">Family requested Greenlight (before it was retired)</p>
+          )}
+          {c.state === 'restricted_pending_parental_consent' && (
+            <p className="text-xs text-muted-foreground">
+              Divine Greenlight is retired, so the app can no longer send parental consent for this case.
+              {' '}A reply on its Zendesk ticket still moves it to Submitted for Review; otherwise decide it here.
+            </p>
           )}
           {/* A reporter with no report event is a private report: a case it
               opened, or a family's Greenlight case it attached to. */}
@@ -719,7 +725,10 @@ export function AgeReviewDetail({ caseData: c }: Props) {
           )}
           {c.parent_contact_email && (
             <div className="text-xs text-muted-foreground">
-              Parent email: <span className="font-medium">{c.parent_contact_email}</span>
+              {/* A claimed 16+ account holder gives their own address through the
+                  same field; only a 13-15 case's address came from a parent. */}
+              {c.suspected_age_band === 'age_13_15' ? 'Parent email' : 'Contact email'}:{' '}
+              <span className="font-medium">{c.parent_contact_email}</span>
             </div>
           )}
         </div>
