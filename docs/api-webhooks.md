@@ -67,7 +67,7 @@ database binding is unavailable receives:
 The database-unavailable response is deliberately fail-open and contains no case.
 Clients must not interpret it as proof that an earlier restriction was cleared.
 
-A surfaced minor-review case receives:
+A restricted account with a surfaced minor-review case can receive:
 
 ```json
 {
@@ -76,7 +76,7 @@ A surfaced minor-review case receives:
     "id": "case-id",
     "state": "restricted_pending_user_response",
     "suspectedAgeBand": "age_13_15",
-    "allowedResolution": "parent_video_or_email",
+    "allowedResolution": "support_review_only",
     "instructions": null,
     "supportEmail": "contact@divine.video",
     "moderationConversationPubkey": null,
@@ -92,13 +92,15 @@ A surfaced minor-review case receives:
 }
 ```
 
+Unreviewed Greenlight applications stay in the moderator queue and return the active response without a case. A voluntary case with consent already submitted can still return `active` with its case. Cases that previously offered parent video or email now return `support_review_only` so the mobile app can offer its existing support appeal. The stored case state and deadline are preserved.
+
 `responseDeadline.clock` has these stable values:
 
 | Value | Meaning |
 |-------|---------|
 | `running` | The user-response window is active. `deadlineAt` is present. |
 | `paused` | The response window applies but is suspended. `pausedAt` and `remainingDaysWhenPaused` are present; `deadlineAt` is null because the stored deadline is stale until resume. |
-| `expired` | The response deadline has passed but the scheduled closure has not completed yet. `deadlineAt` is present. |
+| `expired` | The response deadline has passed and the server has not acted on it yet. On its next run, the deadline check closes an under-13 case and sends any other case to a moderator (the case moves to `needs_follow_up`, whose clock is `not_applicable`). Clients must not promise a closure. `deadlineAt` is present. |
 | `not_applicable` | The case state does not currently require a timed user response. Case timing fields are null. |
 | `unknown` | Stored timing data is missing, malformed, or inconsistent. Case timing fields are null; clients must not invent a default deadline. |
 
@@ -108,6 +110,24 @@ milliseconds as `YYYY-MM-DDTHH:mm:ss.sssZ`. `deadlineAt` is non-null only for
 to classify the deadline and is present for every valid response calculation.
 Clients should use it to offset the device clock before deriving display text
 from `deadlineAt`, and must use `clock` to decide whether a countdown applies.
+
+### Retired Greenlight intake
+
+- `POST /v1/minor-review-cases/greenlight`
+- `POST /v1/minor-review-cases/{id}/parent-contact`
+- `POST /v1/minor-review-cases/{id}/parent-consent`
+
+All three routes require NIP-98 authentication. Unauthenticated requests receive HTTP 401. Authenticated requests receive HTTP 410 without reading the request body or submitting any data.
+
+One exception: `parent-contact` on the caller's own case whose `suspectedAgeBand` is `age_16_plus_claimed` still works as before. It takes `{ "email": "..." }`, pauses the response clock, and moves the case to `restricted_pending_support_email`. The case's band is read before the body, so every other case gets the 410 without the body being read. No first-party client calls this branch today: the mobile app offers its email form only for `parent_video_or_email` cases, and a claimed 16+ case is given `support_review_only`.
+
+```json
+{
+  "success": false,
+  "error": "Divine no longer accepts Greenlight applications. Accounts are for people 16 and older.",
+  "code": "greenlight_retired"
+}
+```
 
 ---
 

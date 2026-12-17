@@ -170,7 +170,7 @@ async function openAgeReview(db: D1Database, env: PrivateReportEnv, report: Priv
     );
     // An approved minor's case opens already cleared; it is still a new case.
     if (result.outcome !== 'exists') return { ok: true, outcome: 'age_review_opened', caseId: result.caseId };
-    // A family start that won the insert race leaves no id; record the case
+    // Another report that won the insert race leaves no id; record the case
     // this report joined, since retention clears the reporter link with it.
     const caseId = result.caseId ?? (await db.prepare(`SELECT id FROM age_review_cases
       WHERE pubkey = ? AND state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')}) LIMIT 1`)

@@ -47,9 +47,7 @@ import {
   handleUpdateAgeReviewCase,
   handleCreateMinorAccount,
   handleGetModerationStatus,
-  handleStartGreenlight,
   handleParentContact,
-  handleParentConsent,
   handleAgeReviewReplyWebhook,
   checkAgeReviewDeadlines,
   sendDbUnavailableAlert,
@@ -76,6 +74,7 @@ import { resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
 import { runRetentionDisposal } from './retention';
 import { errorNameOnly } from './error-name';
 import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
+import { greenlightRetiredResponse, isClaimed16PlusCase, isRetiredGreenlightIntakePath, parentContactCaseId } from './greenlight-retired';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
 import { secretsMatch } from './secret-compare';
@@ -777,32 +776,32 @@ export default {
         return handleGetModerationStatus(authResult.pubkey, env, corsHeaders);
       }
 
-      if (path === '/v1/minor-review-cases/greenlight' && request.method === 'POST') {
+      // Divine Greenlight is retired: accounts are for people 16 and older
+      // (2026-12-15). The app's start, parent-contact and parent-consent calls
+      // still check the NIP-98 signature first, so an unsigned probe gets the
+      // same 401 it always did, and a signed one gets 410. Nothing is read,
+      // stored or sent on these paths.
+      //
+      // One exception: on a case a moderator marked as a claimed 16+ account,
+      // parent-contact is how the account holder gives a contact email, which
+      // pauses the response clock until a person reviews the claim. That branch
+      // asks for no consent, so it stays open. The band is read before the body.
+      if (request.method === 'POST' && isRetiredGreenlightIntakePath(path)) {
         const authResult = await verifyNip98Auth(request, request.url, getNip98AllowedHosts(env));
         if (!authResult.valid || !authResult.pubkey) return jsonResponse({ success: false, error: authResult.error ?? 'Unauthorized' }, 401, corsHeaders);
-        if (env.DB) await ensureSchemaOnce(env.DB);
-        return handleStartGreenlight(authResult.pubkey, env, corsHeaders);
+        const contactCaseId = parentContactCaseId(path);
+        if (contactCaseId) {
+          if (!env.DB) return jsonResponse({ success: false, error: 'Database not configured' }, 503, corsHeaders);
+          await ensureSchemaOnce(env.DB);
+          if (await isClaimed16PlusCase(env.DB, contactCaseId, authResult.pubkey)) {
+            return handleParentContact(request, contactCaseId, authResult.pubkey, env, corsHeaders);
+          }
+        }
+        return greenlightRetiredResponse(corsHeaders);
       }
 
-      if (path.startsWith('/v1/minor-review-cases/') && path.endsWith('/parent-contact') && request.method === 'POST') {
-        const authResult = await verifyNip98Auth(request, request.url, getNip98AllowedHosts(env));
-        if (!authResult.valid || !authResult.pubkey) return jsonResponse({ success: false, error: authResult.error ?? 'Unauthorized' }, 401, corsHeaders);
-        if (env.DB) await ensureSchemaOnce(env.DB);
-        const caseId = path.replace('/v1/minor-review-cases/', '').replace('/parent-contact', '');
-        if (!caseId) return jsonResponse({ success: false, error: 'Invalid caseId' }, 400, corsHeaders);
-        return handleParentContact(request, caseId, authResult.pubkey, env, corsHeaders);
-      }
-
-      if (path.startsWith('/v1/minor-review-cases/') && path.endsWith('/parent-consent') && request.method === 'POST') {
-        const authResult = await verifyNip98Auth(request, request.url, getNip98AllowedHosts(env));
-        if (!authResult.valid || !authResult.pubkey) return jsonResponse({ success: false, error: authResult.error ?? 'Unauthorized' }, 401, corsHeaders);
-        const caseId = path.slice('/v1/minor-review-cases/'.length, -'/parent-consent'.length);
-        if (!caseId || caseId.includes('/')) return jsonResponse({ success: false, error: 'Invalid caseId' }, 400, corsHeaders);
-        if (env.DB) await ensureSchemaOnce(env.DB);
-        return handleParentConsent(request, caseId, authResult.pubkey, env, corsHeaders, authResult.payloadHash);
-      }
-
-      // Greenlight consent reviewer playback. NOT behind verifyAdminAccess:
+      // Reviewer playback of consent clips already submitted before Greenlight
+      // was retired. NOT behind verifyAdminAccess:
       // a dedicated Cloudflare Access application covers this exact path and
       // the handler verifies the Access JWT itself (signature, issuer,
       // audience). X-Admin-Key and mere header presence are never accepted.
@@ -1369,7 +1368,8 @@ export default {
         console.error('[scheduled] Failed to clean up pre-auth nonces:', error);
       }
 
-      // Check age review deadlines and auto-close expired cases
+      // Check age review deadlines: send expired cases to a moderator, and
+      // close expired under-13 cases
       try {
         await ensureSchemaOnce(env.DB);
         await checkAgeReviewDeadlines(env);
