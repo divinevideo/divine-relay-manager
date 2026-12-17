@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { CATEGORY_LABELS, getCategoryLabel, getReportCategory, hasCsamSignal, isHex64 } from './constants';
+import { CATEGORY_LABELS, getCategoryLabel, getReportCategory, hasCsamSignal, isHex64, isLowerHex64 } from './constants';
 
 describe('CATEGORY_LABELS', () => {
   it('maps the divine-mobile NIP-32 labels to existing display labels', () => {
@@ -125,5 +125,26 @@ describe('isHex64', () => {
     expect(isHex64(undefined)).toBe(false);
     expect(isHex64(42)).toBe(false);
     expect(isHex64(null)).toBe(false);
+  });
+});
+
+describe('isLowerHex64', () => {
+  it('accepts lowercase 64-char hex only', () => {
+    expect(isLowerHex64('a'.repeat(64))).toBe(true);
+    expect(isLowerHex64('0123456789abcdef'.repeat(4))).toBe(true);
+  });
+
+  it('refuses uppercase or mixed case', () => {
+    expect(isLowerHex64('F'.repeat(64))).toBe(false);
+    expect(isLowerHex64('a'.repeat(63) + 'A')).toBe(false);
+  });
+
+  it('refuses wrong lengths, non-hex characters, and non-strings', () => {
+    expect(isLowerHex64('a'.repeat(63))).toBe(false);
+    expect(isLowerHex64('a'.repeat(65))).toBe(false);
+    expect(isLowerHex64('g' + 'a'.repeat(63))).toBe(false);
+    expect(isLowerHex64('')).toBe(false);
+    expect(isLowerHex64(undefined)).toBe(false);
+    expect(isLowerHex64(['a'.repeat(64)])).toBe(false);
   });
 });

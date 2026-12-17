@@ -207,6 +207,13 @@ export function isHex64(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value);
 }
 
+// The same in lowercase only, the form the worker stores and accepts for
+// writes (isLowerHex64 in worker/src/hex.ts): an id it would refuse is not
+// offered as actionable.
+export function isLowerHex64(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+}
+
 // Timeout for the D1 resolution state and relay lists that build the reports
 // queue's resolution, replacing adminApi's 30s API_TIMEOUT_MS for these reads.
 // On a COLD load there is no error to latch onto yet, so every escape hatch the
