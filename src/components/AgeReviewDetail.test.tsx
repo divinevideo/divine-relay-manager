@@ -130,7 +130,33 @@ function renderDetail(caseData: AgeReviewCase) {
 describe('AgeReviewDetail', () => {
   it.each(['greenlight_application', 'report'])('identifies the family consent request on a %s case', (created_via) => {
     renderDetail(makeCase({ created_via, greenlight_requested_at: '2026-10-01T00:00:00Z' }));
-    expect(screen.getByText('Family requested Greenlight')).toBeInTheDocument();
+    expect(screen.getByText('Family requested Greenlight (before it was retired)')).toBeInTheDocument();
+  });
+
+  const RETIRED_CONSENT_NOTE = 'Divine Greenlight is retired, so the app can no longer send parental consent for this case. '
+    + 'A reply on its Zendesk ticket still moves it to Submitted for Review; otherwise decide it here.';
+
+  it('labels a case still waiting on parental consent as a retired Greenlight state', () => {
+    renderDetail(makeCase({ state: 'restricted_pending_parental_consent', clock_paused: 1 }));
+    expect(screen.getByText('Restricted — Pending Parental Consent (Greenlight retired)')).toBeInTheDocument();
+    expect(screen.getByText(RETIRED_CONSENT_NOTE)).toBeInTheDocument();
+  });
+
+  it('does not show the retired Greenlight note on other restricted cases', () => {
+    renderDetail(makeCase({ state: 'restricted_pending_user_response' }));
+    expect(screen.queryByText(RETIRED_CONSENT_NOTE)).not.toBeInTheDocument();
+  });
+
+  it('labels the contact address on a 13-15 case as the parent email', () => {
+    renderDetail(makeCase({ parent_contact_email: 'family@example.com' }));
+    expect(screen.getByText(/^Parent email:/)).toBeInTheDocument();
+    expect(screen.queryByText(/^Contact email:/)).not.toBeInTheDocument();
+  });
+
+  it('labels the contact address on a claimed 16+ case as the account holder contact email', () => {
+    renderDetail(makeCase({ suspected_age_band: 'age_16_plus_claimed', parent_contact_email: 'holder@example.com' }));
+    expect(screen.getByText(/^Contact email:/)).toBeInTheDocument();
+    expect(screen.queryByText(/^Parent email:/)).not.toBeInTheDocument();
   });
 
   const PRIVATE_REPORT_LABEL = 'Private DM report: the reporter named this account in an encrypted message. '

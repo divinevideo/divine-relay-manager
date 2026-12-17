@@ -48,7 +48,7 @@ const STATE_SHORT: Record<AgeReviewState, string> = {
   open_reported: "Open",
   under_moderator_review: "In Review",
   restricted_pending_user_response: "Pending User",
-  restricted_pending_parental_consent: "Pending Parent",
+  restricted_pending_parental_consent: "Pending Parent (retired)",
   restricted_pending_support_email: "Pending Email",
   submitted_for_review: "Submitted",
   needs_follow_up: "Follow-up",
