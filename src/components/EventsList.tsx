@@ -27,6 +27,7 @@ import { BulkDeleteByKind } from "@/components/BulkDeleteByKind";
 import { getProfileUrl, RECENT_CONTENT_KINDS } from "@/lib/constants";
 import { getCommentTarget } from "@/lib/commentActivity";
 import { parseSearchInput } from "@/lib/searchInput";
+import { withAuditNote } from "@/lib/auditNote";
 import { useEventTitles, type ResolvedTarget } from "@/hooks/useEventTitles";
 import { CommentParentLink } from "@/components/CommentParentLink";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -702,28 +703,41 @@ export function EventsList({ relayUrl }: EventsListProps) {
   const moderateEventMutation = useMutation({
     mutationFn: async ({ eventId, action, reason }: { eventId: string; action: 'allow' | 'ban'; reason?: string }) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
+      let applied: { reason?: string; recorded: boolean; reconciled: boolean };
       if (action === 'allow') {
-        const result = await act.restoreEvent(eventId, reason || 'Allowed from event list');
-        return {
-          eventId,
-          action,
-          recorded: result.recorded === true,
-          reconciled: result.reconciled !== false,
-        };
+        const allowReason = reason || 'Allowed from event list';
+        const result = await act.restoreEvent(eventId, allowReason);
+        applied = { reason: allowReason, recorded: result.recorded === true, reconciled: result.reconciled !== false };
       } else {
         const result = await act.hideEvent(eventId, reason);
-        return { eventId, action, recorded: result.recorded === true, reconciled: true };
+        applied = { reason, recorded: result.recorded === true, reconciled: true };
       }
+      // The action has landed, so a failed audit write must not fail the
+      // mutation: that would read as a failed action and invite a retry. Same
+      // action names as EventActions' Restore Event and Ban Event (#182).
+      let auditRecorded = true;
+      try {
+        await act.logDecision({
+          targetType: 'event',
+          targetId: eventId,
+          action: action === 'allow' ? 'restore_event' : 'ban_event',
+          reason: applied.reason,
+        });
+      } catch (error) {
+        auditRecorded = false;
+        console.warn('[EventsList] audit log failed', error);
+      }
+      return { eventId, action, recorded: applied.recorded, reconciled: applied.reconciled, auditRecorded };
     },
-    onSuccess: async ({ eventId, action, recorded, reconciled }) => {
+    onSuccess: async ({ eventId, action, recorded, reconciled, auditRecorded }) => {
       void invalidateBannedEvents(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events', relayUrl] });
       toast({
-        title: recorded && reconciled
+        title: withAuditNote(recorded && reconciled
           ? `Event ${action === 'allow' ? 'approved' : 'banned'}`
           : recorded
             ? 'Restore recorded; final relay state uncertain'
-            : 'Action applied; human-review mark not recorded',
+            : 'Action applied; human-review mark not recorded', auditRecorded),
         description: recorded && reconciled
           ? (action === 'ban' ? "Verifying..." : `Event ${eventId.slice(0, 8)}... has been approved.`)
           : recorded
@@ -746,7 +760,7 @@ export function EventsList({ relayUrl }: EventsListProps) {
               : 'Warning: Event may still exist on relay',
           });
           toast({
-            title: isDeleted ? "Ban Verified" : "Verification Warning",
+            title: withAuditNote(isDeleted ? "Ban Verified" : "Verification Warning", auditRecorded),
             description: isDeleted
               ? "Event confirmed removed from relay"
               : "Could not confirm event removal - check manually",

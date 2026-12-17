@@ -278,6 +278,7 @@ describe('EventDetail post-unban verification', () => {
     modStatus.isUserBanned = true;
     modStatus.isEventGone = false;
     api.unbanPubkey.mockResolvedValue(undefined);
+    api.logDecision.mockResolvedValue(undefined);
   });
 
   async function unbanTheUser() {
@@ -301,6 +302,20 @@ describe('EventDetail post-unban verification', () => {
     await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'unban_user' })));
     expect(tokensFor(moderatorApi, 'unbanPubkey')).toEqual([MOD_TOKEN]);
     expect(tokensFor(moderatorApi, 'logDecision')).toEqual([MOD_TOKEN]);
+  });
+
+  // #182: the audit write was awaited with no catch, so a failed write after an
+  // applied unban read as "Failed to unban user" and invited a retry.
+  it('an unban whose audit write fails still stands, with the note on its toast (#182)', async () => {
+    api.verifyPubkeyUnbanned.mockResolvedValue(true);
+    api.logDecision.mockRejectedValue(new Error('D1 unavailable'));
+
+    renderDetail();
+    await unbanTheUser();
+
+    await waitFor(() => expect(screen.getByText('Unban verified - user is no longer in banned list')).toBeInTheDocument());
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'User unbanned; audit log not recorded' }));
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to unban user' }));
   });
 
   it('confirms the unban when the relay no longer lists the pubkey', async () => {

@@ -49,6 +49,7 @@ const eventModeration = vi.hoisted(() => ({
   hide: vi.fn(),
   restore: vi.fn(),
   verifyDeleted: vi.fn(),
+  log: vi.fn(),
 }));
 const moderatorApi = withAsModerator({
   callRelayRpc: (...args: unknown[]) => rpc.fn(...args),
@@ -59,16 +60,19 @@ const moderatorApi = withAsModerator({
   hideEvent: (...args: unknown[]) => eventModeration.hide(...args),
   restoreEvent: (...args: unknown[]) => eventModeration.restore(...args),
   verifyEventDeleted: (...args: unknown[]) => eventModeration.verifyDeleted(...args),
+  logDecision: (...args: unknown[]) => eventModeration.log(...args),
 });
 vi.mock('@/hooks/useAdminApi', () => ({
   useAdminApi: () => moderatorApi,
 }));
 
 const MOD_TOKEN = 'moderator-login-token';
+// The live token, read at call time, so a test can switch accounts mid-action.
+const session = vi.hoisted(() => ({ token: undefined as string | undefined }));
 vi.mock('@/hooks/useCurrentUser', () => ({
   useCurrentUser: () => ({
     user: { pubkey: 'a'.repeat(64) },
-    getModeratorToken: () => MOD_TOKEN,
+    getModeratorToken: () => session.token,
   }),
 }));
 
@@ -87,8 +91,9 @@ vi.mock('@/hooks/useAuthor', () => ({
   useAuthor: () => authorState.result,
 }));
 
+const toast = vi.hoisted(() => vi.fn());
 vi.mock('@/hooks/useToast', () => ({
-  useToast: () => ({ toast: vi.fn() }),
+  useToast: () => ({ toast }),
 }));
 
 // Heavy children irrelevant to lookup/nav behavior
@@ -172,6 +177,8 @@ async function pickKind(name: string) {
 
 beforeEach(() => {
   moderatorApi.moderatorCall.mockClear();
+  session.token = MOD_TOKEN;
+  toast.mockClear();
   authorState.result = { data: undefined, isLoading: false };
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
   relayQuery.fn.mockReset();
@@ -182,6 +189,8 @@ beforeEach(() => {
   eventModeration.restore.mockReset();
   eventModeration.restore.mockResolvedValue({ success: true, recorded: true });
   eventModeration.verifyDeleted.mockReset();
+  eventModeration.log.mockReset();
+  eventModeration.log.mockResolvedValue(undefined);
   titleCalls.targets.length = 0;
   setRelay({});
 });
@@ -302,6 +311,101 @@ describe('EventsList recorded moderation', () => {
     // Through asModerator(token) (#178).
     expect(tokensFor(moderatorApi, 'restoreEvent')).toEqual([MOD_TOKEN]);
     await waitFor(() => expect(client.getQueryData(['banned-events'])).toEqual([]));
+  });
+});
+
+// An allow or ban from the events list writes a decision row, as EventActions'
+// Restore Event and Ban Event do, under the same action names (#182). The row
+// is written after the action lands, and a failed write leaves the action
+// standing and is noted on every toast the action raises.
+describe('EventsList audit log (#182)', () => {
+  const target = event({ id: 'd'.repeat(64), kind: 34236, content: 'review me' });
+
+  async function moderate(option: 'Allow Event' | 'Ban Event') {
+    setRelay({ list: [target] });
+    renderEvents('/events');
+    await screen.findByText('review me');
+    const actions = screen.getByRole('button', { name: 'Event actions' });
+    actions.focus();
+    fireEvent.keyDown(actions, { key: 'Enter', code: 'Enter' });
+    fireEvent.click(await screen.findByText('Moderate Event'));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('combobox'));
+    fireEvent.click(await screen.findByRole('option', { name: option }));
+    fireEvent.click(await within(dialog).findByRole('button', { name: option }));
+  }
+
+  it('an allow writes a restore_event row with the token taken at the click', async () => {
+    let release!: () => void;
+    eventModeration.restore.mockReturnValue(new Promise((resolve) => {
+      release = () => resolve({ success: true, recorded: true, reconciled: true });
+    }));
+    await moderate('Allow Event');
+    await waitFor(() => expect(eventModeration.restore).toHaveBeenCalled());
+    session.token = 'other-account-token';
+    release();
+
+    await waitFor(() => expect(eventModeration.log).toHaveBeenCalledWith({
+      targetType: 'event',
+      targetId: target.id,
+      action: 'restore_event',
+      reason: 'Allowed from event list',
+    }));
+    expect(tokensFor(moderatorApi, 'logDecision')).toEqual([MOD_TOKEN]);
+  });
+
+  it('a ban writes a ban_event row with the token taken at the click', async () => {
+    eventModeration.verifyDeleted.mockResolvedValue(true);
+    let release!: () => void;
+    eventModeration.hide.mockReturnValue(new Promise((resolve) => {
+      release = () => resolve({ success: true, recorded: true });
+    }));
+    await moderate('Ban Event');
+    await waitFor(() => expect(eventModeration.hide).toHaveBeenCalled());
+    session.token = 'other-account-token';
+    release();
+
+    await waitFor(() => expect(eventModeration.log).toHaveBeenCalledWith({
+      targetType: 'event',
+      targetId: target.id,
+      action: 'ban_event',
+      reason: undefined,
+    }));
+    expect(tokensFor(moderatorApi, 'logDecision')).toEqual([MOD_TOKEN]);
+  });
+
+  it.each([
+    ['Allow Event', 'allow', () => eventModeration.restore],
+    ['Ban Event', 'ban', () => eventModeration.hide],
+  ] as const)('%s, when it fails, writes no row', async (option, verb, call) => {
+    call().mockRejectedValue(new Error('relay refused'));
+    await moderate(option);
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: `Failed to ${verb} event` })));
+    expect(eventModeration.log).not.toHaveBeenCalled();
+  });
+
+  it('an allow whose audit write fails still stands, with the note on its toast', async () => {
+    eventModeration.restore.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    eventModeration.log.mockRejectedValue(new Error('D1 unavailable'));
+    await moderate('Allow Event');
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Event approved; audit log not recorded',
+    })));
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to allow event' }));
+  });
+
+  it('a ban whose audit write fails still stands, with the note on every toast', async () => {
+    eventModeration.verifyDeleted.mockResolvedValue(true);
+    eventModeration.log.mockRejectedValue(new Error('D1 unavailable'));
+    await moderate('Ban Event');
+
+    await waitFor(() => expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({
+      title: 'Ban Verified; audit log not recorded',
+    })));
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event banned; audit log not recorded' }));
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to ban event' }));
   });
 });
 

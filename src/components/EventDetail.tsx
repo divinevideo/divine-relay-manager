@@ -40,6 +40,7 @@ import { ReporterList } from "@/components/ReporterCard";
 import { ClaimedNip05 } from "@/components/ClaimedNip05";
 import { extractMediaHashes } from "@/lib/adminApi";
 import { banFailureToast, banSuccessNote, refreshAfterUnconfirmedBan } from "@/lib/banFeedback";
+import { withAuditNote } from "@/lib/auditNote";
 import { authoredContentStat, historyCount, historyStat } from "@/lib/historyCount";
 import { MediaPreview } from "@/components/MediaPreview";
 import { useMediaVisibility } from "@/hooks/useMediaVisibility";
@@ -85,11 +86,6 @@ interface EventDetailProps {
 // Shown when verification could not be completed, so neither "confirmed" nor
 // "not applied" is a statement we are entitled to make.
 const VERIFICATION_INCONCLUSIVE = 'Verification failed - could not check status';
-
-// A ban or delete raises a second toast once its check answers, and the app
-// shows one toast at a time, so a failed audit write is noted on both.
-const withAuditNote = (title: string, auditRecorded: boolean) =>
-  auditRecorded ? title : `${title}; audit log not recorded`;
 
 // Extract URLs from content
 function extractUrls(content: string): string[] {
@@ -580,9 +576,10 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       // read from before it describes the other state (lib/userStatsCache).
       // Here, around the relay call, rather than in onSuccess or onSettled:
       // onSuccess awaits the verification read, and TanStack runs onSettled
-      // only after it, so the reset would wait on it; and the unban below
-      // awaits an audit write that can fail after the relay call. Reset
-      // whatever the ban did: one that could not be confirmed may have landed.
+      // only after it, so the reset would wait on it; and this and the unban
+      // below await an audit write after the relay call, which would hold it
+      // up too. Reset whatever the ban did: one that could not be confirmed
+      // may have landed.
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       const env = restoreEnvironment; // the environment the action ran in
       const outcome = await runHidingAction(queryClient, pubkey, env, () => act.banPubkey(pubkey, reason));
@@ -722,19 +719,27 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       // window: a ban usually purged the posts, so "posts can take a few
       // minutes to reappear" would mislead. Reset only.
       void resetAccountContentReads(queryClient, pubkey);
-      await act.logDecision({
-        targetType: 'pubkey',
-        targetId: pubkey,
-        action: 'unban_user',
-        reason: 'Unbanned from event viewer',
-      });
-      return pubkey;
+      // The unban has landed, so a failed audit write must not fail the
+      // mutation: that would read as a failed unban and invite a retry.
+      let auditRecorded = true;
+      try {
+        await act.logDecision({
+          targetType: 'pubkey',
+          targetId: pubkey,
+          action: 'unban_user',
+          reason: 'Unbanned from event viewer',
+        });
+      } catch (error) {
+        auditRecorded = false;
+        console.warn('[EventDetail] unban audit log failed', error);
+      }
+      return { pubkey, auditRecorded };
     },
-    onSuccess: async (pubkey) => {
+    onSuccess: async ({ pubkey, auditRecorded }) => {
       queryClient.invalidateQueries({ queryKey: ['banned-users'] });
       // Re-reads the account lists itself, from after the action.
       moderationStatus.recheckAfterAction();
-      toast({ title: "User unbanned", description: "Verifying..." });
+      toast({ title: withAuditNote("User unbanned", auditRecorded), description: "Verifying..." });
 
       setIsVerifying(true);
       setVerificationResult(null);
