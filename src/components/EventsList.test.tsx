@@ -832,3 +832,45 @@ describe('EventsList list query cost', () => {
     });
   });
 });
+
+// When an event id finds nothing, the pane offers to search the same 64-hex
+// value as an author pubkey instead. The offer is keyed on the text exactly as
+// committed: a raw 64-hex value in either case gets it; an nevent (which also
+// looks up by id) and a hex value with surrounding spaces (trimmed by the
+// lookup, but not by the offer) do not. A 63- or 65-character or non-hex value
+// never reaches this pane: it parses as a text search.
+describe('EventsList "Try as author pubkey instead?" offer', () => {
+  const HEX = 'c'.repeat(60) + 'abcd';
+  const OFFER = 'Try as author pubkey instead?';
+
+  beforeEach(() => {
+    rpc.fn.mockImplementation(async (method: string) => {
+      if (method === 'getbannedevent') throw new Error('Event not found or not banned');
+      return [];
+    });
+  });
+
+  async function searchFor(value: string) {
+    renderEvents('/events');
+    const search = screen.getByPlaceholderText(/Search by event ID/);
+    fireEvent.change(search, { target: { value } });
+    fireEvent.keyDown(search, { key: 'Enter' });
+    await screen.findByText('No event found on relay', { selector: 'p' });
+  }
+
+  it.each([
+    ['a lowercase 64-hex id', HEX],
+    ['an uppercase 64-hex id', HEX.toUpperCase()],
+  ])('is offered for %s', async (_shape, value) => {
+    await searchFor(value);
+    expect(screen.getByRole('button', { name: OFFER })).toBeInTheDocument();
+  });
+
+  it.each([
+    ['an nevent', nip19.neventEncode({ id: HEX })],
+    ['a 64-hex id with surrounding spaces', ` ${HEX} `],
+  ])('is not offered for %s', async (_shape, value) => {
+    await searchFor(value);
+    expect(screen.queryByRole('button', { name: OFFER })).not.toBeInTheDocument();
+  });
+});

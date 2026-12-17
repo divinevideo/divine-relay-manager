@@ -24,7 +24,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Textarea } from "@/components/ui/textarea";
 import { EventDetail } from "@/components/EventDetail";
 import { BulkDeleteByKind } from "@/components/BulkDeleteByKind";
-import { getProfileUrl, RECENT_CONTENT_KINDS } from "@/lib/constants";
+import { getProfileUrl, isHex64, RECENT_CONTENT_KINDS } from "@/lib/constants";
 import { getCommentTarget } from "@/lib/commentActivity";
 import { parseSearchInput } from "@/lib/searchInput";
 import { useEventTitles, type ResolvedTarget } from "@/hooks/useEventTitles";
@@ -1182,7 +1182,7 @@ export function EventsList({ relayUrl }: EventsListProps) {
                           ? 'The event may have been deleted or banned. Banned events can only be retrieved by event id — an address lookup queries the live relay only.'
                           : 'The event may have been deleted.'}
                       </p>
-                      {/^[0-9a-f]{64}$/i.test(committedSearch) && (
+                      {isHex64(committedSearch) && (
                         <Button
                           variant="link"
                           size="sm"
