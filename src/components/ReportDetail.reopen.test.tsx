@@ -241,23 +241,31 @@ describe('ReportDetail recent-post delete undo', () => {
   });
 
   // #182: the Undo restored the post but wrote no decision row, so the log
-  // still showed the post deleted and named nobody for the restore.
-  it('the toast Undo writes a restore_event row with the token taken at the undo click (#182)', async () => {
+  // still showed the post deleted and named nobody for the restore. The login
+  // is the one at the click: an account switch while the restore runs must
+  // not move the row.
+  it('the toast Undo writes a restore_event row with the token taken at the undo click, even after an account switch mid-restore (#182)', async () => {
     api.deleteEvent.mockResolvedValue({ success: true });
-    api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    let release!: () => void;
+    api.restoreEvent.mockReturnValue(new Promise((resolve) => {
+      release = () => resolve({ success: true, recorded: true, reconciled: true });
+    }));
     renderDetail();
 
     const undo = await deleteRecentPost();
     session.token = 'undo-token';
-    await act(undo);
+    const undone = undo();
+    await waitFor(() => expect(api.restoreEvent).toHaveBeenCalled());
+    session.token = 'other-account-token';
+    await act(async () => { release(); await undone; });
 
-    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith({
+    expect(api.logDecision).toHaveBeenCalledWith({
       targetType: 'event',
       targetId: '7'.repeat(64),
       action: 'restore_event',
       reason: 'Deletion undone by moderator',
       reportId: REPORT.id,
-    }));
+    });
     // The delete's row, then the undo's, each by whoever clicked.
     expect(tokensFor(moderatorApi, 'logDecision')).toEqual([MOD_TOKEN, 'undo-token']);
   });
@@ -274,20 +282,82 @@ describe('ReportDetail recent-post delete undo', () => {
     expect(api.logDecision).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'restore_event' }));
   });
 
-  it('an Undo whose audit write fails still restores, and says the log missed it (#182)', async () => {
+  // The decision log reads the newest row, so a delete row that lands after
+  // the undo's would read as the post still deleted.
+  it('an Undo waits for the delete row, so restore_event is written last (#182)', async () => {
     api.deleteEvent.mockResolvedValue({ success: true });
     api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    let finishDeleteRow!: () => void;
+    api.logDecision.mockReturnValueOnce(new Promise<void>((resolve) => { finishDeleteRow = resolve; }));
+    renderDetail();
+
+    const undo = await deleteRecentPost();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'delete_event' })));
+    const undone = undo();
+    await waitFor(() => expect(api.restoreEvent).toHaveBeenCalled());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(api.logDecision).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'restore_event' }));
+
+    await act(async () => { finishDeleteRow(); await undone; });
+    expect(api.logDecision).toHaveBeenLastCalledWith(expect.objectContaining({ action: 'restore_event' }));
+  });
+
+  it('an Undo re-reads the decision log after its row is written (#182)', async () => {
+    api.deleteEvent.mockResolvedValue({ success: true });
+    api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    let finishUndoRow!: () => void;
+    const { invalidate } = renderDetail();
+
+    const undo = await deleteRecentPost();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'delete_event' })));
+    api.logDecision.mockReturnValueOnce(new Promise<void>((resolve) => { finishUndoRow = resolve; }));
+    const undone = undo();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'restore_event' })));
+    invalidate.mockClear();
+    await act(async () => { finishUndoRow(); await undone; });
+
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['decisions'] });
+  });
+
+  it('an Undo still writes its row when the delete row failed (#182)', async () => {
+    api.deleteEvent.mockResolvedValue({ success: true });
+    api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    api.logDecision.mockRejectedValueOnce(new Error('D1 unavailable'));
+    renderDetail();
+
+    const undo = await deleteRecentPost();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'delete_event' })));
+    await act(undo);
+
+    expect(api.logDecision).toHaveBeenLastCalledWith(expect.objectContaining({ action: 'restore_event' }));
+    expect(toast).toHaveBeenLastCalledWith({ title: 'Event restored' });
+  });
+
+  // The app shows one toast at a time, so the audit note rides on the Undo's
+  // one result toast. A separate audit toast would replace it, and with it a
+  // warning that the restore was not recorded.
+  it.each([
+    ['recorded', { success: true, recorded: true, reconciled: true }, { title: 'Event restored; audit log not recorded' }],
+    ['not recorded', { success: true, recorded: false }, {
+      title: 'Restore applied but not recorded; audit log not recorded',
+      variant: 'destructive',
+    }],
+  ] as const)('an Undo whose audit write fails raises one toast that says so (restore %s) (#182)', async (_label, restored, expected) => {
+    api.deleteEvent.mockResolvedValue({ success: true });
+    api.restoreEvent.mockResolvedValue(restored);
     renderDetail();
 
     const undo = await deleteRecentPost();
     await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'delete_event' })));
     api.logDecision.mockRejectedValue(new Error('D1 unavailable'));
+    toast.mockClear();
     await act(undo);
+    // Let a detached audit write settle, so a toast it raised would be last.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
-    await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: 'Action applied; audit log not recorded' }));
     expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'restore_event' }));
-    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event restored' }));
-    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to restore event' }));
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenLastCalledWith(expected);
   });
 
   // #448: the Undo handler had no catch, so a failed restore was an unhandled

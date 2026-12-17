@@ -54,11 +54,11 @@ export function useDecisionLog(targetId: string | null | undefined) {
   const hasHandlingDecisions = latestHandlingDecision !== undefined;
 
   // A delete counts until a later restore_event row: EventActions' and
-  // EventDetail's Restore Event, and report detail's Undo toast, log one beside
-  // the relay call. Decisions come newest first, so the first of these wins.
-  // Other restores (the events list, the moderation queue) write no decision
-  // row, and the worker records allow_event only in moderation_targets, so
-  // after those a delete still counts.
+  // EventDetail's Restore Event, the events list's Allow Event, and report
+  // detail's Undo toast log one beside the relay call. Decisions come newest
+  // first, so the first of these wins. The moderation queue's allow writes no
+  // decision row, and the worker records allow_event only in
+  // moderation_targets, so after it a delete still counts.
   const latestDeleteOrRestore = data?.find(d =>
     d.action === 'delete_event' || d.action === 'delete' || d.action === 'restore_event');
   const isDeleted = data === undefined

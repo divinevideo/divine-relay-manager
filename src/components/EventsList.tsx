@@ -710,7 +710,7 @@ export function EventsList({ relayUrl }: EventsListProps) {
         applied = { reason: allowReason, recorded: result.recorded === true, reconciled: result.reconciled !== false };
       } else {
         const result = await act.hideEvent(eventId, reason);
-        applied = { reason, recorded: result.recorded === true, reconciled: true };
+        applied = { reason: reason || 'Banned from event list', recorded: result.recorded === true, reconciled: true };
       }
       // The action has landed, so a failed audit write must not fail the
       // mutation: that would read as a failed action and invite a retry. Same
@@ -759,12 +759,16 @@ export function EventsList({ relayUrl }: EventsListProps) {
               ? 'Event ban verified - event removed from relay'
               : 'Warning: Event may still exist on relay',
           });
+          // The app shows one toast at a time, so a failed human-review mark
+          // rides on this one, as the audit note does.
+          const checked = isDeleted ? "Ban Verified" : "Verification Warning";
+          const found = isDeleted
+            ? "Event confirmed removed from relay"
+            : "Could not confirm event removal - check manually";
           toast({
-            title: withAuditNote(isDeleted ? "Ban Verified" : "Verification Warning", auditRecorded),
-            description: isDeleted
-              ? "Event confirmed removed from relay"
-              : "Could not confirm event removal - check manually",
-            variant: isDeleted ? "default" : "destructive",
+            title: withAuditNote(recorded ? checked : `${checked}; human-review mark not recorded`, auditRecorded),
+            description: recorded ? found : `${found}. ReportWatcher may still reverse this decision.`,
+            variant: isDeleted && recorded ? "default" : "destructive",
           });
         } catch {
           setVerificationResult({

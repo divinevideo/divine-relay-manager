@@ -84,6 +84,7 @@ import { canonicalHex64 } from "../../shared/hex-id";
 import type { ReportTarget } from "../../shared/report-target";
 import { toUtcIso } from "../../shared/age-review";
 import { handledBeforeBanText, type HandledBeforeView } from "@/lib/reportResolution";
+import { withAuditNote } from "@/lib/auditNote";
 import type { NostrEvent } from "@nostrify/nostrify";
 
 function getKindLabel(kind: number): string {
@@ -165,14 +166,14 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // toast. Mirrors UserActions.logAudit.
   // Detached audit write. `act` is the api bound to the moderator's login when
   // the action started, so a logout or switch mid-request can't retarget it.
-  // Never blocks the action.
+  // Never blocks the action. The promise it returns never rejects.
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
-  ) =>
+  ): Promise<void> =>
     // Started from a resolved promise so that even a synchronous throw lands in
     // the catch below rather than failing the action.
-    void Promise.resolve().then(() => act.logDecision(params))
+    Promise.resolve().then(() => act.logDecision(params))
       .then(() => {
         queryClient.invalidateQueries({ queryKey: ['decisions'] });
         // The queue reads its resolved set from the resolution-state
@@ -185,6 +186,11 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
         console.warn('[ReportDetail] audit log failed', e);
         toast({ title: 'Action applied; audit log not recorded' });
       });
+
+  // A recent-post delete's audit write, by post id, for its Undo to wait on:
+  // the decision log reads the newest row, so the delete's row must land
+  // before the undo's restore_event row.
+  const deleteAuditWrites = useRef(new Map<string, Promise<void>>());
 
   const { config } = useAppContext();
   const navigate = useNavigate();
@@ -1492,13 +1498,13 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 const act = api.asModerator(getModeratorToken()); // take the login at the click
                 await act.deleteEvent(eventId, 'Deleted from report review');
                 markBannedEventStale(eventId);
-                logAudit(act, {
+                deleteAuditWrites.current.set(eventId, logAudit(act, {
                   targetType: 'event',
                   targetId: eventId,
                   action: 'delete_event',
                   reason: 'Deleted from report review',
                   reportId: report?.id,
-                });
+                }));
                 toast({
                   title: "Event deleted",
                   description: "The event has been removed from the relay.",
@@ -1523,22 +1529,34 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         });
                         return;
                       }
-                      // Detached like the delete's row, so it never holds up the restore.
-                      logAudit(undo, {
-                        targetType: 'event',
-                        targetId: eventId,
-                        action: 'restore_event',
-                        reason: 'Deletion undone by moderator',
-                        reportId: report?.id,
-                      });
+                      // After the delete's row (logAudit never rejects), and
+                      // awaited rather than left to logAudit: the app shows one
+                      // toast at a time, so its own audit toast would replace
+                      // this result's. The restore stands if the write fails.
+                      await deleteAuditWrites.current.get(eventId);
+                      let auditRecorded = true;
+                      try {
+                        await undo.logDecision({
+                          targetType: 'event',
+                          targetId: eventId,
+                          action: 'restore_event',
+                          reason: 'Deletion undone by moderator',
+                          reportId: report?.id,
+                        });
+                      } catch (error) {
+                        auditRecorded = false;
+                        console.warn('[ReportDetail] undo audit log failed', error);
+                      }
                       rereadRestoredPost(eventId);
+                      // Re-reads the decision log and resolution state, now that
+                      // the row has been written.
                       handleActionComplete();
                       toast(result.recorded === true && result.reconciled !== false
-                        ? { title: "Event restored" }
+                        ? { title: withAuditNote("Event restored", auditRecorded) }
                         : {
-                            title: result.recorded === true
+                            title: withAuditNote(result.recorded === true
                               ? "Restore recorded; final relay state uncertain"
-                              : "Restore applied but not recorded",
+                              : "Restore applied but not recorded", auditRecorded),
                             variant: "destructive",
                           });
                     }}>

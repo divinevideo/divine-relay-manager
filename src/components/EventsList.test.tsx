@@ -369,7 +369,7 @@ describe('EventsList audit log (#182)', () => {
       targetType: 'event',
       targetId: target.id,
       action: 'ban_event',
-      reason: undefined,
+      reason: 'Banned from event list',
     }));
     expect(tokensFor(moderatorApi, 'logDecision')).toEqual([MOD_TOKEN]);
   });
@@ -394,6 +394,20 @@ describe('EventsList audit log (#182)', () => {
       title: 'Event approved; audit log not recorded',
     })));
     expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to allow event' }));
+  });
+
+  // The app shows one toast at a time, so a human-review mark that failed is
+  // carried into the verification toast, or "Ban Verified" would replace it.
+  it('a ban whose human-review mark failed keeps that warning on the verification toast', async () => {
+    eventModeration.hide.mockResolvedValue({ success: true, recorded: false });
+    eventModeration.verifyDeleted.mockResolvedValue(true);
+    await moderate('Ban Event');
+
+    await waitFor(() => expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({
+      title: 'Ban Verified; human-review mark not recorded',
+      description: 'Event confirmed removed from relay. ReportWatcher may still reverse this decision.',
+      variant: 'destructive',
+    })));
   });
 
   it('a ban whose audit write fails still stands, with the note on every toast', async () => {
