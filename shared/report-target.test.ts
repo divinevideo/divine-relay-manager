@@ -17,9 +17,8 @@ describe('getReportTarget', () => {
     expect(getReportTarget({ tags: [['x', 'abc']] })).toBeNull();
   });
 
-  it('keeps a valueless e tag as an event target, exactly as the client copies do', () => {
-    // Presence-based on purpose: returning null would drop malformed reports
-    // from the queue entirely. Changing that is TODO(#160), not this change.
+  it('keeps a valueless e tag as an event target', () => {
+    // An e tag with no valid id still makes a post report, so it stays queued.
     expect(getReportTarget({ tags: [['e'], ['p', P]] })).toEqual({ type: 'event', value: undefined });
   });
 
@@ -30,7 +29,7 @@ describe('getReportTarget', () => {
   });
 
   it('leaves any other value as written', () => {
-    // A malformed report stays visible under its own value (TODO(#160)).
+    // With no valid id of its type, a report stays visible under its own value.
     expect(getReportTarget({ tags: [['e', 'NOT-HEX']] })).toEqual({ type: 'event', value: 'NOT-HEX' });
     expect(getReportTarget({ tags: [['p', 'AB'.repeat(31)]] })).toEqual({ type: 'pubkey', value: 'AB'.repeat(31) });
   });
@@ -41,7 +40,60 @@ describe('getReportTarget', () => {
   });
 });
 
+describe('getReportTarget prefers a valid id within the tag type (#160)', () => {
+  const ID = 'ab'.repeat(32);
+  const PK = 'cd'.repeat(32);
+
+  it.each([
+    ['an empty e tag', [['e'], ['e', ID]]],
+    ['an e tag with an empty value', [['e', ''], ['e', ID]]],
+    ['an e tag with a non-hex value', [['e', 'NOT-HEX'], ['e', ID]]],
+    ['an e tag one character short', [['e', ID.slice(1)], ['e', ID]]],
+  ])('names the real post when %s comes before a valid one', (_shape, tags) => {
+    expect(getReportTarget({ tags })).toEqual({ type: 'event', value: ID });
+  });
+
+  it('lowercases the valid id it picks', () => {
+    expect(getReportTarget({ tags: [['e', 'junk'], ['e', ID.toUpperCase()]] }))
+      .toEqual({ type: 'event', value: ID });
+  });
+
+  it('names the real account when a junk p tag comes before a valid one', () => {
+    expect(getReportTarget({ tags: [['p', 'junk'], ['p', PK]] })).toEqual({ type: 'pubkey', value: PK });
+  });
+
+  it('keeps a post report a post report when no e tag is valid, even with a valid p tag', () => {
+    expect(getReportTarget({ tags: [['e', 'junk'], ['p', PK]] })).toEqual({ type: 'event', value: 'junk' });
+  });
+
+  it('falls back to the first tag of the type, as written, when none is valid', () => {
+    expect(getReportTarget({ tags: [['e'], ['e', 'junk']] })).toEqual({ type: 'event', value: undefined });
+    expect(getReportTarget({ tags: [['e', 'junk'], ['e']] })).toEqual({ type: 'event', value: 'junk' });
+    expect(getReportTarget({ tags: [['p', 'junk'], ['p', 'x'.repeat(64)]] })).toEqual({ type: 'pubkey', value: 'junk' });
+  });
+
+  it('agrees with getReportTargetIds on the hostile shapes from #158', () => {
+    const shapes: string[][][] = [
+      [['e'], ['e', ID]],
+      [['e', ''], ['e', ID]],
+      [['e'], ['p', PK]],
+      [['e'], ['p']],
+    ];
+    for (const tags of shapes) {
+      const target = getReportTarget({ tags });
+      const ids = getReportTargetIds({ tags });
+      expect(target?.type).toBe('event');
+      expect(target?.value).toBe(ids.eventId?.toLowerCase());
+    }
+  });
+});
+
 describe('getWrittenReportTarget', () => {
+  it('picks the same valid tag as getReportTarget, spelled as written', () => {
+    const upper = 'AB'.repeat(32);
+    expect(getWrittenReportTarget({ tags: [['e'], ['e', upper]] })).toEqual({ type: 'event', value: upper });
+  });
+
   it('keeps the value exactly as the tag spells it, picking the same tag as getReportTarget', () => {
     const upper = 'AB'.repeat(32);
     expect(getWrittenReportTarget({ tags: [['p', P], ['e', upper]] })).toEqual({ type: 'event', value: upper });

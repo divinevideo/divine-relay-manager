@@ -8,14 +8,12 @@ export interface ReportTarget {
   value: string;
 }
 
-// The first `e` tag wins, else the first `p` tag, else null. Which tag wins is
-// preserved exactly from the three client copies it replaced (Reports.tsx, ReportDetail.tsx,
-// useReportContext.ts), which now import it, as the worker does. Includes
-// that a valueless ["e"] still yields an event target: those copies are
-// presence-based so a malformed report stays visible rather than vanishing
-// from the queue. TODO(#160) decides whether that should change; this module
-// must not change it on its own, or the worker would filter on a different
-// target than the client groups by.
+// An `e` tag makes it a post report, else a `p` tag an account report, else
+// null. Within that type the first tag holding a valid 64-hex id wins, else
+// the first tag of the type as written (#160): a malformed report stays
+// visible rather than vanishing from the queue, and never changes type.
+// The queue (Reports.tsx), the report pane (useReportContext.ts) and the
+// worker's index and filter all read it here, so they name the same target.
 //
 // The tags guard is new and behaviour-neutral for the client, whose relay
 // payloads are sanitized to always carry a tags array. The worker reads raw
@@ -37,16 +35,18 @@ export function getReportTarget(event: { tags?: unknown }): ReportTarget | null 
 // hexTagFilterValues; a mixed-case tag is never asked for).
 export function getWrittenReportTarget(event: { tags?: unknown }): ReportTarget | null {
   const tags = Array.isArray(event.tags) ? (event.tags as string[][]) : [];
-  const eTag = tags.find(t => Array.isArray(t) && t[0] === 'e');
-  if (eTag) return { type: 'event', value: eTag[1] };
-  const pTag = tags.find(t => Array.isArray(t) && t[0] === 'p');
-  if (pTag) return { type: 'pubkey', value: pTag[1] };
+  for (const [name, type] of [['e', 'event'], ['p', 'pubkey']] as const) {
+    const named = tags.filter(t => Array.isArray(t) && t[0] === name);
+    if (named.length === 0) continue;
+    const valid = named.find(t => canonicalHex64(t[1]) !== null);
+    return { type, value: (valid ?? named[0])[1] };
+  }
   return null;
 }
 
 // A kind-1984 report's target ids: the first e/p tag values that are
-// well-formed 64-hex ids (NIP-56). Unlike getReportTarget, which is
-// presence-based and names one target, this validates and returns both: it
+// well-formed 64-hex ids (NIP-56). Unlike getReportTarget, which names one
+// target and falls back to a malformed value, this returns each valid id: it
 // feeds the crash fallback's identifier rows and each queue group's author.
 // Tags are reporter-authored, so valueless or junk-valued tags (["e"],
 // ["e", ""]) are skipped rather than allowed to mask a later valid tag of the
