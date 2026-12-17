@@ -41,11 +41,18 @@ export function getWrittenReportTarget(event: { tags?: unknown }): ReportTarget 
   return null;
 }
 
+// A tag the browser keeps: an array of strings only. adminApi's sanitizer drops
+// every other tag before the client reads a report, so the worker, which reads
+// the raw report, must skip the same tags or the two key it differently.
+export function isStringTag(tag: unknown): tag is string[] {
+  return Array.isArray(tag) && tag.every(x => typeof x === 'string');
+}
+
 // The tag of that name a report is read by: the first holding a valid 64-hex
 // id, else the first of that name.
 function chosenTag(event: { tags?: unknown }, name: 'e' | 'p'): string[] | undefined {
-  const tags = Array.isArray(event.tags) ? (event.tags as string[][]) : [];
-  const named = tags.filter(t => Array.isArray(t) && t[0] === name);
+  const tags: unknown[] = Array.isArray(event.tags) ? event.tags : [];
+  const named = tags.filter((t): t is string[] => isStringTag(t) && t[0] === name);
   return named.find(t => canonicalHex64(t[1]) !== null) ?? named[0];
 }
 
