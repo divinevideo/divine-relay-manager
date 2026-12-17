@@ -2,11 +2,12 @@
 // ABOUTME: profile lookup answers, so report detail shows no relay-profile badge early (#132).
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { renderHook } from '@testing-library/react';
+import { render, renderHook, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { useReportContext } from './useReportContext';
+import { ReportDetailErrorFallback } from '@/components/ReportDetailErrorFallback';
 import { consolidateReports } from '@/lib/consolidateReports';
 import { getReportTargetIds } from '../../shared/report-target';
 
@@ -259,6 +260,22 @@ describe('the queue, the report pane and the crash fallback agree on a report', 
     // fallback's row (no post was read, so the pane falls back to the tag).
     expect(result.current.reportedUser.pubkey ?? undefined).toBe(ids.pubkey?.toLowerCase());
     expect(group.authorPubkey).toBe(ids.pubkey?.toLowerCase());
+
+    // What the crash fallback shows: the same kind of report as the queue
+    // and the pane, and the post's id only when it is a valid one.
+    render(<ReportDetailErrorFallback report={hostile} onRetry={() => {}} onDismiss={() => {}} />);
+    expect(screen.getByText('a post')).toBeInTheDocument();
+    expect(screen.queryByText('an account')).not.toBeInTheDocument();
+    if (ids.eventId) expect(screen.getByText(ids.eventId.toLowerCase())).toBeInTheDocument();
+    else expect(screen.queryByText(/target event/)).not.toBeInTheDocument();
+  });
+
+  it('shows an account report as one in the crash fallback', () => {
+    const accountReport: NostrEvent = { ...report, tags: [['p'], ['p', PK]] };
+    expect(consolidateReports([accountReport])[0].target).toEqual({ type: 'pubkey', value: PK });
+    render(<ReportDetailErrorFallback report={accountReport} onRetry={() => {}} onDismiss={() => {}} />);
+    expect(screen.getByText('an account')).toBeInTheDocument();
+    expect(screen.queryByText('a post')).not.toBeInTheDocument();
   });
 });
 

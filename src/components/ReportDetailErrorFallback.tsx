@@ -4,7 +4,7 @@
 import { AlertTriangle, RotateCcw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { isHex64 } from '@/lib/constants';
-import { getReportTargetIds } from '../../shared/report-target';
+import { getReportTarget, getReportTargetIds } from '../../shared/report-target';
 import type { NostrEvent } from '@nostrify/nostrify';
 
 interface ReportDetailErrorFallbackProps {
@@ -33,6 +33,9 @@ function IdentifierRow({ label, value }: { label: string; value: string | undefi
 
 export function ReportDetailErrorFallback({ report, onRetry, onDismiss }: ReportDetailErrorFallbackProps) {
   const targetIds = report ? getReportTargetIds(report) : null;
+  // The kind of report, read as the queue and the pane read it (#160), so a
+  // post report with no valid post id still says it is about a post.
+  const target = report ? getReportTarget(report) : null;
   return (
     <div className="flex h-full flex-col items-center justify-center space-y-3 p-8 text-center">
       <AlertTriangle className="h-6 w-6 text-destructive" />
@@ -44,6 +47,9 @@ export function ReportDetailErrorFallback({ report, onRetry, onDismiss }: Report
       {report && (
         <div className="w-full max-w-xl space-y-1 rounded border bg-muted/30 p-3">
           <IdentifierRow label="report id" value={report.id} />
+          {target && (
+            <IdentifierRow label="report about" value={target.type === 'event' ? 'a post' : 'an account'} />
+          )}
           <IdentifierRow label="target event" value={targetIds?.eventId} />
           <IdentifierRow label="target pubkey" value={targetIds?.pubkey} />
         </div>
