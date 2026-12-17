@@ -44,6 +44,24 @@ export function getWrittenReportTarget(event: { tags?: unknown }): ReportTarget 
   return null;
 }
 
+// A kind-1984 report's target ids: the first e/p tag values that are
+// well-formed 64-hex ids (NIP-56). Unlike getReportTarget, which is
+// presence-based and names one target, this validates and returns both: it
+// feeds the crash fallback's identifier rows and each queue group's author.
+// Tags are reporter-authored, so valueless or junk-valued tags (["e"],
+// ["e", ""]) are skipped rather than allowed to mask a later valid tag of the
+// same name. Returned ids are validated but not case-normalized: lowercase at
+// display sites. A non-null canonicalHex64 is the same check as isHex64.
+export function getReportTargetIds(event: { tags: string[][] }): { eventId?: string; pubkey?: string } {
+  // Runtime guard despite the type: this feeds the crash fallback, which must
+  // never crash itself, and raw payload shapes are normalized elsewhere.
+  const tags = Array.isArray(event.tags) ? event.tags : [];
+  return {
+    eventId: tags.find(t => t[0] === 'e' && canonicalHex64(t[1]) !== null)?.[1],
+    pubkey: tags.find(t => t[0] === 'p' && canonicalHex64(t[1]) !== null)?.[1],
+  };
+}
+
 // No case normalization: the client's keys are built the same way, and the two
 // halves must agree about which key a target has. getReportTarget has already
 // lowercased a report's hex id. A stored record (a decision, label, ban or

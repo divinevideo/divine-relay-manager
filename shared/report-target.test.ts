@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { getReportTarget, getWrittenReportTarget, reportTargetKey } from './report-target';
+import { getReportTarget, getReportTargetIds, getWrittenReportTarget, reportTargetKey } from './report-target';
 
 const E = 'e'.repeat(64);
 const P = 'p'.repeat(64);
@@ -53,5 +53,48 @@ describe('getWrittenReportTarget', () => {
 describe('reportTargetKey', () => {
   it('joins type and value without normalizing case', () => {
     expect(reportTargetKey({ type: 'pubkey', value: 'AbC' })).toBe('pubkey:AbC');
+  });
+});
+
+describe('getReportTargetIds', () => {
+  const C = 'c'.repeat(64);
+  const D = 'd'.repeat(64);
+
+  it('extracts the first e and p tag values', () => {
+    expect(getReportTargetIds({
+      tags: [['e', C, 'spam'], ['e', 'f'.repeat(64)], ['p', D, 'spam']],
+    })).toEqual({ eventId: C, pubkey: D });
+  });
+
+  it('returns undefined fields for missing or valueless tags', () => {
+    expect(getReportTargetIds({ tags: [] })).toEqual({ eventId: undefined, pubkey: undefined });
+    expect(getReportTargetIds({ tags: [['e'], ['p']] })).toEqual({ eventId: undefined, pubkey: undefined });
+  });
+
+  it('skips valueless or junk-valued tags so they do not mask later valid ones', () => {
+    expect(getReportTargetIds({ tags: [['e'], ['e', C], ['p'], ['p', D]] }))
+      .toEqual({ eventId: C, pubkey: D });
+    expect(getReportTargetIds({ tags: [['e', ''], ['e', C], ['p', 'junk'], ['p', D]] }))
+      .toEqual({ eventId: C, pubkey: D });
+  });
+
+  it('skips a value of 63 or 65 characters, or one with a non-hex character', () => {
+    expect(getReportTargetIds({ tags: [['e', C.slice(1)], ['p', D + 'd']] }))
+      .toEqual({ eventId: undefined, pubkey: undefined });
+    expect(getReportTargetIds({ tags: [['e', 'g' + C.slice(1)], ['p', 'x' + D.slice(1)]] }))
+      .toEqual({ eventId: undefined, pubkey: undefined });
+  });
+
+  it('accepts an uppercase id and returns it as written, for the display site to lowercase', () => {
+    const upper = 'AB'.repeat(32);
+    expect(getReportTargetIds({ tags: [['e', upper], ['p', upper]] }))
+      .toEqual({ eventId: upper, pubkey: upper });
+  });
+
+  it('tolerates non-array tags: the crash fallback must never crash itself', () => {
+    expect(getReportTargetIds({ tags: null as unknown as string[][] }))
+      .toEqual({ eventId: undefined, pubkey: undefined });
+    expect(getReportTargetIds({} as { tags: string[][] }))
+      .toEqual({ eventId: undefined, pubkey: undefined });
   });
 });

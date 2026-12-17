@@ -3,7 +3,8 @@
 
 import { AlertTriangle, RotateCcw, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { getReportTargetIds, isHex64 } from '@/lib/constants';
+import { isHex64 } from '@/lib/constants';
+import { getReportTargetIds } from '../../shared/report-target';
 import type { NostrEvent } from '@nostrify/nostrify';
 
 interface ReportDetailErrorFallbackProps {
