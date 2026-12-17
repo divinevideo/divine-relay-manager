@@ -53,12 +53,13 @@ export function getWrittenReportTarget(event: { tags?: unknown }): ReportTarget 
 // same name. Returned ids are validated but not case-normalized: lowercase at
 // display sites. A non-null canonicalHex64 is the same check as isHex64.
 export function getReportTargetIds(event: { tags: string[][] }): { eventId?: string; pubkey?: string } {
-  // Runtime guard despite the type: this feeds the crash fallback, which must
-  // never crash itself, and raw payload shapes are normalized elsewhere.
+  // Runtime guards despite the type, on the list and on each tag: this feeds
+  // the crash fallback, which must never crash itself, and raw payload shapes
+  // are normalized elsewhere.
   const tags = Array.isArray(event.tags) ? event.tags : [];
   return {
-    eventId: tags.find(t => t[0] === 'e' && canonicalHex64(t[1]) !== null)?.[1],
-    pubkey: tags.find(t => t[0] === 'p' && canonicalHex64(t[1]) !== null)?.[1],
+    eventId: tags.find(t => Array.isArray(t) && t[0] === 'e' && canonicalHex64(t[1]) !== null)?.[1],
+    pubkey: tags.find(t => Array.isArray(t) && t[0] === 'p' && canonicalHex64(t[1]) !== null)?.[1],
   };
 }
 

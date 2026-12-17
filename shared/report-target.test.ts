@@ -91,6 +91,13 @@ describe('getReportTargetIds', () => {
       .toEqual({ eventId: upper, pubkey: upper });
   });
 
+  it('skips a tag entry that is not an array, rather than throwing', () => {
+    // The crash fallback reads this, so it must not crash on the hostile
+    // report it is there to show (getWrittenReportTarget has the same guard).
+    const tags = [null, 'e', 42, ['e', C], {}, ['p', D]] as unknown as string[][];
+    expect(getReportTargetIds({ tags })).toEqual({ eventId: C, pubkey: D });
+  });
+
   it('tolerates non-array tags: the crash fallback must never crash itself', () => {
     expect(getReportTargetIds({ tags: null as unknown as string[][] }))
       .toEqual({ eventId: undefined, pubkey: undefined });
