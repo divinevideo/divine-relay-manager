@@ -20,7 +20,7 @@ const AUTHOR_CHECK_LIMIT_MS = 15_000;
 // active-case lookup hold pubkeys in lowercase, so the account actions and
 // the Age Review hand-off must not carry the tag's own spelling. The p tag is
 // chosen as the queue chooses one (#160).
-function getReportedPubkey(event: NostrEvent): string | null {
+function getReportedPubkey(event: NostrEvent): string | null | undefined {
   return getReportTagId(event, 'p');
 }
 

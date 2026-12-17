@@ -663,9 +663,9 @@ export function EventsList({ relayUrl }: EventsListProps) {
         // reporter's client can spell an id in uppercase (#315), and relay
         // events carry it lowercase.
         const eventId = getReportTagId(report, 'e');
-        if (eventId !== null) eventIds.add(eventId);
+        if (typeof eventId === 'string') eventIds.add(eventId);
         const pubkey = getReportTagId(report, 'p');
-        if (pubkey !== null) pubkeys.add(pubkey);
+        if (typeof pubkey === 'string') pubkeys.add(pubkey);
       }
     }
     return { reportedEventIds: eventIds, reportedPubkeys: pubkeys };

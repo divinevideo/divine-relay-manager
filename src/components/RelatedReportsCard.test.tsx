@@ -178,8 +178,9 @@ describe('RelatedReportsCard', () => {
   });
 
   it('does not count a report whose first p tag is another account', async () => {
-    // The target is the first p tag; the read returns the report only because
-    // a later p tag names this account.
+    // The target is the first p tag holding a valid id, here another
+    // account's; the read returns the report only because a later p tag names
+    // this account.
     const other: NostrEvent = { ...userReport(1), tags: [['p', 'f'.repeat(64)], ['p', USER]] };
     fetchReportsByTarget.mockResolvedValue({ events: [other, userReport(2)], truncated: false });
     renderCard();

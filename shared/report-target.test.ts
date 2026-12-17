@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, expectTypeOf } from 'vitest';
 import { getReportTagId, getReportTarget, getReportTargetIds, getWrittenReportTarget, reportTargetKey } from './report-target';
 
 const E = 'e'.repeat(64);
@@ -99,6 +99,11 @@ describe('getReportTagId', () => {
   it('falls back to the first tag of that name as written when none is valid', () => {
     expect(getReportTagId({ tags: [['p', 'junk'], ['p']] }, 'p')).toBe('junk');
     expect(getReportTagId({ tags: [['p'], ['p', 'junk']] }, 'p')).toBeUndefined();
+  });
+
+  it('declares the undefined a valueless tag gives', () => {
+    // Checked by the type-checker (tsconfig.shared.test.json), not at runtime.
+    expectTypeOf(getReportTagId).returns.toEqualTypeOf<string | null | undefined>();
   });
 
   it('is null when the report has no tag of that name', () => {

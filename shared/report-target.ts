@@ -60,8 +60,9 @@ export function getReportTag(event: { tags?: unknown }, name: 'e' | 'p'): string
 // The post (`e`) or account (`p`) a report names, by the same rule as its
 // target: for the pane's reported account, its tag fallback and the Events
 // list's reported sets, so none of them reads a different tag than the queue.
-// Lowercased when a 64-hex id, else as written; null with no tag of that name.
-export function getReportTagId(event: { tags?: unknown }, name: 'e' | 'p'): string | null {
+// Lowercased when a 64-hex id, else as written; undefined when that tag has no
+// value; null with no tag of that name.
+export function getReportTagId(event: { tags?: unknown }, name: 'e' | 'p'): string | null | undefined {
   const tag = getReportTag(event, name);
   if (!tag) return null;
   return canonicalHex64(tag[1]) ?? tag[1];
