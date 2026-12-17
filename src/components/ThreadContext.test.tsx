@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { ThreadContext } from './ThreadContext';
+import { nip19 } from 'nostr-tools';
 import { RELAY_PROFILE_BADGE } from '@/lib/constants';
 
 // Author metadata is useAuthor's concern (tested elsewhere); stub it so these
@@ -222,5 +223,24 @@ describe('ThreadContext relay-profile globe (#132)', () => {
     authorState.result = { data: undefined, isLoading: true };
     renderThread({ replies: [], reportedPubkey: REPORTED_USER });
     expect(screen.queryByRole('img', { name: RELAY_PROFILE_BADGE.absent.label })).not.toBeInTheDocument();
+  });
+});
+
+// With the post unavailable, the card lists what the report's own tags say.
+// The account shown is the one the queue and the pane read (#160): the first
+// valid p tag, else the first p tag as written.
+describe('ThreadContext report-tag fallback account', () => {
+  const PK = 'cd'.repeat(32);
+  const npub = nip19.npubEncode(PK);
+
+  it('shows the valid p tag when a valueless one comes first', () => {
+    renderThread({ reportedEvent: null, reportTags: [['e', 'ab'.repeat(32)], ['p'], ['p', PK]] });
+    expect(screen.getByText('Account named in report:')).toBeInTheDocument();
+    expect(screen.getByText(npub)).toBeInTheDocument();
+  });
+
+  it('shows a lone malformed p tag as written', () => {
+    renderThread({ reportedEvent: null, reportTags: [['e', 'ab'.repeat(32)], ['p', 'not-a-key'], ['p']] });
+    expect(screen.getByText('not-a-key')).toBeInTheDocument();
   });
 });

@@ -34,14 +34,29 @@ export function getReportTarget(event: { tags?: unknown }): ReportTarget | null 
 // exactly, so a read never fetches a spelling it did not ask for (see
 // hexTagFilterValues; a mixed-case tag is never asked for).
 export function getWrittenReportTarget(event: { tags?: unknown }): ReportTarget | null {
-  const tags = Array.isArray(event.tags) ? (event.tags as string[][]) : [];
   for (const [name, type] of [['e', 'event'], ['p', 'pubkey']] as const) {
-    const named = tags.filter(t => Array.isArray(t) && t[0] === name);
-    if (named.length === 0) continue;
-    const valid = named.find(t => canonicalHex64(t[1]) !== null);
-    return { type, value: (valid ?? named[0])[1] };
+    const tag = chosenTag(event, name);
+    if (tag) return { type, value: tag[1] };
   }
   return null;
+}
+
+// The tag of that name a report is read by: the first holding a valid 64-hex
+// id, else the first of that name.
+function chosenTag(event: { tags?: unknown }, name: 'e' | 'p'): string[] | undefined {
+  const tags = Array.isArray(event.tags) ? (event.tags as string[][]) : [];
+  const named = tags.filter(t => Array.isArray(t) && t[0] === name);
+  return named.find(t => canonicalHex64(t[1]) !== null) ?? named[0];
+}
+
+// The post (`e`) or account (`p`) a report names, by the same rule as its
+// target: for the pane's reported account, its tag fallback and the Events
+// list's reported sets, so none of them reads a different tag than the queue.
+// Lowercased when a 64-hex id, else as written; null with no tag of that name.
+export function getReportTagId(event: { tags?: unknown }, name: 'e' | 'p'): string | null {
+  const tag = chosenTag(event, name);
+  if (!tag) return null;
+  return canonicalHex64(tag[1]) ?? tag[1];
 }
 
 // A kind-1984 report's target ids: the first e/p tag values that are

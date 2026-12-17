@@ -9,9 +9,8 @@ import { useThread } from "@/hooks/useThread";
 import { useUserStats } from "@/hooks/useUserStats";
 import { useAppContext } from "@/hooks/useAppContext";
 import type { NostrEvent } from "@nostrify/nostrify";
-import { getReportTarget } from "../../shared/report-target";
+import { getReportTagId, getReportTarget } from "../../shared/report-target";
 import { rememberPostAuthor, usePostAuthor } from "@/lib/postAuthors";
-import { canonicalHex64 } from "../../shared/hex-id";
 
 // How long the pane waits to learn who wrote the post before it says it
 // couldn't. Some of the reads have no time limit of their own.
@@ -19,11 +18,10 @@ const AUTHOR_CHECK_LIMIT_MS = 15_000;
 
 // Lowercased when it is a 64-character hex id (#316): cases and the
 // active-case lookup hold pubkeys in lowercase, so the account actions and
-// the Age Review hand-off must not carry the tag's own spelling.
+// the Age Review hand-off must not carry the tag's own spelling. The p tag is
+// chosen as the queue chooses one (#160).
 function getReportedPubkey(event: NostrEvent): string | null {
-  const pTag = event.tags.find(t => t[0] === 'p');
-  if (pTag) return canonicalHex64(pTag[1]) ?? pTag[1];
-  return null;
+  return getReportTagId(event, 'p');
 }
 
 function getRelayHint(event: NostrEvent): string | undefined {

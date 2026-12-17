@@ -364,13 +364,19 @@ describe('EventsList profile row', () => {
 // A report's tag is reporter-written and can spell its target in uppercase
 // (#315); relay events carry the lowercase id, so the tag is lowercased.
 describe('EventsList "Has reports" filter', () => {
+  // The report names the post the queue would group it under (#160): the first
+  // valid e tag, even after a valueless or malformed one.
   it.each([
-    ['lowercase (control)', (id: string) => id],
-    ['uppercase', (id: string) => id.toUpperCase()],
-  ])('counts a report that spells the event in %s', async (_label, spell) => {
+    ['lowercase (control)', (id: string) => [['e', id, 'spam']]],
+    ['uppercase', (id: string) => [['e', id.toUpperCase(), 'spam']]],
+    ['after a valueless e tag', (id: string) => [['e'], ['e', id, 'spam']]],
+    ['after a malformed e tag', (id: string) => [['e', 'junk'], ['e', id, 'spam']]],
+    // The reported post's author is 'cd'.repeat(32): an account report counts too.
+    ['by its author, after a valueless p tag', () => [['p'], ['p', 'cd'.repeat(32), 'spam']]],
+  ])('counts a report that names the event %s', async (_label, tagsFor) => {
     const reported = event({ id: 'ab'.repeat(32), pubkey: 'cd'.repeat(32), kind: 34236, content: 'reported post' });
     const quiet = event({ id: '12'.repeat(32), pubkey: '34'.repeat(32), kind: 34236, content: 'quiet post' });
-    const report = event({ id: '9'.repeat(64), kind: 1984, pubkey: '5'.repeat(64), tags: [['e', spell(reported.id), 'spam']] });
+    const report = event({ id: '9'.repeat(64), kind: 1984, pubkey: '5'.repeat(64), tags: tagsFor(reported.id) });
     relayQuery.fn.mockImplementation(async (filters: NostrFilter[]) => {
       const f = filters[0] ?? {};
       if (f.kinds?.includes(1984)) return [report];

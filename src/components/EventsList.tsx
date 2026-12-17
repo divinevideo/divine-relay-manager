@@ -55,7 +55,7 @@ import {
 } from "lucide-react";
 import { NoRelayProfileIcon } from "@/components/NoRelayProfileIcon";
 import type { NostrEvent } from "@nostrify/nostrify";
-import { canonicalHex64 } from "../../shared/hex-id";
+import { getReportTagId } from "../../shared/report-target";
 
 interface EventsListProps {
   relayUrl: string;
@@ -659,12 +659,13 @@ export function EventsList({ relayUrl }: EventsListProps) {
     const pubkeys = new Set<string>();
     if (allReports) {
       for (const report of allReports) {
-        // A reporter's client can spell the id in uppercase (#315); relay
+        // The post and account the queue reads (#160), lowercased: a
+        // reporter's client can spell an id in uppercase (#315), and relay
         // events carry it lowercase.
-        const eTag = report.tags.find(t => t[0] === 'e');
-        if (eTag) eventIds.add(canonicalHex64(eTag[1]) ?? eTag[1]);
-        const pTag = report.tags.find(t => t[0] === 'p');
-        if (pTag) pubkeys.add(canonicalHex64(pTag[1]) ?? pTag[1]);
+        const eventId = getReportTagId(report, 'e');
+        if (eventId !== null) eventIds.add(eventId);
+        const pubkey = getReportTagId(report, 'p');
+        if (pubkey !== null) pubkeys.add(pubkey);
       }
     }
     return { reportedEventIds: eventIds, reportedPubkeys: pubkeys };

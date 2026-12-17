@@ -7,6 +7,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { useReportContext } from './useReportContext';
+import { consolidateReports } from '@/lib/consolidateReports';
+import { getReportTargetIds } from '../../shared/report-target';
 
 vi.mock('@/hooks/useAppContext', () => ({ useAppContext: () => ({ config: { apiUrl: 'https://api.example.test' } }) }));
 // What the thread read holds right now: a post, a read that found none, or no read.
@@ -226,5 +228,36 @@ describe('useReportContext reported account on a banned post', () => {
   it('asks for the banned post once the thread read finds none', () => {
     renderHook(() => useReportContext(postReport), { wrapper });
     expect(bannedState.asked).toBe(true);
+  });
+});
+
+// Issue #160's acceptance: the queue, the report pane and the crash fallback
+// name the same post and account for a report, hostile shapes included. The
+// queue groups by consolidateReports' target and author; the pane reads this
+// hook; the fallback reads getReportTargetIds.
+describe('the queue, the report pane and the crash fallback agree on a report', () => {
+  const ID = 'ab'.repeat(32);
+  const PK = 'cd'.repeat(32);
+
+  it.each([
+    ['["e"] then a valid e', [['e'], ['e', ID]]],
+    ['["e", ""] then a valid e', [['e', ''], ['e', ID]]],
+    ['["e"] then a valid p', [['e'], ['p', PK]]],
+    ['every tag valueless', [['e'], ['p']]],
+    ['a valid e, ["p"], then a valid p', [['e', ID], ['p'], ['p', PK]]],
+  ])('for %s', (_shape, tags) => {
+    const hostile: NostrEvent = { ...report, tags };
+    const [group] = consolidateReports([hostile]);
+    const { result } = renderHook(() => useReportContext(hostile), { wrapper });
+    const ids = getReportTargetIds(hostile);
+
+    // The post: the queue's group, the pane's target and the fallback's row.
+    expect(result.current.target).toEqual(group.target);
+    expect(group.target.type).toBe('event');
+    expect(group.target.value).toBe(ids.eventId?.toLowerCase());
+    // The account: the pane's reported user, the group's author and the
+    // fallback's row (no post was read, so the pane falls back to the tag).
+    expect(result.current.reportedUser.pubkey ?? undefined).toBe(ids.pubkey?.toLowerCase());
+    expect(group.authorPubkey).toBe(ids.pubkey?.toLowerCase());
   });
 });

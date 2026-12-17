@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { getReportTarget, getReportTargetIds, getWrittenReportTarget, reportTargetKey } from './report-target';
+import { getReportTagId, getReportTarget, getReportTargetIds, getWrittenReportTarget, reportTargetKey } from './report-target';
 
 const E = 'e'.repeat(64);
 const P = 'p'.repeat(64);
@@ -85,6 +85,25 @@ describe('getReportTarget prefers a valid id within the tag type (#160)', () => 
       expect(target?.type).toBe('event');
       expect(target?.value).toBe(ids.eventId?.toLowerCase());
     }
+  });
+});
+
+describe('getReportTagId', () => {
+  const ID = 'ab'.repeat(32);
+
+  it('takes the first valid id among the tags of that name, lowercased', () => {
+    expect(getReportTagId({ tags: [['e', ID], ['p'], ['p', ID.toUpperCase()]] }, 'p')).toBe(ID);
+    expect(getReportTagId({ tags: [['p', ID], ['e', 'junk'], ['e', ID]] }, 'e')).toBe(ID);
+  });
+
+  it('falls back to the first tag of that name as written when none is valid', () => {
+    expect(getReportTagId({ tags: [['p', 'junk'], ['p']] }, 'p')).toBe('junk');
+    expect(getReportTagId({ tags: [['p'], ['p', 'junk']] }, 'p')).toBeUndefined();
+  });
+
+  it('is null when the report has no tag of that name', () => {
+    expect(getReportTagId({ tags: [['e', ID]] }, 'p')).toBeNull();
+    expect(getReportTagId({}, 'e')).toBeNull();
   });
 });
 
