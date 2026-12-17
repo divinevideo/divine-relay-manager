@@ -166,11 +166,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // toast. Mirrors UserActions.logAudit.
   // Detached audit write. `act` is the api bound to the moderator's login when
   // the action started, so a logout or switch mid-request can't retarget it.
-  // Never blocks the action. The promise it returns never rejects.
+  // Never blocks the action. The promise it returns resolves to whether the
+  // row was written, and never rejects.
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
-  ): Promise<void> =>
+  ): Promise<boolean> =>
     // Started from a resolved promise so that even a synchronous throw lands in
     // the catch below rather than failing the action.
     Promise.resolve().then(() => act.logDecision(params))
@@ -181,16 +182,19 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
         // report feeds by the same decisions, so all of them need refreshing
         // or the target stays listed until the next poll.
         invalidateResolutionState(queryClient);
+        return true;
       })
       .catch((e) => {
         console.warn('[ReportDetail] audit log failed', e);
         toast({ title: 'Action applied; audit log not recorded' });
+        return false;
       });
 
   // A recent-post delete's audit write, by post id, for its Undo to wait on:
   // the decision log reads the newest row, so the delete's row must land
-  // before the undo's restore_event row.
-  const deleteAuditWrites = useRef(new Map<string, Promise<void>>());
+  // before the undo's restore_event row. Resolves to whether every one was
+  // written.
+  const deleteAuditWrites = useRef(new Map<string, Promise<boolean>>());
 
   const { config } = useAppContext();
   const navigate = useNavigate();
@@ -1498,13 +1502,24 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 const act = api.asModerator(getModeratorToken()); // take the login at the click
                 await act.deleteEvent(eventId, 'Deleted from report review');
                 markBannedEventStale(eventId);
-                deleteAuditWrites.current.set(eventId, logAudit(act, {
+                // Chained after an earlier delete's write of the same post, so
+                // the Undo waits for both. Dropped once settled, unless a
+                // later delete has replaced it.
+                const earlierWrite = deleteAuditWrites.current.get(eventId);
+                const write = logAudit(act, {
                   targetType: 'event',
                   targetId: eventId,
                   action: 'delete_event',
                   reason: 'Deleted from report review',
                   reportId: report?.id,
-                }));
+                });
+                const writes = earlierWrite
+                  ? Promise.all([earlierWrite, write]).then(([earlier, latest]) => earlier && latest)
+                  : write;
+                deleteAuditWrites.current.set(eventId, writes);
+                void writes.then(() => {
+                  if (deleteAuditWrites.current.get(eventId) === writes) deleteAuditWrites.current.delete(eventId);
+                });
                 toast({
                   title: "Event deleted",
                   description: "The event has been removed from the relay.",
@@ -1529,11 +1544,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         });
                         return;
                       }
+                      rereadRestoredPost(eventId);
                       // After the delete's row (logAudit never rejects), and
                       // awaited rather than left to logAudit: the app shows one
                       // toast at a time, so its own audit toast would replace
                       // this result's. The restore stands if the write fails.
-                      await deleteAuditWrites.current.get(eventId);
+                      const deleteRecorded = (await deleteAuditWrites.current.get(eventId)) !== false;
                       let auditRecorded = true;
                       try {
                         await undo.logDecision({
@@ -1547,16 +1563,20 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         auditRecorded = false;
                         console.warn('[ReportDetail] undo audit log failed', error);
                       }
-                      rereadRestoredPost(eventId);
+                      // The delete's own warning toast is replaced by this one.
+                      const deleteNote = deleteRecorded
+                        ? {}
+                        : { description: 'Earlier delete not recorded in the audit log' };
                       // Re-reads the decision log and resolution state, now that
                       // the row has been written.
                       handleActionComplete();
                       toast(result.recorded === true && result.reconciled !== false
-                        ? { title: withAuditNote("Event restored", auditRecorded) }
+                        ? { title: withAuditNote("Event restored", auditRecorded), ...deleteNote }
                         : {
                             title: withAuditNote(result.recorded === true
                               ? "Restore recorded; final relay state uncertain"
                               : "Restore applied but not recorded", auditRecorded),
+                            ...deleteNote,
                             variant: "destructive",
                           });
                     }}>
