@@ -21,7 +21,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useToast } from "@/hooks/useToast";
+import { getToasts, useToast } from "@/hooks/useToast";
 import { ToastAction } from "@/components/ui/toast";
 import { useReportContext } from "@/hooks/useReportContext";
 import { isRepostKind, looksLikeEventCopy, verifiedRepostedEvent } from "@/lib/nip18";
@@ -57,7 +57,9 @@ import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useAppContext } from "@/hooks/useAppContext";
 import { historyCount } from "@/lib/historyCount";
 import { overflowLine } from "@/lib/overflowLine";
-import { invalidateResolutionState } from "@/lib/queueInvalidation";
+import { invalidateDecisionReads, invalidateResolutionState } from "@/lib/queueInvalidation";
+import { pendingEventAudit, queueEventAudit } from "@/lib/eventAuditQueue";
+import { showLateResult } from "@/lib/lateResultToast";
 import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
@@ -84,6 +86,7 @@ import { canonicalHex64 } from "../../shared/hex-id";
 import type { ReportTarget } from "../../shared/report-target";
 import { toUtcIso } from "../../shared/age-review";
 import { handledBeforeBanText, type HandledBeforeView } from "@/lib/reportResolution";
+import { withAuditNote } from "@/lib/auditNote";
 import type { NostrEvent } from "@nostrify/nostrify";
 
 function getKindLabel(kind: number): string {
@@ -165,25 +168,24 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // toast. Mirrors UserActions.logAudit.
   // Detached audit write. `act` is the api bound to the moderator's login when
   // the action started, so a logout or switch mid-request can't retarget it.
-  // Never blocks the action.
+  // Never blocks the action. The promise it returns resolves to whether the
+  // row was written, and never rejects.
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
-  ) =>
+    notifyFailure = true,
+  ): Promise<boolean> =>
     // Started from a resolved promise so that even a synchronous throw lands in
     // the catch below rather than failing the action.
-    void Promise.resolve().then(() => act.logDecision(params))
+    Promise.resolve().then(() => act.logDecision(params))
       .then(() => {
-        queryClient.invalidateQueries({ queryKey: ['decisions'] });
-        // The queue reads its resolved set from the resolution-state
-        // projection, not the decision log, and the worker filters both
-        // report feeds by the same decisions, so all of them need refreshing
-        // or the target stays listed until the next poll.
-        invalidateResolutionState(queryClient);
+        void invalidateDecisionReads(queryClient);
+        return true;
       })
       .catch((e) => {
         console.warn('[ReportDetail] audit log failed', e);
-        toast({ title: 'Action applied; audit log not recorded' });
+        if (notifyFailure) toast({ title: 'Action applied; audit log not recorded' });
+        return false;
       });
 
   const { config } = useAppContext();
@@ -771,8 +773,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // Content identifies itself so the pane can refresh banned-event reads.
   const handleActionComplete = (change?: UserActionChange) => {
     queryClient.invalidateQueries({ queryKey: ['banned-users'] });
-    queryClient.invalidateQueries({ queryKey: ['decisions'] });
-    invalidateResolutionState(queryClient);
+    void invalidateDecisionReads(queryClient);
     queryClient.invalidateQueries({ queryKey: ['media-status'] });
     // Reflect any ticket the action auto-closed so the panel flips to "Closed ✓".
     queryClient.invalidateQueries({ queryKey: ['linked-tickets'] });
@@ -1492,24 +1493,55 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 const act = api.asModerator(getModeratorToken()); // take the login at the click
                 await act.deleteEvent(eventId, 'Deleted from report review');
                 markBannedEventStale(eventId);
-                logAudit(act, {
-                  targetType: 'event',
-                  targetId: eventId,
-                  action: 'delete_event',
-                  reason: 'Deleted from report review',
-                  reportId: report?.id,
+                // Enqueued as soon as the delete applies (eventAuditQueue).
+                // Only the newest action shows its result; a failed write is
+                // carried forward until the latest action can show it.
+                void queueEventAudit(queryClient, config.apiUrl, eventId, async (earlierRecorded, isLatest) => {
+                  const recorded = await logAudit(act, {
+                    targetType: 'event',
+                    targetId: eventId,
+                    action: 'delete_event',
+                    reason: 'Deleted from report review',
+                    reportId: report?.id,
+                  }, false);
+                  const allRecorded = earlierRecorded && recorded;
+                  if (!allRecorded && isLatest()) {
+                    const earlierNote = earlierRecorded ? '' : 'Earlier action not recorded in the audit log';
+                    // Keep the current delete's Undo available while its toast
+                    // is open, even if an earlier action missed its row.
+                    const own = shown && getToasts().find(t => t.id === shown.id && t.open);
+                    if (own) {
+                      // Built on the toast as it is now: it may carry another
+                      // post's warning (showLateResult), which must stay.
+                      shown.update({
+                        id: shown.id,
+                        title: withAuditNote('Event deleted', recorded),
+                        description: [own.description, earlierNote].filter(Boolean).join(' '),
+                      });
+                    } else {
+                      showLateResult(toast, eventId, {
+                        title: recorded ? earlierNote : 'Action applied; audit log not recorded',
+                        ...(!recorded && earlierNote ? { description: earlierNote } : {}),
+                      }, true);
+                    }
+                  }
+                  return allRecorded;
                 });
-                toast({
+                const shown = toast({
                   title: "Event deleted",
                   description: "The event has been removed from the relay.",
                   action: (
-                    <ToastAction altText="Undo delete" onClick={async () => {
+                    // data-event-id: a late warning about another post says so (showLateResult).
+                    <ToastAction altText="Undo delete" data-event-id={eventId} onClick={async () => {
                       // The undo is its own action, by whoever clicks it.
                       // Only the restore call is guarded: a throw from the success
                       // handling below must not be reported as a failed restore.
+                      // Taken at the click: once it settles, its entry is dropped.
+                      const deleteWrites = pendingEventAudit(queryClient, config.apiUrl, eventId);
+                      let undo: ModeratorApi;
                       let result: Awaited<ReturnType<ModeratorApi['restoreEvent']>>;
                       try {
-                        const undo = api.asModerator(getModeratorToken()); // take the login at the click
+                        undo = api.asModerator(getModeratorToken()); // take the login at the click
                         result = await undo.restoreEvent(eventId, 'Deletion undone by moderator');
                       } catch (error) {
                         // Without this the rejection is unhandled and the moderator
@@ -1523,15 +1555,46 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         return;
                       }
                       rereadRestoredPost(eventId);
-                      handleActionComplete();
-                      toast(result.recorded === true && result.reconciled !== false
-                        ? { title: "Event restored" }
-                        : {
-                            title: result.recorded === true
-                              ? "Restore recorded; final relay state uncertain"
-                              : "Restore applied but not recorded",
-                            variant: "destructive",
+                      // Reserve the restore row before waiting for earlier
+                      // deletes, so a later delete cannot overtake it.
+                      await queueEventAudit(queryClient, config.apiUrl, eventId, async (earlierRecorded, isLatest) => {
+                        const priorRecorded = earlierRecorded && (await deleteWrites) !== false;
+                        let auditRecorded = true;
+                        try {
+                          await undo.logDecision({
+                            targetType: 'event',
+                            targetId: eventId,
+                            action: 'restore_event',
+                            reason: 'Deletion undone by moderator',
+                            reportId: report?.id,
                           });
+                        } catch (error) {
+                          auditRecorded = false;
+                          console.warn('[ReportDetail] undo audit log failed', error);
+                        }
+                        // Re-read the decision log and resolution state after
+                        // the row lands, even if there is a newer action.
+                        handleActionComplete();
+                        // The result waited for its row, so another action's
+                        // toast may be open by now (showLateResult).
+                        if (isLatest()) {
+                          const restored = result.recorded === true && result.reconciled !== false;
+                          const priorNote = priorRecorded
+                            ? {}
+                            : { description: 'Earlier action not recorded in the audit log' };
+                          showLateResult(toast, eventId, restored
+                            ? { title: withAuditNote("Event restored", auditRecorded), ...priorNote }
+                            : {
+                                title: withAuditNote(result.recorded === true
+                                  ? "Restore recorded; final relay state uncertain"
+                                  : "Restore applied but not recorded", auditRecorded),
+                                ...priorNote,
+                                variant: "destructive",
+                              }, !(restored && auditRecorded && priorRecorded));
+                          return true;
+                        }
+                        return priorRecorded && auditRecorded;
+                      });
                     }}>
                       Undo
                     </ToastAction>
