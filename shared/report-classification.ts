@@ -1,6 +1,8 @@
 // ABOUTME: Classifies a kind-1984 report: which category it carries and whether it signals CSAM.
 // ABOUTME: Pure and tolerant of malformed tags, so the browser and worker can share one reading.
 
+import { getReportTag } from './report-target';
+
 // Categories where media should be hidden by default for moderator safety.
 export const HIGH_PRIORITY_CATEGORIES: readonly string[] = [
   'sexual_minors', 'csam', 'NS-csam',
@@ -73,11 +75,14 @@ function categoryOf(tags: string[][]): string {
   const otherLabel = tags.find(t => t[0] === 'l' && t[2] !== NOS_NAMESPACE && hasValue(t));
   if (otherLabel) return otherLabel[1];
 
-  // NIP-56 puts the report type on the target tag.
-  const eType = tags.find(t => t[0] === 'e')?.[2];
-  if (isReportType(eType)) return eType;
-  const pType = tags.find(t => t[0] === 'p')?.[2];
-  if (isReportType(pType)) return pType;
+  // NIP-56 puts the report type on the target tag. Read it from the tag the
+  // target comes from (#160), then from the first tag of that name, so a
+  // malformed tag before the target cannot hide a high-priority type.
+  for (const name of ['e', 'p'] as const) {
+    const type = [getReportTag({ tags }, name), tags.find(t => t[0] === name)]
+      .map(t => t?.[2]).find(isReportType);
+    if (type) return type;
+  }
 
   return 'other';
 }
@@ -105,6 +110,8 @@ export function classifyReport(event: { tags?: unknown; content?: unknown }): Re
 // age-review case creation on this function, so the UI and the worker read
 // the same value. Its auto-hide category is separate and prefers a CSAM
 // category found anywhere in the tags.
+// It reads the first e and p tags, not the target's (#160), because
+// ReportWatcher gates on it and the worker's automatic readers stay there.
 // TODO(#322): move ReportWatcher onto classifyReport
 export function ageReviewCategory(event: { tags?: unknown }): string {
   const tags = tagList(event);

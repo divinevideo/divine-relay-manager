@@ -202,12 +202,14 @@ function ReportTagsFallback({ reportTags, targetEventId }: { reportTags?: string
   if (!reportTags || reportTags.length === 0) return null;
 
   // The relay hint is for the post the report names, so it comes from the
-  // tag the target came from (#160). The category marker stays on the first
-  // e tag, where shared/report-classification reads a report's category.
+  // tag the target came from (#160). The category marker takes the type in
+  // the order shared/report-classification does: the target's tag first,
+  // then the first e tag.
   const targetTag = getReportTag({ tags: reportTags }, 'e');
   const relayHint = targetTag?.[2] && (targetTag[2].startsWith('wss://') || targetTag[2].startsWith('ws://')) ? targetTag[2] : null;
   const eTag = reportTags.find(t => t[0] === 'e');
-  const marker = eTag?.[2] && !eTag[2].startsWith('ws') ? eTag[2] : eTag?.[3];
+  const markerOf = (t: string[] | undefined) => t?.[2] && !t[2].startsWith('ws') ? t[2] : t?.[3];
+  const marker = markerOf(targetTag) || markerOf(eTag);
   // Chosen as the queue chooses a report's account (#160).
   const reportedPubkey = getReportTagId({ tags: reportTags }, 'p');
 

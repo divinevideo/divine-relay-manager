@@ -220,6 +220,16 @@ describe('ReportDetail for an old-build CSAM report', () => {
   });
 });
 
+// The report type sits on the target's e tag (#160). A malformed e tag before
+// it must not let the post open with its media showing.
+describe('ReportDetail on a report whose type is on its target tag', () => {
+  it('hides media and the account images when a bare e tag comes before the target', () => {
+    renderDetail(makeReport([['e'], ['e', E, 'sexual_minors'], ['p', P]], 'bad'));
+    expect(screen.getAllByTestId('media').every(m => m.dataset.show === 'false')).toBe(true);
+    expect(screen.getByTestId('profile-card').dataset.hide).toBe('true');
+  });
+});
+
 describe('ReportDetail when not all of the target reports may be loaded', () => {
   // A target opened from resolved history pages holds only the reports on the
   // pages loaded so far; a CSAM-signal one may sit on a page that is not.

@@ -255,3 +255,18 @@ describe('ThreadContext report-tag fallback relay hint', () => {
     expect(screen.queryByText('wss://a.example')).not.toBeInTheDocument();
   });
 });
+
+// The card's category reads as the report's category does (#160): the type on
+// the target's e tag, else the type on the first e tag.
+describe('ThreadContext report-tag fallback category', () => {
+  const ID = 'ab'.repeat(32);
+  it.each([
+    { name: 'a bare e before the target', tags: [['e'], ['e', ID, 'sexual_minors']], shown: 'sexual_minors', hidden: undefined },
+    { name: 'a typed malformed e before the target', tags: [['e', 'junk', 'spam'], ['e', ID, 'sexual_minors']], shown: 'sexual_minors', hidden: 'spam' },
+    { name: 'a type only on a malformed first e', tags: [['e', 'junk', 'sexual_minors'], ['e', ID]], shown: 'sexual_minors', hidden: undefined },
+  ])('shows $shown for $name', ({ tags, shown, hidden }) => {
+    renderThread({ reportedEvent: null, reportTags: tags });
+    expect(screen.getByText(shown)).toBeInTheDocument();
+    if (hidden) expect(screen.queryByText(hidden)).not.toBeInTheDocument();
+  });
+});

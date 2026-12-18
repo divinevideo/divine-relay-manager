@@ -238,6 +238,24 @@ describe('reportCategory', () => {
   });
 });
 
+// NIP-56 puts the report type on the target tag, and the target is the first
+// tag of its type holding a valid id (#160). A malformed tag before it must not
+// hide a high-priority type: the pane gates media on this category.
+describe('the report type on the target tag', () => {
+  it.each([
+    { name: 'a bare e before the target', tags: [['e'], ['e', E, 'sexual_minors'], ['p', P]], category: 'sexual_minors' },
+    { name: 'an empty e before the target', tags: [['e', ''], ['e', E, 'sexual_minors'], ['p', P]], category: 'sexual_minors' },
+    { name: 'a bare p before the target', tags: [['p'], ['p', P, 'NS-underageUser']], category: 'NS-underageUser' },
+    // The target's type wins over a type on a malformed tag before it.
+    { name: 'a typed malformed e before the target', tags: [['e', 'junk', 'spam'], ['e', E, 'sexual_minors'], ['p', P]], category: 'sexual_minors' },
+    // The first tag of that name is still read when the target's tag has no type.
+    { name: 'the type on a malformed first e', tags: [['e', 'junk', 'sexual_minors'], ['e', E]], category: 'sexual_minors' },
+  ])('reads $category for $name', ({ tags, category }) => {
+    expect(reportCategory({ tags })).toBe(category);
+    expect(classifyReport({ tags, content: '' }).category).toBe(category);
+  });
+});
+
 describe('ageReviewCategory', () => {
   it('takes the first Divine label, in the worker order', () => {
     expect(ageReviewCategory({
