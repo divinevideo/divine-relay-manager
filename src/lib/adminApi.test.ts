@@ -1926,6 +1926,48 @@ describe('adminApi', () => {
     });
   });
 
+  describe('decisions on a list address', () => {
+    // Not hex, and a d tag may hold anything: it has to survive as one path
+    // segment, escaped exactly once.
+    const address = `30005:${'1'.repeat(64)}:a/b?c#d%e f`;
+
+    it('encodes an address in the decisions path', async () => {
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ success: true, deleted: 1 }) });
+
+      await deleteDecisions(API_URL, address, 'address');
+
+      expect(mockFetch.mock.calls[0][0]).toBe(
+        `${API_URL}/api/decisions/${encodeURIComponent(address)}?targetType=address`,
+      );
+    });
+
+    it('reads an address under its target type, escaped once', async () => {
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ success: true, decisions: [] }) });
+
+      await getDecisions(API_URL, address, 'address');
+
+      expect(mockFetch.mock.calls[0][0]).toBe(
+        `${API_URL}/api/decisions/${encodeURIComponent(address)}?targetType=address`,
+      );
+    });
+
+    it('leaves a read with no target type as before', async () => {
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ success: true, decisions: [] }) });
+
+      await getDecisions(API_URL, 'event123');
+
+      expect(mockFetch.mock.calls[0][0]).toBe(`${API_URL}/api/decisions/event123`);
+    });
+
+    it('logs an address decision', async () => {
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ success: true }) });
+
+      await logDecision(API_URL, { targetType: 'address', targetId: address, action: 'dismissed' });
+
+      expect(JSON.parse(mockFetch.mock.calls[0][1].body)).toMatchObject({ targetType: 'address', targetId: address });
+    });
+  });
+
   describe('extractMediaHashes', () => {
     it('should extract sha256 from x tags', () => {
       const tags = [
@@ -2758,6 +2800,26 @@ describe('adminApi', () => {
 
     it('throws when a label target has no date, rather than dropping it', async () => {
       mockFetchOnce({ success: true, targets: [{ type: 'event', value: 'c'.repeat(64) }], truncated: false, oldest_covered: null });
+
+      await expect(fetchResolutionLabelTargets(API_URL)).rejects.toThrow('no date');
+    });
+
+    it("keeps a label target's listAt, the newest label from before the cutoff", async () => {
+      const target = { type: 'event', value: 'c'.repeat(64), at: 1_799_000_000, listAt: 1_759_999_000 };
+      mockFetchOnce({ success: true, targets: [target], truncated: false, oldest_covered: null });
+
+      const result = await fetchResolutionLabelTargets(API_URL);
+
+      expect(result.targets).toEqual([target]);
+    });
+
+    it('throws when a label target has a listAt that is not a date', async () => {
+      mockFetchOnce({
+        success: true,
+        targets: [{ type: 'event', value: 'c'.repeat(64), at: 1_799_000_000, listAt: 'soon' }],
+        truncated: false,
+        oldest_covered: null,
+      });
 
       await expect(fetchResolutionLabelTargets(API_URL)).rejects.toThrow('no date');
     });

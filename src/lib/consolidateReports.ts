@@ -3,7 +3,8 @@
 
 import type { NostrEvent } from '@nostrify/nostrify';
 import { getReportCategory, getReportTargetIds } from '@/lib/constants';
-import { getReportTarget, reportTargetKey, type ReportTarget } from '../../shared/report-target';
+import { getGroupTarget, reportTargetKey, type ReportTarget } from '../../shared/report-target';
+import { parseListAddress } from '../../shared/list-report';
 
 export interface ConsolidatedReport {
   target: ReportTarget;
@@ -12,8 +13,9 @@ export interface ConsolidatedReport {
   reporters: string[];
   latestReport: NostrEvent;
   oldestReport: NostrEvent;
-  // The reported author (report `p` tag), used to cross-resolve an event-scoped
-  // report when its author has been banned. Undefined if no valid `p` tag.
+  // The reported author (report `p` tag; for a list, its address's author), used
+  // to cross-resolve an event-scoped report when its author has been banned.
+  // Undefined if no valid `p` tag.
   authorPubkey?: string;
 }
 
@@ -25,7 +27,7 @@ export function consolidateReports(reports: NostrEvent[]): ConsolidatedReport[] 
   const reportersSeen = new Map<string, Set<string>>();
 
   for (const report of reports) {
-    const target = getReportTarget(report);
+    const target = getGroupTarget(report);
     if (!target) continue;
 
     const key = reportTargetKey(target);
@@ -75,6 +77,12 @@ export function consolidateReports(reports: NostrEvent[]): ConsolidatedReport[] 
   // a casing difference is not a false disagreement; undefined when any author is
   // missing or the reports conflict, in which case the group is never cross-resolved.
   for (const consolidated of byTarget.values()) {
+    // A list's address names its author outright, so no report's p tag is needed
+    // or trusted for it. (The group key is a canonical address, so it parses.)
+    if (consolidated.target.type === 'address') {
+      consolidated.authorPubkey = parseListAddress(consolidated.target.value)?.pubkey;
+      continue;
+    }
     const authors = consolidated.reports.map(r => getReportTargetIds(r).pubkey);
     const uniqueAuthors = new Set(authors.filter((p): p is string => !!p).map(p => p.toLowerCase()));
     consolidated.authorPubkey = authors.every((p): p is string => !!p) && uniqueAuthors.size === 1
@@ -97,7 +105,7 @@ export function consolidateReports(reports: NostrEvent[]): ConsolidatedReport[] 
 export function reportTargetKeys(reports: NostrEvent[]): Set<string> {
   const keys = new Set<string>();
   for (const report of reports) {
-    const target = getReportTarget(report);
+    const target = getGroupTarget(report);
     if (target) keys.add(reportTargetKey(target));
   }
   return keys;

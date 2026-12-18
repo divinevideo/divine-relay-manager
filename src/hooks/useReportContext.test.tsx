@@ -92,6 +92,15 @@ describe('useReportContext reported pubkey', () => {
     expect(result.current.reportedUser.pubkey).toBe(pubkey);
   });
 
+  it('uses the list owner for the account card when a report only names an address', () => {
+    const owner = 'cd'.repeat(32);
+    const listReport = { ...report, tags: [['a', `30005:${owner}:show`]] };
+    const { result } = renderHook(() => useReportContext(listReport, owner), { wrapper });
+
+    expect(result.current.reportedUser.pubkey).toBe(owner);
+    expect(result.current.target).toBeNull();
+  });
+
   it('leaves a p tag that is not a 64-character hex id as written', () => {
     const odd = { ...report, tags: [['p', 'Not-A-Pubkey', 'spam']] };
     const { result } = renderHook(() => useReportContext(odd), { wrapper });

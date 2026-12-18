@@ -16,6 +16,7 @@ vi.mock('@/hooks/useAppContext', () => ({
 }));
 
 const deleteDecisions = vi.hoisted(() => vi.fn());
+const getDecisions = vi.hoisted(() => vi.fn());
 const fetchResolutionState = vi.hoisted(() => vi.fn());
 const fetchResolutionLabelTargets = vi.hoisted(() => vi.fn());
 const listSuspendedPubkeys = vi.hoisted(() => vi.fn());
@@ -31,6 +32,7 @@ const searchAgeReviewCases = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/adminApi', async (orig) => ({
   ...(await orig<typeof import('@/lib/adminApi')>()),
   deleteDecisions,
+  getDecisions,
   fetchResolutionState,
   fetchResolutionLabelTargets,
   listSuspendedPubkeys,
@@ -97,6 +99,22 @@ describe('useAdminApi', () => {
     result.current.asModerator('tok').deleteDecisions('abc', 'pubkey');
 
     expect(deleteDecisions).toHaveBeenCalledWith(API_URL, 'abc', 'pubkey', { loginToken: 'tok' });
+  });
+
+  it('forwards an address target type on reopen', () => {
+    const { result } = renderHook(() => useAdminApi());
+
+    result.current.asModerator('tok').deleteDecisions('30005:x:d', 'address');
+
+    expect(deleteDecisions).toHaveBeenCalledWith(API_URL, '30005:x:d', 'address', { loginToken: 'tok' });
+  });
+
+  it('forwards the target type on a decisions read', () => {
+    const { result } = renderHook(() => useAdminApi());
+
+    result.current.getDecisions('30005:x:d', 'address');
+
+    expect(getDecisions).toHaveBeenCalledWith(API_URL, '30005:x:d', 'address');
   });
 
   it('leaves the target type undefined when the caller omits it', () => {

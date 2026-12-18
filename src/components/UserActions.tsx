@@ -11,6 +11,8 @@ import { suspendBannedEventReads, useBannedEventApiUrl } from '@/lib/bannedEvent
 import { markRestored, resetAccountContentReads, runHidingAction, useRestoreEnvironment } from '@/lib/userStatsCache';
 import { banFailureToast, banSuccessNote, refreshAfterUnconfirmedBan } from '@/lib/banFeedback';
 import { invalidateResolutionState } from '@/lib/queueInvalidation';
+import { AUDIT_NOT_RECORDED, withAuditNote } from '@/lib/auditToast';
+import { bulkJobLanded, listNotMarkedToast, recordOnSeries, settleBulkWrites, type BulkWrites } from '@/lib/seriesDecision';
 import { isTerminal, useBulkModerateJob } from '@/hooks/useBulkModerateJob';
 import { useBulkJobNotes } from '@/hooks/useBulkJobNotes';
 import { countIssues } from '../../shared/bulk-moderation';
@@ -31,7 +33,6 @@ import { UserX, UserCheck, ShieldAlert, Trash2, Pause, Play, ArrowRight, Calenda
 // Approved wording; BulkDeleteByKind keeps its own dialog-specific variant on purpose.
 const LOST_TRACK_TITLE = 'Lost track of the bulk action';
 const LOST_TRACK_BODY = 'It may still be running on the server. Wait a minute and check again before running it again.';
-const AUDIT_NOT_RECORDED = 'Action applied; audit log not recorded';
 
 // One toast for a suspend (the app shows one at a time), most important first:
 // a timer record that was not written, then a missing decision row, then plain
@@ -95,6 +96,13 @@ interface UserActionsProps {
   groupRef?: RefObject<HTMLDivElement>;
   reportTarget?: AccountActionTarget['reportTarget'];
   onActionComplete?: (change: UserActionChange) => void;
+  /**
+   * The address of the list this account's report item is about, when the host
+   * pane is a list's report item. Every action is then also recorded on the
+   * address, so the item leaves the queue whatever was done inside it. Omitted
+   * everywhere else.
+   */
+  seriesAddress?: string;
 }
 
 interface AccountActionTarget {
@@ -149,6 +157,7 @@ export function UserActions({
   groupRef,
   reportTarget,
   onActionComplete,
+  seriesAddress,
 }: UserActionsProps) {
   const { toast } = useToast();
   const api = useAdminApi();
@@ -160,6 +169,22 @@ export function UserActions({
   // The api bound to the moderator's login at bulk-job start; a logout/switch
   // during the long job must not retarget its completion audit write (#178).
   const bulkActRef = useRef<ModeratorApi>();
+  // The list address the job was started from, for the same reason.
+  const bulkSeriesRef = useRef<string>();
+  // Per account, its latest finished bulk job inside a list item and whether
+  // that job's audit and address writes have settled. Its bulk buttons stay
+  // off until they have, or a second job could start and the first one's late
+  // toast replace its result. Released only by the job that set it.
+  const [bulkWrites, setBulkWrites] = useState<BulkWrites>({});
+  // The jobs started from a list item, by the id their enqueue returned. A
+  // failed enqueue adds none, so the job still shown from before (a regular
+  // report's) is never taken for a list job with writes pending.
+  // Ids are never removed: one stays per successful list enqueue until this
+  // component unmounts. Each is a fresh job id, so a stale one never matches a
+  // later job and cannot affect the buttons; the only cost is a few bytes per
+  // enqueue, bounded by the bulk jobs started in one pane session, so pruning
+  // is not worth the extra state.
+  const listJobIds = useRef(new Set<string>());
   const navigate = useNavigate();
 
   // An under-16 report must be worked through the Age Review flow, not the
@@ -192,11 +217,15 @@ export function UserActions({
   });
   const hasActiveAgeCase = isUnderageReport || !!activeAgeCase?.case;
 
-  // Audit logging is a non-critical side effect. Fire-and-forget so a slow or
+  // Audit logging is a non-critical side effect. It runs in its own caught chain,
+  // never awaited by the action, so a slow or
   // hung /api/decisions write can never stall the moderation action or leave the
-  // confirm dialog stuck on "Banning…". The relay action is the source of truth;
-  // on failure we surface a non-blocking toast so the moderator knows the decision
-  // log lagged, without blocking the action or the dialog close.
+  // confirm dialog stuck on "Banning…". Inside a list's report item the action
+  // does wait for the writes, since the address write is what marks the item
+  // handled; each is bounded by the API timeout.
+  // The relay action is the source of truth; on failure we surface a
+  // non-blocking toast so the moderator knows the decision log lagged, without
+  // blocking the action or the dialog close.
   //
   // When the write SUCCEEDS, re-invalidate the decision log. Some actions derive
   // resolved-state ONLY from the D1 decision row (unlike ban/delete, which read
@@ -210,28 +239,69 @@ export function UserActions({
   // by invalidateResolutionState.
   // A report legitimately stays unresolved when no row was written (the .catch
   // path), which is correct.
-  // Detached audit write. `act` is the api bound to the moderator's login when
-  // the action started, so a logout or switch mid-request can't retarget it.
-  // Never blocks the action.
+  // Audit write, run in its own caught chain, so it never fails the action.
+  // `act` is the api bound to the moderator's login when the action started, so
+  // a logout or switch mid-request can't retarget it.
   // `failToast` is the warning shown on failure. The app shows one toast at a
   // time, so it carries what the action just showed (a ban's note, an unban's
   // outcome) rather than replacing it.
+  // Inside a list's report item (`seriesAddress`), the same action is then
+  // recorded on the list's address, after the account write settles whether or
+  // not it succeeded: the address write is what moves the item out of the queue,
+  // so a failed account audit must not skip it.
+  // The queue is refreshed only once the address write has landed, or the
+  // refresh would read the item as still open.
+  // Inside a list item nothing here shows a toast: it returns the writes, which
+  // never reject, resolving to the one warning that stands in for the action's
+  // own toast (undefined when both landed). The action shows a single toast and
+  // reports done only once they have settled. Outside one it returns undefined
+  // and a failure has its toast here, as before.
+  type ActionToast = { title: string; description?: string; variant?: 'destructive' };
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
-    failToast: { title: string; description?: string; variant?: 'destructive' } = { title: AUDIT_NOT_RECORDED },
-  ) =>
+    failToast: ActionToast,
+    // What the action itself told the moderator, for a list item that was not
+    // marked handled to carry. Where the audit write failed too, `failToast`
+    // already carries it, and says so.
+    done: ActionToast,
+  ): Promise<ActionToast | undefined> | undefined => {
+    let warning: ActionToast | undefined;
     // Started from a resolved promise so that even a synchronous throw lands in
-    // the catch below rather than failing the action.
-    void Promise.resolve().then(() => act.logDecision(params))
-      .then(() => {
-        queryClient.invalidateQueries({ queryKey: ['decisions'] });
-        invalidateResolutionState(queryClient);
-      })
-      .catch((e) => {
+    // the handler below rather than failing the action.
+    const writes = Promise.resolve().then(() => act.logDecision(params))
+      .then(() => true, (e) => {
         console.warn('[UserActions] audit log failed', e);
-        toast(failToast);
-      });
+        if (seriesAddress) warning = failToast;
+        else toast(failToast);
+        return false;
+      })
+      .then(async (accountLogged) => {
+        let addressRecorded = false;
+        if (seriesAddress) {
+          await recordOnSeries(
+            act,
+            seriesAddress,
+            { action: params.action, reason: params.reason, reportId: params.reportId },
+            {
+              onRecorded: () => { addressRecorded = true; },
+              onFailed: (e) => {
+                console.warn('[UserActions] list audit log failed', e);
+                // One toast, saying both where both writes failed.
+                warning = listNotMarkedToast(accountLogged ? done : failToast);
+              },
+            },
+          );
+        }
+        if (accountLogged || addressRecorded) {
+          queryClient.invalidateQueries({ queryKey: ['decisions'] });
+          invalidateResolutionState(queryClient);
+        }
+      })
+      .catch((e) => console.warn('[UserActions] audit refresh failed', e))
+      .then(() => warning);
+    return seriesAddress ? writes : undefined;
+  };
 
   // The worker writes the suspend's decision row itself (with the end date it
   // saved) and reports whether it did, so there is no browser audit write here.
@@ -239,7 +309,9 @@ export function UserActions({
   // (worker before frontend) covers that (F15).
   const suspendUserMutation = useMutation({
     // The environment the click happened in, not the one on screen when it lands.
-    onMutate: () => ({ bannedEventApiUrl }),
+    // The list address and the login, taken with it: onSuccess runs with the
+    // latest render's props, which may be another report's by then.
+    onMutate: () => ({ bannedEventApiUrl, seriesAddress, act: api.asModerator(getModeratorToken()) }),
     mutationFn: async ({ pubkey: target, duration, message }: AccountActionTarget & {
       duration: SuspensionDuration | null; message?: SuspensionMessage;
     }) => {
@@ -247,7 +319,26 @@ export function UserActions({
       const env = restoreEnvironment; // the environment the action ran in
       return runHidingAction(queryClient, target, env, () => act.suspendPubkey(target, 'Suspended by moderator', duration, message));
     },
-    onSuccess: (outcome, variables, started) => {
+    onSuccess: async (outcome, variables, started) => {
+      // The worker writes the account's own row, so there is no browser audit
+      // write to chain onto; inside a list's report item the address write is
+      // awaited here (it never rejects), so the item is marked before the host
+      // is told the action is done and refreshes.
+      let listNotMarked = false;
+      if (started?.seriesAddress) {
+        await recordOnSeries(
+          started.act,
+          started.seriesAddress,
+          { action: 'suspend_user', reason: 'Suspended by moderator' },
+          {
+            onRecorded: () => {},
+            onFailed: (e) => {
+              console.warn('[UserActions] list audit log failed', e);
+              listNotMarked = true;
+            },
+          },
+        );
+      }
       // Suspend resolution comes only from the decision row, already written.
       queryClient.invalidateQueries({ queryKey: ['decisions'] });
       invalidateResolutionState(queryClient);
@@ -256,7 +347,10 @@ export function UserActions({
       // fails; the line then says the end is unavailable.
       void queryClient.resetQueries({ queryKey: TIMED_SUSPENSIONS_KEY });
       const done = suspendToast(outcome, variables.duration);
-      toast(variables.message?.note !== undefined && outcome.messageRecorded !== true ? withNoteNotSaved(done) : done);
+      const shown = variables.message?.note !== undefined && outcome.messageRecorded !== true ? withNoteNotSaved(done) : done;
+      // One toast shows at a time, so a list item that was not marked handled
+      // carries what the suspend showed rather than replacing it.
+      toast(listNotMarked ? listNotMarkedToast(shown) : shown);
       onActionComplete?.({ ...accountOf(variables), accountStatusChanged: true, action: 'suspend' });
       // A banned-event read cached before this Suspend must not show the
       // author's post outside the audited viewer, in any host (#445). The report
@@ -282,18 +376,21 @@ export function UserActions({
       const env = restoreEnvironment; // captured before the call
       await act.unsuspendPubkey(target);
       void markRestored(queryClient, target, env);
-      logAudit(act, {
+      const listWrite = logAudit(act, {
         targetType: 'pubkey',
         targetId: target,
         action: 'unsuspend_user',
         reason: 'Unsuspended by moderator',
-      });
+      }, { title: AUDIT_NOT_RECORDED }, { title: 'User unsuspended' });
+      return { listWrite };
     },
-    onSuccess: (_data, target) => {
+    onSuccess: async ({ listWrite }, target) => {
       // A manual unsuspend also cancels the account's timer. Reset, not
       // invalidate: if the re-read fails, the old end must not stay on screen.
       void queryClient.resetQueries({ queryKey: TIMED_SUSPENSIONS_KEY });
-      toast({ title: 'User unsuspended' });
+      // Inside a list item, one toast once the writes have settled.
+      const warning = listWrite ? await listWrite : undefined;
+      toast(warning ?? { title: 'User unsuspended' });
       onActionComplete?.({ ...target, accountStatusChanged: true, action: 'unsuspend' });
     },
     onError: (error: Error, { pubkey: target }) => {
@@ -307,16 +404,19 @@ export function UserActions({
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       const env = restoreEnvironment; // the environment the action ran in
       const outcome = await runHidingAction(queryClient, target, env, () => act.banPubkey(target, 'Banned by moderator'));
-      logAudit(act, {
+      const listWrite = logAudit(act, {
         targetType: 'pubkey',
         targetId: target,
         action: 'ban_user',
         reason: 'Banned by moderator',
-      }, { title: AUDIT_NOT_RECORDED, description: banSuccessNote(outcome) });
-      return outcome;
+      }, { title: AUDIT_NOT_RECORDED, description: banSuccessNote(outcome) },
+      { title: 'User banned from relay', description: banSuccessNote(outcome) });
+      return { outcome, listWrite };
     },
-    onSuccess: (outcome, target) => {
-      toast({ title: 'User banned from relay', description: banSuccessNote(outcome) });
+    onSuccess: async ({ outcome, listWrite }, target) => {
+      // Inside a list item, one toast once the writes have settled.
+      const warning = listWrite ? await listWrite : undefined;
+      toast(warning ?? { title: 'User banned from relay', description: banSuccessNote(outcome) });
       onActionComplete?.({ ...target, accountStatusChanged: true, action: 'ban' });
     },
     onError: (error: Error) => {
@@ -346,21 +446,23 @@ export function UserActions({
       const outcomeToast = unbanOutcomeToast(outcome, toastOpts);
       // The audit warning replaces the outcome toast, so it carries the outcome,
       // and a failure keeps its title and severity (G4).
-      logAudit(act, {
+      const listWrite = logAudit(act, {
         targetType: 'pubkey',
         targetId: target,
         action: 'unban_user',
         reason: 'Unbanned by moderator',
-      }, unbanAuditFailedToast(outcome, toastOpts));
+      }, unbanAuditFailedToast(outcome, toastOpts), outcomeToast);
       // The unban ended the suspension too (not when the choice was skipped or the
       // suspension continues): hosts that kept a post from a Suspend drop it.
-      return { outcomeToast, suspensionEnded: !outcome.choiceSkipped && outcome.suspension.state === 'ended' };
+      return { outcomeToast, suspensionEnded: !outcome.choiceSkipped && outcome.suspension.state === 'ended', listWrite };
     },
-    onSuccess: ({ outcomeToast, suspensionEnded }, variables) => {
+    onSuccess: async ({ outcomeToast, suspensionEnded, listWrite }, variables) => {
       // Reset, not invalidate: the unban may have ended or changed the timer,
       // and a failed re-read must not leave the old end on screen as current.
       void queryClient.resetQueries({ queryKey: TIMED_SUSPENSIONS_KEY });
-      toast(outcomeToast);
+      // Inside a list item, one toast once the writes have settled.
+      const warning = listWrite ? await listWrite : undefined;
+      toast(warning ?? outcomeToast);
       onActionComplete?.({ ...accountOf(variables), accountStatusChanged: true, action: 'unban', ...(suspensionEnded && { suspensionEnded }) });
     },
     onError: async (error: Error, { pubkey: target }) => {
@@ -382,7 +484,7 @@ export function UserActions({
   // hook polls until the queue consumer finishes and reports the outcome.
   const bulkJob = useBulkModerateJob({
     pubkey,
-    onComplete: (job) => {
+    onComplete: async (job) => {
       const partial = job.status === 'failed' || job.failures.length > 0;
       // Files the worker left alone because a decision it must not override was
       // already in place (#291). Absent from a worker that predates the count.
@@ -398,37 +500,72 @@ export function UserActions({
         job.noteCount ? `${job.noteCount} file(s) to check` : null,
       ].filter(Boolean);
       const pointer = listed.length ? `${listed.join(' and ')} are listed below.` : undefined;
+      let bulkToast: { title: string; description?: string; variant?: 'destructive' };
       if (partial) {
         const counts = `${job.mediaProcessed} media across ${job.eventsProcessed} events.`;
         const detail = [counts, job.failures.length ? null : 'The job did not complete cleanly.', pointer, leftAlone]
           .filter(Boolean).join(' ');
         // A failed job did not finish: its panel says it stopped, and so does this.
         const ending = job.status === 'failed' ? 'stopped before it finished' : 'finished with issues';
-        toast({
+        bulkToast = {
           title: `Bulk ${job.action === 'delete-all' ? 'delete' : 'age-restrict'} ${ending}`,
           description: detail,
           variant: 'destructive',
-        });
+        };
       } else {
         const verb = job.action === 'delete-all' ? 'Deleted' : 'Age-restricted';
         const extra = [pointer, leftAlone].filter(Boolean).join(' ') || undefined;
-        toast({ title: `${verb} ${job.mediaProcessed} media file(s) across ${job.eventsProcessed} events`, description: extra });
+        bulkToast = { title: `${verb} ${job.mediaProcessed} media file(s) across ${job.eventsProcessed} events`, description: extra };
       }
-      // Non-critical audit log; never block the action. Attribute to the
+      // Non-critical audit log; never fails the action. Attribute to the
       // login taken at job START (not now), so a mid-job logout/switch can't
       // retarget it. With no start on record, the write carries no login rather
       // than whoever is signed in now: unattributed, or refused (and only
       // warned about below) once REQUIRE_MODERATOR_LOGIN is on.
       const act = bulkActRef.current ?? api.asModerator(undefined);
-      void Promise.resolve()
-        .then(() => act.logDecision({
-          targetType: 'pubkey',
-          targetId: pubkey,
-          action: job.action === 'delete-all' ? 'bulk_delete' : 'bulk_age_restrict',
-          reason: `Bulk ${job.action}: ${job.mediaProcessed} media file(s)`,
-        }))
-        .then(() => queryClient.invalidateQueries({ queryKey: ['decisions', job.pubkey], exact: true }))
-        .catch((e) => console.warn('[UserActions] bulk audit log failed', e));
+      const listAddress = bulkSeriesRef.current;
+      const bulkAction = job.action === 'delete-all' ? 'bulk_delete' : 'bulk_age_restrict';
+      const bulkReason = `Bulk ${job.action}: ${job.mediaProcessed} media file(s)`;
+      // Outside a list item the toast shows now and the writes run on their own.
+      // Inside one, the toast and done wait for them: one toast, carrying what
+      // failed, and the host refreshes once the item is marked.
+      if (listAddress) setBulkWrites((w) => ({ ...w, [job.pubkey]: { jobId: job.jobId, settled: false } }));
+      else toast(bulkToast);
+      let accountLogged = true;
+      let listNotMarked = false;
+      const writes = Promise.resolve()
+        .then(() => act.logDecision({ targetType: 'pubkey', targetId: pubkey, action: bulkAction, reason: bulkReason }))
+        .then(() => {
+          queryClient.invalidateQueries({ queryKey: ['decisions', job.pubkey], exact: true });
+        }, (e) => {
+          console.warn('[UserActions] bulk audit log failed', e);
+          accountLogged = false;
+        })
+        .then(async () => {
+          // Inside a list's report item, then on the list's address, after the
+          // account write settles. The queue is refreshed only once it lands.
+          // A job whose every write failed marks nothing handled; one that
+          // changed anything, or found files already in that state, did act
+          // (bulkJobLanded).
+          if (!listAddress || !bulkJobLanded(job)) return;
+          await recordOnSeries(act, listAddress, { action: bulkAction, reason: bulkReason }, {
+            onRecorded: () => {
+              queryClient.invalidateQueries({ queryKey: ['decisions'] });
+              invalidateResolutionState(queryClient);
+            },
+            onFailed: (e) => {
+              console.warn('[UserActions] list audit log failed', e);
+              listNotMarked = true;
+            },
+          });
+        })
+        .catch((e) => console.warn('[UserActions] audit refresh failed', e));
+      if (listAddress) {
+        await writes;
+        const shown = accountLogged ? bulkToast : withAuditNote(bulkToast);
+        toast(listNotMarked ? listNotMarkedToast(shown) : shown);
+        setBulkWrites((w) => settleBulkWrites(w, job.pubkey, job.jobId));
+      }
       onActionComplete?.(job.action === 'delete-all'
         ? { accountStatusChanged: false, action: 'delete-all' }
         : { accountStatusChanged: false });
@@ -499,8 +636,26 @@ export function UserActions({
   // Lost tracking keeps only the bulk buttons (and Delete All Content's confirm,
   // which their disabled trigger can't open) off: a second bulk job could start
   // under one that is still going. Ban, Suspend and Unban stay on their usual
-  // rule; Ban is the severe-action escape hatch.
-  const bulkBlocked = anyPending || bulkJob.trackingLost;
+  // rule; Ban is the severe-action escape hatch. A finished job's list writes
+  // still running keep them off too (bulkWrites), from the render that shows
+  // the job finished: that render comes before onComplete records the writes.
+  const heldWrites = bulkWrites[pubkey];
+  const finishedListJob = !!bulkJob.job && listJobIds.current.has(bulkJob.job.jobId)
+    && bulkJob.job.pubkey === pubkey && isTerminal(bulkJob.job.status) ? bulkJob.job : undefined;
+  const bulkWritesPending = (!!heldWrites && !heldWrites.settled)
+    || (!!finishedListJob && heldWrites?.jobId !== finishedListJob.jobId);
+  const bulkBlocked = anyPending || bulkJob.trackingLost || bulkWritesPending;
+
+  // Starts a bulk job with the login and list taken at the click; a list job is
+  // recorded by its own id once the enqueue returns one (listJobIds).
+  const startBulkJob = async (action: 'age-gate-all' | 'delete-all') => {
+    const token = getModeratorToken();
+    const address = seriesAddress;
+    bulkActRef.current = api.asModerator(token);
+    bulkSeriesRef.current = address;
+    const { jobId } = await bulkJob.startAsync(action, undefined, token);
+    if (address) listJobIds.current.add(jobId);
+  };
 
   // A default-parameter value applies to `undefined`, not to `null`, so a caller
   // that passes an explicit null keeps it and lands here.
@@ -641,7 +796,7 @@ export function UserActions({
               const target = accountTarget;
               if (dialogMode === 'change') {
                 if (duration === null) return; // change mode has no "No end date"
-                await changeEnd.mutateAsync({ pubkey: target.pubkey, duration }).catch((error: unknown) => {
+                await changeEnd.mutateAsync({ pubkey: target.pubkey, duration, seriesAddress }).catch((error: unknown) => {
                   // The worker found the account banned or no longer suspended,
                   // so the status on screen is out of date: have the host re-read
                   // it, as after any action here. Nothing changed, hence false.
@@ -682,7 +837,7 @@ export function UserActions({
           <Tooltip>
             <TooltipTrigger asChild>
               <Button variant="outline" className="border-orange-500 text-orange-600 hover:bg-orange-50"
-                onClick={() => { const token = getModeratorToken(); bulkActRef.current = api.asModerator(token); bulkJob.start('age-gate-all', undefined, token); }} disabled={bulkBlocked}>
+                onClick={() => { void startBulkJob('age-gate-all').catch(() => { /* the hook's onError reports it */ }); }} disabled={bulkBlocked}>
                 <ShieldAlert className="h-4 w-4 mr-1" />
                 {bulkJob.runningAction === 'age-gate-all' ? 'Restricting...' : 'Age Restrict All'}
               </Button>
@@ -702,7 +857,7 @@ export function UserActions({
             summary="This will permanently delete all events and media from this user. This cannot be undone."
             confirmLabel="Confirm Delete"
             pendingLabel="Starting..."
-            onConfirm={async () => { const token = getModeratorToken(); bulkActRef.current = api.asModerator(token); await bulkJob.startAsync('delete-all', undefined, token); }}
+            onConfirm={() => startBulkJob('delete-all')}
             isPending={bulkJob.runningAction === 'delete-all'}
           />
         </>

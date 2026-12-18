@@ -1,7 +1,7 @@
 // ABOUTME: Full detail view for a selected report in the split-pane layout
 // ABOUTME: Combines thread context, user profile, AI summary, and action buttons
 
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useLayoutEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQueryClient, type QueryFilters } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -21,7 +21,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useToast } from "@/hooks/useToast";
+import { useToast, getToasts, whenNoToastOpen } from "@/hooks/useToast";
 import { ToastAction } from "@/components/ui/toast";
 import { useReportContext } from "@/hooks/useReportContext";
 import { isRepostKind, looksLikeEventCopy, verifiedRepostedEvent } from "@/lib/nip18";
@@ -61,6 +61,8 @@ import { invalidateResolutionState } from "@/lib/queueInvalidation";
 import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
+import { AUDIT_NOT_RECORDED, withAuditNote } from "@/lib/auditToast";
+import { latestHandlingAcross, listNotMarkedAloneToast, listNotMarkedToast, recordOnSeries } from "@/lib/seriesDecision";
 import { AccountHistoryCard } from "@/components/AccountHistory";
 import { DecisionList } from "@/components/DecisionList";
 import { HiveAIReport } from "@/components/HiveAIReport";
@@ -79,7 +81,10 @@ import { Flag, CheckCircle, History, Ban, ShieldX, User, Repeat2, FileCode, Refr
 import { CopyableId, CopyableTags } from "@/components/CopyableId";
 import { RelatedReportsCard } from "@/components/RelatedReportsCard";
 import { ReportedListCard } from "@/components/ReportedListCard";
-import { LIST_KIND_LABEL, isListKind } from "../../shared/list-report";
+import { SeriesPanel } from "@/components/SeriesPanel";
+import { EpisodeBanner } from "@/components/EpisodeBanner";
+import { episodeSeriesAddress, isListEntry, isSeriesList } from "@/lib/series";
+import { LIST_KIND, LIST_KIND_LABEL, firstValuedD, isListKind, isVersionOf, parseListAddress } from "../../shared/list-report";
 import { canonicalHex64 } from "../../shared/hex-id";
 import type { ReportTarget } from "../../shared/report-target";
 import { toUtcIso } from "../../shared/age-review";
@@ -140,6 +145,14 @@ interface ReportDetailProps {
   // an unchecked one. The pane's own ban check reads another author (the event's) and
   // ignores case, so it cannot stand in for this. Unused on an account report.
   authorBanned?: boolean | null;
+  // What the queue groups this report by: its list address for a list report,
+  // else the event or account. Declared ahead of the series panel and episode
+  // banner, which read it.
+  groupTarget?: ReportTarget | null;
+  // Each list address in the queue, mapped to the report its row opens.
+  seriesItems?: ReadonlyMap<string, NostrEvent>;
+  // Opens another report in the queue.
+  onOpenReport?: (report: NostrEvent) => void;
 }
 
 // Reopen's promise, in its tooltip and its toast. While the queue cannot say
@@ -152,39 +165,163 @@ const REOPEN_PROMISE_AUTHOR_UNKNOWN =
 const ACCOUNT_HANDLED_BEFORE_PROMPT =
   "This account was handled before. Does this report, with the account's current state, change the call?";
 
-export function ReportDetail({ report, allReportsForTarget, allReportsForTargetTruncated = false, targetReportsMayBePartial = false, targetLeftList = false, onDismiss, switchState, handledBefore, queueHandled = false, authorBanned = null }: ReportDetailProps) {
+type ReviewToast = { title: string; description?: string; variant?: 'destructive'; duration?: number };
+// What a list item's audit writes failed to record (logAudit).
+type AuditNotes = { auditFailed: boolean; listNotMarked: boolean };
+
+// The pane's warning when the opened report's own event is not a version of the
+// list the report is grouped under.
+const NOT_A_VERSION_WARNING = "This report's event isn't a version of this list";
+
+// What Dismiss or Mark reviewed tells the moderator, from what the worker did.
+// Also what a failed audit or list write joins, rather than replaces.
+function reviewToast(
+  result: { recorded?: boolean; reconciled?: boolean },
+  status: ResolutionStatus,
+): ReviewToast {
+  if (result.recorded !== true || result.reconciled === false) {
+    return {
+      title: 'Resolution saved; visibility needs attention',
+      description: result.recorded
+        ? 'The review was recorded, but auto-hidden content could not be restored. Use Restore content before closing this report.'
+        : 'The resolution label was published, but visibility and review state could not be reconciled.',
+      variant: 'destructive',
+      duration: Infinity,
+    };
+  }
+  return {
+    title: status === 'reviewed' ? "Marked as reviewed" : "Marked as false positive",
+    description: "A resolution label has been created",
+  };
+}
+
+export function ReportDetail({ report, allReportsForTarget, allReportsForTargetTruncated = false, targetReportsMayBePartial = false, targetLeftList = false, onDismiss, switchState, handledBefore, queueHandled = false, authorBanned = null, groupTarget, seriesItems, onOpenReport }: ReportDetailProps) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const api = useAdminApi();
   const { getModeratorToken } = useCurrentUser();
 
-  // Audit logging is a non-critical side effect. Fire-and-forget so a failing
-  // /api/decisions write can't make an action whose authoritative step already
-  // SUCCEEDED (markAsReviewed label publish, restoreEvent) report failure. On a
-  // successful write, re-invalidate the decision log; on failure, a non-blocking
-  // toast. Mirrors UserActions.logAudit.
-  // Detached audit write. `act` is the api bound to the moderator's login when
-  // the action started, so a logout or switch mid-request can't retarget it.
-  // Never blocks the action.
+  // The address of the list this report is about, when the queue groups it by
+  // one: the pane is then a list's report item, and an action taken in it is
+  // also recorded on the address, which is what moves the item out of the queue.
+  const seriesAddress = groupTarget?.type === 'address' ? groupTarget.value : undefined;
+  const seriesList = seriesAddress ? parseListAddress(seriesAddress) : null;
+
+  // A toast for a failed write. Without a handle, a toast of its own. With one:
+  // in place on that toast while it is open, so what it carries stays (the
+  // delete's Undo); once it has closed its copy may be out of date (an Undo may
+  // have run), so `alone` says only what failed, on a toast of its own that
+  // waits for whatever is on screen rather than replacing it.
+  const showOn = (handle: ReturnType<typeof toast> | undefined, shown: ReviewToast, alone: ReviewToast) => {
+    if (!handle) {
+      toast(shown);
+    } else if (getToasts().some((t) => t.id === handle.id && t.open)) {
+      handle.update({ ...shown, id: handle.id });
+    } else {
+      whenNoToastOpen(() => toast(alone));
+    }
+  };
+
+  // Audit logging is a non-critical side effect. It is awaited inside its own
+  // caught chain, never inside the action, so a failing /api/decisions write
+  // can't make an action whose authoritative step already SUCCEEDED
+  // (markAsReviewed label publish, restoreEvent) report failure. Once the writes
+  // have settled, re-invalidate the decision log and the queue; on failure, a
+  // non-blocking toast. Mirrors UserActions.logAudit.
+  // `act` is the api bound to the moderator's login when the action started, so
+  // a logout or switch mid-request can't retarget it. Never fails the action.
+  // Inside a list item, the same action is then recorded on the list's address
+  // (`address`, which the caller passes: only an action the list's item should
+  // count), after the version write settles whether or not it succeeded, since
+  // the address write is what marks the item handled. The queue is refreshed
+  // only once it has landed.
+  // Inside a list item nothing here shows a toast: it returns the writes, which
+  // never reject, resolving to what failed (AuditNotes). The caller says it on
+  // one toast (withNotes) and reports the action done only after they settle.
+  // Outside one it returns undefined and a failure has its toast here, as before.
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
-  ) =>
+    address: string | undefined,
+    // What the action itself told the moderator, where it has a toast the audit
+    // warning must not replace: a failure is then added to it.
+    done?: ReviewToast,
+    // That toast's handle, where it is already on screen and carries something
+    // a new toast would lose (the delete's Undo): while it is open, a failure
+    // changes it in place.
+    shownHandle?: ReturnType<typeof toast>,
+  ): Promise<AuditNotes> | undefined => {
+    const notes: AuditNotes = { auditFailed: false, listNotMarked: false };
     // Started from a resolved promise so that even a synchronous throw lands in
-    // the catch below rather than failing the action.
-    void Promise.resolve().then(() => act.logDecision(params))
-      .then(() => {
-        queryClient.invalidateQueries({ queryKey: ['decisions'] });
-        // The queue reads its resolved set from the resolution-state
-        // projection, not the decision log, and the worker filters both
-        // report feeds by the same decisions, so all of them need refreshing
-        // or the target stays listed until the next poll.
-        invalidateResolutionState(queryClient);
-      })
-      .catch((e) => {
+    // the handler below rather than failing the action.
+    const writes = Promise.resolve().then(() => act.logDecision(params))
+      .then(() => true, (e) => {
         console.warn('[ReportDetail] audit log failed', e);
-        toast({ title: 'Action applied; audit log not recorded' });
-      });
+        notes.auditFailed = true;
+        if (!address) showOn(shownHandle, done ? withAuditNote(done) : { title: AUDIT_NOT_RECORDED }, { title: AUDIT_NOT_RECORDED });
+        return false;
+      })
+      .then(async (versionLogged) => {
+        let addressRecorded = false;
+        if (address) {
+          await recordOnSeries(
+            act,
+            address,
+            { action: params.action, reason: params.reason, reportId: params.reportId },
+            {
+              onRecorded: () => { addressRecorded = true; },
+              onFailed: (e) => {
+                console.warn('[ReportDetail] list audit log failed', e);
+                notes.listNotMarked = true;
+              },
+            },
+          );
+        }
+        if (versionLogged || addressRecorded) {
+          queryClient.invalidateQueries({ queryKey: ['decisions'] });
+          // The queue reads its resolved set from the resolution-state
+          // projection, not the decision log, and the worker filters both
+          // report feeds by the same decisions, so all of them need refreshing
+          // or the target stays listed until the next poll.
+          invalidateResolutionState(queryClient);
+        }
+      })
+      .catch((e) => console.warn('[ReportDetail] audit refresh failed', e))
+      .then(() => notes);
+    return address ? writes : undefined;
+  };
+  // An action's toast with what its writes failed to record: one toast, saying
+  // both where both failed. A list item that was not marked handled leads.
+  const withNotes = <T extends ReviewToast>(shown: T, notes: AuditNotes): T => {
+    const audited = notes.auditFailed ? withAuditNote(shown) : shown;
+    return notes.listNotMarked ? listNotMarkedToast(audited) : audited;
+  };
+
+  // For an action with no browser audit write of its own (the worker records it,
+  // or the pane writes only through its own mutation): after the action
+  // succeeded, record it on the list's address too, and say whether that failed.
+  // Awaited by the caller, so the queue is refreshed only once the address write
+  // has settled. `seriesAddress` is read when the action is clicked: pass it in.
+  const recordOnList = async (
+    act: ModeratorApi,
+    address: string | undefined,
+    decision: { action: string; reason?: string },
+  ): Promise<boolean> => {
+    if (!address) return false;
+    let notMarked = false;
+    await recordOnSeries(act, address, { ...decision, reportId: report?.id }, {
+      onRecorded: () => {},
+      onFailed: (e) => {
+        console.warn('[ReportDetail] list audit log failed', e);
+        notMarked = true;
+      },
+    });
+    return notMarked;
+  };
+  // One toast shows at a time, so a list item that was not marked handled
+  // carries what the action showed rather than replacing it.
+  const withListNote = <T extends { title: string; description?: string }>(shown: T, notMarked: boolean): T =>
+    notMarked ? listNotMarkedToast(shown) : shown;
 
   const { config } = useAppContext();
   const navigate = useNavigate();
@@ -193,7 +330,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const [confirmDismiss, setConfirmDismiss] = useState(false);
   const [dismissReason, setDismissReason] = useState("");
 
-  const context = useReportContext(report);
+  const context = useReportContext(report, seriesList?.pubkey);
   const reportedPubkey = context.reportedUser.pubkey;
   // Until the post's author is read, the pane's account is only the one the
   // reporter named, which isn't verified. So what restricts that account waits
@@ -210,7 +347,8 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // linkedTicketTarget): an event-scoped report looks up only its event, a
   // pubkey-scoped report looks up the author.
   const { eventId: linkedTicketEventId, pubkey: linkedTicketPubkey } =
-    linkedTicketTarget(context.target, reportedPubkey);
+    linkedTicketTarget(context.target, seriesAddress && context.target?.type === 'pubkey'
+      ? context.target.value : reportedPubkey);
 
   // Banned event fallback: if thread found no event and target is an event ID, try management API
   const targetEventId = context.target?.type === 'event' ? context.target.value : undefined;
@@ -236,6 +374,13 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   if (selection.current.eventId !== targetEventId) {
     selection.current = { eventId: targetEventId, epoch: selection.current.epoch + 1 };
   }
+  // The report on screen, read when an action finishes. Set when a render
+  // commits (a layout effect): a mutation's callbacks are only refreshed in a
+  // passive effect, after that commit, so their `report` can still be the old
+  // one; and a render that never commits (a suspended switch) never showed its
+  // report.
+  const shownReportId = useRef(report?.id);
+  useLayoutEffect(() => { shownReportId.current = report?.id; });
   const mountedRef = useRef(false);
   useEffect(() => {
     mountedRef.current = true;
@@ -264,6 +409,52 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
 
   // Use banned event as fallback for display
   const displayEvent = context.thread?.event || bannedEvent;
+
+  // Inside a list's item, the list is the group address, never the report's own
+  // tags: a report can name the list in `a` and any other event in `e` (or
+  // `p`). Only an action on a version of that list, or on its author's account,
+  // is recorded on the address; one on any other event or account must not
+  // mark the list's item handled.
+  const displayIsVersion = !!seriesList && !!displayEvent && isVersionOf(displayEvent, seriesList);
+  // Known not to be a version: the event was read and does not match. An event
+  // that could not be read is not known either way, and gets no address either.
+  const displayNotAVersion = !!seriesList && !!displayEvent && !displayIsVersion;
+  // Ruling F29: inside a list item the report's own event is shown only once
+  // it is read and checked as a version of the list. Until then, or when it
+  // is not one, its media, content, thread and repost original stay hidden:
+  // the item sits with the list (in the default view, not behind the
+  // sensitive switch), and a report can name any event in its e tag. Only the
+  // warning and the event's id are shown, for a deliberate look-up.
+  const withholdReportedEvent = !!seriesAddress && context.target?.type === 'event' && !displayIsVersion;
+  const shownEvent = withholdReportedEvent ? null : displayEvent;
+  // The author's card is the other place that event could show, as one of
+  // the account's recent posts (ruling F31): it is left out there too, and
+  // the card's media start hidden.
+  // Both ids are lowercase hex: a relay's, and the report's canonical target.
+  const withheldEventId = withholdReportedEvent ? context.target?.value ?? null : null;
+  const cardStats = useMemo(
+    () => (withheldEventId && context.userStats
+      ? { ...context.userStats, recentPosts: context.userStats.recentPosts.filter((p) => p.id !== withheldEventId) }
+      : context.userStats),
+    [withheldEventId, context.userStats],
+  );
+  // The full thread is that event's too. The pane stays mounted from one
+  // report to the next, so one left open closes when the event is withheld,
+  // rather than staying open, or opening again on the way back.
+  useEffect(() => {
+    if (withholdReportedEvent) setShowThreadModal(false);
+  }, [withholdReportedEvent]);
+  const eventSeriesAddress = displayIsVersion ? seriesAddress : undefined;
+  const accountSeriesAddress = seriesList && context.reportedUser.pubkey?.toLowerCase() === seriesList.pubkey
+    ? seriesAddress
+    : undefined;
+  // The version of the list the panel shows: the newest at the address once
+  // read, the reported version until then. A post's delete counts as the
+  // list's entry by this, so by what the moderator sees listed. What a panel
+  // last showed for another list does not count: the pane is not remounted
+  // between reports, and a people list shows no panel to replace it.
+  const [panelVersion, setPanelVersion] = useState<NostrEvent | null>(null);
+  const shownListVersion = seriesList && panelVersion && isVersionOf(panelVersion, seriesList) ? panelVersion : null;
   const isDisplayedEventBanned = !context.thread?.event && !!bannedEvent;
   // True from the moment thread finishes with no event, until banned check completes.
   const isBannedEventLoading = shouldCheckBanned && (bannedEventQueryLoading || bannedEvent === undefined);
@@ -361,6 +552,22 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
 
   // Get decision history for this target
   const decisionLog = useDecisionLog(context.target?.value);
+  // A list's item is handled by an action in the version's log or on the list's
+  // address (the queue groups by it), so the banner and Reopen read both. The
+  // version log stays as it is: it also drives the deleted, auto-hidden and
+  // pending-review flags, and shows decisions logged before the address existed.
+  const addressLog = useDecisionLog(seriesAddress, 'address');
+  const addressDecisions = addressLog.decisions.filter(row => row.target_type === 'address');
+  const seriesHandling = seriesAddress
+    ? latestHandlingAcross(
+      context.target?.type === 'event' ? decisionLog.decisions.filter(row => row.target_type === 'event') : [],
+      addressDecisions,
+    )
+    : undefined;
+  const hasHandlingDecisions = seriesAddress ? seriesHandling !== undefined : decisionLog.hasHandlingDecisions;
+  // Until the address log has answered, a list's item handled only on its address
+  // would read as unhandled, so the pane says it is still checking instead.
+  const seriesHandlingLoading = !!seriesAddress && addressLog.isPending;
 
   // The resolution banner uses the same account as the live moderation check.
   const historyAccount = context.target?.type === 'event' ? canonicalHex64(reportedPubkey) : null;
@@ -446,47 +653,87 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // the queue (spec decision 3, reportResolution.ts). Counted otherwise, a new
   // post report by an author once marked OK would read as resolved here, with
   // a Reopen, while the queue lists it as new.
-  const isResolved = decisionLog.hasHandlingDecisions || isUserBanned || isEventDeleted;
-  // The banner names what handled the report, not a skip logged after it.
-  const lastHandlingDecision = decisionLog.latestHandlingDecision
-    || (isUserBanned ? pubkeyDecisionLog.latestHandlingDecision : undefined);
+  const resolvedByAccountBan = seriesAddress ? authorBanned === true : isUserBanned;
+  const isResolved = hasHandlingDecisions || resolvedByAccountBan || (!seriesAddress && isEventDeleted);
+  // The banner names what handled the report. In a list item the selected
+  // report's account history is relevant only if it belongs to the list owner.
+  const lastHandlingDecision = (seriesAddress ? seriesHandling : decisionLog.latestHandlingDecision)
+    || (resolvedByAccountBan && (!seriesAddress || accountSeriesAddress)
+      ? pubkeyDecisionLog.latestHandlingDecision : undefined);
 
   // A relay ban that keeps this report handled whatever a Reopen does: on a
-  // post, its author's ban as the queue applies it (#432); on an account
-  // report, the account's own. While the queue cannot say (null), Reopen is
-  // offered and its promise qualified (see reopenMutation).
-  const isPostReport = context.target?.type === 'event';
-  const banKeepsHandled = isPostReport ? authorBanned === true : isUserBanned;
-  const reopenPromise = isPostReport && authorBanned === null ? REOPEN_PROMISE_AUTHOR_UNKNOWN : REOPEN_PROMISE;
+  // post or list, its author's ban as the queue applies it (#432); on an
+  // account report, the account's own. A deleted version cannot keep the
+  // list handled after an address reopen.
+  const goesByAuthorBan = !!seriesAddress || context.target?.type === 'event';
+  const banKeepsHandled = goesByAuthorBan ? authorBanned === true : isUserBanned;
+  const canReopen = (hasHandlingDecisions || queueHandled)
+    && !banKeepsHandled && (!!seriesAddress || !isEventDeleted);
+  const reopenPromise = goesByAuthorBan && authorBanned === null ? REOPEN_PROMISE_AUTHOR_UNKNOWN : REOPEN_PROMISE;
 
   // The decision log card's "Already Handled" title and colour.
-  const showAlreadyHandled = decisionLog.hasHandlingDecisions && !handledBefore;
+  const showAlreadyHandled = hasHandlingDecisions && !handledBefore;
 
   // Auto-hide specific status
-  const isPendingReview = decisionLog.isPendingReview;
+  const isPendingReview = !withholdReportedEvent && decisionLog.isPendingReview;
 
   const reviewMutation = useMutation({
-    mutationFn: async ({ status, comment }: { status: ResolutionStatus; comment?: string }) => {
-      if (!context.target) throw new Error('No target');
+    mutationFn: async ({ status, comment }: { status: ResolutionStatus; comment?: string }): Promise<
+      (Awaited<ReturnType<ModeratorApi['markAsReviewed']>> & { notes?: AuditNotes }) | { addressOnly: true }
+    > => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
+      // Inside a list item a label goes only on what is the list's own: its
+      // version (read and checked, displayIsVersion) or its author. A report
+      // can name the list in `a` and any event or account in e or p, and a
+      // label there would resolve that event's or account's own reports
+      // elsewhere (ruling F29). Anything else, including an e or p that is
+      // not an id, makes the Dismiss address-only. Outside a list item the
+      // value is labelled as written, as it always was: the queue groups such
+      // a report under that value, so the label and decision clear it.
+      const target = context.target;
+      const labelTarget = target && (!seriesAddress || (target.type === 'event'
+        ? displayIsVersion
+        : typeof target.value === 'string' && target.value.toLowerCase() === seriesList?.pubkey))
+        ? target
+        : null;
+      if (!labelTarget) {
+        // A report naming a list only by its address (no usable e or p). The
+        // address decision is the whole action: a resolution label names an
+        // event or an account, so there is none to publish. Critical, so a
+        // failure fails the Dismiss and the report stays.
+        if (!seriesAddress) throw new Error('No target');
+        await act.logDecision({
+          targetType: 'address',
+          targetId: seriesAddress,
+          action: status,
+          reason: comment,
+          reportId: report?.id,
+        });
+        return { addressOnly: true };
+      }
       const result = await act.markAsReviewed(
-        context.target.type,
-        context.target.value,
+        labelTarget.type,
+        labelTarget.value,
         status,
         comment,
       );
       // Audit log is non-critical; markAsReviewed (the resolution label) is the
       // authoritative action, so don't let a failed decision write report failure.
-      logAudit(act, {
-        targetType: context.target.type,
-        targetId: context.target.value,
+      // Inside a list item Dismiss waits for the writes (the address write marks
+      // the item handled), and its one toast says what they failed to record.
+      const audited = logAudit(act, {
+        targetType: labelTarget.type,
+        targetId: labelTarget.value,
         action: status,
         reason: comment,
         reportId: report?.id,
-      });
-      return result;
+      }, seriesAddress, reviewToast(result, status));
+      return { ...result, notes: audited && await audited };
     },
-    onSuccess: (result, variables) => {
+    // The report the Dismiss was for: the pane stays mounted when the moderator
+    // opens another, and onSuccess runs with the latest render's props.
+    onMutate: () => ({ reportId: report?.id }),
+    onSuccess: (result, variables, started) => {
       queryClient.invalidateQueries({ queryKey: ['labels'] });
       // The queue filters on the worker-side projections of labels and
       // decisions, not on the raw reads, so those are the keys to refresh,
@@ -495,21 +742,14 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       invalidateResolutionState(queryClient);
       queryClient.invalidateQueries({ queryKey: ['decisions'] });
       decisionLog.refetch();
-      if (result.recorded !== true || result.reconciled === false) {
-        toast({
-          title: 'Resolution saved; visibility needs attention',
-          description: result.recorded
-            ? 'The review was recorded, but auto-hidden content could not be restored. Use Restore content before closing this report.'
-            : 'The resolution label was published, but visibility and review state could not be reconciled.',
-          variant: 'destructive',
-          duration: Infinity,
-        });
-        return;
-      }
-      toast({
-        title: variables.status === 'reviewed' ? "Marked as reviewed" : "Marked as false positive",
-        description: "A resolution label has been created",
-      });
+      const done: ReviewToast = 'addressOnly' in result
+        ? { title: reviewToast({ recorded: true }, variables.status).title, description: "Recorded on the list's report item" }
+        : reviewToast(result, variables.status);
+      const shown = 'notes' in result && result.notes ? withNotes(done, result.notes) : done;
+      toast(shown);
+      if (shown.variant === 'destructive') return;
+      // Close only the report this Dismiss was for, if it is still the one shown.
+      if (!mountedRef.current || started?.reportId !== shownReportId.current) return;
       onDismiss?.();
     },
     onError: (error: Error) => {
@@ -639,12 +879,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
     // well formed or not. Some out-of-spec reposts carry a media URL as plain
     // text instead, which the preview shows, so that is read too, as any post's
     // text is.
-    if (displayEvent && isRepostEvent) {
-      add('', displayEvent.tags);
+    if (shownEvent && isRepostEvent) {
+      add('', shownEvent.tags);
       if (checkedOriginal) add(originalHasCopy ? '' : checkedOriginal.content, checkedOriginal.tags);
-      if (!repostHasCopy) add(displayEvent.content, []);
-    } else if (displayEvent) {
-      add(displayEvent.content, displayEvent.tags);
+      if (!repostHasCopy) add(shownEvent.content, []);
+    } else if (shownEvent) {
+      add(shownEvent.content, shownEvent.tags);
     }
     // As within one extraction, a file any source names as a thumbnail stays one:
     // a repost's text linking the original's thumbnail does not make it a video,
@@ -653,7 +893,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       mediaHashes: Array.from(media).filter(h => !thumbnails.has(h)),
       thumbnailHashes: Array.from(thumbnails),
     };
-  }, [displayEvent, isRepostEvent, repostHasCopy, checkedOriginal, originalHasCopy]);
+  }, [shownEvent, isRepostEvent, repostHasCopy, checkedOriginal, originalHasCopy]);
 
   // Check media status from moderation service. Thumbnails are included, so a
   // gated thumbnail gets its own undo button and Age Restrict skips a blocked one.
@@ -698,6 +938,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const confirmAutoHideMutation = useMutation({
     mutationFn: async ({ targetId, targetType }: { targetId: string; targetType: 'event' | 'pubkey' }) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
+      // And the list, for the same reason: only when the hidden target is a
+      // version of it or its author's account.
+      const address = targetType === 'event' ? eventSeriesAddress : accountSeriesAddress;
       if (targetType === 'event') {
         await act.confirmAutoHide({
           eventId: targetId,
@@ -714,16 +957,25 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
           reportId: report?.id,
         });
       }
-      return targetId;
+      // The worker (or the write above) recorded the confirm; inside a list's
+      // item it is now recorded on the address, before the queue is refreshed.
+      // As `reviewed`, a person's handling: the queue leaves auto-hide rows such
+      // as auto_hide_confirmed out of handling, so the item would never move
+      // while the pane called it handled.
+      const listNotMarked = await recordOnList(act, address, {
+        action: 'reviewed',
+        reason: 'Auto-hide confirmed by moderator',
+      });
+      return { targetId, listNotMarked };
     },
-    onSuccess: async () => {
+    onSuccess: async ({ listNotMarked }) => {
       queryClient.invalidateQueries({ queryKey: ['decisions'] });
       // The pending-review view is built from the resolution-state projection's
       // auto-hide states, so a confirm has to refresh it to leave that view.
       invalidateResolutionState(queryClient);
 
       decisionLog.refetch();
-      toast({ title: "Auto-hide confirmed", description: "Content will remain hidden" });
+      toast(withListNote({ title: "Auto-hide confirmed", description: "Content will remain hidden" }, listNotMarked));
     },
     onError: (error: Error) => {
       toast({
@@ -738,23 +990,29 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const restoreAutoHideMutation = useMutation({
     mutationFn: async ({ eventId }: { eventId: string }) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
-      return act.restoreEvent(eventId, 'Auto-hide reversed by moderator');
+      const address = eventSeriesAddress; // the list, taken at the click too, when this is a version of it
+      const result = await act.restoreEvent(eventId, 'Auto-hide reversed by moderator');
+      const listNotMarked = await recordOnList(act, address, {
+        action: 'restore_event',
+        reason: 'Auto-hide reversed by moderator',
+      });
+      return { result, listNotMarked };
     },
-    onSuccess: async (result, { eventId }) => {
+    onSuccess: async ({ result, listNotMarked }, { eventId }) => {
       queryClient.invalidateQueries({ queryKey: ['decisions'] });
       invalidateResolutionState(queryClient);
 
       moderationStatus.recheckAfterContentAction();
       rereadRestoredPost(eventId);
       decisionLog.refetch();
-      toast(result.recorded === true && result.reconciled !== false
+      toast(withListNote(result.recorded === true && result.reconciled !== false
         ? { title: "Content restored", description: "Auto-hide has been reversed" }
         : {
             title: result.recorded === true
               ? "Restore recorded; final relay state uncertain"
               : "Restore applied but not recorded",
-            variant: "destructive",
-          });
+            variant: "destructive" as const,
+          }, listNotMarked));
     },
     onError: (error: Error) => {
       toast({
@@ -867,6 +1125,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
     || classifyReport(report).csamSignal
     || hasCsamSignal(allReportsForTarget ?? []);
 
+  // The series the displayed video is an episode of, if it names one.
+  const displayedEpisodeSeries = displayEvent ? episodeSeriesAddress(displayEvent) : null;
+
   // Scroll the whole pane, not just an inner region. On a short viewport the
   // tall action footer used to starve the content area (it was a shrink-0 block
   // outside the scroll), squeezing the report context to a sliver and making it
@@ -919,7 +1180,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       </AlertDialog>
 
       {/* Thread Modal */}
-      {context.target?.type === 'event' && (
+      {context.target?.type === 'event' && !withholdReportedEvent && (
         <ThreadModal
           eventId={context.target.value}
           open={showThreadModal}
@@ -1017,6 +1278,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             </div>
           )}
 
+          {seriesHandlingLoading && !isPendingReview && !handledBefore && (
+            <p role="status" className="text-sm text-muted-foreground">
+              Checking whether this list&apos;s report item was handled
+            </p>
+          )}
+
           {/* Header */}
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 flex-wrap">
@@ -1043,7 +1310,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                   </Badge>
                 )
               )}
-              {isEventDeleted && goneCause.kind !== 'not-gone' && (
+              {!withholdReportedEvent && isEventDeleted && goneCause.kind !== 'not-gone' && (
                 <Tooltip>
                   <TooltipTrigger asChild>
                     {/* Label, icon and tooltip all come from goneCause, so they
@@ -1102,7 +1369,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
           </div>
 
           {/* Linked Zendesk ticket(s), when the report has a valid lookup target. */}
-          {(linkedTicketEventId || linkedTicketPubkey) && (
+          {!withholdReportedEvent && (linkedTicketEventId || linkedTicketPubkey) && (
             <div className="flex items-start gap-2">
               <h4 className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Linked ticket</h4>
               <LinkedTicketPanel eventId={linkedTicketEventId} pubkey={linkedTicketPubkey} />
@@ -1238,7 +1505,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
           {/* Decision History - show if target already has decisions. For a
               report handled before (#324) it is never "Already Handled": this
               report is the one no one has answered. */}
-          {decisionLog.hasDecisions && (
+          {!withholdReportedEvent && decisionLog.hasDecisions && (
             <Card className={showAlreadyHandled ? 'border-green-200 bg-green-50/50 dark:bg-green-950/20' : undefined}>
               <CardHeader className="py-3">
                 <CardTitle className={`text-sm flex items-center gap-2 ${showAlreadyHandled ? 'text-green-700 dark:text-green-400' : 'text-muted-foreground'}`}>
@@ -1252,74 +1519,136 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             </Card>
           )}
 
+          {seriesAddress && addressDecisions.length > 0 && (
+            <Card role="region" aria-label="List actions">
+              <CardHeader className="py-3">
+                <CardTitle className="text-sm flex items-center gap-2 text-muted-foreground">
+                  <History className="h-4 w-4" />
+                  List actions
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="py-0 pb-3">
+                <DecisionList key={seriesAddress} decisions={addressDecisions} />
+              </CardContent>
+            </Card>
+          )}
+
           {/* Section: Reported Content (event reports only; user reports skip to profile card) */}
           {context.target?.type === 'event' && (
             <h4 className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-              {displayEvent ? `Reported ${getKindLabel(displayEvent.kind)}` : 'Reported Content'}
+              {shownEvent ? `Reported ${getKindLabel(shownEvent.kind)}` : 'Reported Content'}
             </h4>
           )}
 
           {/* Thread Context - the text content being reported */}
           {context.target?.type === 'event' && (
             <>
-              {isDisplayedEventBanned && (
+              {!withholdReportedEvent && isDisplayedEventBanned && (
                 <div className="flex items-center gap-2 px-3 py-2 rounded-md bg-red-50 border border-red-200 dark:bg-red-950/30 dark:border-red-800">
                   <Ban className="h-4 w-4 text-red-600" />
                   <span className="text-sm font-medium text-red-700 dark:text-red-400">Event is banned on relay</span>
                   <span className="text-xs text-red-600/70 dark:text-red-400/70">Content retrieved via admin API</span>
                 </div>
               )}
-              <ThreadContext
-                ancestors={context.thread?.ancestors || []}
-                reportedEvent={displayEvent || null}
-                onViewFullThread={() => setShowThreadModal(true)}
-                isLoading={context.threadLoading}
-                isCheckingBanned={isBannedEventLoading || (moderationStatus.isChecking && !displayEvent)}
-                apiUrl={config.apiUrl}
-                fetchSource={context.thread?.fetchSource}
-                triedExternalRelay={context.thread?.triedExternalRelay || context.relayHint}
-                reportTags={context.reportTags}
-                targetEventId={context.target?.type === 'event' ? context.target.value : undefined}
-                replies={context.thread?.replies}
-                reportedPubkey={context.reportedUser.pubkey}
-                isEventDeleted={moderationStatus.isEventGone}
-                isUserBanned={moderationStatus.isUserBanned}
-                isUserBannedStale={moderationStatus.isUserBannedStale}
-                goneCause={goneCause}
-                isUserBanChecking={moderationStatus.isUserBanChecking}
-                checkedAt={moderationStatus.checkedAt}
-                onRecheck={recheckPost}
-                isRechecking={moderationStatus.isChecking}
-                hideAvatars={hasHighPriorityReports !== false}
-                // The audited viewer, for a post the confirmed suspension
-                // explains, or may explain beside a ban nothing could check
-                // (Matt, 2026-11-09: a banned post then reads as hidden for
-                // another reason). The target id comes from the report's own
-                // tags, so only a 64-hex id is offered, the worker checks it
-                // again, and the post is checked against the reported account.
-                suspendedViewer={(goneCause.kind === 'suspended'
-                  || (goneCause.kind === 'unknown' && goneCause.suspensionNamed))
-                  && targetEventId && isHex64(targetEventId) ? (
-                  <SuspendedPostViewer
-                    key={targetEventId}
-                    eventId={targetEventId}
-                    surface="report"
-                    showMediaByDefault={mediaShownByDefault}
-                    expectedAuthor={reportedPubkey || undefined}
-                    subject="the reported account"
-                  />
-                ) : undefined}
-              />
+              {shownEvent && displayedEpisodeSeries && (
+                <EpisodeBanner
+                  episode={shownEvent}
+                  seriesItem={seriesItems?.get(displayedEpisodeSeries)}
+                  onOpenSeriesItem={onOpenReport}
+                  onActionComplete={handleActionComplete}
+                />
+              )}
+              {withholdReportedEvent ? (
+                !displayNotAVersion && typeof context.target.value === 'string' && (
+                  <div className="text-xs text-muted-foreground space-y-1">
+                    <p>Not yet confirmed as a version of this list.</p>
+                    <CopyableId value={context.target.value} type="note" label="Event:" size="xs" />
+                  </div>
+                )
+              ) : (
+                <ThreadContext
+                  ancestors={context.thread?.ancestors || []}
+                  reportedEvent={displayEvent || null}
+                  onViewFullThread={() => setShowThreadModal(true)}
+                  isLoading={context.threadLoading}
+                  isCheckingBanned={isBannedEventLoading || (moderationStatus.isChecking && !displayEvent)}
+                  apiUrl={config.apiUrl}
+                  fetchSource={context.thread?.fetchSource}
+                  triedExternalRelay={context.thread?.triedExternalRelay || context.relayHint}
+                  reportTags={context.reportTags}
+                  targetEventId={context.target?.type === 'event' ? context.target.value : undefined}
+                  replies={context.thread?.replies}
+                  reportedPubkey={context.reportedUser.pubkey}
+                  isEventDeleted={moderationStatus.isEventGone}
+                  isUserBanned={moderationStatus.isUserBanned}
+                  isUserBannedStale={moderationStatus.isUserBannedStale}
+                  goneCause={goneCause}
+                  isUserBanChecking={moderationStatus.isUserBanChecking}
+                  checkedAt={moderationStatus.checkedAt}
+                  onRecheck={recheckPost}
+                  isRechecking={moderationStatus.isChecking}
+                  hideAvatars={hasHighPriorityReports !== false}
+                  // The audited viewer, for a post the confirmed suspension
+                  // explains, or may explain beside a ban nothing could check
+                  // (Matt, 2026-11-09: a banned post then reads as hidden for
+                  // another reason). The target id comes from the report's own
+                  // tags, so only a 64-hex id is offered, the worker checks it
+                  // again, and the post is checked against the reported account.
+                  suspendedViewer={(goneCause.kind === 'suspended'
+                    || (goneCause.kind === 'unknown' && goneCause.suspensionNamed))
+                    && targetEventId && isHex64(targetEventId) ? (
+                    <SuspendedPostViewer
+                      key={targetEventId}
+                      eventId={targetEventId}
+                      surface="report"
+                      showMediaByDefault={mediaShownByDefault}
+                      expectedAuthor={reportedPubkey || undefined}
+                      subject="the reported account"
+                    />
+                  ) : undefined}
+                />
+              )}
             </>
           )}
 
-          {/* A list's content is empty or encrypted, so summarize it from its tags */}
-          {displayEvent && isListKind(displayEvent.kind) && (
-            <ReportedListCard event={displayEvent} />
+          {displayNotAVersion && (
+            <div role="alert" className="flex flex-wrap items-center gap-2 px-3 py-2 rounded-md bg-amber-50 border border-amber-300 dark:bg-amber-950/30 dark:border-amber-800">
+              <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
+              <span className="text-sm text-amber-800 dark:text-amber-300">{NOT_A_VERSION_WARNING}</span>
+              {context.target?.type === 'event' && typeof context.target.value === 'string' && (
+                <CopyableId value={context.target.value} type="note" label="Event:" size="xs" />
+              )}
+            </div>
           )}
 
+          {/* A list's content is empty or encrypted, so summarize it from its tags.
+              Inside a list's item the panel is read from the group address, even
+              when no version can be read, and is handed the reported version only
+              when it is one. */}
+          {seriesList ? (
+            <SeriesPanel
+              list={seriesList}
+              reportedVersion={displayIsVersion ? displayEvent : null}
+              seriesAddress={seriesAddress}
+              onActionComplete={handleActionComplete}
+              onShownVersion={setPanelVersion}
+            />
+          ) : !seriesList && displayEvent && displayEvent.kind === LIST_KIND.videos ? (
+            <SeriesPanel
+              list={{
+                kind: LIST_KIND.videos,
+                pubkey: displayEvent.pubkey.toLowerCase(),
+                d: firstValuedD(displayEvent.tags) ?? '',
+              }}
+              reportedVersion={displayEvent}
+              onActionComplete={handleActionComplete}
+            />
+          ) : shownEvent && isListKind(shownEvent.kind) ? (
+            <ReportedListCard event={shownEvent} />
+          ) : null}
+
           {/* Repost Original Content - show when the reported event is a repost */}
-          {(context.thread?.isRepost || isRepostEvent) && (
+          {!withholdReportedEvent && (context.thread?.isRepost || isRepostEvent) && (
             <Card className="border-blue-200 bg-blue-50/50 dark:bg-blue-950/20">
               <CardHeader className="py-3">
                 <CardTitle className="text-sm flex items-center gap-2 text-blue-700 dark:text-blue-400">
@@ -1381,7 +1710,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               on the same event with the same default would keep a Show the
               moderator made on this one. A fresh mount starts from
               showByDefault. */}
-          {displayPreviewEvent && (
+          {!withholdReportedEvent && displayPreviewEvent && (
             <MediaPreview
               key={report.id}
               event={displayPreviewEvent}
@@ -1473,13 +1802,13 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             key={report.id}
             profile={context.reportedUser.profile}
             pubkey={context.reportedUser.pubkey}
-            stats={context.userStats}
+            stats={cardStats}
             isLoading={false}
             isFunnelcakeUser={context.reportedUser.isFunnelcakeUser}
             isSuspended={moderationStatus.isUserSuspended}
             isSuspendedStale={moderationStatus.isUserSuspendedStale}
             isSuspensionChecking={moderationStatus.isUserSuspensionChecking}
-            hideMediaByDefault={mediaShownByDefault === null ? null : !mediaShownByDefault}
+            hideMediaByDefault={withholdReportedEvent || (mediaShownByDefault === null ? null : !mediaShownByDefault)}
             suspendedViewerSurface="report"
             onViewActivity={reportedPubkey ? () => {
               // Same drill-down the reporter rows get: Events tab filtered to this
@@ -1490,26 +1819,30 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             onDeleteEvent={withholdAccountActions ? undefined : async (eventId) => {
               try {
                 const act = api.asModerator(getModeratorToken()); // take the login at the click
+                // The list this delete was made in, only when the post is one of
+                // its own entries in the version the panel shows (ruling F22):
+                // deleting any other post by the author does not act on the
+                // list. Read here, at the delete, so its Undo follows the delete
+                // even if the version shown changes in between.
+                const post = context.userStats?.recentPosts?.find((p) => p.id.toLowerCase() === eventId.toLowerCase());
+                const listAddress = shownListVersion && isListEntry(shownListVersion, eventId, post)
+                  ? seriesAddress
+                  : undefined;
                 await act.deleteEvent(eventId, 'Deleted from report review');
                 markBannedEventStale(eventId);
-                logAudit(act, {
-                  targetType: 'event',
-                  targetId: eventId,
-                  action: 'delete_event',
-                  reason: 'Deleted from report review',
-                  reportId: report?.id,
-                });
-                toast({
-                  title: "Event deleted",
-                  description: "The event has been removed from the relay.",
+                // Shown first, and its handle kept: a failed write later changes
+                // this toast in place, so its Undo stays on screen.
+                const deleted = { title: "Event deleted", description: "The event has been removed from the relay." };
+                const deletedToast = toast({
+                  ...deleted,
                   action: (
                     <ToastAction altText="Undo delete" onClick={async () => {
                       // The undo is its own action, by whoever clicks it.
                       // Only the restore call is guarded: a throw from the success
                       // handling below must not be reported as a failed restore.
+                      const undo = api.asModerator(getModeratorToken()); // take the login at the click
                       let result: Awaited<ReturnType<ModeratorApi['restoreEvent']>>;
                       try {
-                        const undo = api.asModerator(getModeratorToken()); // take the login at the click
                         result = await undo.restoreEvent(eventId, 'Deletion undone by moderator');
                       } catch (error) {
                         // Without this the rejection is unhandled and the moderator
@@ -1522,21 +1855,54 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         });
                         return;
                       }
+                      // The worker recorded the restore; inside a list's item it is
+                      // now recorded on the address too, before the queue is
+                      // refreshed. `listAddress` is the list the delete was made in.
+                      const listNotMarked = await recordOnList(undo, listAddress, {
+                        action: 'restore_event',
+                        reason: 'Deletion undone by moderator',
+                      });
                       rereadRestoredPost(eventId);
                       handleActionComplete();
-                      toast(result.recorded === true && result.reconciled !== false
+                      toast(withListNote(result.recorded === true && result.reconciled !== false
                         ? { title: "Event restored" }
                         : {
                             title: result.recorded === true
                               ? "Restore recorded; final relay state uncertain"
                               : "Restore applied but not recorded",
-                            variant: "destructive",
-                          });
+                            variant: "destructive" as const,
+                          }, listNotMarked));
                     }}>
                       Undo
                     </ToastAction>
                   ),
                 });
+                const audited = logAudit(act, {
+                  targetType: 'event',
+                  targetId: eventId,
+                  action: 'delete_event',
+                  reason: 'Deleted from report review',
+                  reportId: report?.id,
+                }, listAddress, deleted, deletedToast);
+                // Inside a list item the delete's toast (with its Undo) is up
+                // already; once the writes settle, what they failed to record
+                // joins it, and only then is the delete done (handleActionComplete
+                // refreshes the queue, which must not read the item before its
+                // address row exists).
+                // Known residual, left as is: Undo is offered before these writes
+                // settle, so the delete's late audit warning and Undo's own toast
+                // can race on the same post, and the later one replaces the other.
+                // The post's relay state is right either way; only the newest log
+                // entry or toast can disagree with it. The real fix is the worker
+                // writing the log entry with the action itself, server side.
+                if (audited) {
+                  const notes = await audited;
+                  if (notes.auditFailed || notes.listNotMarked) {
+                    showOn(deletedToast, withNotes(deleted, notes), notes.listNotMarked
+                      ? listNotMarkedAloneToast(notes.auditFailed)
+                      : { title: AUDIT_NOT_RECORDED });
+                  }
+                }
                 handleActionComplete();
               } catch (error) {
                 toast({ title: "Failed to delete event", description: String(error), variant: "destructive" });
@@ -1597,7 +1963,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
 
           {/* Related Reports: every report naming this account, read in full,
               not just the loaded queue */}
-          <RelatedReportsCard pubkey={context.reportedUser.pubkey ?? ''} currentTarget={context.target} />
+          <RelatedReportsCard pubkey={context.reportedUser.pubkey ?? ''} currentTarget={groupTarget ?? context.target} />
 
           {/* Section: Technical Details */}
           <h4 className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Technical Details</h4>
@@ -1627,12 +1993,18 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                     Reported {context.target.type === 'event' ? 'Event' : 'User'}
                   </span>
                   <div className="flex flex-col gap-1">
-                    <CopyableId
-                      value={context.target.value}
-                      type={context.target.type === 'event' ? 'note' : 'npub'}
-                      label={context.target.type === 'event' ? 'ID:' : 'npub:'}
-                      size="xs"
-                    />
+                    {/* A report's e or p tag can carry no value at all, and the
+                        target then has none to show (CopyableId needs a string). */}
+                    {typeof context.target.value === 'string' ? (
+                      <CopyableId
+                        value={context.target.value}
+                        type={context.target.type === 'event' ? 'note' : 'npub'}
+                        label={context.target.type === 'event' ? 'ID:' : 'npub:'}
+                        size="xs"
+                      />
+                    ) : (
+                      <span className="text-xs text-muted-foreground">No id in the report</span>
+                    )}
                     {context.reportedUser.pubkey && context.target.type === 'event' && (
                       <CopyableId value={context.reportedUser.pubkey} type="npub" label={accountNamedOnly ? 'Account named in report:' : 'Author:'} size="xs" />
                     )}
@@ -1646,12 +2018,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               )}
 
               {/* Reported Event Tags (if different from report) */}
-              {displayEvent && displayEvent.tags.length > 0 && (
+              {shownEvent && shownEvent.tags.length > 0 && (
                 <div className="pt-2 border-t">
                   <span className="text-xs font-medium text-muted-foreground block mb-1">
                     Reported Event Tags
                   </span>
-                  <CopyableTags tags={displayEvent.tags} maxTags={8} />
+                  <CopyableTags tags={shownEvent.tags} maxTags={8} />
                 </div>
               )}
             </CardContent>
@@ -1674,13 +2046,18 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                   banned, and Reopen is not offered once the queue applies that
                   ban (banKeepsHandled; see reopenMutation for when the queue
                   cannot say). */}
-              {(decisionLog.hasHandlingDecisions || queueHandled) && !banKeepsHandled && !isEventDeleted && (
+              {canReopen && (
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Button
                       variant="outline"
                       className="border-orange-500 text-orange-600 hover:bg-orange-50"
-                      onClick={() => reopenMutation.mutate({ target: context.target, promise: reopenPromise })}
+                      // A list's item is reopened on its address, which is what the queue
+                      // groups it by, not on the one version the pane shows.
+                      onClick={() => reopenMutation.mutate({
+                        target: seriesAddress ? { type: 'address', value: seriesAddress } : context.target,
+                        promise: reopenPromise,
+                      })}
                       disabled={reopenMutation.isPending}
                     >
                       <History className="h-4 w-4 mr-1" />
@@ -1712,7 +2089,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             </div>
 
             {/* Event & media actions */}
-            {context.target?.type === 'event' && context.target.value && (
+            {!withholdReportedEvent && context.target?.type === 'event' && context.target.value && (
               <EventActions
                 eventId={context.target.value}
                 onEventRestored={rereadRestoredPost}
@@ -1736,6 +2113,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 // shows the old status while neither pending nor fetching (isPaused).
                 mediaStatusLoading={mediaStatus.isPending || mediaStatus.isFetching || mediaStatus.isPaused}
                 onActionComplete={handleActionComplete}
+                // Only a version of the list counts for its item, and that
+                // version's Ban Event and Delete Event still do not (listVersion).
+                seriesAddress={eventSeriesAddress}
+                // The note calls the list a series only when the shown version
+                // carries the series marker: the version the buttons act on.
+                listVersion={!displayIsVersion || !displayEvent ? undefined : isSeriesList(displayEvent) ? 'series' : 'list'}
               />
             )}
 
@@ -1767,6 +2150,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 statusPending={moderationStatus.isAccountStatusLoading}
                 statusStale={moderationStatus.isUserBannedStale || moderationStatus.isUserSuspendedStale}
                 onActionComplete={handleActionComplete}
+                seriesAddress={accountSeriesAddress}
               />
             )}
 
@@ -1788,6 +2172,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         isBanned={isUserBanned}
                         isSuspended={moderationStatus.isUserSuspendedFromList}
                         onComplete={() => { markAllBannedEventsStale(); handleActionComplete(); }}
+                        seriesAddress={accountSeriesAddress}
                       />
                     </div>
                   </TooltipTrigger>

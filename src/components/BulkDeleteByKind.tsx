@@ -1,11 +1,12 @@
 // ABOUTME: Bulk delete all events of a specific kind from a user
 // ABOUTME: Runs as the worker's async bulk-moderate job; counts come from a full relay listing
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useAdminApi } from "@/hooks/useAdminApi";
+import { useAdminApi, type ModeratorApi } from "@/hooks/useAdminApi";
 import { isTerminal, useBulkModerateJob } from "@/hooks/useBulkModerateJob";
 import { useAgeReviewGuardRedirect } from "@/hooks/useAgeReviewGuardRedirect";
+import { bulkJobLanded, listNotMarkedToast, recordOnSeries } from "@/lib/seriesDecision";
 import { useToast } from "@/hooks/useToast";
 import { getKindName } from "@/lib/kindNames";
 import { ApiError, type BulkJob } from "@/lib/adminApi";
@@ -78,6 +79,10 @@ interface BulkDeleteByKindProps {
   /** Hide the button and close the dialog: the host hasn't confirmed this is the
    *  right account. Kept mounted meanwhile, so a running job is still followed. */
   withheld?: boolean;
+  /** The address of the list whose report item this is taken from. A job that
+   *  got anywhere (bulkJobLanded) is then recorded on the address too, so the item leaves
+   *  the queue. Omitted everywhere else. */
+  seriesAddress?: string;
 }
 
 // What the moderator confirmed when the job started: the count and the kind.
@@ -151,7 +156,7 @@ function describeOutcome(job: BulkJob, expected: ExpectedCount | undefined, cont
   };
 }
 
-export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorToken, isBanned, isSuspended, withheld = false }: BulkDeleteByKindProps) {
+export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorToken, isBanned, isSuspended, withheld = false, seriesAddress }: BulkDeleteByKindProps) {
   const api = useAdminApi();
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -189,21 +194,54 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     refetchOnWindowFocus: false,
   });
 
+  // The login, the list and the report the job was started from, taken at the click: the
+  // job finishes later, and the pane may be on another report by then.
+  const listRef = useRef<{ act: ModeratorApi; address: string; reportId?: string }>();
+
+  const finishJob = async (job: BulkJob) => {
+    const outcome = describeOutcome(job, expected, contentHidden);
+    const outcomeToast = outcome.clean || outcome.neutral
+      ? { title: outcome.title, description: outcome.description }
+      : { title: outcome.title, description: outcome.description, variant: "destructive" as const, className: WRAP_IDS };
+    // Inside a list's report item, a job that got anywhere (bulkJobLanded) is
+    // recorded on the list's address, awaited (it never rejects) so the queue is
+    // refreshed only once it has landed. A job whose every write failed marks
+    // nothing handled.
+    // The outcome toast waits for that write, so the moderator hears about the
+    // job no later than the write's own request timeout (API_TIMEOUT_MS in
+    // adminApi), which bounds it.
+    const list = listRef.current;
+    let listNotMarked = false;
+    if (list && bulkJobLanded(job)) {
+      await recordOnSeries(list.act, list.address, {
+        action: "bulk_delete_kind",
+        reason: `Bulk delete: kind ${job.kind ?? expected?.kind}, ${job.eventsProcessed} event(s)`,
+        reportId: list.reportId,
+      }, {
+        onRecorded: () => {},
+        onFailed: (e) => {
+          console.warn("[BulkDeleteByKind] list audit log failed", e);
+          listNotMarked = true;
+        },
+      });
+    }
+    toast(listNotMarked ? listNotMarkedToast(outcomeToast) : outcomeToast);
+    queryClient.invalidateQueries({ queryKey: ["bulk-kind-counts", pubkey] });
+    queryClient.invalidateQueries({ queryKey: ["user-stats"] });
+    queryClient.invalidateQueries({ queryKey: ["relay-events"] });
+    if (outcome.clean) {
+      setReason("");
+      setDialogOpen(false);
+    }
+    onComplete?.();
+  };
+
   const bulkJob = useBulkModerateJob({
     pubkey,
+    // useBulkModerateJob calls this as (job) => void, so a rejection would go
+    // unhandled; log it here instead.
     onComplete: (job) => {
-      const outcome = describeOutcome(job, expected, contentHidden);
-      toast(outcome.clean || outcome.neutral
-        ? { title: outcome.title, description: outcome.description }
-        : { title: outcome.title, description: outcome.description, variant: "destructive", className: WRAP_IDS });
-      queryClient.invalidateQueries({ queryKey: ["bulk-kind-counts", pubkey] });
-      queryClient.invalidateQueries({ queryKey: ["user-stats"] });
-      queryClient.invalidateQueries({ queryKey: ["relay-events"] });
-      if (outcome.clean) {
-        setReason("");
-        setDialogOpen(false);
-      }
-      onComplete?.();
+      finishJob(job).catch((e) => console.error("[BulkDeleteByKind] completing the job failed", e));
     },
     onError: (error, target) => {
       // Like Delete All Content, the worker refuses a bulk job on an account
@@ -242,6 +280,7 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     if (!counts) return;
     const loginToken = getModeratorToken(); // take the login at the click
     const kind = Number(selectedKind);
+    listRef.current = seriesAddress ? { act: api.asModerator(loginToken), address: seriesAddress, reportId } : undefined;
     setStarting(true);
     try {
       const confirmed = { count: selectedCount ?? 0, complete: counts.complete, kind };

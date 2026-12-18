@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { getReportTarget, getWrittenReportTarget, reportTargetKey } from './report-target';
+import { getReportTarget, getWrittenReportTarget, reportTargetKey, getGroupTarget, getVersionKey } from './report-target';
 
 const E = 'e'.repeat(64);
 const P = 'p'.repeat(64);
@@ -53,5 +53,33 @@ describe('getWrittenReportTarget', () => {
 describe('reportTargetKey', () => {
   it('joins type and value without normalizing case', () => {
     expect(reportTargetKey({ type: 'pubkey', value: 'AbC' })).toBe('pubkey:AbC');
+  });
+});
+
+const PK = 'ab'.repeat(32), V1 = 'e1'.repeat(32);
+const A = ['a', `30005:${PK.toUpperCase()}:show`];
+describe('getGroupTarget', () => {
+  it('groups a list report by its canonical address, whatever version e it names', () => {
+    expect(getGroupTarget({ tags: [['e', V1], ['p', PK], A] }))
+      .toEqual({ type: 'address', value: `30005:${PK}:show` });
+  });
+  it('groups an address-only report (no e or p) by the address', () => {
+    expect(getGroupTarget({ tags: [A] })).toEqual({ type: 'address', value: `30005:${PK}:show` });
+  });
+  it('falls back to getReportTarget when the a tag names no list', () => {
+    expect(getGroupTarget({ tags: [['e', V1], ['a', `34236:${PK}:vid`]] })).toEqual({ type: 'event', value: V1 });
+  });
+  it('does not throw on non-array tags and still falls back', () => {
+    expect(getGroupTarget({ tags: [null, 'x', ['e', V1], A.slice(0, 1)] as unknown })).toEqual({ type: 'event', value: V1 });
+  });
+  it('is null for a report with no tags array', () => expect(getGroupTarget({})).toBeNull());
+});
+describe('getVersionKey', () => {
+  it('names the version for an address group with an e tag', () => {
+    expect(getVersionKey({ tags: [['e', V1.toUpperCase()], A] })).toBe(`event:${V1}`);
+  });
+  it('is undefined for an address group with only p, and for a plain event report', () => {
+    expect(getVersionKey({ tags: [['p', PK], A] })).toBeUndefined();
+    expect(getVersionKey({ tags: [['e', V1]] })).toBeUndefined();
   });
 });
