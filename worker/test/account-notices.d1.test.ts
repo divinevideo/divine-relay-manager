@@ -351,3 +351,80 @@ describe('timer account messages are recorded', () => {
     expect(await restoreNotice()).toBe('unconfirmed');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Task 5: an account's messages are read back, newest first.
+// ---------------------------------------------------------------------------
+
+describe('GET /api/account-notices/:pubkey', () => {
+  const OTHER = 'e5'.repeat(32);
+  const seed = (pubkey: string, kind: string, source: string, state: string, createdAt: string, stateAt = createdAt) =>
+    DB.prepare(`INSERT INTO account_notices (pubkey, kind, source, state, created_at, state_at) VALUES (?, ?, ?, ?, ?, ?)`)
+      .bind(pubkey, kind, source, state, createdAt, stateAt).run();
+  const get = async (id: string, headers: Record<string, string> = { 'X-Admin-Key': 'k' }, e: unknown = env()) => {
+    const res = await worker.fetch(new Request(`https://api.example/api/account-notices/${id}`, {
+      headers: { Origin: 'https://app.example', ...headers },
+    }), e as never, { waitUntil() {} } as unknown as ExecutionContext);
+    const text = await res.text();
+    return { res, json: JSON.parse(text) as Record<string, unknown> };
+  };
+
+  afterEach(async () => {
+    await DB.prepare('DELETE FROM account_notices').run();
+  });
+
+  it('returns only the asked pubkey, newest first, as camelCase views', async () => {
+    await seed(TARGET, 'ACCOUNT_SUSPENDED', 'moderator', 'sent', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z');
+    await seed(TARGET, 'ACCOUNT_RESTORED', 'timer', 'failed', '2026-01-03T00:00:00.000Z');
+    await seed(OTHER, 'ACCOUNT_BANNED', 'moderator', 'sent', '2026-01-02T00:00:00.000Z');
+    await seed(TARGET, 'ACCOUNT_SUSPENSION_CHANGED', 'moderator', 'unconfirmed', '2026-01-02T00:00:00.000Z');
+    const { res, json } = await get(TARGET);
+    expect(res.status).toBe(200);
+    const notices = json.notices as Array<Record<string, unknown>>;
+    expect(json.success).toBe(true);
+    expect(notices.map(n => n.kind)).toEqual(['ACCOUNT_RESTORED', 'ACCOUNT_SUSPENSION_CHANGED', 'ACCOUNT_SUSPENDED']);
+    expect(notices[2]).toEqual({
+      id: expect.any(Number), kind: 'ACCOUNT_SUSPENDED', source: 'moderator', state: 'sent',
+      createdAt: '2026-01-01T00:00:00.000Z', stateAt: '2026-01-01T00:00:01.000Z',
+    });
+  });
+
+  it('breaks a created_at tie by newest id first', async () => {
+    await seed(TARGET, 'ACCOUNT_SUSPENDED', 'moderator', 'sent', '2026-01-01T00:00:00.000Z');
+    await seed(TARGET, 'ACCOUNT_RESTORED', 'moderator', 'sent', '2026-01-01T00:00:00.000Z');
+    const { json } = await get(TARGET);
+    expect((json.notices as Array<{ kind: string }>).map(n => n.kind)).toEqual(['ACCOUNT_RESTORED', 'ACCOUNT_SUSPENDED']);
+  });
+
+  it('answers an uppercase path id with the lowercase rows', async () => {
+    await seed(TARGET, 'ACCOUNT_BANNED', 'moderator', 'sent', '2026-01-01T00:00:00.000Z');
+    const { json } = await get(TARGET.toUpperCase());
+    expect((json.notices as unknown[]).length).toBe(1);
+  });
+
+  it('answers 400 for a non-hex id', async () => {
+    const { res, json } = await get('not-hex');
+    expect(res.status).toBe(400);
+    expect(json).toEqual({ success: false, error: 'Invalid pubkey' });
+  });
+
+  it('is never cached', async () => {
+    const { res } = await get(TARGET);
+    expect(res.headers.get('Cache-Control')).toBe('private, no-store');
+  });
+
+  it('refuses a request without admin auth', async () => {
+    await seed(TARGET, 'ACCOUNT_BANNED', 'moderator', 'sent', '2026-01-01T00:00:00.000Z');
+    const { res, json } = await get(TARGET, {});
+    expect(res.status).toBeGreaterThanOrEqual(401);
+    expect(res.status).toBeLessThanOrEqual(403);
+    expect(json.success).toBe(false);
+    expect(json.notices).toBeUndefined();
+  });
+
+  it('answers 500 without a database', async () => {
+    const { res, json } = await get(TARGET, { 'X-Admin-Key': 'k' }, env(null));
+    expect(res.status).toBe(500);
+    expect(json).toEqual({ success: false, error: 'Database not configured' });
+  });
+});
