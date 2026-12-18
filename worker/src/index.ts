@@ -73,7 +73,7 @@ import { isHex64, isLowerHex64 } from './hex';
 import { resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
 import { runRetentionDisposal } from './retention';
 import { errorNameOnly } from './error-name';
-import type { AccountNoticeState } from './account-notices';
+import { recordAccountNotice, type AccountNoticeSource, type AccountNoticeState } from './account-notices';
 import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
 import { greenlightRetiredResponse, isClaimed16PlusCase, isRetiredGreenlightIntakePath, parentContactCaseId } from './greenlight-retired';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
@@ -470,16 +470,27 @@ export async function attemptAccountNotice(
   return { state: result.dm_sent === false && why !== null && DEFINITE_NOT_SENT_REASONS.has(why) ? 'failed' : 'unconfirmed', action };
 }
 
-/** attemptAccountNotice without the thrown value, for callers that only record the outcome. */
-export async function sendAccountNotice(
+/**
+ * Send one account message and log what became of it. Recording is a non-critical side effect
+ * (recordAccountNotice never throws), awaited so it cannot outlive the request or race the
+ * caller. The row is written even when the send threw, and that error is then rethrown so the
+ * caller's own catch and log line behave exactly as before. The recorded kind is the action
+ * that was actually sent: a 400 retry of a withdrawn-end suspension changes it.
+ */
+export async function notifyAndRecord(
   env: Env,
-  recipientPubkey: string,
-  action: string,
+  pubkey: string,
+  action: AccountNoticeAction,
   reason: string,
-  o: { sha256?: string; eventId?: string; end?: NoticeEnd; signal?: AbortSignal; suspension?: SuspensionNotice } = {},
-): Promise<{ state: AccountNoticeState; action: string }> {
-  const { state, action: sentAction } = await attemptAccountNotice(env, recipientPubkey, action, reason, o);
-  return { state, action: sentAction };
+  o: { end?: NoticeEnd; suspension?: SuspensionNotice; source: AccountNoticeSource },
+): Promise<boolean> {
+  const startedAt = new Date().toISOString();
+  const r = await attemptAccountNotice(env, pubkey, action, reason, { end: o.end, suspension: o.suspension });
+  await recordAccountNotice(env.DB, {
+    pubkey, kind: r.action as AccountNoticeAction, source: o.source, state: r.state, startedAt,
+  });
+  if ('error' in r) throw r.error;
+  return r.state === 'sent';
 }
 
 /**
@@ -539,7 +550,7 @@ export function notifyAccountState(
     console.warn(`[notifyAccountState] No ExecutionContext; skipping ${action} DM for ${pubkey}`);
     return;
   }
-  const dmPromise = notifyModerationService(env, pubkey, action, reason, undefined, undefined, end, undefined, suspension)
+  const dmPromise = notifyAndRecord(env, pubkey, action, reason, { end, suspension, source: 'moderator' })
     .then(async sent => {
       if (!sent || !onSent) return;
       try {
@@ -989,7 +1000,7 @@ export default {
           }
           if (isList) return handleListSuspensions(env, corsHeaders);
           const io = liveSuspensionIo(env, (pk, action, text, end) =>
-            notifyModerationService(env, pk, action, text, undefined, undefined, end));
+            notifyAndRecord(env, pk, action, text, { end, source: 'moderator' }));
           return handleChangeSuspensionEnd(request, env, corsHeaders, ctx, moderator, io);
         }
       }
@@ -2508,7 +2519,7 @@ async function runRelayRpc(
     const pubkey = String(body.params[0]);
     const reason = body.params[1] ? String(body.params[1]) : undefined;
     const io = liveSuspensionIo(env, (pk, action, text, end) =>
-      notifyModerationService(env, pk, action, text, undefined, undefined, end));
+      notifyAndRecord(env, pk, action, text, { end, source: 'moderator' }));
 
     // Mirror the resulting relay state into Keycast and send any applicable notice.
     // For unban, a remaining suspension determines the Keycast state and notice.
