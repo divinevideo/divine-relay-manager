@@ -1602,9 +1602,10 @@ export async function handleParentContact(
     return json({ success: false, error: 'Invalid email format' }, 400, corsHeaders);
   }
 
-  // Validate the band and the state transition before modifying the case
-  const canTakeContact = (c: AgeReviewCase) => c.suspected_age_band === 'age_16_plus_claimed'
-    && (VALID_TRANSITIONS[c.state as AgeReviewState]?.includes('restricted_pending_support_email') ?? false);
+  // Validate the state transition before modifying the case. The band is
+  // checked on each read, before this runs.
+  const canTakeContact = (c: AgeReviewCase) =>
+    VALID_TRANSITIONS[c.state as AgeReviewState]?.includes('restricted_pending_support_email') ?? false;
   if (!canTakeContact(activeCase)) {
     return json({
       success: false,
@@ -1619,9 +1620,8 @@ export async function handleParentContact(
   //
   // Compare-and-swap on the version we read: without it, a moderator who
   // cleared or denied the case after our read would see it put back under
-  // restriction. On a miss, re-read once and re-check (band included), like the
-  // consent and parent-reply paths, so an unrelated bump does not fail the
-  // submission.
+  // restriction. On a miss, re-read once and re-check, like the consent and
+  // parent-reply paths, so an unrelated bump does not fail the submission.
   let current: AgeReviewCase | null = activeCase;
   let written: AgeReviewCase | null = null;
   for (let attempt = 0; attempt < 2 && current; attempt++) {
@@ -1664,6 +1664,11 @@ export async function handleParentContact(
     if (attempt === 0) {
       current = await env.DB.prepare('SELECT * FROM age_review_cases WHERE id = ? AND pubkey = ?')
         .bind(caseId, userPubkey).first<AgeReviewCase>();
+      // Gone, or no longer a claimed 16+ account: the route's answer, as on
+      // the first read, since a fresh request would get it too.
+      if (!current || current.suspected_age_band !== 'age_16_plus_claimed') {
+        return greenlightRetiredResponse(corsHeaders);
+      }
     }
   }
   // Nothing below may run for a case this request did not write.

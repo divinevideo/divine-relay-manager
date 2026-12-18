@@ -174,33 +174,34 @@ describe('a 16+ contact that lands while the deadline cron is mid-tick', () => {
 describe('a 16+ contact whose case changes between the read and the write', () => {
   // Runs `between` just before each of the handler's first `times` contact
   // writes, as a concurrent writer committing after the handler read the case.
-  // Records each write's bound version and whether it applied. A read of the
-  // whole case past `caseReads` fails, as a D1 error would.
-  function racing(between: () => Promise<unknown>, { times = 1, caseReads = Infinity } = {}) {
+  // Records each write's bound version and whether it applied, and every use
+  // of the database once a second contact write has been attempted.
+  function racing(between: () => Promise<unknown>, { times = 1 } = {}) {
     let fired = 0;
-    let reads = 0;
+    let attempts = 0;
     const writes: { version: unknown; changes: number | undefined }[] = [];
+    const afterSecondWrite: string[] = [];
     const db = new Proxy(DB, {
       get(target, prop) {
+        if (attempts >= 2) afterSecondWrite.push(String(prop));
         const value = Reflect.get(target, prop);
         if (prop !== 'prepare') return typeof value === 'function' ? value.bind(target) : value;
         return (sql: string) => {
+          if (attempts >= 2) afterSecondWrite.push(sql);
           if (sql.includes('SET parent_contact_email = ?')) {
             return { bind: (...args: unknown[]) => ({ run: async () => {
+              attempts++;
               if (fired < times) { fired++; await between(); }
               const result = await target.prepare(sql).bind(...args).run();
               writes.push({ version: args[args.length - 1], changes: result.meta.changes });
               return result;
             } }) };
           }
-          if (sql.startsWith('SELECT * FROM age_review_cases WHERE id = ? AND pubkey = ?') && ++reads > caseReads) {
-            return { bind: () => ({ first: async () => { throw new Error('no read may follow the last write miss'); } }) };
-          }
           return target.prepare(sql);
         };
       },
     });
-    return { ...env(), DB: db, writes };
+    return { ...env(), DB: db, writes, afterSecondWrite };
   }
 
   // Runs `between` once, after the route's band check and before the
@@ -260,7 +261,7 @@ describe('a 16+ contact whose case changes between the read and the write', () =
     }
   }
 
-  it('refuses a case a moderator just moved to under-13, which takes support review only', async () => {
+  it('gives a case a moderator just moved to under-13 the route\'s 410', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));
     const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
     const rebanded = () => DB.prepare(
@@ -269,7 +270,8 @@ describe('a 16+ contact whose case changes between the read and the write', () =
 
     const res = await contactWith(id, racing(rebanded));
 
-    expect(res.status).toBe(409);
+    expect(res.status).toBe(410);
+    expect(await res.json()).toMatchObject({ code: 'greenlight_retired' });
     expect(await row(id)).toMatchObject({
       suspected_age_band: 'under_13',
       state: 'restricted_pending_user_response',
@@ -304,13 +306,14 @@ describe('a 16+ contact whose case changes between the read and the write', () =
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('refuses a case moved to 13-15 between the read and the write', async () => {
+  it('gives a case moved to 13-15 between the read and the write the route\'s 410', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));
     const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
 
     const res = await contactWith(id, racing(rebandedTo1315(id)));
 
-    expect(res.status).toBe(409);
+    expect(res.status).toBe(410);
+    expect(await res.json()).toMatchObject({ code: 'greenlight_retired' });
     expect(await row(id)).toMatchObject(untouchedBut1315);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
@@ -340,24 +343,37 @@ describe('a 16+ contact whose case changes between the read and the write', () =
     expect(fetchSpy.mock.calls.some(([input]) => String(input).includes('/tickets/42'))).toBe(true);
   });
 
-  it('answers 409 after a second miss, without reading the case again or touching the ticket', async () => {
+  it('answers 409 after a second miss, without using the database again or touching the ticket', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));
     const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
     const bump = () => DB.prepare("UPDATE age_review_cases SET resolution_note = 'note', version = version + 1 WHERE id = ?").bind(id).run();
     const before = await row(id);
-    // The handler's first read and its one re-read; a third read throws.
-    const race = racing(bump, { times: 2, caseReads: 2 });
+    const race = racing(bump, { times: 2 });
 
     const res = await contactWith(id, race);
 
     expect(res.status).toBe(409);
     expect(race.writes.map((w) => w.changes)).toEqual([0, 0]);
+    expect(race.afterSecondWrite).toEqual([]);
     expect(await row(id)).toMatchObject({
       state: 'restricted_pending_user_response',
       parent_contact_email: null,
       clock_paused: 0,
       version: (before?.version ?? 0) + 2,
     });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('gives a case deleted between the read and the write the route\'s 410', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+    const deleted = () => DB.prepare('DELETE FROM age_review_cases WHERE id = ?').bind(id).run();
+
+    const res = await contactWith(id, racing(deleted));
+
+    expect(res.status).toBe(410);
+    expect(await res.json()).toMatchObject({ code: 'greenlight_retired' });
+    expect(await row(id)).toBeNull();
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 

@@ -1703,22 +1703,30 @@ describe('handleParentContact', () => {
   });
 
   it('rejects wrong pubkey (cannot access another user case)', async () => {
-    const c = makeCase();
+    // An eligible case owned by someone else: only the owner check stops it.
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response' });
+    const signer = 'c'.repeat(64);
     const db = createMockDb([c]);
-    // first() returns null because pubkey doesn't match
-    db.prepare.mockImplementation(() => ({
-      bind: vi.fn().mockReturnValue({
-        first: vi.fn().mockResolvedValue(null),
-      }),
+    // A row matches on its id, and also on its owner when the query asks.
+    db.prepare.mockImplementation((sql: string) => ({
+      bind: vi.fn().mockImplementation((...args: unknown[]) => ({
+        first: vi.fn().mockResolvedValue(
+          args[0] === c.id && (!sql.includes('pubkey = ?') || args[1] === c.pubkey) ? c : null,
+        ),
+        run: vi.fn().mockResolvedValue({ meta: { changes: 1 } }),
+      })),
     }));
 
     const req = new Request('https://api.test/v1/minor-review-cases/case-1/parent-contact', {
       method: 'POST',
       body: JSON.stringify({ email: 'parent@example.com' }),
     });
-    const res = await handleParentContact(req, 'case-1', 'c'.repeat(64), makeEnv(db), corsHeaders);
+    const res = await handleParentContact(req, 'case-1', signer, makeEnv(db), corsHeaders);
     // The route's answer for a case it cannot find for this signer.
     expect(res.status).toBe(410);
+    expect(db.prepare.mock.calls[0][0]).toContain('WHERE id = ? AND pubkey = ?');
+    expect(db.prepare.mock.results[0].value.bind).toHaveBeenCalledWith('case-1', signer);
+    expect(db.prepare.mock.calls.some((call: unknown[]) => String(call[0]).includes('UPDATE'))).toBe(false);
   });
 
   it('rejects closed case', async () => {
