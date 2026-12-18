@@ -573,7 +573,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // The resolution banner uses the same account as the live moderation check.
   const historyAccount = context.target?.type === 'event' ? canonicalHex64(reportedPubkey) : null;
   const pubkeyDecisionLog = useDecisionLog(historyAccount);
-  const { notices: accountNotices } = useAccountNotices(historyAccount);
+  const { notices: accountNotices, error: accountNoticesError } = useAccountNotices(historyAccount);
 
   // Relay is source of truth for current ban/delete status
   // D1 decisions are audit log only, not status indicators
@@ -1928,6 +1928,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
               account={historyAccount}
               history={pubkeyDecisionLog}
               notices={accountNotices}
+              noticesError={accountNoticesError}
               title={accountNamedOnly ? 'Actions on the account named by the reporter' : undefined}
             />
           )}
