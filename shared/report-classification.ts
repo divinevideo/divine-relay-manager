@@ -53,10 +53,6 @@ function isCategoryValue(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== '';
 }
 
-function hasValue(t: string[]): boolean {
-  return isCategoryValue(t[1]);
-}
-
 // NIP-01 lets an e or p tag carry a relay URL third, where NIP-56 puts the
 // report type. A relay URL there is a hint, not a type.
 // Matched in any case, and after leading whitespace.
@@ -82,7 +78,7 @@ function isCsamValue(value: unknown): boolean {
 }
 
 // The candidates in precedence order: the first report tag, the Divine
-// labels, the first other label, then the NIP-56 type on the target's tag and
+// labels, the other labels, then the NIP-56 type on the target's tag and
 // on the first tag of that name, e then p (#160; NIP-56 puts the type on the
 // target tag). The category is the candidate in the highest priority tier,
 // the earliest in that order within a tier. So no label or type a reporter
@@ -92,7 +88,7 @@ function categoryOf(tags: string[][]): string {
   const candidates = [
     tags.find(t => t[0] === 'report')?.[1],
     ...tags.filter(t => t[0] === 'l' && t[2] === NOS_NAMESPACE).map(t => t[1]),
-    tags.find(t => t[0] === 'l' && t[2] !== NOS_NAMESPACE && hasValue(t))?.[1],
+    ...tags.filter(t => t[0] === 'l' && t[2] !== NOS_NAMESPACE).map(t => t[1]),
   ].filter(isCategoryValue);
   const types = (['e', 'p'] as const)
     .flatMap(name => [getReportTag({ tags }, name), tags.find(t => t[0] === name)])

@@ -276,6 +276,11 @@ describe('the highest-priority candidate', () => {
     { name: 'a report tag over a high-priority target', tags: [['report', 'spam'], ['e', E, 'sexual_minors'], ['p', P]], category: 'sexual_minors' },
     { name: 'another label over a high-priority target', tags: [['e', E, 'sexual_minors'], ['p', P], ['L', 'MOD'], ['l', 'spam', 'MOD']], category: 'sexual_minors' },
     { name: 'a medium first e and a spam target', tags: [['e', 'junk', 'doxxing_pii'], ['e', E, 'spam'], ['p', P]], category: 'doxxing_pii' },
+    // Every label is ranked, not only the first of each kind.
+    { name: 'a high-priority label after another', tags: [['L', 'MOD'], ['l', 'spam', 'MOD'], ['l', 'credible_threats', 'MOD'], ['e', E], ['p', P]], category: 'credible_threats' },
+    // Position breaks a tie within a tier, Divine labels before other ones.
+    { name: 'two labels in the same tier', tags: [['L', 'MOD'], ['l', 'spam', 'MOD'], ['l', 'nudity', 'MOD'], ['e', E], ['p', P]], category: 'spam' },
+    { name: 'a Divine and another label in the same tier', tags: [['l', 'spam', 'MOD'], ['l', 'NS-spam', NOS], ['e', E], ['p', P]], category: 'NS-spam' },
     // Within a tier the precedence order holds: the label still wins.
     { name: 'a label and a type in the same tier', tags: [['e', E, 'nudity'], ['p', P], ['L', NOS], ['l', 'NS-spam', NOS]], category: 'NS-spam' },
   ])('reads $category for $name', ({ tags, category }) => {

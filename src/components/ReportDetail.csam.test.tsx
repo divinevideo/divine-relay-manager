@@ -9,6 +9,7 @@ import { ReportDetail } from './ReportDetail';
 import type { NostrEvent } from '@nostrify/nostrify';
 import type { ModerationStatus } from '@/hooks/useModerationStatus';
 import { moderationStatusMock } from '@/test/moderationStatusMock';
+import { MIXED_TIER_LABEL, MIXED_TIER_LOWER_LABEL, MIXED_TIER_TAGS } from '@/test/mixedTierReport';
 
 const REPORTED_PUBKEY = 'd'.repeat(64);
 const MOD_PUBKEY = 'e'.repeat(64);
@@ -227,6 +228,13 @@ describe('ReportDetail on a report whose type is on its target tag', () => {
     renderDetail(makeReport([['e'], ['e', E, 'sexual_minors'], ['p', P]], 'bad'));
     expect(screen.getAllByTestId('media').every(m => m.dataset.show === 'false')).toBe(true);
     expect(screen.getByTestId('profile-card').dataset.hide).toBe('true');
+  });
+
+  // The card's half is in ThreadContext.test.tsx, on the same report.
+  it('labels a mixed-tier report by its higher tier in the header badge', () => {
+    renderDetail(makeReport(MIXED_TIER_TAGS, 'bad'));
+    expect(screen.getAllByText(MIXED_TIER_LABEL)[0].className).toContain('bg-destructive');
+    expect(screen.queryByText(MIXED_TIER_LOWER_LABEL)).not.toBeInTheDocument();
   });
 
   it('hides media when a Divine label names a lower category than the high-priority target', () => {

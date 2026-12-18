@@ -7,6 +7,7 @@ import type { NostrEvent } from '@nostrify/nostrify';
 import { ThreadContext } from './ThreadContext';
 import { nip19 } from 'nostr-tools';
 import { RELAY_PROFILE_BADGE } from '@/lib/constants';
+import { MIXED_TIER_LABEL, MIXED_TIER_LOWER_LABEL, MIXED_TIER_TAGS } from '@/test/mixedTierReport';
 
 // Author metadata is useAuthor's concern (tested elsewhere); stub it so these
 // tests exercise the comments section, not profile fetching.
@@ -274,6 +275,15 @@ describe('ThreadContext report-tag fallback category', () => {
     renderThread({ reportedEvent: null, reportTags: tags });
     expect(screen.getByText(shown)).toBeInTheDocument();
     if (hidden) expect(screen.queryByText(hidden)).not.toBeInTheDocument();
+  });
+});
+
+// The header badge's half is in ReportDetail.csam.test.tsx, on the same report.
+describe('ThreadContext report-tag fallback category on a mixed-tier report', () => {
+  it('labels it by its higher tier, as the header badge does', () => {
+    renderThread({ reportedEvent: null, reportTags: MIXED_TIER_TAGS });
+    expect(screen.getByText(MIXED_TIER_LABEL)).toBeInTheDocument();
+    expect(screen.queryByText(MIXED_TIER_LOWER_LABEL)).not.toBeInTheDocument();
   });
 });
 

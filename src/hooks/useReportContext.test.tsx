@@ -287,4 +287,11 @@ describe('useReportContext relay hint', () => {
     const { result } = renderHook(() => useReportContext(hostile), { wrapper });
     expect(result.current.relayHint).toBe('wss://b.example');
   });
+
+  // Read as the report-tag card reads it, and trimmed for the fetch.
+  it.each(['WSS://b.example', ' wss://b.example '])('takes %j as a relay hint, trimmed', hint => {
+    const spelled: NostrEvent = { ...report, tags: [['e', 'ab'.repeat(32), hint]] };
+    const { result } = renderHook(() => useReportContext(spelled), { wrapper });
+    expect(result.current.relayHint).toBe(hint.trim());
+  });
 });
