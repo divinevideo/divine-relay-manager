@@ -309,12 +309,9 @@ describe('ReportDetail recent-post delete undo', () => {
     expect(api.logDecision).toHaveBeenLastCalledWith(expect.objectContaining({ action: 'restore_event' }));
   });
 
-  // A second delete of the same post must not drop the wait on the first
-  // delete's row, and a settled write must not drop the wait on a later one.
-  it.each([
-    ['first', 0],
-    ['second', 1],
-  ] as const)('an Undo after two deletes waits for both rows, the %s slowest (#182)', async (_label, slowest) => {
+  // A second delete of the same post must queue behind the first, and Undo
+  // must queue behind both, without holding up the relay actions.
+  it('an Undo after two deletes waits for both rows in order (#182)', async () => {
     api.deleteEvent.mockResolvedValue({ success: true });
     api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
     const finish: Array<() => void> = [];
@@ -324,18 +321,40 @@ describe('ReportDetail recent-post delete undo', () => {
 
     for (const count of [1, 2]) {
       fireEvent.click(screen.getByRole('button', { name: 'Delete recent post' }));
-      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(count));
+      await waitFor(() => expect(toast.mock.calls.filter(([arg]) => arg.title === 'Event deleted')).toHaveLength(count));
     }
-    // The other row lands before the Undo is clicked.
-    await act(async () => { finish[1 - slowest](); });
-    const undo = deletedToastUndo(-1);
-    const undone = undo();
+    expect(api.logDecision).toHaveBeenCalledTimes(1);
+    const undone = deletedToastUndo(-1)();
     await waitFor(() => expect(api.restoreEvent).toHaveBeenCalled());
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await act(async () => { finish[0](); });
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
     expect(api.logDecision).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'restore_event' }));
 
-    await act(async () => { finish[slowest](); await undone; });
-    expect(api.logDecision).toHaveBeenLastCalledWith(expect.objectContaining({ action: 'restore_event' }));
+    await act(async () => { finish[1](); await undone; });
+    expect(api.logDecision.mock.calls.map(([row]) => row.action)).toEqual([
+      'delete_event', 'delete_event', 'restore_event',
+    ]);
+  });
+
+  it('delete, Undo, delete keeps the audit rows in applied order and the latest toast (#182)', async () => {
+    api.deleteEvent.mockResolvedValue({ success: true });
+    api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    let finishFirstRow!: () => void;
+    api.logDecision.mockReturnValueOnce(new Promise<void>((resolve) => { finishFirstRow = resolve; }));
+    renderDetail();
+
+    const undo = await deleteRecentPost();
+    const undone = undo();
+    await waitFor(() => expect(api.restoreEvent).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole('button', { name: 'Delete recent post' }));
+    await waitFor(() => expect(toast.mock.calls.filter(([arg]) => arg.title === 'Event deleted')).toHaveLength(2));
+    expect(api.logDecision).toHaveBeenCalledTimes(1);
+
+    await act(async () => { finishFirstRow(); await undone; });
+    await waitFor(() => expect(api.logDecision.mock.calls.map(([row]) => row.action)).toEqual([
+      'delete_event', 'restore_event', 'delete_event',
+    ]));
+    expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'Event deleted' }));
   });
 
   // The post comes back on screen when the restore lands, not after the
@@ -415,7 +434,7 @@ describe('ReportDetail recent-post delete undo', () => {
 
     for (const count of [1, 2]) {
       fireEvent.click(screen.getByRole('button', { name: 'Delete recent post' }));
-      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(count));
+      await waitFor(() => expect(toast.mock.calls.filter(([arg]) => arg.title === 'Event deleted')).toHaveLength(count));
     }
     const undone = deletedToastUndo(-1)();
     await waitFor(() => expect(api.restoreEvent).toHaveBeenCalled());
