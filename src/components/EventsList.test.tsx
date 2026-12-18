@@ -321,9 +321,9 @@ describe('EventsList recorded moderation', () => {
 describe('EventsList audit log (#182)', () => {
   const target = event({ id: 'd'.repeat(64), kind: 34236, content: 'review me' });
 
-  async function moderate(option: 'Allow Event' | 'Ban Event') {
+  async function moderate(option: 'Allow Event' | 'Ban Event', client = createQueryClient()) {
     setRelay({ list: [target] });
-    renderEvents('/events');
+    renderEvents('/events', client);
     await screen.findByText('review me');
     const actions = screen.getByRole('button', { name: 'Event actions' });
     actions.focus();
@@ -334,6 +334,23 @@ describe('EventsList audit log (#182)', () => {
     fireEvent.click(await screen.findByRole('option', { name: option }));
     fireEvent.click(await within(dialog).findByRole('button', { name: option }));
   }
+
+  it.each(['Allow Event', 'Ban Event'] as const)('refreshes cached decision history and report queues after %s', async (option) => {
+    const client = createQueryClient();
+    const keys = [['decisions', target.id], ['resolution-state'], ['reports'], ['reports-resolved']];
+    for (const key of keys) client.setQueryData(key, []);
+    let finishAudit!: () => void;
+    eventModeration.log.mockReturnValueOnce(new Promise<void>((resolve) => { finishAudit = resolve; }));
+    eventModeration.verifyDeleted.mockResolvedValue(true);
+    await moderate(option, client);
+    await waitFor(() => expect(eventModeration.log).toHaveBeenCalled());
+    for (const key of keys) expect(client.getQueryState(key)?.isInvalidated).toBe(false);
+
+    finishAudit();
+    await waitFor(() => {
+      for (const key of keys) expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    });
+  });
 
   it('an allow writes a restore_event row with the token taken at the click', async () => {
     let release!: () => void;

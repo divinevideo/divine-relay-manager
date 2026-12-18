@@ -21,6 +21,12 @@ export function invalidateResolutionState(queryClient: QueryClient): void {
   queryClient.invalidateQueries({ queryKey: [RESOLVED_HISTORY_KEY_ROOT] });
 }
 
+// Decision rows feed both the target's history and the report queues.
+export function invalidateDecisionReads(queryClient: QueryClient): void {
+  queryClient.invalidateQueries({ queryKey: ['decisions'] });
+  invalidateResolutionState(queryClient);
+}
+
 export async function invalidateBannedEvents(queryClient: QueryClient): Promise<void> {
   // With no cached result, invalidation would reuse a pending pre-action
   // read. Its reply could then keep deleted events visible until the poll.

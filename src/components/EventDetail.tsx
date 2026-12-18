@@ -41,6 +41,7 @@ import { ClaimedNip05 } from "@/components/ClaimedNip05";
 import { extractMediaHashes } from "@/lib/adminApi";
 import { banFailureToast, banSuccessNote, refreshAfterUnconfirmedBan } from "@/lib/banFeedback";
 import { withAuditNote } from "@/lib/auditNote";
+import { invalidateDecisionReads } from "@/lib/queueInvalidation";
 import { authoredContentStat, historyCount, historyStat } from "@/lib/historyCount";
 import { MediaPreview } from "@/components/MediaPreview";
 import { useMediaVisibility } from "@/hooks/useMediaVisibility";
@@ -600,6 +601,7 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       return { pubkey, outcome, auditRecorded };
     },
     onSuccess: async ({ pubkey, outcome, auditRecorded }) => {
+      invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['banned-users'] });
       // Re-reads the account lists itself, from after the action.
       moderationStatus.recheckAfterAction();
@@ -666,6 +668,7 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       return { eventId, auditRecorded };
     },
     onSuccess: async ({ eventId, auditRecorded }) => {
+      invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events'] });
       moderationStatus.recheckAfterContentAction();
       toast({ title: withAuditNote("Event deleted", auditRecorded), description: "Verifying..." });
@@ -736,6 +739,7 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       return { pubkey, auditRecorded };
     },
     onSuccess: async ({ pubkey, auditRecorded }) => {
+      invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['banned-users'] });
       // Re-reads the account lists itself, from after the action.
       moderationStatus.recheckAfterAction();
@@ -798,6 +802,7 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       };
     },
     onSuccess: async ({ recorded, reconciled, auditRecorded }) => {
+      invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events'] });
       moderationStatus.recheckAfterContentAction();
       toast(recorded && reconciled

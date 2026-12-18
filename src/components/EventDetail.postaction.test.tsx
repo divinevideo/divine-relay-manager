@@ -83,10 +83,9 @@ const EVENT: NostrEvent = {
   sig: 'c'.repeat(128),
 };
 
-function renderDetail() {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
+function renderDetail(queryClient = new QueryClient({
+  defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+})) {
   return render(
     <QueryClientProvider client={queryClient}>
       <EventDetail event={EVENT} />
@@ -398,6 +397,33 @@ describe('EventDetail audit log for ban and delete (#182)', () => {
     api.logDecision.mockResolvedValue(undefined);
     api.verifyPubkeyBanned.mockResolvedValue(true);
     api.verifyEventDeleted.mockResolvedValue(true);
+  });
+
+  it.each(['ban', 'delete', 'unban', 'restore'] as const)('refreshes cached decision history and report queues after %s', async (action) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const keys = [['decisions', EVENT.id], ['decisions', REPORTED_PUBKEY], ['resolution-state'], ['reports'], ['reports-resolved']];
+    for (const key of keys) client.setQueryData(key, []);
+    let finishAudit!: () => void;
+    api.logDecision.mockReturnValueOnce(new Promise<void>((resolve) => { finishAudit = resolve; }));
+    api.unbanPubkey.mockResolvedValue(undefined);
+    api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    modStatus.isUserBanned = action === 'unban';
+    modStatus.isEventGone = action === 'restore';
+    renderDetail(client);
+
+    if (action === 'ban') await banTheUser();
+    else if (action === 'delete') await banTheEvent();
+    else {
+      const name = action === 'unban' ? 'Unban User' : 'Restore Event';
+      await act(async () => { fireEvent.click(await screen.findByRole('button', { name })); });
+    }
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalled());
+    for (const key of keys) expect(client.getQueryState(key)?.isInvalidated).toBe(false);
+
+    await act(async () => { finishAudit(); });
+    await waitFor(() => {
+      for (const key of keys) expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    });
   });
 
   it('a ban writes a ban_user row with the token taken at the click, even after an account switch mid-ban', async () => {
