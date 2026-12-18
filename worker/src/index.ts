@@ -472,7 +472,7 @@ export async function attemptAccountNotice(
 }
 
 /**
- * Send one account message and log what became of it. Recording is a non-critical side effect
+ * Send one account message and record what became of it. Recording is a non-critical side effect
  * (recordAccountNotice never throws), awaited so it cannot outlive the request or race the
  * caller. The row is written even when the send threw, and that error is then rethrown so the
  * caller's own catch and log line behave exactly as before. The recorded kind is the action

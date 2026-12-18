@@ -152,13 +152,13 @@ describe('moderator account messages are recorded', () => {
     expect(await rows()).toEqual([{ pubkey: TARGET, kind: 'ACCOUNT_BANNED', source: 'moderator', state: 'sent' }]);
   });
 
-  // The route refuses an uppercase pubkey (400 Invalid pubkey), so lowercase storage is covered
-  // where it can fail: the recorder unit test in src/account-notices.test.ts.
-  it('refuses an uppercase pubkey and records nothing', async () => {
-    setup();
-    const res = await rpc({ method: 'banpubkey', params: ['A'.repeat(64), 'r'] });
-    expect(res.status).toBe(400);
-    expect(await rows()).toEqual([]);
+  // banpubkey refuses an uppercase pubkey, but unsuspendpubkey accepts any spelling, so the
+  // restored notice is where a non-canonical key reaches the recorder.
+  it('stores the pubkey lowercase when an unsuspend is sent an uppercase one', async () => {
+    setup({ keycast: new Map([['a'.repeat(64), 'suspended']]), suspended: new Map([['a'.repeat(64), suspension('policy')]]) });
+    const res = await rpc({ method: 'unsuspendpubkey', params: ['A'.repeat(64)] });
+    expect(res.status).toBe(200);
+    expect(await rows()).toEqual([{ pubkey: 'a'.repeat(64), kind: 'ACCOUNT_RESTORED', source: 'moderator', state: 'sent' }]);
   });
 
   it('records a suspension as one ACCOUNT_SUSPENDED row', async () => {
@@ -249,13 +249,15 @@ describe('moderator account messages are recorded', () => {
   });
 
   it('a failing insert changes nothing about the send, the response or end_told', async () => {
-    const suspend = () => rpc({ method: 'suspendpubkey', params: [TARGET, 'r'], suspension: { duration: { value: 3, unit: 'days' } } }, undefined);
-    const withoutEndsAt = (t: string) => { const j = JSON.parse(t); delete j.suspension?.endsAt; return j; };
+    const suspend = (e: unknown) => rpc({
+      method: 'suspendpubkey', params: [TARGET, 'r'], suspension: { duration: { value: 3, unit: 'days' } },
+    }, e);
+    // endsAt is now plus three days, so it differs between the two runs.
+    const normalize = (v: unknown) => { const j = JSON.parse(JSON.stringify(v)); delete j.endsAt; delete j.suspension?.endsAt; return j; };
 
     const plain = setup();
-    const baseline = await suspend();
+    const baseline = await suspend(env());
     const baselineTold = await endTold();
-    const baselineBody = plain.notifyCalls.length ? plain.notifyCalls : plain.notifies.map(n => JSON.stringify({ ...n, endsAt: undefined }));
     await DB.prepare('DELETE FROM timed_suspensions').run();
     await DB.prepare('DELETE FROM account_notices').run();
     vi.restoreAllMocks();
@@ -271,15 +273,15 @@ describe('moderator account messages are recorded', () => {
         };
       },
     });
-    const res = await call('/api/relay-rpc', { method: 'suspendpubkey', params: [TARGET, 'r'], suspension: { duration: { value: 3, unit: 'days' } } }, env(throwingDb));
+    const res = await suspend(env(throwingDb));
 
     expect(res.status).toBe(baseline.status);
-    expect(withoutEndsAt(res.text)).toEqual(withoutEndsAt(baseline.text));
+    expect(normalize(res.json)).toEqual(normalize(baseline.json));
+    expect(plain.notifies).toHaveLength(1);
     expect(failing.notifies).toHaveLength(1);
-    expect(failing.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENDED', recipientPubkey: TARGET });
+    expect(normalize(failing.notifies[0])).toEqual(normalize(plain.notifies[0]));
     expect(await endTold()).toBe(baselineTold);
     expect(baselineTold).toBe(1);
-    expect(baselineBody.length).toBe(1);
     expect(await rows()).toEqual([]);
   });
 });
