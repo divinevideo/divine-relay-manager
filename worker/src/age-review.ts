@@ -1602,12 +1602,15 @@ export async function handleParentContact(
     return json({ success: false, error: 'Invalid email format' }, 400, corsHeaders);
   }
 
-  // Validate state transition before modifying the case
+  // Validate state transition before modifying the case. The case must
+  // already be restricted: restricting an account (relay, Keycast, content)
+  // happens only in handleUpdateAgeReviewCase, so a contact on a case still in
+  // review would mark it restricted with none of that applied.
   const targetState: AgeReviewState = activeCase.suspected_age_band === 'age_13_15'
     ? 'restricted_pending_parental_consent'
     : 'restricted_pending_support_email';
   const allowed = VALID_TRANSITIONS[activeCase.state as AgeReviewState];
-  if (!allowed?.includes(targetState)) {
+  if (!isAccountRestrictedAgeReviewState(activeCase.state as AgeReviewState) || !allowed?.includes(targetState)) {
     return json({
       success: false,
       error: `Cannot submit parent contact from state '${activeCase.state}'`,
