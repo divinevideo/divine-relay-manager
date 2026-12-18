@@ -2635,33 +2635,138 @@ describe('UserActions inside a list item: what the moderator is told, and in wha
     });
   });
 
+  const BULK = [
+    { name: 'Age Restrict All', job: 'age-gate-all' as const, button: /Age Restrict All/i, done: 'Age-restricted 2 media file(s) across 3 events' },
+    { name: 'Delete All Content', job: 'delete-all' as const, button: /Delete All Content/i, done: 'Deleted 2 media file(s) across 3 events' },
+  ];
+  const startBulk = (button: RegExp) => {
+    fireEvent.click(screen.getByRole('button', { name: button }));
+    const confirm = screen.queryByRole('alertdialog');
+    if (confirm) fireEvent.click(within(confirm).getByRole('button', { name: 'Confirm Delete' }));
+  };
+  const bulkButtons = () => [
+    screen.getByRole('button', { name: /Age Restrict All|Restricting/i }),
+    screen.getByRole('button', { name: /Delete All Content|Deleting/i }),
+  ];
+
   describe("a bulk job's failed account write joins its one toast", () => {
-    it('says so when only the account write fails', async () => {
+    it.each(BULK)('$name says so when only the account write fails', async ({ job, button, done }) => {
+      api.getBulkJobStatus.mockResolvedValue(doneJob(job));
       api.logDecision.mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce(undefined);
       renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
 
-      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+      startBulk(button);
 
-      await waitFor(() => expect(toast).toHaveBeenCalledWith({
-        title: 'Age-restricted 2 media file(s) across 3 events',
-        description: 'Audit log not recorded',
-      }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: done, description: 'Audit log not recorded' }));
       await new Promise(r => setTimeout(r, 20));
       expect(toast).toHaveBeenCalledTimes(1);
     });
 
-    it('says both when the account and address writes fail', async () => {
+    it.each(BULK)('$name says both when the account and address writes fail', async ({ job, button, done }) => {
+      api.getBulkJobStatus.mockResolvedValue(doneJob(job));
       api.logDecision.mockRejectedValue(new Error('down'));
       renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
 
-      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+      startBulk(button);
 
-      await waitFor(() => expect(toast).toHaveBeenCalledWith({
-        title: SERIES,
-        description: 'Age-restricted 2 media file(s) across 3 events. Audit log not recorded',
-      }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: SERIES, description: `${done}. Audit log not recorded` }));
       await new Promise(r => setTimeout(r, 20));
       expect(toast).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // A finished job inside a list item holds both bulk buttons until its writes
+  // settle, from the render that shows it finished, per account and per job.
+  describe("a list item's bulk job holds the bulk buttons until its writes settle", () => {
+    it('never enables them between the job finishing and its writes settling', async () => {
+      let finish!: (job: unknown) => void;
+      api.getBulkJobStatus.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+      let settleAddress!: () => void;
+      api.logDecision.mockImplementation((p: { targetType: string }) => (p.targetType === 'address'
+        ? new Promise<void>((resolve) => { settleAddress = resolve; })
+        : Promise.resolve()));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      startBulk(/Age Restrict All/i);
+      await waitFor(() => expect(api.getBulkJobStatus).toHaveBeenCalled());
+      const buttons = bulkButtons();
+      buttons.forEach((b) => expect(b).toBeDisabled());
+      const flips: MutationRecord[] = [];
+      const watch = new MutationObserver((records) => flips.push(...records));
+      buttons.forEach((b) => watch.observe(b, { attributes: true, attributeFilter: ['disabled'] }));
+
+      await act(async () => { finish(doneJob('age-gate-all')); });
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+      await new Promise(r => setTimeout(r, 20));
+      watch.disconnect();
+      expect(flips).toEqual([]);
+
+      await act(async () => { settleAddress(); });
+      await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
+    });
+
+    it('holds them while the account write, before the address write, is pending', async () => {
+      let settleAccount!: () => void;
+      api.logDecision.mockImplementationOnce(() => new Promise<void>((resolve) => { settleAccount = resolve; }));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      startBulk(/Age Restrict All/i);
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      await new Promise(r => setTimeout(r, 20));
+      bulkButtons().forEach((b) => expect(b).toBeDisabled());
+
+      await act(async () => { settleAccount(); });
+      await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
+    });
+
+    it('releases them once a failed address write has settled', async () => {
+      api.logDecision.mockImplementation((p: { targetType: string }) => (p.targetType === 'address'
+        ? Promise.reject(new Error('down'))
+        : Promise.resolve()));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      startBulk(/Age Restrict All/i);
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: SERIES })));
+      await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
+    });
+
+    it("keeps one account's hold when another account's job finishes meanwhile", async () => {
+      const OTHER_PUBKEY = 'b'.repeat(64);
+      api.bulkModerate.mockResolvedValueOnce({ success: true, jobId: 'job-a' }).mockResolvedValueOnce({ success: true, jobId: 'job-b' });
+      api.getBulkJobStatus.mockImplementation((id: string) => Promise.resolve(id === 'job-a'
+        ? doneJob('age-gate-all', { jobId: 'job-a' })
+        : doneJob('age-gate-all', { jobId: 'job-b', pubkey: OTHER_PUBKEY })));
+      let settleFirst!: () => void;
+      let addressCalls = 0;
+      api.logDecision.mockImplementation((p: { targetType: string }) => {
+        if (p.targetType !== 'address') return Promise.resolve();
+        addressCalls += 1;
+        return addressCalls === 1 ? new Promise<void>((resolve) => { settleFirst = resolve; }) : Promise.resolve();
+      });
+      const qc = client();
+      const ui = (pk: string) => (
+        <QueryClientProvider client={qc}>
+          <TooltipProvider><UserActions pubkey={pk} seriesAddress={ADDR} /></TooltipProvider>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(ui(PUBKEY));
+
+      startBulk(/Age Restrict All/i);
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+
+      rerender(ui(OTHER_PUBKEY));
+      await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
+      startBulk(/Age Restrict All/i);
+      await waitFor(() => expect(addressWrites()).toHaveLength(2));
+      await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
+
+      rerender(ui(PUBKEY));
+      await new Promise(r => setTimeout(r, 20));
+      bulkButtons().forEach((b) => expect(b).toBeDisabled());
+
+      await act(async () => { settleFirst(); });
+      await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
     });
   });
 

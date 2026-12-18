@@ -2,7 +2,7 @@
 // ABOUTME: own decision, and the list's address, which is what the queue groups by.
 
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { startTransition, useLayoutEffect, useState } from 'react';
+import { startTransition, Suspense, useLayoutEffect, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -405,6 +405,47 @@ describe('ReportDetail inside a list item', () => {
 
     expect(toast).toHaveBeenCalledTimes(1);
     expect(onDismiss).not.toHaveBeenCalled();
+  });
+
+  // A report that was rendered but never shown (its transition suspended) is
+  // not the one on screen: the Dismiss still closes the report it was for.
+  it('closes its report when a switch to another one is suspended and never shown', async () => {
+    let settleAddress!: () => void;
+    api.logDecision
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { settleAddress = resolve; }));
+    const onDismiss = vi.fn();
+    const OTHER = { ...REPORT, id: '9'.repeat(64) };
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    let show!: (r: typeof REPORT) => void;
+    const never = new Promise<never>(() => {});
+    function SuspendOn({ id }: { id: string }) {
+      if (id === OTHER.id) throw never;
+      return null;
+    }
+    function Host() {
+      const [shown, setShown] = useState(REPORT);
+      show = setShown;
+      return (
+        <QueryClientProvider client={qc}>
+          <TooltipProvider>
+            <Suspense fallback={<p>loading</p>}>
+              <ReportDetail report={shown} groupTarget={{ type: 'address', value: ADDR }} onDismiss={onDismiss} />
+              <SuspendOn id={shown.id} />
+            </Suspense>
+          </TooltipProvider>
+        </QueryClientProvider>
+      );
+    }
+    render(<Host />);
+
+    dismiss();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await act(async () => { startTransition(() => show(OTHER)); });
+    expect(screen.queryByText('loading')).not.toBeInTheDocument();
+    await act(async () => { settleAddress(); });
+
+    await waitFor(() => expect(onDismiss).toHaveBeenCalledTimes(1));
   });
 
   // A visibility warning keeps the pane open, but Dismiss is still running

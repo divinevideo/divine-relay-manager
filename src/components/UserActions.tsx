@@ -171,10 +171,11 @@ export function UserActions({
   const bulkActRef = useRef<ModeratorApi>();
   // The list address the job was started from, for the same reason.
   const bulkSeriesRef = useRef<string>();
-  // The account whose finished bulk job, inside a list item, is still writing
-  // its audit and address rows. Its bulk buttons stay off until they settle, or
-  // a second job could start and the first one's late toast replace its result.
-  const [bulkWritesFor, setBulkWritesFor] = useState<string | null>(null);
+  // Per account, its latest finished bulk job inside a list item and whether
+  // that job's audit and address writes have settled. Its bulk buttons stay
+  // off until they have, or a second job could start and the first one's late
+  // toast replace its result. Released only by the job that set it.
+  const [bulkWrites, setBulkWrites] = useState<Record<string, { jobId: string; settled: boolean }>>({});
   const navigate = useNavigate();
 
   // An under-16 report must be worked through the Age Review flow, not the
@@ -519,7 +520,7 @@ export function UserActions({
       // Outside a list item the toast shows now and the writes run on their own.
       // Inside one, the toast and done wait for them: one toast, carrying what
       // failed, and the host refreshes once the item is marked.
-      if (listAddress) setBulkWritesFor(job.pubkey);
+      if (listAddress) setBulkWrites((w) => ({ ...w, [job.pubkey]: { jobId: job.jobId, settled: false } }));
       else toast(bulkToast);
       let accountLogged = true;
       let listNotMarked = false;
@@ -554,7 +555,9 @@ export function UserActions({
         await writes;
         const shown = accountLogged ? bulkToast : withAuditNote(bulkToast);
         toast(listNotMarked ? listNotMarkedToast(shown) : shown);
-        setBulkWritesFor((held) => (held === job.pubkey ? null : held));
+        setBulkWrites((w) => (w[job.pubkey]?.jobId === job.jobId
+          ? { ...w, [job.pubkey]: { jobId: job.jobId, settled: true } }
+          : w));
       }
       onActionComplete?.(job.action === 'delete-all'
         ? { accountStatusChanged: false, action: 'delete-all' }
@@ -627,8 +630,14 @@ export function UserActions({
   // which their disabled trigger can't open) off: a second bulk job could start
   // under one that is still going. Ban, Suspend and Unban stay on their usual
   // rule; Ban is the severe-action escape hatch. A finished job's list writes
-  // still running keep them off too (bulkWritesFor).
-  const bulkBlocked = anyPending || bulkJob.trackingLost || bulkWritesFor === pubkey;
+  // still running keep them off too (bulkWrites), from the render that shows
+  // the job finished: that render comes before onComplete records the writes.
+  const heldWrites = bulkWrites[pubkey];
+  const finishedListJob = !!bulkSeriesRef.current && bulkJob.job?.pubkey === pubkey && isTerminal(bulkJob.job.status)
+    ? bulkJob.job : undefined;
+  const bulkWritesPending = (!!heldWrites && !heldWrites.settled)
+    || (!!finishedListJob && heldWrites?.jobId !== finishedListJob.jobId);
+  const bulkBlocked = anyPending || bulkJob.trackingLost || bulkWritesPending;
 
   // A default-parameter value applies to `undefined`, not to `null`, so a caller
   // that passes an explicit null keeps it and lands here.

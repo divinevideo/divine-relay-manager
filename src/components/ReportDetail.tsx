@@ -1,7 +1,7 @@
 // ABOUTME: Full detail view for a selected report in the split-pane layout
 // ABOUTME: Combines thread context, user profile, AI summary, and action buttons
 
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useLayoutEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQueryClient, type QueryFilters } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -374,12 +374,13 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   if (selection.current.eventId !== targetEventId) {
     selection.current = { eventId: targetEventId, epoch: selection.current.epoch + 1 };
   }
-  // The report on screen, read when an action finishes. Set during render: a
-  // mutation's callbacks are only refreshed in a passive effect, after the
-  // render that shows another report has committed, so their `report` can
-  // still be the old one.
+  // The report on screen, read when an action finishes. Set when a render
+  // commits (a layout effect): a mutation's callbacks are only refreshed in a
+  // passive effect, after that commit, so their `report` can still be the old
+  // one; and a render that never commits (a suspended switch) never showed its
+  // report.
   const shownReportId = useRef(report?.id);
-  shownReportId.current = report?.id;
+  useLayoutEffect(() => { shownReportId.current = report?.id; });
   const mountedRef = useRef(false);
   useEffect(() => {
     mountedRef.current = true;
