@@ -74,7 +74,7 @@ import { isHex64, isLowerHex64 } from './hex';
 import { resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
 import { runRetentionDisposal } from './retention';
 import { errorNameOnly } from './error-name';
-import { recordAccountNotice, type AccountNoticeSource, type AccountNoticeState } from './account-notices';
+import { noticeStateOf, recordAccountNotice, type AccountNoticeSource, type AccountNoticeState } from './account-notices';
 import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
 import { greenlightRetiredResponse, isClaimed16PlusCase, isRetiredGreenlightIntakePath, parentContactCaseId } from './greenlight-retired';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
@@ -1483,7 +1483,10 @@ export default {
       try {
         await ensureSchemaOnce(env.DB);
         const io = tickSuspensionIo(env, (signal, pk, action, text, end) =>
-          moderationNoticeOutcome(env, pk, action, text, end, signal));
+          moderationNoticeOutcome(env, pk, action, text, end, signal), undefined,
+        (pk, action, outcome, startedAt) => recordAccountNotice(env.DB, {
+          pubkey: pk, kind: action, source: 'timer', state: noticeStateOf(outcome), startedAt,
+        }));
         const summary = await runTimedSuspensionTick({
           DB: env.DB, ENVIRONMENT: env.ENVIRONMENT, TIMED_SUSPENSION_AUTO_LIFT_ENABLED: env.TIMED_SUSPENSION_AUTO_LIFT_ENABLED,
         }, io);
