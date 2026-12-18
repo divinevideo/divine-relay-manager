@@ -172,23 +172,35 @@ describe('a 16+ contact that lands while the deadline cron is mid-tick', () => {
 });
 
 describe('a 16+ contact whose case changes between the read and the write', () => {
-  // Runs `between` once, just before the handler's first contact write, as a
-  // concurrent writer committing after the handler read the case.
-  function racing(between: () => Promise<unknown>) {
-    let fired = false;
+  // Runs `between` just before each of the handler's first `times` contact
+  // writes, as a concurrent writer committing after the handler read the case.
+  // Records each write's bound version and whether it applied. A read of the
+  // whole case past `caseReads` fails, as a D1 error would.
+  function racing(between: () => Promise<unknown>, { times = 1, caseReads = Infinity } = {}) {
+    let fired = 0;
+    let reads = 0;
+    const writes: { version: unknown; changes: number | undefined }[] = [];
     const db = new Proxy(DB, {
       get(target, prop) {
         const value = Reflect.get(target, prop);
         if (prop !== 'prepare') return typeof value === 'function' ? value.bind(target) : value;
-        return (sql: string) => (sql.includes('SET parent_contact_email = ?')
-          ? { bind: (...args: unknown[]) => ({ run: async () => {
-            if (!fired) { fired = true; await between(); }
-            return target.prepare(sql).bind(...args).run();
-          } }) }
-          : target.prepare(sql));
+        return (sql: string) => {
+          if (sql.includes('SET parent_contact_email = ?')) {
+            return { bind: (...args: unknown[]) => ({ run: async () => {
+              if (fired < times) { fired++; await between(); }
+              const result = await target.prepare(sql).bind(...args).run();
+              writes.push({ version: args[args.length - 1], changes: result.meta.changes });
+              return result;
+            } }) };
+          }
+          if (sql.startsWith('SELECT * FROM age_review_cases WHERE id = ? AND pubkey = ?') && ++reads > caseReads) {
+            return { bind: () => ({ first: async () => { throw new Error('no read may follow the last write miss'); } }) };
+          }
+          return target.prepare(sql);
+        };
       },
     });
-    return { ...env(), DB: db };
+    return { ...env(), DB: db, writes };
   }
 
   // Runs `between` once, after the route's band check and before the
@@ -210,7 +222,7 @@ describe('a 16+ contact whose case changes between the read and the write', () =
     return { ...env(), DB: db };
   }
 
-  function contactWith(caseId: string, raceEnv: ReturnType<typeof racing>) {
+  function contactWith(caseId: string, raceEnv: { DB: D1Database }) {
     const url = `${HOST}/v1/minor-review-cases/${caseId}/parent-contact`;
     return worker.fetch(new Request(url, {
       method: 'POST',
@@ -308,9 +320,17 @@ describe('a 16+ contact whose case changes between the read and the write', () =
     const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
     const bump = () => DB.prepare("UPDATE age_review_cases SET resolution_note = 'note', version = version + 1 WHERE id = ?").bind(id).run();
 
-    const res = await contactWith(id, racing(bump));
+    const before = await row(id);
+    const race = racing(bump);
+
+    const res = await contactWith(id, race);
 
     expect(res.status).toBe(200);
+    // The first write missed on the version it read; the retry used the fresh one.
+    expect(race.writes).toEqual([
+      { version: before?.version, changes: 0 },
+      { version: (before?.version ?? 0) + 1, changes: 1 },
+    ]);
     expect(await row(id)).toMatchObject({
       state: 'restricted_pending_support_email',
       parent_contact_email: 'me@example.com',
@@ -318,5 +338,39 @@ describe('a 16+ contact whose case changes between the read and the write', () =
       resolution_note: 'note',
     });
     expect(fetchSpy.mock.calls.some(([input]) => String(input).includes('/tickets/42'))).toBe(true);
+  });
+
+  it('answers 409 after a second miss, without reading the case again or touching the ticket', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+    const bump = () => DB.prepare("UPDATE age_review_cases SET resolution_note = 'note', version = version + 1 WHERE id = ?").bind(id).run();
+    const before = await row(id);
+    // The handler's first read and its one re-read; a third read throws.
+    const race = racing(bump, { times: 2, caseReads: 2 });
+
+    const res = await contactWith(id, race);
+
+    expect(res.status).toBe(409);
+    expect(race.writes.map((w) => w.changes)).toEqual([0, 0]);
+    expect(await row(id)).toMatchObject({
+      state: 'restricted_pending_user_response',
+      parent_contact_email: null,
+      clock_paused: 0,
+      version: (before?.version ?? 0) + 2,
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('gives a case deleted after the route checked it the same 410 the route gives a missing case', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+    const deleted = () => DB.prepare('DELETE FROM age_review_cases WHERE id = ?').bind(id).run();
+
+    const res = await contactWith(id, racingFirstRead(deleted));
+
+    expect(res.status).toBe(410);
+    expect(await res.json()).toMatchObject({ code: 'greenlight_retired' });
+    expect(await row(id)).toBeNull();
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

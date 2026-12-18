@@ -1584,12 +1584,9 @@ export async function handleParentContact(
     'SELECT * FROM age_review_cases WHERE id = ? AND pubkey = ?'
   ).bind(caseId, userPubkey).first<AgeReviewCase>();
 
-  if (!activeCase) {
-    return json({ success: false, error: 'Case not found' }, 404, corsHeaders);
-  }
-
-  // The same answer the route gives a case that is not a claimed 16+ account.
-  if (activeCase.suspected_age_band !== 'age_16_plus_claimed') {
+  // The same answer the route gives a missing case, or one that is not a
+  // claimed 16+ account.
+  if (!activeCase || activeCase.suspected_age_band !== 'age_16_plus_claimed') {
     return greenlightRetiredResponse(corsHeaders);
   }
 
@@ -1663,8 +1660,11 @@ export async function handleParentContact(
       written = current;
       break;
     }
-    current = await env.DB.prepare('SELECT * FROM age_review_cases WHERE id = ? AND pubkey = ?')
-      .bind(caseId, userPubkey).first<AgeReviewCase>();
+    // Only the first miss re-reads: after the second there is no attempt left.
+    if (attempt === 0) {
+      current = await env.DB.prepare('SELECT * FROM age_review_cases WHERE id = ? AND pubkey = ?')
+        .bind(caseId, userPubkey).first<AgeReviewCase>();
+    }
   }
   // Nothing below may run for a case this request did not write.
   if (!written) {

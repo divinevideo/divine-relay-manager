@@ -1717,7 +1717,8 @@ describe('handleParentContact', () => {
       body: JSON.stringify({ email: 'parent@example.com' }),
     });
     const res = await handleParentContact(req, 'case-1', 'c'.repeat(64), makeEnv(db), corsHeaders);
-    expect(res.status).toBe(404);
+    // The route's answer for a case it cannot find for this signer.
+    expect(res.status).toBe(410);
   });
 
   it('rejects closed case', async () => {
