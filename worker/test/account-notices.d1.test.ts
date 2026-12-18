@@ -1,7 +1,9 @@
 // ABOUTME: Real-D1 tests for the account_notices table, the log of messages sent to a person about their account.
 import { Miniflare } from 'miniflare';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
+import worker from '../src/index';
 import { ensureSchema } from '../src/db';
+import { emptyManagementState, managementFake, suspension, type ManagementState } from '../src/test-helpers/management-fake';
 import { loadSchemaMigrations, schemaSql } from './d1-schema-helpers';
 
 const PK = 'a1'.repeat(32);
@@ -62,5 +64,222 @@ describe('account_notices schema', () => {
   it('ensureSchema is idempotent', async () => {
     await ensureSchema(DB);
     await ensureSchema(DB);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task 3: every moderator account message is recorded with what became of it.
+// ---------------------------------------------------------------------------
+
+const TEST_NSEC = 'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5';
+const TARGET = 'c3'.repeat(32);
+const MOD = 'd4'.repeat(32);
+const minuteAhead = (ms: number) => new Date(Math.ceil((Date.now() + ms) / 60_000) * 60_000).toISOString();
+const FUTURE_END = minuteAhead(3 * 864e5);
+
+const env = (db: unknown = DB) => ({
+  ADMIN_API_KEY: 'k',
+  ALLOWED_ORIGINS: 'https://app.example',
+  RELAY_URL: 'wss://relay.example',
+  NOSTR_NSEC: TEST_NSEC,
+  MODERATION_ADMIN_URL: 'https://moderation.example',
+  SERVICE_API_TOKEN: 'service-token',
+  KEYCAST_URL: 'https://login.example',
+  KEYCAST_SERVICE_TOKEN: 'keycast-token',
+  MODERATOR_LOGIN_URL: 'https://login.example',
+  ENVIRONMENT: 'test',
+  TIMED_SUSPENSION_AUTO_LIFT_ENABLED: 'true',
+  DB: db,
+}) as never;
+
+type NotifyStub = (call: number) => Response | Promise<Response>;
+const ok = (extra: Record<string, unknown> = { dm_sent: true }) => new Response(JSON.stringify({ success: true, ...extra }), { status: 200 });
+
+// The management fake, with the notify route replaced by a stub that can throw or answer anything.
+function setup(overrides: Partial<ManagementState> = {}, notify?: NotifyStub) {
+  const fake = managementFake({ ...emptyManagementState(), keycast: new Map([[TARGET, 'active']]), moderator: MOD, ...overrides });
+  const base = fake.spy.getMockImplementation()!;
+  const notifyCalls: string[] = [];
+  if (notify) {
+    fake.spy.mockImplementation((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      if (new URL(req.url).pathname === '/api/v1/notify') {
+        notifyCalls.push(await req.text());
+        return notify(notifyCalls.length);
+      }
+      return base(input, init);
+    }) as never);
+  }
+  return { ...fake, notifyCalls };
+}
+
+async function call(path: string, body: Record<string, unknown>, e: unknown = env()) {
+  const pending: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (p: Promise<unknown>) => { pending.push(p); } } as unknown as ExecutionContext;
+  const res = await worker.fetch(new Request(`https://api.example${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'k', 'X-Divine-Login-Token': 'tok', Origin: 'https://app.example' },
+    body: JSON.stringify(body),
+  }), e as never, ctx);
+  const text = await res.text();
+  await Promise.allSettled(pending);
+  return { status: res.status, text, json: JSON.parse(text) as Record<string, unknown> };
+}
+const rpc = (body: Record<string, unknown>, e?: unknown) => call('/api/relay-rpc', body, e);
+const rows = async () => (await DB.prepare('SELECT pubkey, kind, source, state FROM account_notices ORDER BY id')
+  .all<{ pubkey: string; kind: string; source: string; state: string }>()).results;
+const seedRecord = (status: string, endsAt: string | null, endTold = 0) => DB.prepare(
+  `INSERT INTO timed_suspensions (pubkey, ends_at, status, set_by, set_at, end_told) VALUES (?, ?, ?, NULL, ?, ?)`,
+).bind(TARGET, endsAt, status, new Date().toISOString(), endTold).run();
+const endTold = async () => (await DB.prepare('SELECT end_told FROM timed_suspensions WHERE pubkey = ?').bind(TARGET)
+  .first<{ end_told: number }>())?.end_told;
+const bannedSuspended = (overrides: Partial<ManagementState> = {}) => setup({
+  banned: new Set([TARGET]), keycast: new Map([[TARGET, 'banned']]), suspended: new Map([[TARGET, suspension('policy')]]), ...overrides,
+});
+
+describe('moderator account messages are recorded', () => {
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const table of ['account_notices', 'timed_suspensions', 'moderation_decisions', 'moderation_targets']) {
+      await DB.prepare(`DELETE FROM ${table}`).run();
+    }
+  });
+
+  it('records a ban as one sent ACCOUNT_BANNED row', async () => {
+    setup();
+    const res = await rpc({ method: 'banpubkey', params: [TARGET, 'r'] });
+    expect(res.status).toBe(200);
+    expect(await rows()).toEqual([{ pubkey: TARGET, kind: 'ACCOUNT_BANNED', source: 'moderator', state: 'sent' }]);
+  });
+
+  // The route refuses an uppercase pubkey (400 Invalid pubkey), so lowercase storage is covered
+  // where it can fail: the recorder unit test in src/account-notices.test.ts.
+  it('refuses an uppercase pubkey and records nothing', async () => {
+    setup();
+    const res = await rpc({ method: 'banpubkey', params: ['A'.repeat(64), 'r'] });
+    expect(res.status).toBe(400);
+    expect(await rows()).toEqual([]);
+  });
+
+  it('records a suspension as one ACCOUNT_SUSPENDED row', async () => {
+    setup();
+    await rpc({ method: 'suspendpubkey', params: [TARGET, 'r'] });
+    expect(await rows()).toEqual([{ pubkey: TARGET, kind: 'ACCOUNT_SUSPENDED', source: 'moderator', state: 'sent' }]);
+  });
+
+  it('records one row, with the retry result, when a suspension notice is retried after a 400', async () => {
+    const fake = setup({}, call => call === 1 ? new Response('{}', { status: 400 }) : ok());
+    await rpc({ method: 'suspendpubkey', params: [TARGET, 'r'], suspension: { duration: { value: 3, unit: 'days' }, message: { reason: 'harassment_comments' } } });
+    expect(fake.notifyCalls).toHaveLength(2);
+    expect(await rows()).toEqual([{ pubkey: TARGET, kind: 'ACCOUNT_SUSPENDED', source: 'moderator', state: 'sent' }]);
+  });
+
+  it('records an unsuspend that restores the account as ACCOUNT_RESTORED', async () => {
+    setup({ keycast: new Map([[TARGET, 'suspended']]), suspended: new Map([[TARGET, suspension('policy')]]) });
+    await rpc({ method: 'unsuspendpubkey', params: [TARGET] });
+    expect(await rows()).toEqual([{ pubkey: TARGET, kind: 'ACCOUNT_RESTORED', source: 'moderator', state: 'sent' }]);
+  });
+
+  it('records nothing for an unsuspend of a banned account, which sends nothing', async () => {
+    setup({ banned: new Set([TARGET]), keycast: new Map([[TARGET, 'banned']]), suspended: new Map([[TARGET, suspension('policy')]]) });
+    await rpc({ method: 'unsuspendpubkey', params: [TARGET] });
+    expect(await rows()).toEqual([]);
+  });
+
+  it('records an unban with end_now as ACCOUNT_RESTORED', async () => {
+    bannedSuspended();
+    await seedRecord('cancelled_ban', FUTURE_END);
+    await rpc({ method: 'unbanpubkey', params: [TARGET], suspensionChoice: 'end_now' });
+    expect(await rows()).toEqual([{ pubkey: TARGET, kind: 'ACCOUNT_RESTORED', source: 'moderator', state: 'sent' }]);
+  });
+
+  it('records an unban with open_ended and no told end as ACCOUNT_SUSPENDED', async () => {
+    bannedSuspended();
+    await seedRecord('cancelled_ban', FUTURE_END, 0);
+    await rpc({ method: 'unbanpubkey', params: [TARGET], suspensionChoice: 'open_ended' });
+    expect((await rows()).map(r => r.kind)).toEqual(['ACCOUNT_SUSPENDED']);
+  });
+
+  it('records an unban with open_ended and a told end as ACCOUNT_SUSPENSION_CHANGED', async () => {
+    bannedSuspended();
+    await seedRecord('cancelled_ban', FUTURE_END, 1);
+    await rpc({ method: 'unbanpubkey', params: [TARGET], suspensionChoice: 'open_ended' });
+    expect((await rows()).map(r => r.kind)).toEqual(['ACCOUNT_SUSPENSION_CHANGED']);
+  });
+
+  it('records an unban that resumes a timed suspension as ACCOUNT_SUSPENSION_CHANGED', async () => {
+    bannedSuspended();
+    await seedRecord('cancelled_ban', FUTURE_END);
+    await rpc({ method: 'unbanpubkey', params: [TARGET], suspensionChoice: 'resume' });
+    expect((await rows()).map(r => r.kind)).toEqual(['ACCOUNT_SUSPENSION_CHANGED']);
+  });
+
+  it('records nothing for an unban that finds no suspension', async () => {
+    setup({ banned: new Set([TARGET]), keycast: new Map([[TARGET, 'banned']]) });
+    await rpc({ method: 'unbanpubkey', params: [TARGET] });
+    expect(await rows()).toEqual([]);
+  });
+
+  it('records a changed end date as ACCOUNT_SUSPENSION_CHANGED', async () => {
+    setup({ suspended: new Map([[TARGET, suspension('policy')]]) });
+    await seedRecord('active', '2030-01-01T00:00:00.000Z');
+    const res = await call('/api/suspensions/end', { pubkey: TARGET, duration: { value: 3, unit: 'days' } });
+    expect(res.status).toBe(200);
+    expect(await rows()).toEqual([{ pubkey: TARGET, kind: 'ACCOUNT_SUSPENSION_CHANGED', source: 'moderator', state: 'sent' }]);
+  });
+
+  it('records unconfirmed when the notify request throws, and the caller still logs it', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    setup({}, () => { throw new TypeError('network down'); });
+    await rpc({ method: 'banpubkey', params: [TARGET, 'r'] });
+    expect((await rows()).map(r => r.state)).toEqual(['unconfirmed']);
+    expect(logged.mock.calls.some(c => c[0] === '[notifyAccountState] DM notification error:')).toBe(true);
+  });
+
+  it('records unconfirmed for a 503 answer', async () => {
+    setup({}, () => new Response('down', { status: 503 }));
+    await rpc({ method: 'banpubkey', params: [TARGET, 'r'] });
+    expect((await rows()).map(r => r.state)).toEqual(['unconfirmed']);
+  });
+
+  it('records failed when moderation-service reports a definite not-sent reason', async () => {
+    setup({}, () => ok({ dm_sent: false, reason: 'Rate limited' }));
+    await rpc({ method: 'banpubkey', params: [TARGET, 'r'] });
+    expect((await rows()).map(r => r.state)).toEqual(['failed']);
+  });
+
+  it('a failing insert changes nothing about the send, the response or end_told', async () => {
+    const suspend = () => rpc({ method: 'suspendpubkey', params: [TARGET, 'r'], suspension: { duration: { value: 3, unit: 'days' } } }, undefined);
+    const withoutEndsAt = (t: string) => { const j = JSON.parse(t); delete j.suspension?.endsAt; return j; };
+
+    const plain = setup();
+    const baseline = await suspend();
+    const baselineTold = await endTold();
+    const baselineBody = plain.notifyCalls.length ? plain.notifyCalls : plain.notifies.map(n => JSON.stringify({ ...n, endsAt: undefined }));
+    await DB.prepare('DELETE FROM timed_suspensions').run();
+    await DB.prepare('DELETE FROM account_notices').run();
+    vi.restoreAllMocks();
+
+    const failing = setup();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const throwingDb = new Proxy(DB, {
+      get(target, prop) {
+        if (prop !== 'prepare') { const v = Reflect.get(target, prop); return typeof v === 'function' ? v.bind(target) : v; }
+        return (sql: string) => {
+          if (sql.includes('account_notices')) throw new Error('boom');
+          return target.prepare(sql);
+        };
+      },
+    });
+    const res = await call('/api/relay-rpc', { method: 'suspendpubkey', params: [TARGET, 'r'], suspension: { duration: { value: 3, unit: 'days' } } }, env(throwingDb));
+
+    expect(res.status).toBe(baseline.status);
+    expect(withoutEndsAt(res.text)).toEqual(withoutEndsAt(baseline.text));
+    expect(failing.notifies).toHaveLength(1);
+    expect(failing.notifies[0]).toMatchObject({ action: 'ACCOUNT_SUSPENDED', recipientPubkey: TARGET });
+    expect(await endTold()).toBe(baselineTold);
+    expect(baselineTold).toBe(1);
+    expect(baselineBody.length).toBe(1);
+    expect(await rows()).toEqual([]);
   });
 });
