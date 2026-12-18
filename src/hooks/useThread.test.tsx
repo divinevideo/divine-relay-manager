@@ -15,6 +15,7 @@ const hintQuery = vi.hoisted(() => vi.fn());
 // Called with the hint URL as the relay is made; a test can make it throw, as
 // the real NRelay1 does on a URL it cannot parse.
 const relayCtor = vi.hoisted(() => vi.fn());
+const relayClose = vi.hoisted(() => vi.fn());
 
 vi.mock('@nostrify/react', () => ({
   useNostr: () => ({ nostr: { query } }),
@@ -22,7 +23,7 @@ vi.mock('@nostrify/react', () => ({
 vi.mock('@/lib/funnelcakeApi', () => ({ fetchFunnelcakeEvent: fetchRest }));
 vi.mock('@nostrify/nostrify', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@nostrify/nostrify')>()),
-  NRelay1: class { constructor(url: string) { relayCtor(url); } query = hintQuery; close = vi.fn(); },
+  NRelay1: class { constructor(url: string) { relayCtor(url); } query = hintQuery; close = relayClose; },
 }));
 
 // nostr-tools cannot verify under jsdom; this accepts exactly the pre-signed fixtures.
@@ -253,19 +254,44 @@ describe('useThread repost original', () => {
 
 // A hint is the reporter's text. One the relay client cannot parse must end as
 // a miss, the same as no post found, not fail the whole thread read.
-describe('useThread relay hint that is not a valid URL', () => {
+describe('useThread external relay hint', () => {
+  const HINT = 'wss://relay.example';
+
   beforeEach(() => {
     vi.clearAllMocks();
-    relayCtor.mockImplementation(() => { throw new TypeError('Invalid URL'); });
+    serve([]);
   });
 
-  it('reports the post as not found', async () => {
-    serve([]);
-    const { result } = renderHook(() => useThread(LIST_ID, 3, undefined, 'WSS://'), { wrapper });
+  async function read(hint: string) {
+    const { result } = renderHook(() => useThread(LIST_ID, 3, undefined, hint), { wrapper });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    return result.current.data;
+  }
 
-    expect(relayCtor).toHaveBeenCalledWith('WSS://');
-    expect(result.current.data?.event).toBeNull();
-    expect(result.current.data?.triedExternalRelay).toBe('WSS://');
+  it('reads a hint the client cannot parse as the same miss as a hint with no post', async () => {
+    hintQuery.mockResolvedValueOnce([]);
+    const miss = await read(HINT);
+    expect(miss).toEqual({
+      ancestors: [], event: null, replies: [], repostedEvent: null, isRepost: false,
+      fetchSource: null, triedExternalRelay: HINT,
+    });
+
+    // Once only, so the throw cannot leak into another test.
+    relayCtor.mockImplementationOnce(() => { throw new TypeError('Invalid URL'); });
+    const bad = await read('WSS://');
+    expect(relayCtor).toHaveBeenLastCalledWith('WSS://');
+    expect(bad).toEqual({ ...miss, triedExternalRelay: 'WSS://' });
+  });
+
+  it('closes the relay after a query that finds nothing', async () => {
+    hintQuery.mockResolvedValueOnce([]);
+    await read(HINT);
+    expect(relayClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes the relay after a query that fails', async () => {
+    hintQuery.mockRejectedValueOnce(new Error('timed out'));
+    await read(HINT);
+    expect(relayClose).toHaveBeenCalledTimes(1);
   });
 });
