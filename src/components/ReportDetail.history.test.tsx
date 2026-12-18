@@ -23,6 +23,8 @@ const history = vi.hoisted(() => ({
   userBanned: false,
   eventGone: false,
   userStats: undefined as { reportsIncomplete: boolean; labelsIncomplete: boolean } | undefined,
+  noticesError: null as Error | null,
+  notices: [] as { id: number; kind: 'ACCOUNT_BANNED'; source: 'moderator'; state: 'sent'; createdAt: string; stateAt: string }[],
   summary: { data: null as { summary: string; riskLevel: 'low' } | null, isLoading: false, error: null as Error | null },
 }));
 
@@ -68,6 +70,9 @@ vi.mock('@/hooks/useDecisionLog', () => ({
       refetch: vi.fn(),
     };
   },
+}));
+vi.mock('@/hooks/useAccountNotices', () => ({
+  useAccountNotices: () => ({ notices: history.notices, isPending: false, error: history.noticesError }),
 }));
 vi.mock('@/hooks/useModerationStatus', () => ({
   useModerationStatus: () => ({ isUserBanned: history.userBanned, isEventGone: history.eventGone, recheck: vi.fn() }),
@@ -150,6 +155,8 @@ beforeEach(() => {
   history.target = { type: 'event', value: TARGET_EVENT };
   history.decisions = [];
   history.authorDecisions = [];
+  history.notices = [];
+  history.noticesError = null;
   history.userBanned = false;
   history.eventGone = false;
   history.userStats = { reportsIncomplete: false, labelsIncomplete: false };
@@ -393,5 +400,24 @@ describe('ReportDetail history for a report on an item handled before', () => {
     renderDetail();
 
     expect(screen.queryByRole('button', { name: 'Reopen' })).not.toBeInTheDocument();
+  });
+});
+
+describe('ReportDetail account messages', () => {
+  // Deleting the notices prop on the card would leave every other test green.
+  it("lists the messages sent to the reported account in the account's history card", () => {
+    history.notices = [
+      { id: 1, kind: 'ACCOUNT_BANNED', source: 'moderator', state: 'sent', createdAt: '2026-12-18 10:00:00', stateAt: '2026-12-18 10:00:00' },
+    ];
+    renderDetail();
+
+    expect(screen.getByText(/Ban message: Sent to the person's relays/)).toBeInTheDocument();
+  });
+
+  it('says the messages could not be loaded when that read failed', () => {
+    history.noticesError = new Error('down');
+    renderDetail();
+
+    expect(screen.getByText('Messages to the account named by the reporter could not be loaded.')).toBeInTheDocument();
   });
 });
