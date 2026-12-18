@@ -206,9 +206,12 @@ export function UserActions({
   // Audit logging is a non-critical side effect. It runs in its own caught chain,
   // never awaited by the action, so a slow or
   // hung /api/decisions write can never stall the moderation action or leave the
-  // confirm dialog stuck on "Banning…". The relay action is the source of truth;
-  // on failure we surface a non-blocking toast so the moderator knows the decision
-  // log lagged, without blocking the action or the dialog close.
+  // confirm dialog stuck on "Banning…". Inside a list's report item the action
+  // does wait for the writes, since the address write is what marks the item
+  // handled; each is bounded by the API timeout.
+  // The relay action is the source of truth; on failure we surface a
+  // non-blocking toast so the moderator knows the decision log lagged, without
+  // blocking the action or the dialog close.
   //
   // When the write SUCCEEDS, re-invalidate the decision log. Some actions derive
   // resolved-state ONLY from the D1 decision row (unlike ban/delete, which read
@@ -222,7 +225,7 @@ export function UserActions({
   // by invalidateResolutionState.
   // A report legitimately stays unresolved when no row was written (the .catch
   // path), which is correct.
-  // Audit write, run in its own caught chain and never awaited by the action.
+  // Audit write, run in its own caught chain, so it never fails the action.
   // `act` is the api bound to the moderator's login when the action started, so
   // a logout or switch mid-request can't retarget it.
   // `failToast` is the warning shown on failure. The app shows one toast at a
@@ -234,6 +237,9 @@ export function UserActions({
   // so a failed account audit must not skip it, and it has a toast of its own.
   // The queue is refreshed only once the address write has landed, or the
   // refresh would read the item as still open.
+  // With an address it returns the writes, which never reject, so the action
+  // reports done only once the address write has settled. Without one there is
+  // nothing to wait for (undefined).
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
@@ -242,10 +248,10 @@ export function UserActions({
     // marked handled to carry. Where the audit write failed too, `failToast`
     // already carries it, and says so.
     done: { title: string; description?: string; variant?: 'destructive' },
-  ) =>
+  ): Promise<void> | undefined => {
     // Started from a resolved promise so that even a synchronous throw lands in
     // the handler below rather than failing the action.
-    void Promise.resolve().then(() => act.logDecision(params))
+    const writes = Promise.resolve().then(() => act.logDecision(params))
       .then(() => true, (e) => {
         console.warn('[UserActions] audit log failed', e);
         toast(failToast);
@@ -274,6 +280,8 @@ export function UserActions({
         }
       })
       .catch((e) => console.warn('[UserActions] audit refresh failed', e));
+    return seriesAddress ? writes : undefined;
+  };
 
   // The worker writes the suspend's decision row itself (with the end date it
   // saved) and reports whether it did, so there is no browser audit write here.
@@ -348,18 +356,21 @@ export function UserActions({
       const env = restoreEnvironment; // captured before the call
       await act.unsuspendPubkey(target);
       void markRestored(queryClient, target, env);
-      logAudit(act, {
+      const listWrite = logAudit(act, {
         targetType: 'pubkey',
         targetId: target,
         action: 'unsuspend_user',
         reason: 'Unsuspended by moderator',
       }, { title: AUDIT_NOT_RECORDED }, { title: 'User unsuspended' });
+      return { listWrite };
     },
-    onSuccess: (_data, target) => {
+    onSuccess: async ({ listWrite }, target) => {
       // A manual unsuspend also cancels the account's timer. Reset, not
       // invalidate: if the re-read fails, the old end must not stay on screen.
       void queryClient.resetQueries({ queryKey: TIMED_SUSPENSIONS_KEY });
       toast({ title: 'User unsuspended' });
+      // Inside a list item, done only once the address write has settled.
+      if (listWrite) await listWrite;
       onActionComplete?.({ ...target, accountStatusChanged: true, action: 'unsuspend' });
     },
     onError: (error: Error, { pubkey: target }) => {
@@ -373,17 +384,19 @@ export function UserActions({
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       const env = restoreEnvironment; // the environment the action ran in
       const outcome = await runHidingAction(queryClient, target, env, () => act.banPubkey(target, 'Banned by moderator'));
-      logAudit(act, {
+      const listWrite = logAudit(act, {
         targetType: 'pubkey',
         targetId: target,
         action: 'ban_user',
         reason: 'Banned by moderator',
       }, { title: AUDIT_NOT_RECORDED, description: banSuccessNote(outcome) },
       { title: 'User banned from relay', description: banSuccessNote(outcome) });
-      return outcome;
+      return { outcome, listWrite };
     },
-    onSuccess: (outcome, target) => {
+    onSuccess: async ({ outcome, listWrite }, target) => {
       toast({ title: 'User banned from relay', description: banSuccessNote(outcome) });
+      // Inside a list item, done only once the address write has settled.
+      if (listWrite) await listWrite;
       onActionComplete?.({ ...target, accountStatusChanged: true, action: 'ban' });
     },
     onError: (error: Error) => {
@@ -413,7 +426,7 @@ export function UserActions({
       const outcomeToast = unbanOutcomeToast(outcome, toastOpts);
       // The audit warning replaces the outcome toast, so it carries the outcome,
       // and a failure keeps its title and severity (G4).
-      logAudit(act, {
+      const listWrite = logAudit(act, {
         targetType: 'pubkey',
         targetId: target,
         action: 'unban_user',
@@ -421,13 +434,15 @@ export function UserActions({
       }, unbanAuditFailedToast(outcome, toastOpts), outcomeToast);
       // The unban ended the suspension too (not when the choice was skipped or the
       // suspension continues): hosts that kept a post from a Suspend drop it.
-      return { outcomeToast, suspensionEnded: !outcome.choiceSkipped && outcome.suspension.state === 'ended' };
+      return { outcomeToast, suspensionEnded: !outcome.choiceSkipped && outcome.suspension.state === 'ended', listWrite };
     },
-    onSuccess: ({ outcomeToast, suspensionEnded }, variables) => {
+    onSuccess: async ({ outcomeToast, suspensionEnded, listWrite }, variables) => {
       // Reset, not invalidate: the unban may have ended or changed the timer,
       // and a failed re-read must not leave the old end on screen as current.
       void queryClient.resetQueries({ queryKey: TIMED_SUSPENSIONS_KEY });
       toast(outcomeToast);
+      // Inside a list item, done only once the address write has settled.
+      if (listWrite) await listWrite;
       onActionComplete?.({ ...accountOf(variables), accountStatusChanged: true, action: 'unban', ...(suspensionEnded && { suspensionEnded }) });
     },
     onError: async (error: Error, { pubkey: target }) => {

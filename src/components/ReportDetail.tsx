@@ -227,12 +227,15 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // have settled, re-invalidate the decision log and the queue; on failure, a
   // non-blocking toast. Mirrors UserActions.logAudit.
   // `act` is the api bound to the moderator's login when the action started, so
-  // a logout or switch mid-request can't retarget it. Never blocks the action.
+  // a logout or switch mid-request can't retarget it. Never fails the action.
   // Inside a list item, the same action is then recorded on the list's address
   // (`address`, which the caller passes: only an action the list's item should
   // count), after the version write settles whether or not it succeeded, and
   // with a toast of its own, since the address write is what marks the item
   // handled. The queue is refreshed only once it has landed.
+  // With an address it returns the writes, which never reject, so the caller
+  // can report the action done only once the address write has settled.
+  // Without one there is nothing to wait for (undefined).
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
@@ -244,10 +247,10 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
     // a new toast would lose (the delete's Undo): while it is open, a failure
     // changes it in place.
     shownHandle?: ReturnType<typeof toast>,
-  ) =>
+  ): Promise<void> | undefined => {
     // Started from a resolved promise so that even a synchronous throw lands in
     // the handler below rather than failing the action.
-    void Promise.resolve().then(() => act.logDecision(params))
+    const writes = Promise.resolve().then(() => act.logDecision(params))
       .then(() => true, (e) => {
         console.warn('[ReportDetail] audit log failed', e);
         showOn(shownHandle, done ? withAuditNote(done) : { title: AUDIT_NOT_RECORDED }, { title: AUDIT_NOT_RECORDED });
@@ -282,6 +285,8 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
         }
       })
       .catch((e) => console.warn('[ReportDetail] audit refresh failed', e));
+    return address ? writes : undefined;
+  };
 
   // For an action with no browser audit write of its own (the worker records it,
   // or the pane writes only through its own mutation): after the action
@@ -658,7 +663,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
 
   const reviewMutation = useMutation({
     mutationFn: async ({ status, comment }: { status: ResolutionStatus; comment?: string }): Promise<
-      Awaited<ReturnType<ModeratorApi['markAsReviewed']>> | { addressOnly: true }
+      (Awaited<ReturnType<ModeratorApi['markAsReviewed']>> & { listWrite?: Promise<void> }) | { addressOnly: true }
     > => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       // Inside a list item a label goes only on what is the list's own: its
@@ -698,16 +703,17 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       );
       // Audit log is non-critical; markAsReviewed (the resolution label) is the
       // authoritative action, so don't let a failed decision write report failure.
-      logAudit(act, {
+      // Inside a list item, onSuccess waits for the address write (listWrite).
+      const listWrite = logAudit(act, {
         targetType: labelTarget.type,
         targetId: labelTarget.value,
         action: status,
         reason: comment,
         reportId: report?.id,
       }, seriesAddress, reviewToast(result, status));
-      return result;
+      return { ...result, listWrite };
     },
-    onSuccess: (result, variables) => {
+    onSuccess: async (result, variables) => {
       queryClient.invalidateQueries({ queryKey: ['labels'] });
       // The queue filters on the worker-side projections of labels and
       // decisions, not on the raw reads, so those are the keys to refresh,
@@ -721,6 +727,9 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
         : reviewToast(result, variables.status);
       toast(shown);
       if (shown.variant === 'destructive') return;
+      // Inside a list item the pane closes only once the address write, which
+      // marks the item handled, has settled; a failure has its own toast.
+      if ('listWrite' in result && result.listWrite) await result.listWrite;
       onDismiss?.();
     },
     onError: (error: Error) => {
@@ -1848,7 +1857,10 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                     </ToastAction>
                   ),
                 });
-                logAudit(act, {
+                // Not waited for: the card does not wait on this handler, so
+                // nothing shows the delete as running, and the queue is
+                // refreshed again once the address write lands.
+                void logAudit(act, {
                   targetType: 'event',
                   targetId: eventId,
                   action: 'delete_event',

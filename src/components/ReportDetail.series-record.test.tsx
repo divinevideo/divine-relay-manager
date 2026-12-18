@@ -282,6 +282,45 @@ describe('ReportDetail inside a list item', () => {
       expect(invalidate.mock.calls.filter(([f]) => f?.queryKey?.[0] === 'resolution-state').length).toBeGreaterThan(before));
   });
 
+  // The address row is what marks the list's item handled, so Dismiss is done
+  // only once that write has been tried and has settled, behind the version's own.
+  it('closes the pane only after the version write, then the address write, has settled', async () => {
+    let openVersion!: () => void;
+    const versionHeld = new Promise<void>((resolve) => { openVersion = resolve; });
+    let settleAddress!: () => void;
+    const addressHeld = new Promise<void>((resolve) => { settleAddress = resolve; });
+    api.logDecision.mockImplementation((p: { targetType: string }) => (p.targetType === 'address' ? addressHeld : versionHeld));
+    const onDismiss = vi.fn();
+    renderDetail({ onDismiss });
+
+    dismiss();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    await act(async () => { openVersion(); });
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    await act(async () => { settleAddress(); });
+    await waitFor(() => expect(onDismiss).toHaveBeenCalledTimes(1));
+  });
+
+  it('still closes the pane when the address write fails, with the warning as the last toast', async () => {
+    api.logDecision.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('down'));
+    const onDismiss = vi.fn();
+    renderDetail({ onDismiss });
+
+    dismiss();
+
+    await waitFor(() => expect(onDismiss).toHaveBeenCalledTimes(1));
+    expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({
+      title: "Action applied; the list's report item was not marked handled",
+    }));
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to mark as reviewed' }));
+  });
+
   it("adds a failed address write to Dismiss's own toast instead of replacing it", async () => {
     api.logDecision.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('down'));
     renderDetail();

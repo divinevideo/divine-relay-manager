@@ -58,6 +58,11 @@ interface ShownToast {
    * actions whose toast is shown by their own handler.
    */
   auditSeparate?: boolean;
+  /**
+   * The writes that end in the list's address write, while they run. They never
+   * reject. The action reports done only once they have settled.
+   */
+  listWrite?: Promise<void>;
 }
 
 interface EventActionsProps {
@@ -370,7 +375,7 @@ export function EventActions({
   // UserActions.logAudit.
   // `act` is the api bound to the moderator's login when the action started, so
   // a logout or switch mid-request can't retarget it; the action passes the same
-  // one to each of its writes. Never blocks the action.
+  // one to each of its writes. Never fails the action.
   // Inside a list's report item (`seriesAddress`), the same action is then
   // recorded on the list's address, after the event write settles whether or not
   // it succeeded: the address write is what moves the item out of the queue, so
@@ -388,15 +393,19 @@ export function EventActions({
   // click: Delete Event & Media logs the delete and then the whole action, and
   // the list's item is marked handled once, by the whole action. On a list
   // version there is no address write at all (listVersion).
+  // Where there is an address write, the writes go on the holder (listWrite),
+  // so the action reports done only once that write has settled (each write is
+  // bounded by the API timeout).
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
     shown?: ShownToast,
     { recordOnList = true }: { recordOnList?: boolean } = {},
-  ) =>
+  ) => {
+    const listAddress = recordOnList && !listVersion ? seriesAddress : undefined;
     // Started from a resolved promise so that even a synchronous throw lands in
     // the handler below rather than failing the action.
-    void Promise.resolve().then(() => act.logDecision(params))
+    const writes = Promise.resolve().then(() => act.logDecision(params))
       .then(() => true, (e) => {
         console.warn('[EventActions] audit log failed', e);
         if (shown && !shown.handle && !shown.auditSeparate) {
@@ -415,10 +424,10 @@ export function EventActions({
       .then(async (eventLogged) => {
         let addressRecorded = false;
         // On a list version nothing here records on the address (listVersion).
-        if (seriesAddress && recordOnList && !listVersion) {
+        if (listAddress) {
           await recordOnSeries(
             act,
-            seriesAddress,
+            listAddress,
             { action: params.action, reason: params.reason, reportId: params.reportId },
             {
               onRecorded: () => { addressRecorded = true; },
@@ -435,6 +444,8 @@ export function EventActions({
         }
       })
       .catch((e) => console.warn('[EventActions] audit refresh failed', e));
+    if (listAddress && shown) shown.listWrite = writes;
+  };
 
   // The address write failed. The app shows one toast at a time, so this joins
   // what the action showed rather than replacing it: before the action's toast
@@ -471,8 +482,10 @@ export function EventActions({
     }
   };
 
-  const showDone = (shown: ShownToast) => {
+  // Inside a list item, done only once the address write has settled (listWrite).
+  const showDone = async (shown: ShownToast) => {
     showToastFor(shown);
+    if (shown.listWrite) await shown.listWrite;
     onActionComplete?.();
   };
 
@@ -496,10 +509,11 @@ export function EventActions({
       }, shown);
       return shown;
     },
-    onSuccess: (shown, bannedId) => {
+    onSuccess: async (shown, bannedId) => {
       // A failure of the list write before this shows goes on this toast.
       showToastFor(shown);
       onEventBanned?.(bannedId);
+      if (shown.listWrite) await shown.listWrite;
       onActionComplete?.();
     },
     onError: (error: Error) => {
@@ -532,9 +546,10 @@ export function EventActions({
       }, shown);
       return shown;
     },
-    onSuccess: (shown, restoredId) => {
+    onSuccess: async (shown, restoredId) => {
       showToastFor(shown);
       onEventRestored?.(restoredId);
+      if (shown.listWrite) await shown.listWrite;
       onActionComplete?.();
     },
     onError: (error: Error) => {
@@ -558,9 +573,10 @@ export function EventActions({
       }, shown);
       return shown;
     },
-    onSuccess: (shown, bannedId) => {
+    onSuccess: async (shown, bannedId) => {
       showToastFor(shown);
       onEventBanned?.(bannedId);
+      if (shown.listWrite) await shown.listWrite;
       onActionComplete?.();
     },
     onError: (error: Error) => {
@@ -596,11 +612,11 @@ export function EventActions({
   // ends through showDone, as the combined delete does on a partial: a failed
   // audit write joins its warning, and onActionComplete reads the media status
   // again. With nothing written, the status is read again here (see recheckMedia).
-  const actionFailed = (title: string) => (error: Error & { partial?: ShownToast }) => {
+  const actionFailed = (title: string) => async (error: Error & { partial?: ShownToast }) => {
     const failure: DoneToast = { title, description: error.message, variant: 'destructive' };
     if (error.partial) {
       error.partial.toast = { ...failure, duration: WARNING_DURATION_MS };
-      showDone(error.partial);
+      await showDone(error.partial);
     } else {
       recheckMedia();
       toast(failure);
@@ -759,11 +775,11 @@ export function EventActions({
         throw Object.assign(error instanceof Error ? error : new Error('Unknown error'), { completed, partial: shown });
       }
     },
-    onSuccess: (shown, bannedId) => {
+    onSuccess: async (shown, bannedId) => {
       onEventBanned?.(bannedId);
-      showDone(shown);
+      await showDone(shown);
     },
-    onError: (error: Error & { completed?: string[]; partial?: ShownToast }, bannedId) => {
+    onError: async (error: Error & { completed?: string[]; partial?: ShownToast }, bannedId) => {
       const completed = error.completed ?? [];
       // The event is banned once deleteEvent went through, even if the media
       // deletion after it failed.
@@ -777,7 +793,7 @@ export function EventActions({
           variant: 'destructive',
           duration: WARNING_DURATION_MS,
         };
-        showDone(shown);
+        await showDone(shown);
       } else {
         toast({ title: 'Failed to delete', description: error.message, variant: 'destructive' });
       }

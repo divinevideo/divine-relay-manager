@@ -2410,6 +2410,36 @@ describe('UserActions inside a list item', () => {
     await waitFor(() => expect(invalidate.mock.calls.some(([f]) => f?.queryKey?.[0] === 'resolution-state')).toBe(true));
   });
 
+  // The address row is what marks the list's item handled, so an action is done
+  // only once that write has been tried and has settled, behind the account's own.
+  it.each([
+    { action: 'ban_user', props: {}, button: /Ban User/i, confirm: true },
+    { action: 'unsuspend_user', props: { isSuspended: true }, button: /Unsuspend User/i, confirm: false },
+    { action: 'unban_user', props: { isBanned: true }, button: /Unban User/i, confirm: false },
+  ] as const)('$action does not report done before the account write, then the address write, has settled', async ({ props, button, confirm }) => {
+    let openAccount!: () => void;
+    const accountHeld = new Promise<void>(resolve => { openAccount = resolve; });
+    let settleAddress!: () => void;
+    const addressHeld = new Promise<void>(resolve => { settleAddress = resolve; });
+    api.logDecision.mockImplementation((p: { targetType: string }) => (p.targetType === 'address' ? addressHeld : accountHeld));
+    const onActionComplete = vi.fn();
+    renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} onActionComplete={onActionComplete} {...props} />);
+
+    fireEvent.click(screen.getByRole('button', { name: button }));
+    if (confirm) fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Ban User' }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    await new Promise(r => setTimeout(r, 20));
+    expect(onActionComplete).not.toHaveBeenCalled();
+
+    await act(async () => { openAccount(); });
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await new Promise(r => setTimeout(r, 20));
+    expect(onActionComplete).not.toHaveBeenCalled();
+
+    await act(async () => { settleAddress(); });
+    await waitFor(() => expect(onActionComplete).toHaveBeenCalledTimes(1));
+  });
+
   it('Suspend from a list item records suspend_user on the address', async () => {
     renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
     suspendThroughDialog();

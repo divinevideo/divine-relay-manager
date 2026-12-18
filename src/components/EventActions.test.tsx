@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -2367,6 +2367,82 @@ describe('EventActions inside a list item', () => {
       title: "Action applied; the list's report item was not marked handled",
       description: 'Audit log not recorded',
     }));
+  });
+
+  // The address row is what marks the list's item handled, so an action is done
+  // only once that write has been tried and has settled, behind the event's own.
+  describe('reports done only after the event write, then the address write, has settled', () => {
+    const THUMBS = ['d1'.repeat(32), 'd2'.repeat(32)];
+    const confirmDelete = (name: RegExp | string) => async () => {
+      fireEvent.click(screen.getByRole('button', { name }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Confirm Delete' }));
+    };
+    const paths: Array<{
+      name: string;
+      props?: Partial<React.ComponentProps<typeof EventActions>>;
+      setup?: () => void;
+      click: () => Promise<void>;
+    }> = [
+      { name: 'Ban Event', click: async () => { fireEvent.click(screen.getByRole('button', { name: /^Ban Event/i })); } },
+      { name: 'Restore Event', props: { isEventBanned: true },
+        click: async () => { fireEvent.click(screen.getByRole('button', { name: /Restore Event/i })); } },
+      { name: 'Delete Event', click: confirmDelete(/^Delete Event$/i) },
+      { name: 'Age Restrict', props: { mediaHashes: ['video'] },
+        click: async () => { fireEvent.click(screen.getByRole('button', { name: 'Age Restrict (1)' })); } },
+      { name: 'Delete Event & Media', props: { mediaHashes: ['video'] }, click: confirmDelete('Delete Event & Media') },
+      { name: 'Delete Event & Media, stopped at the media', props: { mediaHashes: ['video'] },
+        setup: () => { api.deleteMedia.mockRejectedValue(new Error('moderation down')); },
+        click: confirmDelete('Delete Event & Media') },
+      { name: 'Unblock thumbnail, stopped partway',
+        props: {
+          mediaHashes: ['video'], thumbnailHashes: THUMBS,
+          mediaHashStatuses: [
+            { hash: 'video', isBlocked: false, isRestricted: false, action: 'SAFE' },
+            ...THUMBS.map((hash) => ({ hash, isBlocked: true, isRestricted: false, action: 'PERMANENT_BAN' as const })),
+          ],
+        },
+        setup: () => {
+          api.moderateMedia.mockImplementation((hash: string) =>
+            hash === THUMBS[1] ? Promise.reject(new Error('moderation down')) : Promise.resolve({ success: true }));
+        },
+        click: async () => { fireEvent.click(screen.getByRole('button', { name: 'Unblock thumbnail (2)' })); } },
+    ];
+    const writesTo = (type: string) => api.logDecision.mock.calls.filter(([p]) => p.targetType === type).length;
+
+    it.each(paths)('$name', async ({ props, setup, click }) => {
+      setup?.();
+      let openEvent!: () => void;
+      const eventHeld = new Promise<void>((resolve) => { openEvent = resolve; });
+      let settleAddress!: () => void;
+      const addressHeld = new Promise<void>((resolve) => { settleAddress = resolve; });
+      api.logDecision.mockImplementation((p: { targetType: string }) => (p.targetType === 'address' ? addressHeld : eventHeld));
+      const onActionComplete = vi.fn();
+      renderWithProvider(
+        <EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} onActionComplete={onActionComplete} {...props} />
+      );
+
+      await click();
+      await waitFor(() => expect(writesTo('event')).toBeGreaterThan(0));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(writesTo('address')).toBe(0);
+      expect(onActionComplete).not.toHaveBeenCalled();
+
+      await act(async () => { openEvent(); });
+      await waitFor(() => expect(writesTo('address')).toBe(1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(onActionComplete).not.toHaveBeenCalled();
+      // The action is still running, so its buttons wait too.
+      // `hidden`: a delete's confirm dialog stays open while it runs.
+      const eventButton = () => screen.getByRole('button', {
+        name: props?.isEventBanned ? /^(Restore Event|Restoring\.\.\.)$/ : /^(Ban Event|Banning\.\.\.)$/,
+        hidden: true,
+      });
+      expect(eventButton()).toBeDisabled();
+
+      await act(async () => { settleAddress(); });
+      await waitFor(() => expect(onActionComplete).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(eventButton()).toBeEnabled());
+    });
   });
 
   it('without a seriesAddress, writes only the event decision', async () => {
