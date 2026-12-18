@@ -2,11 +2,15 @@
 // ABOUTME: The app shows one toast at a time, so a late result must not take away an open Undo.
 
 import { act } from '@testing-library/react';
+import { createElement } from 'react';
 import { describe, expect, it } from 'vitest';
 import { getToasts, toast } from '@/hooks/useToast';
 import { showLateResult } from './lateResultToast';
 
-const undo = { type: 'button' } as unknown as Parameters<typeof toast>[0]['action'];
+const POST = '7'.repeat(64);
+const OTHER_POST = '6'.repeat(64);
+// The report pane's Undo names its post the same way.
+const undo = createElement('button', { 'data-event-id': POST }) as unknown as Parameters<typeof toast>[0]['action'];
 
 function openToasts() {
   return getToasts().filter((t) => t.open);
@@ -20,7 +24,7 @@ describe('showLateResult', () => {
   it('shows the result when no toast is open', () => {
     act(() => { toast({ title: 'Earlier notice' }).dismiss(); });
 
-    act(() => { showLateResult(toast, { title: 'Event restored' }, false); });
+    act(() => { showLateResult(toast, POST, { title: 'Event restored' }, false); });
 
     expect(openToasts()).toEqual([expect.objectContaining({ title: 'Event restored' })]);
   });
@@ -28,7 +32,7 @@ describe('showLateResult', () => {
   it("drops a plain result while another action's toast is open", () => {
     openUndoToast();
 
-    act(() => { showLateResult(toast, { title: 'Event restored' }, false); });
+    act(() => { showLateResult(toast, POST, { title: 'Event restored' }, false); });
 
     expect(openToasts()).toEqual([expect.objectContaining({
       title: 'Event deleted',
@@ -41,7 +45,7 @@ describe('showLateResult', () => {
     openUndoToast();
 
     act(() => {
-      showLateResult(toast, {
+      showLateResult(toast, POST, {
         title: 'Restore applied but not recorded',
         description: 'ReportWatcher may reverse this decision.',
         variant: 'destructive',
@@ -58,7 +62,7 @@ describe('showLateResult', () => {
   it('a closed action toast does not hold the result back', () => {
     act(() => { toast({ title: 'Event deleted', action: undo }).dismiss(); });
 
-    act(() => { showLateResult(toast, { title: 'Event restored' }, false); });
+    act(() => { showLateResult(toast, POST, { title: 'Event restored' }, false); });
 
     expect(openToasts()).toEqual([expect.objectContaining({ title: 'Event restored' })]);
   });
@@ -66,8 +70,45 @@ describe('showLateResult', () => {
   it('an open toast with no action gives way to the result', () => {
     act(() => { toast({ title: 'Some other notice' }); });
 
-    act(() => { showLateResult(toast, { title: 'Event restored' }, false); });
+    act(() => { showLateResult(toast, POST, { title: 'Event restored' }, false); });
 
     expect(openToasts()).toEqual([expect.objectContaining({ title: 'Event restored' })]);
+  });
+  it("says when the warning is about another post than the open toast's", () => {
+    openUndoToast();
+
+    act(() => { showLateResult(toast, OTHER_POST, { title: 'Event restored; audit log not recorded' }, true); });
+
+    expect(openToasts()).toEqual([expect.objectContaining({
+      title: 'Event deleted',
+      description: 'The event has been removed from the relay. Another post: Event restored; audit log not recorded.',
+    })]);
+  });
+
+  it('shows the standalone text when the result shows on its own', () => {
+    act(() => { toast({ title: 'Earlier notice' }).dismiss(); });
+
+    act(() => {
+      showLateResult(toast, POST, { title: 'Event deleted; audit log not recorded', standaloneText: 'Verifying...' }, true);
+    });
+
+    expect(openToasts()).toEqual([expect.objectContaining({
+      title: 'Event deleted; audit log not recorded',
+      description: 'Verifying...',
+    })]);
+    // Not a toast prop: it would reach the DOM.
+    expect(openToasts()[0]).not.toHaveProperty('standaloneText');
+  });
+
+  it('leaves the standalone text out when the warning joins another toast', () => {
+    openUndoToast();
+
+    act(() => {
+      showLateResult(toast, POST, { title: 'Event deleted; audit log not recorded', standaloneText: 'Verifying...' }, true);
+    });
+
+    expect(openToasts()).toEqual([expect.objectContaining({
+      description: 'The event has been removed from the relay. Event deleted; audit log not recorded.',
+    })]);
   });
 });

@@ -1,12 +1,15 @@
 // ABOUTME: Shows an action's result that may arrive after another action's toast opened.
 // ABOUTME: Keeps that toast and its Undo: a plain success gives way, a warning joins it.
 
+import { isValidElement } from 'react';
 import { getToasts, updateToast } from '@/hooks/useToast';
 
 interface ResultToast {
   title: string;
   description?: string;
   variant?: 'default' | 'destructive';
+  /** Shown only in the result's own toast, such as "Verifying...", which a later toast follows up. */
+  standaloneText?: string;
 }
 
 /**
@@ -17,18 +20,27 @@ interface ResultToast {
  * which keeps its title and action. Otherwise the result shows as usual.
  * `warning` is true when the action applied but something about it needs
  * the moderator's attention (not recorded, relay state uncertain, audit row
- * missing, or an earlier action's row missing).
+ * missing, or an earlier action's row missing). `eventId` is the result's
+ * post: a warning added to another post's toast says so.
  */
-export function showLateResult(toast: (props: ResultToast) => unknown, result: ResultToast, warning: boolean): void {
+export function showLateResult(
+  toast: (props: Omit<ResultToast, 'standaloneText'>) => unknown,
+  eventId: string,
+  result: ResultToast,
+  warning: boolean,
+): void {
+  const { standaloneText, ...shown } = result;
   const open = getToasts().find((t) => t.open && t.action);
   if (!open) {
-    toast(result);
+    toast({ ...shown, description: [shown.description, standaloneText].filter(Boolean).join(' ') || undefined });
     return;
   }
   if (!warning) return;
-  // Only the report pane's delete toast carries an action, and its
-  // description is text.
+  // The report pane's Undo names its post (data-event-id). Only that delete
+  // toast carries an action, and its description is text.
+  const openPost = isValidElement<Record<string, unknown>>(open.action) ? open.action.props['data-event-id'] : undefined;
+  const about = openPost === eventId ? '' : 'Another post: ';
   updateToast(open.id, {
-    description: [open.description, `${result.title}.`, result.description].filter(Boolean).join(' '),
+    description: [open.description, `${about}${shown.title}.`, shown.description].filter(Boolean).join(' '),
   });
 }

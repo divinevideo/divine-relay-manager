@@ -514,8 +514,33 @@ describe('EventsList late results (#182)', () => {
     await settle(option);
 
     expect(toast).toHaveBeenCalledWith(expect.objectContaining({
-      title: option === 'Allow Event' ? 'Event approved; audit log not recorded' : 'Event banned; audit log not recorded',
+      title: option === 'Allow Event'
+        ? 'Event approved; earlier action not recorded in the audit log'
+        : 'Event banned; earlier action not recorded in the audit log',
     }));
+    // The verification toast replaces the first one, so it keeps the note.
+    if (option === 'Ban Event') {
+      expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({
+        title: 'Ban Verified; earlier action not recorded in the audit log',
+      }));
+    }
+  });
+
+  it.each(['Allow Event', 'Ban Event'] as const)("%s's carried earlier failure joins another action's open toast", async (option) => {
+    getToasts.mockReturnValue([OPEN_UNDO]);
+    const client = createQueryClient();
+    let failEarlier!: () => void;
+    void queueEventAudit(client, moderatorApi.apiUrl, target.id, () => new Promise<boolean>((resolve) => {
+      failEarlier = () => resolve(false);
+    }));
+    await moderate(option, client);
+    await act(async () => { failEarlier(); });
+    await settle(option);
+
+    expect(toast).not.toHaveBeenCalled();
+    expect(updateToast).toHaveBeenCalledWith('other-delete', {
+      description: expect.stringContaining('earlier action not recorded in the audit log'),
+    });
   });
 
   it.each(['Allow Event', 'Ban Event'] as const)("a plain %s result leaves another action's open toast alone", async (option) => {
@@ -541,8 +566,24 @@ describe('EventsList late results (#182)', () => {
 
     expect(toast).not.toHaveBeenCalled();
     expect(updateToast).toHaveBeenCalledWith('other-delete', {
-      description: expect.stringContaining(`Removed. ${note}`),
+      description: expect.stringContaining(`Removed. Another post: ${note}`),
     });
+    // Nothing follows up a "Verifying..." added to another toast.
+    expect(JSON.stringify(updateToast.mock.calls)).not.toContain('Verifying');
+  });
+
+  it.each([
+    ['Allow Event', 'its audit row fails', () => eventModeration.log.mockRejectedValue(new Error('D1 unavailable'))],
+    ['Ban Event', 'its audit row fails', () => eventModeration.log.mockRejectedValue(new Error('D1 unavailable'))],
+    ['Ban Event', 'the relay may still serve it', () => eventModeration.verifyDeleted.mockResolvedValue(false)],
+  ] as const)("a %s warning (%s) joins the same post's open toast without the other-post note", async (option, _cause, arrange) => {
+    getToasts.mockReturnValue([{ ...OPEN_UNDO, action: <button data-event-id={target.id} /> }]);
+    arrange();
+    await moderate(option);
+    await settle(option);
+
+    expect(updateToast).toHaveBeenCalled();
+    for (const [, props] of updateToast.mock.calls) expect(props.description).toMatch(/^Removed\. (?!Another post)/);
   });
 });
 

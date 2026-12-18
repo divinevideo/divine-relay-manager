@@ -484,7 +484,7 @@ describe('ReportDetail recent-post delete undo', () => {
       const open = store.getToasts().filter((t) => t.open);
       expect(open).toEqual([expect.objectContaining({
         title: 'Event deleted',
-        description: `The event has been removed from the relay. ${note}`,
+        description: `The event has been removed from the relay. Another post: ${note}`,
       })]);
       await act(deletedToastUndo(-1));
       expect(api.restoreEvent).toHaveBeenLastCalledWith('6'.repeat(64), expect.anything());
@@ -517,7 +517,7 @@ describe('ReportDetail recent-post delete undo', () => {
 
       expect(store.getToasts().filter((t) => t.open)).toEqual([expect.objectContaining({
         title: 'Event deleted',
-        description: 'The event has been removed from the relay. Action applied; audit log not recorded.',
+        description: 'The event has been removed from the relay. Another post: Action applied; audit log not recorded.',
       })]);
       await act(deletedToastUndo(-1));
       expect(api.restoreEvent).toHaveBeenLastCalledWith('6'.repeat(64), expect.anything());

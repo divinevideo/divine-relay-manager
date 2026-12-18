@@ -592,8 +592,32 @@ describe('EventDetail late results (#182)', () => {
     await run(action, client, () => failEarlier());
 
     expect(toast).toHaveBeenCalledWith(expect.objectContaining({
-      title: action === 'delete' ? 'Event deleted; audit log not recorded' : 'Event restored; audit log not recorded',
+      title: action === 'delete'
+        ? 'Event deleted; earlier action not recorded in the audit log'
+        : 'Event restored; earlier action not recorded in the audit log',
     }));
+    // The verification toast replaces the first one, so it keeps the note.
+    if (action === 'delete') {
+      expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({
+        title: 'Deletion Verified; earlier action not recorded in the audit log',
+      }));
+    }
+  });
+
+  it.each(['delete', 'restore'] as const)("a %s's carried earlier failure joins another action's open toast", async (action) => {
+    getToasts.mockReturnValue([OPEN_UNDO]);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    let failEarlier!: () => void;
+    void queueEventAudit(client, api.apiUrl, EVENT.id, () => new Promise<boolean>((resolve) => {
+      failEarlier = () => resolve(false);
+    }));
+
+    await run(action, client, () => failEarlier());
+
+    expect(toast).not.toHaveBeenCalled();
+    expect(updateToast).toHaveBeenCalledWith('other-delete', {
+      description: expect.stringContaining('earlier action not recorded in the audit log'),
+    });
   });
 
   it.each(['delete', 'restore'] as const)("a plain %s result leaves another action's open toast alone", async (action) => {
@@ -619,8 +643,24 @@ describe('EventDetail late results (#182)', () => {
 
     expect(toast).not.toHaveBeenCalled();
     expect(updateToast).toHaveBeenCalledWith('other-delete', {
-      description: expect.stringContaining(`Removed. ${note}`),
+      description: expect.stringContaining(`Removed. Another post: ${note}`),
     });
+    // Nothing follows up a "Verifying..." added to another toast.
+    expect(JSON.stringify(updateToast.mock.calls)).not.toContain('Verifying');
+  });
+
+  it.each([
+    ['delete', 'its audit row fails', () => api.logDecision.mockRejectedValue(new Error('D1 unavailable'))],
+    ['delete', 'the relay may still serve it', () => api.verifyEventDeleted.mockResolvedValue(false)],
+    ['restore', 'its audit row fails', () => api.logDecision.mockRejectedValue(new Error('D1 unavailable'))],
+  ] as const)("a %s warning (%s) joins the same post's open toast without the other-post note", async (action, _cause, arrange) => {
+    getToasts.mockReturnValue([{ ...OPEN_UNDO, action: <button data-event-id={EVENT.id} /> }]);
+    arrange();
+
+    await run(action);
+
+    expect(updateToast).toHaveBeenCalled();
+    for (const [, props] of updateToast.mock.calls) expect(props.description).toMatch(/^Removed\. (?!Another post)/);
   });
 });
 

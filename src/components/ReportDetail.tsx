@@ -1516,7 +1516,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         description: ['The event has been removed from the relay.', earlierNote].filter(Boolean).join(' '),
                       });
                     } else {
-                      showLateResult(toast, {
+                      showLateResult(toast, eventId, {
                         title: recorded ? earlierNote : 'Action applied; audit log not recorded',
                         ...(!recorded && earlierNote ? { description: earlierNote } : {}),
                       }, true);
@@ -1528,7 +1528,8 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                   title: "Event deleted",
                   description: "The event has been removed from the relay.",
                   action: (
-                    <ToastAction altText="Undo delete" onClick={async () => {
+                    // data-event-id: a late warning about another post says so (showLateResult).
+                    <ToastAction altText="Undo delete" data-event-id={eventId} onClick={async () => {
                       // The undo is its own action, by whoever clicks it.
                       // Only the restore call is guarded: a throw from the success
                       // handling below must not be reported as a failed restore.
@@ -1578,7 +1579,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                           const priorNote = priorRecorded
                             ? {}
                             : { description: 'Earlier action not recorded in the audit log' };
-                          showLateResult(toast, restored
+                          showLateResult(toast, eventId, restored
                             ? { title: withAuditNote("Event restored", auditRecorded), ...priorNote }
                             : {
                                 title: withAuditNote(result.recorded === true

@@ -3,10 +3,11 @@
 
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { withAsModerator } from '@/test/adminApiMock';
+import { getToasts } from '@/hooks/useToast';
 import { ReportDetail } from './ReportDetail';
 import { EventDetail } from './EventDetail';
 
@@ -41,13 +42,12 @@ const api = vi.hoisted(() => ({
   apiUrl: 'https://api.example.test',
 }));
 const moderatorApi = withAsModerator(api);
-const toast = vi.hoisted(() => vi.fn());
 
 vi.mock('@/hooks/useAdminApi', () => ({ useAdminApi: () => moderatorApi }));
 vi.mock('@/hooks/useAppContext', () => ({
   useAppContext: () => ({ config: { relayUrl: 'wss://relay.example', apiUrl: 'https://api.example.test' } }),
 }));
-vi.mock('@/hooks/useToast', () => ({ getToasts: () => [], updateToast: vi.fn(), useToast: () => ({ toast }) }));
+// The real toast store: one screen's late result meets the other's open toast.
 vi.mock('@/hooks/useCurrentUser', () => ({
   useCurrentUser: () => ({ user: { pubkey: 'e'.repeat(64) }, getModeratorToken: () => 'moderator-login-token' }),
 }));
@@ -122,7 +122,50 @@ vi.mock('@/components/BulkDeleteByKind', () => ({ BulkDeleteByKind: () => null }
 vi.mock('@/components/ReporterCard', () => ({ ReporterInline: () => null, ReporterList: () => null }));
 vi.mock('@/components/UserIdentifier', () => ({ UserIdentifier: () => null }));
 
+function renderBoth() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <TooltipProvider>
+        <ReportDetail report={REPORT} authorBanned={false} />
+        <EventDetail event={POST} />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+}
+
+async function deleteFromEventViewer() {
+  fireEvent.click(await screen.findByRole('button', { name: /^Ban Event$/ }));
+  const buttons = await screen.findAllByRole('button', { name: /^Ban Event$/ });
+  await act(async () => { fireEvent.click(buttons[buttons.length - 1]); });
+}
+
 describe('the report pane and the event viewer share one audit queue per post (#182)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    api.logDecision.mockReset();
+  });
+
+  // The report pane's Undo toast names its post, so a warning about the same
+  // post joins it without saying it is about another post.
+  it("an event viewer warning about the report pane's post joins its toast as the same post", async () => {
+    api.deleteEvent.mockResolvedValue(undefined);
+    api.verifyEventDeleted.mockResolvedValue(true);
+    api.logDecision.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('D1 unavailable'));
+    renderBoth();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    await deleteFromEventViewer();
+    await waitFor(() => expect(api.verifyEventDeleted).toHaveBeenCalled());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    expect(getToasts().filter((t) => t.open)).toEqual([expect.objectContaining({
+      title: 'Event deleted',
+      description: 'The event has been removed from the relay. Event deleted; audit log not recorded.',
+    })]);
+  });
+
   it("the event viewer's row for a post waits for the report pane's earlier row", async () => {
     api.deleteEvent.mockResolvedValue(undefined);
     api.verifyEventDeleted.mockResolvedValue(true);
@@ -130,24 +173,14 @@ describe('the report pane and the event viewer share one audit queue per post (#
     api.logDecision
       .mockReturnValueOnce(new Promise<void>((resolve) => { finishPaneRow = resolve; }))
       .mockResolvedValue(undefined);
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-    render(
-      <QueryClientProvider client={client}>
-        <TooltipProvider>
-          <ReportDetail report={REPORT} authorBanned={false} />
-          <EventDetail event={POST} />
-        </TooltipProvider>
-      </QueryClientProvider>,
-    );
+    renderBoth();
 
     // The report pane deletes the post; its row is still being written.
     fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
     await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
 
     // The event viewer deletes the same post.
-    fireEvent.click(await screen.findByRole('button', { name: /^Ban Event$/ }));
-    const buttons = await screen.findAllByRole('button', { name: /^Ban Event$/ });
-    await act(async () => { fireEvent.click(buttons[buttons.length - 1]); });
+    await deleteFromEventViewer();
     await waitFor(() => expect(api.deleteEvent).toHaveBeenCalledTimes(2));
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(api.logDecision).toHaveBeenCalledTimes(1);

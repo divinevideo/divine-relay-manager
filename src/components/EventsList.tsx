@@ -720,8 +720,10 @@ export function EventsList({ relayUrl }: EventsListProps) {
       // After the event's earlier rows (eventAuditQueue): the report pane may
       // still be writing one.
       let auditRecorded = true;
-      // False if this row or an earlier one for the event was not written.
-      const allRecorded = await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+      // Whether the event's earlier rows were written (eventAuditQueue carries a failure).
+      let earlierRowsRecorded = true;
+      await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+        earlierRowsRecorded = earlierRecorded;
         try {
           await act.logDecision({
             targetType: 'event',
@@ -735,26 +737,30 @@ export function EventsList({ relayUrl }: EventsListProps) {
         }
         return earlierRecorded && auditRecorded;
       });
-      return { eventId, action, recorded: applied.recorded, reconciled: applied.reconciled, auditRecorded: allRecorded };
+      return { eventId, action, recorded: applied.recorded, reconciled: applied.reconciled, auditRecorded, earlierRecorded: earlierRowsRecorded };
     },
-    onSuccess: async ({ eventId, action, recorded, reconciled, auditRecorded }) => {
+    onSuccess: async ({ eventId, action, recorded, reconciled, auditRecorded, earlierRecorded }) => {
       void invalidateDecisionReads(queryClient);
       void invalidateBannedEvents(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events', relayUrl] });
       // These results can wait on the queue: see showLateResult.
-      showLateResult(toast, {
+      const verifying = recorded && reconciled && action === 'ban';
+      showLateResult(toast, eventId, {
         title: withAuditNote(recorded && reconciled
           ? `Event ${action === 'allow' ? 'approved' : 'banned'}`
           : recorded
             ? 'Restore recorded; final relay state uncertain'
-            : 'Action applied; human-review mark not recorded', auditRecorded),
-        description: recorded && reconciled
-          ? (action === 'ban' ? "Verifying..." : `Event ${eventId.slice(0, 8)}... has been approved.`)
-          : recorded
-            ? 'The final restore reconciliation failed. Verify the event state before retrying.'
-            : 'ReportWatcher may still reverse this decision.',
+            : 'Action applied; human-review mark not recorded', auditRecorded, earlierRecorded),
+        standaloneText: verifying ? "Verifying..." : undefined,
+        description: verifying
+          ? undefined
+          : recorded && reconciled
+            ? `Event ${eventId.slice(0, 8)}... has been approved.`
+            : recorded
+              ? 'The final restore reconciliation failed. Verify the event state before retrying.'
+              : 'ReportWatcher may still reverse this decision.',
         variant: recorded && reconciled ? 'default' : 'destructive',
-      }, !(recorded && reconciled && auditRecorded));
+      }, !(recorded && reconciled && auditRecorded && earlierRecorded));
 
       // Only verify for ban actions
       if (action === 'ban') {
@@ -776,8 +782,8 @@ export function EventsList({ relayUrl }: EventsListProps) {
             ? "Event confirmed removed from relay"
             : "Could not confirm event removal - check manually";
           // The marks it carries were already reported with the first toast.
-          showLateResult(toast, {
-            title: withAuditNote(recorded ? checked : `${checked}; human-review mark not recorded`, auditRecorded),
+          showLateResult(toast, eventId, {
+            title: withAuditNote(recorded ? checked : `${checked}; human-review mark not recorded`, auditRecorded, earlierRecorded),
             description: recorded ? found : `${found}. ReportWatcher may still reverse this decision.`,
             variant: isDeleted && recorded ? "default" : "destructive",
           }, !isDeleted);

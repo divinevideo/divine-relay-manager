@@ -658,8 +658,10 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       // After the event's earlier rows (eventAuditQueue): the report pane may
       // still be writing one.
       let auditRecorded = true;
-      // False if this row or an earlier one for the event was not written.
-      const allRecorded = await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+      // Whether the event's earlier rows were written (eventAuditQueue carries a failure).
+      let earlierRowsRecorded = true;
+      await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+        earlierRowsRecorded = earlierRecorded;
         try {
           await act.logDecision({
             targetType: 'event',
@@ -673,14 +675,17 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
         }
         return earlierRecorded && auditRecorded;
       });
-      return { eventId, auditRecorded: allRecorded };
+      return { eventId, auditRecorded, earlierRecorded: earlierRowsRecorded };
     },
-    onSuccess: async ({ eventId, auditRecorded }) => {
+    onSuccess: async ({ eventId, auditRecorded, earlierRecorded }) => {
       void invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events'] });
       moderationStatus.recheckAfterContentAction();
       // These results can wait on the queue: see showLateResult.
-      showLateResult(toast, { title: withAuditNote("Event deleted", auditRecorded), description: "Verifying..." }, !auditRecorded);
+      showLateResult(toast, eventId, {
+        title: withAuditNote("Event deleted", auditRecorded, earlierRecorded),
+        standaloneText: "Verifying...",
+      }, !(auditRecorded && earlierRecorded));
       setConfirmDelete(false);
 
       // Verify the deletion worked
@@ -698,8 +703,8 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
               : 'Warning: Event may still be accessible on relay',
         });
         // A missing audit row was already reported with "Event deleted".
-        showLateResult(toast, {
-          title: withAuditNote(verified ? "Deletion Verified" : "Verification Warning", auditRecorded),
+        showLateResult(toast, eventId, {
+          title: withAuditNote(verified ? "Deletion Verified" : "Verification Warning", auditRecorded, earlierRecorded),
           description: verified
             ? "Event is confirmed deleted from relay"
             : "Event may still be accessible - check relay manually",
@@ -794,8 +799,10 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       const result = await act.restoreEvent(eventId, 'Restored from event viewer');
       // After the event's earlier rows (eventAuditQueue), as for a delete.
       let auditRecorded = true;
-      // False if this row or an earlier one for the event was not written.
-      const allRecorded = await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+      // Whether the event's earlier rows were written (eventAuditQueue carries a failure).
+      let earlierRowsRecorded = true;
+      await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+        earlierRowsRecorded = earlierRecorded;
         try {
           await act.logDecision({
             targetType: 'event',
@@ -813,22 +820,23 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
         eventId,
         recorded: result.recorded === true,
         reconciled: result.reconciled !== false,
-        auditRecorded: allRecorded,
+        auditRecorded,
+        earlierRecorded: earlierRowsRecorded,
       };
     },
-    onSuccess: async ({ recorded, reconciled, auditRecorded }) => {
+    onSuccess: async ({ eventId, recorded, reconciled, auditRecorded, earlierRecorded }) => {
       void invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events'] });
       moderationStatus.recheckAfterContentAction();
-      showLateResult(toast, recorded && reconciled
-        ? { title: auditRecorded ? "Event restored" : "Event restored; audit log not recorded" }
+      showLateResult(toast, eventId, recorded && reconciled
+        ? { title: withAuditNote("Event restored", auditRecorded, earlierRecorded) }
         : {
             title: recorded ? "Restore recorded; final relay state uncertain" : "Restore applied but not recorded",
             description: recorded
               ? "Verify the event state before retrying."
               : "ReportWatcher may reverse this decision.",
             variant: "destructive",
-          }, !(recorded && reconciled && auditRecorded));
+          }, !(recorded && reconciled && auditRecorded && earlierRecorded));
     },
     onError: (error: Error) => {
       toast({
