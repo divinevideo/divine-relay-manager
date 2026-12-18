@@ -42,6 +42,7 @@ import { extractMediaHashes } from "@/lib/adminApi";
 import { banFailureToast, banSuccessNote, refreshAfterUnconfirmedBan } from "@/lib/banFeedback";
 import { withAuditNote } from "@/lib/auditNote";
 import { invalidateDecisionReads } from "@/lib/queueInvalidation";
+import { queueEventAudit } from "@/lib/eventAuditQueue";
 import { authoredContentStat, historyCount, historyStat } from "@/lib/historyCount";
 import { MediaPreview } from "@/components/MediaPreview";
 import { useMediaVisibility } from "@/hooks/useMediaVisibility";
@@ -653,18 +654,23 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       await act.deleteEvent(eventId, reason);
       // As for a ban, above: the delete stands even if the audit write fails.
+      // After the event's earlier rows (eventAuditQueue): the report pane may
+      // still be writing one.
       let auditRecorded = true;
-      try {
-        await act.logDecision({
-          targetType: 'event',
-          targetId: eventId,
-          action: 'delete_event',
-          reason,
-        });
-      } catch (error) {
-        auditRecorded = false;
-        console.warn('[EventDetail] delete audit log failed', error);
-      }
+      await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+        try {
+          await act.logDecision({
+            targetType: 'event',
+            targetId: eventId,
+            action: 'delete_event',
+            reason,
+          });
+        } catch (error) {
+          auditRecorded = false;
+          console.warn('[EventDetail] delete audit log failed', error);
+        }
+        return earlierRecorded && auditRecorded;
+      });
       return { eventId, auditRecorded };
     },
     onSuccess: async ({ eventId, auditRecorded }) => {
@@ -782,18 +788,22 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
     mutationFn: async ({ eventId }: { eventId: string }) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       const result = await act.restoreEvent(eventId, 'Restored from event viewer');
+      // After the event's earlier rows (eventAuditQueue), as for a delete.
       let auditRecorded = true;
-      try {
-        await act.logDecision({
-          targetType: 'event',
-          targetId: eventId,
-          action: 'restore_event',
-          reason: 'Restored from event viewer',
-        });
-      } catch (error) {
-        auditRecorded = false;
-        console.warn('[EventDetail] restore audit log failed', error);
-      }
+      await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+        try {
+          await act.logDecision({
+            targetType: 'event',
+            targetId: eventId,
+            action: 'restore_event',
+            reason: 'Restored from event viewer',
+          });
+        } catch (error) {
+          auditRecorded = false;
+          console.warn('[EventDetail] restore audit log failed', error);
+        }
+        return earlierRecorded && auditRecorded;
+      });
       return {
         eventId,
         recorded: result.recorded === true,

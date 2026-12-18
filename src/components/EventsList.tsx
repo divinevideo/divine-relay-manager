@@ -9,6 +9,7 @@ import { getKindInfo, getKindCategory, VIDEO_KINDS } from "@/lib/kindNames";
 import { useAdminApi } from "@/hooks/useAdminApi";
 import { useBannedEvents } from "@/hooks/useRelayBanLists";
 import { invalidateBannedEvents, invalidateDecisionReads } from "@/lib/queueInvalidation";
+import { queueEventAudit } from "@/lib/eventAuditQueue";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -715,18 +716,23 @@ export function EventsList({ relayUrl }: EventsListProps) {
       // The action has landed, so a failed audit write must not fail the
       // mutation: that would read as a failed action and invite a retry. Same
       // action names as EventActions' Restore Event and Ban Event (#182).
+      // After the event's earlier rows (eventAuditQueue): the report pane may
+      // still be writing one.
       let auditRecorded = true;
-      try {
-        await act.logDecision({
-          targetType: 'event',
-          targetId: eventId,
-          action: action === 'allow' ? 'restore_event' : 'ban_event',
-          reason: applied.reason,
-        });
-      } catch (error) {
-        auditRecorded = false;
-        console.warn('[EventsList] audit log failed', error);
-      }
+      await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+        try {
+          await act.logDecision({
+            targetType: 'event',
+            targetId: eventId,
+            action: action === 'allow' ? 'restore_event' : 'ban_event',
+            reason: applied.reason,
+          });
+        } catch (error) {
+          auditRecorded = false;
+          console.warn('[EventsList] audit log failed', error);
+        }
+        return earlierRecorded && auditRecorded;
+      });
       return { eventId, action, recorded: applied.recorded, reconciled: applied.reconciled, auditRecorded };
     },
     onSuccess: async ({ eventId, action, recorded, reconciled, auditRecorded }) => {

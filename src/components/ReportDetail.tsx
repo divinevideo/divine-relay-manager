@@ -3,7 +3,7 @@
 
 import { useState, useMemo, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
-import { useMutation, useQueryClient, type QueryFilters, type QueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient, type QueryFilters } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -58,6 +58,7 @@ import { useAppContext } from "@/hooks/useAppContext";
 import { historyCount } from "@/lib/historyCount";
 import { overflowLine } from "@/lib/overflowLine";
 import { invalidateDecisionReads, invalidateResolutionState } from "@/lib/queueInvalidation";
+import { pendingEventAudit, queueEventAudit } from "@/lib/eventAuditQueue";
 import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
@@ -153,10 +154,6 @@ const REOPEN_PROMISE_AUTHOR_UNKNOWN =
 const ACCOUNT_HANDLED_BEFORE_PROMPT =
   "This account was handled before. Does this report, with the account's current state, change the call?";
 
-// Undo toasts can outlive the pane that created them. Keep pending writes
-// with the query client, keyed by environment and post, until they settle.
-const recentPostAuditQueues = new WeakMap<QueryClient, Map<string, Promise<boolean>>>();
-
 export function ReportDetail({ report, allReportsForTarget, allReportsForTargetTruncated = false, targetReportsMayBePartial = false, targetLeftList = false, onDismiss, switchState, handledBefore, queueHandled = false, authorBanned = null }: ReportDetailProps) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -191,34 +188,6 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       });
 
   const { config } = useAppContext();
-  let recentPostAuditWrites = recentPostAuditQueues.get(queryClient);
-  if (!recentPostAuditWrites) {
-    recentPostAuditWrites = new Map();
-    recentPostAuditQueues.set(queryClient, recentPostAuditWrites);
-  }
-  const auditWrites = recentPostAuditWrites;
-
-  // Enqueue immediately after each relay action succeeds. Only the newest
-  // action may show its result toast. Carry any failed write forward until
-  // the latest action can display its warning.
-  const queueRecentPostAudit = (
-    key: string,
-    write: (earlierRecorded: boolean, isLatest: () => boolean) => Promise<boolean>,
-  ) => {
-    const earlier = auditWrites.get(key);
-    const pending: Promise<boolean> = Promise.resolve(earlier)
-      .then(recorded => write(recorded !== false, () => auditWrites.get(key) === pending))
-      .catch(error => {
-        console.warn('[ReportDetail] recent-post audit handling failed', error);
-        return false;
-      });
-    auditWrites.set(key, pending);
-    void pending.then(() => {
-      if (auditWrites.get(key) === pending) auditWrites.delete(key);
-    });
-    return pending;
-  };
-
   const navigate = useNavigate();
   const [showThreadModal, setShowThreadModal] = useState(false);
 
@@ -1523,8 +1492,10 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 const act = api.asModerator(getModeratorToken()); // take the login at the click
                 await act.deleteEvent(eventId, 'Deleted from report review');
                 markBannedEventStale(eventId);
-                const auditKey = `${config.apiUrl}:${eventId}`;
-                void queueRecentPostAudit(auditKey, async (earlierRecorded, isLatest) => {
+                // Enqueued as soon as the delete applies (eventAuditQueue).
+                // Only the newest action shows its result; a failed write is
+                // carried forward until the latest action can show it.
+                void queueEventAudit(queryClient, config.apiUrl, eventId, async (earlierRecorded, isLatest) => {
                   const recorded = await logAudit(act, {
                     targetType: 'event',
                     targetId: eventId,
@@ -1561,7 +1532,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                       // Only the restore call is guarded: a throw from the success
                       // handling below must not be reported as a failed restore.
                       // Taken at the click: once it settles, its entry is dropped.
-                      const deleteWrites = auditWrites.get(auditKey);
+                      const deleteWrites = pendingEventAudit(queryClient, config.apiUrl, eventId);
                       let undo: ModeratorApi;
                       let result: Awaited<ReturnType<ModeratorApi['restoreEvent']>>;
                       try {
@@ -1581,7 +1552,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                       rereadRestoredPost(eventId);
                       // Reserve the restore row before waiting for earlier
                       // deletes, so a later delete cannot overtake it.
-                      await queueRecentPostAudit(auditKey, async (earlierRecorded, isLatest) => {
+                      await queueEventAudit(queryClient, config.apiUrl, eventId, async (earlierRecorded, isLatest) => {
                         const priorRecorded = earlierRecorded && (await deleteWrites) !== false;
                         let auditRecorded = true;
                         try {

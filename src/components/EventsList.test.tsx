@@ -13,6 +13,7 @@ import { parseSearchInput } from '@/lib/searchInput';
 import { RELAY_PROFILE_BADGE, RECENT_CONTENT_KINDS } from '@/lib/constants';
 import { VIDEO_KINDS } from '@/lib/kindNames';
 import { tokensFor, withAsModerator } from '@/test/adminApiMock';
+import { queueEventAudit } from '@/lib/eventAuditQueue';
 
 const PK = 'b'.repeat(64);
 
@@ -61,6 +62,8 @@ const moderatorApi = withAsModerator({
   restoreEvent: (...args: unknown[]) => eventModeration.restore(...args),
   verifyEventDeleted: (...args: unknown[]) => eventModeration.verifyDeleted(...args),
   logDecision: (...args: unknown[]) => eventModeration.log(...args),
+  // The environment the shared event audit queue is keyed by.
+  apiUrl: 'https://api.example.test',
 });
 vi.mock('@/hooks/useAdminApi', () => ({
   useAdminApi: () => moderatorApi,
@@ -350,6 +353,26 @@ describe('EventsList audit log (#182)', () => {
     await waitFor(() => {
       for (const key of keys) expect(client.getQueryState(key)?.isInvalidated).toBe(true);
     });
+  });
+
+  // #182: the report pane can still be writing an earlier row for this event;
+  // the list's row joins the same queue, so it cannot land first.
+  it.each(['Allow Event', 'Ban Event'] as const)("writes the %s row only after the event's earlier queued row lands", async (option) => {
+    const client = createQueryClient();
+    eventModeration.verifyDeleted.mockResolvedValue(true);
+    let finishEarlier!: () => void;
+    void queueEventAudit(client, moderatorApi.apiUrl, target.id, () => new Promise<boolean>((resolve) => {
+      finishEarlier = () => resolve(true);
+    }));
+    await moderate(option, client);
+    await waitFor(() => expect(option === 'Allow Event' ? eventModeration.restore : eventModeration.hide).toHaveBeenCalled());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(eventModeration.log).not.toHaveBeenCalled();
+
+    await act(async () => { finishEarlier(); });
+    await waitFor(() => expect(eventModeration.log).toHaveBeenCalledWith(expect.objectContaining({
+      action: option === 'Allow Event' ? 'restore_event' : 'ban_event',
+    })));
   });
 
   it('an allow writes a restore_event row with the token taken at the click', async () => {

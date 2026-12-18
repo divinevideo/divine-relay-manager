@@ -9,6 +9,7 @@ import { EventDetail } from './EventDetail';
 import { BanNotConfirmedError } from '@/lib/adminApi';
 import { banFailureToast, banSuccessNote } from '@/lib/banFeedback';
 import { tokensFor, withAsModerator } from '@/test/adminApiMock';
+import { queueEventAudit } from '@/lib/eventAuditQueue';
 
 // The re-verify control was fixed separately (EventDetail.reverify.test.tsx).
 // This is the other hop in the same file: the verification that runs straight
@@ -29,6 +30,8 @@ const api = vi.hoisted(() => ({
   verifyPubkeyUnbanned: vi.fn(),
   verifyEventDeleted: vi.fn(),
   logDecision: vi.fn(),
+  // The environment the shared event audit queue is keyed by.
+  apiUrl: 'https://api.example.test',
 }));
 
 const MOD_TOKEN = 'moderator-login-token';
@@ -508,6 +511,41 @@ describe('EventDetail audit log for ban and delete (#182)', () => {
     expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event deleted; audit log not recorded' }));
     expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'Deletion Verified; audit log not recorded' }));
     expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to delete event' }));
+  });
+});
+
+// #182: the report pane can still be writing an earlier row for this event (a
+// recent-post delete, then its Undo). The viewer's row joins the same queue,
+// so it cannot land first and leave the log's newest row out of date.
+describe('EventDetail joins the event audit queue (#182)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    modStatus.isUserBanned = false;
+    api.deleteEvent.mockResolvedValue(undefined);
+    api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    api.logDecision.mockResolvedValue(undefined);
+    api.verifyEventDeleted.mockResolvedValue(true);
+  });
+
+  it.each(['delete', 'restore'] as const)("writes a %s row only after the event's earlier queued row lands", async (action) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    modStatus.isEventGone = action === 'restore';
+    let finishEarlier!: () => void;
+    void queueEventAudit(client, api.apiUrl, EVENT.id, () => new Promise<boolean>((resolve) => {
+      finishEarlier = () => resolve(true);
+    }));
+    renderDetail(client);
+
+    if (action === 'delete') await banTheEvent();
+    else await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /^Restore Event$/ })); });
+    await waitFor(() => expect(action === 'delete' ? api.deleteEvent : api.restoreEvent).toHaveBeenCalled());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(api.logDecision).not.toHaveBeenCalled();
+
+    await act(async () => { finishEarlier(); });
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({
+      action: action === 'delete' ? 'delete_event' : 'restore_event',
+    })));
   });
 });
 
