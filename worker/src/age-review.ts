@@ -1603,11 +1603,13 @@ export async function handleParentContact(
   }
 
   // Validate state transition before modifying the case
-  const targetState: AgeReviewState = activeCase.suspected_age_band === 'age_13_15'
-    ? 'restricted_pending_parental_consent'
-    : 'restricted_pending_support_email';
-  const allowed = VALID_TRANSITIONS[activeCase.state as AgeReviewState];
-  if (!allowed?.includes(targetState)) {
+  const canTakeContact = (c: AgeReviewCase) => {
+    const targetState: AgeReviewState = c.suspected_age_band === 'age_13_15'
+      ? 'restricted_pending_parental_consent'
+      : 'restricted_pending_support_email';
+    return VALID_TRANSITIONS[c.state as AgeReviewState]?.includes(targetState) ?? false;
+  };
+  if (!canTakeContact(activeCase)) {
     return json({
       success: false,
       error: `Cannot submit parent contact from state '${activeCase.state}'`,
@@ -1618,61 +1620,84 @@ export async function handleParentContact(
   // This path stays within the restricted workflow, so it intentionally does not
   // resync Keycast. Account suspension is handled when the case first enters a
   // restricted state via handleUpdateAgeReviewCase.
-  if (activeCase.clock_paused) {
-    // Clock already paused — update email and state only, preserve existing remaining time
-    await env.DB.prepare(`
-      UPDATE age_review_cases
-      SET parent_contact_email = ?,
-          state = CASE
-            WHEN suspected_age_band = 'age_13_15' THEN 'restricted_pending_parental_consent'
-            WHEN suspected_age_band = 'age_16_plus_claimed' THEN 'restricted_pending_support_email'
-            ELSE state
-          END,
-          updated_at = datetime('now'), version = version + 1
-      WHERE id = ?
-    `).bind(body.email, caseId).run();
-  } else {
-    const now = new Date();
-    const deadline = activeCase.deadline_at ? new Date(activeCase.deadline_at) : null;
-    const remainingDays = deadline
-      ? Math.max(0, (deadline.getTime() - now.getTime()) / (24 * 60 * 60 * 1000))
-      : DEADLINE_DAYS;
+  //
+  // Compare-and-swap on the version we read: without it, a moderator who
+  // cleared or denied the case after our read would see it put back under
+  // restriction. On a miss, re-read once and re-check, like the consent and
+  // parent-reply paths, so an unrelated bump does not fail the submission.
+  let current: AgeReviewCase | null = activeCase;
+  let written: AgeReviewCase | null = null;
+  for (let attempt = 0; attempt < 2 && current; attempt++) {
+    // A closed case has no transitions, so canTakeContact also refuses it.
+    if (attempt > 0 && (current.suspected_age_band === 'under_13' || !canTakeContact(current))) break;
 
-    await env.DB.prepare(`
-      UPDATE age_review_cases
-      SET parent_contact_email = ?,
-          clock_paused = 1,
-          clock_paused_at = ?,
-          remaining_days_when_paused = ?,
-          state = CASE
-            WHEN suspected_age_band = 'age_13_15' THEN 'restricted_pending_parental_consent'
-            WHEN suspected_age_band = 'age_16_plus_claimed' THEN 'restricted_pending_support_email'
-            ELSE state
-          END,
-          updated_at = datetime('now'), version = version + 1
-      WHERE id = ?
-    `).bind(body.email, now.toISOString(), remainingDays, caseId).run();
+    let result: D1Result;
+    if (current.clock_paused) {
+      // Clock already paused -- update email and state only, preserve existing remaining time
+      result = await env.DB.prepare(`
+        UPDATE age_review_cases
+        SET parent_contact_email = ?,
+            state = CASE
+              WHEN suspected_age_band = 'age_13_15' THEN 'restricted_pending_parental_consent'
+              WHEN suspected_age_band = 'age_16_plus_claimed' THEN 'restricted_pending_support_email'
+              ELSE state
+            END,
+            updated_at = datetime('now'), version = version + 1
+        WHERE id = ? AND version = ?
+      `).bind(body.email, caseId, current.version).run();
+    } else {
+      const now = new Date();
+      const deadline = current.deadline_at ? new Date(current.deadline_at) : null;
+      const remainingDays = deadline
+        ? Math.max(0, (deadline.getTime() - now.getTime()) / (24 * 60 * 60 * 1000))
+        : DEADLINE_DAYS;
+
+      result = await env.DB.prepare(`
+        UPDATE age_review_cases
+        SET parent_contact_email = ?,
+            clock_paused = 1,
+            clock_paused_at = ?,
+            remaining_days_when_paused = ?,
+            state = CASE
+              WHEN suspected_age_band = 'age_13_15' THEN 'restricted_pending_parental_consent'
+              WHEN suspected_age_band = 'age_16_plus_claimed' THEN 'restricted_pending_support_email'
+              ELSE state
+            END,
+            updated_at = datetime('now'), version = version + 1
+        WHERE id = ? AND version = ?
+      `).bind(body.email, now.toISOString(), remainingDays, caseId, current.version).run();
+    }
+    if (result.meta?.changes === 1) {
+      written = current;
+      break;
+    }
+    current = await env.DB.prepare('SELECT * FROM age_review_cases WHERE id = ? AND pubkey = ?')
+      .bind(caseId, userPubkey).first<AgeReviewCase>();
+  }
+  // Nothing below may run for a case this request did not write.
+  if (!written) {
+    return json({ success: false, error: 'Case changed during submission; retry' }, 409, corsHeaders);
   }
 
   // Non-critical: Zendesk ticket handling
   // If an internal ticket already exists (from moderator restriction), update it
   // to add the parent as requester and send them the outreach email.
   // Otherwise create a new ticket from scratch.
-  if (activeCase.zendesk_ticket_id) {
+  if (written.zendesk_ticket_id) {
     try {
       await updateTicketWithParentContact(
-        activeCase.zendesk_ticket_id,
+        written.zendesk_ticket_id,
         body.email,
-        activeCase.suspected_age_band as AgeBand,
+        written.suspected_age_band as AgeBand,
         env,
-        activeCase,
+        written,
       );
     } catch (error) {
       console.error('[age-review] Failed to update Zendesk ticket with parent contact:', error);
     }
   } else {
     try {
-      await createAgeReviewTicket(caseId, body.email, activeCase.suspected_age_band as AgeBand, activeCase.deadline_at, env, activeCase);
+      await createAgeReviewTicket(caseId, body.email, written.suspected_age_band as AgeBand, written.deadline_at, env, written);
     } catch (error) {
       console.error('[age-review] Failed to create Zendesk ticket:', error);
     }

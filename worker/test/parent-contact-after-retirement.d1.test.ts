@@ -170,3 +170,98 @@ describe('a 16+ contact that lands while the deadline cron is mid-tick', () => {
     expect(await row(id)).toMatchObject({ state: 'restricted_pending_support_email', clock_paused: 1 });
   });
 });
+
+describe('a 16+ contact whose case changes between the read and the write', () => {
+  // Runs `between` once, just before the handler's first contact write, as a
+  // concurrent writer committing after the handler read the case.
+  function racing(between: () => Promise<unknown>) {
+    let fired = false;
+    const db = new Proxy(DB, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop);
+        if (prop !== 'prepare') return typeof value === 'function' ? value.bind(target) : value;
+        return (sql: string) => (sql.includes('SET parent_contact_email = ?')
+          ? { bind: (...args: unknown[]) => ({ run: async () => {
+            if (!fired) { fired = true; await between(); }
+            return target.prepare(sql).bind(...args).run();
+          } }) }
+          : target.prepare(sql));
+      },
+    });
+    return { ...env(), DB: db };
+  }
+
+  function contactWith(caseId: string, raceEnv: ReturnType<typeof racing>) {
+    const url = `${HOST}/v1/minor-review-cases/${caseId}/parent-contact`;
+    return worker.fetch(new Request(url, {
+      method: 'POST',
+      headers: { Authorization: signed(url, 'POST'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'me@example.com' }),
+    }), raceEnv as never, ctx);
+  }
+
+  const moderatorCloses = (id: string, state: 'cleared' | 'denied_closed') => () => DB.prepare(
+    "UPDATE age_review_cases SET state = ?, updated_at = datetime('now'), version = version + 1 WHERE id = ?",
+  ).bind(state, id).run();
+
+  for (const paused of [false, true]) {
+    for (const closed of ['cleared', 'denied_closed'] as const) {
+      it(`leaves a case a moderator just ${closed === 'cleared' ? 'cleared' : 'denied'} closed and skips the ticket (clock ${paused ? 'already paused' : 'running'})`, async () => {
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));
+        const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+        if (paused) {
+          await DB.prepare('UPDATE age_review_cases SET clock_paused = 1, remaining_days_when_paused = 3 WHERE id = ?').bind(id).run();
+        }
+        const before = await row(id);
+
+        const res = await contactWith(id, racing(moderatorCloses(id, closed)));
+
+        expect(res.status).toBe(409);
+        expect(await res.json()).toMatchObject({ success: false });
+        expect(await row(id)).toMatchObject({
+          state: closed,
+          parent_contact_email: null,
+          clock_paused: before?.clock_paused,
+          version: (before?.version ?? 0) + 1,
+        });
+        expect(fetchSpy).not.toHaveBeenCalled();
+      });
+    }
+  }
+
+  it('refuses a case a moderator just moved to under-13, which takes support review only', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+    const rebanded = () => DB.prepare(
+      "UPDATE age_review_cases SET suspected_age_band = 'under_13', version = version + 1 WHERE id = ?",
+    ).bind(id).run();
+
+    const res = await contactWith(id, racing(rebanded));
+
+    expect(res.status).toBe(409);
+    expect(await row(id)).toMatchObject({
+      suspected_age_band: 'under_13',
+      state: 'restricted_pending_user_response',
+      parent_contact_email: null,
+      clock_paused: 0,
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('still lands when the concurrent write left the case open to the contact', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+    const bump = () => DB.prepare("UPDATE age_review_cases SET resolution_note = 'note', version = version + 1 WHERE id = ?").bind(id).run();
+
+    const res = await contactWith(id, racing(bump));
+
+    expect(res.status).toBe(200);
+    expect(await row(id)).toMatchObject({
+      state: 'restricted_pending_support_email',
+      parent_contact_email: 'me@example.com',
+      clock_paused: 1,
+      resolution_note: 'note',
+    });
+    expect(fetchSpy.mock.calls.some(([input]) => String(input).includes('/tickets/42'))).toBe(true);
+  });
+});

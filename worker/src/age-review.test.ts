@@ -1645,6 +1645,7 @@ describe('handleParentContact', () => {
     const c = makeCase({
       state: 'restricted_pending_user_response',
       deadline_at: '2026-08-25T12:00:00.000Z',
+      version: 7,
     });
     const db = createMockDb([c]);
     // Override: first returns case when queried by id+pubkey
@@ -1676,6 +1677,7 @@ describe('handleParentContact', () => {
       '2026-08-26T12:00:00.000Z',
       0,
       'case-1',
+      7,
     );
   });
 
