@@ -5,7 +5,7 @@
 import { Miniflare } from 'miniflare';
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { ensureSchema } from '../src/db';
-import { recordReportArrival, readReportArrivals, reportArrivalStatements } from '../src/report-arrivals';
+import { markReportProcessed, recordReportArrival, readReportArrivals, reportArrivalStatements } from '../src/report-arrivals';
 
 let mf: Miniflare;
 let DB: D1Database;
@@ -105,5 +105,24 @@ describe('report_arrivals', () => {
     expect(found.size).toBe(120);
     expect(found.get('id0')).toBe(50);
     expect(found.get('id119')).toBe(200);
+  });
+
+  const processedAt = async (id: string) =>
+    (await DB.prepare('SELECT processed_at FROM report_arrivals WHERE report_id = ?').bind(id).first<{ processed_at: number | null }>())?.processed_at;
+
+  it('reportArrivalStatements stamps rows processed within 100 bound parameters when asked', async () => {
+    const ids = Array.from({ length: 70 }, (_, i) => `h${i}`);
+    await DB.batch(reportArrivalStatements(DB, ids, 300, 301));
+    expect(await processedAt('h0')).toBe(301);
+    expect(await processedAt('h69')).toBe(301);
+    await DB.batch(reportArrivalStatements(DB, ['plain'], 300));
+    expect(await processedAt('plain')).toBeNull();
+  });
+
+  it('keeps the first processed stamp', async () => {
+    await recordReportArrival(DB, 'a', 100);
+    await markReportProcessed(DB, 'a', 110);
+    await markReportProcessed(DB, 'a', 120);
+    expect(await processedAt('a')).toBe(110);
   });
 });

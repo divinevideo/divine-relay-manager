@@ -40,8 +40,9 @@ beforeEach(async () => {
   await ensureBulkNotesTable(DB);
   await DB.prepare('DELETE FROM bulk_job_notes').run();
   await DB.prepare(
-    `INSERT INTO age_review_cases (id, pubkey, state, deadline_at, clock_paused, version)
-     VALUES (?, ?, 'restricted_pending_user_response', '2020-01-01T00:00:00.000Z', 0, 3)`,
+    // Under 13: since 2026-12-16 the expiry cron closes only under-13 cases.
+    `INSERT INTO age_review_cases (id, pubkey, state, suspected_age_band, deadline_at, clock_paused, version)
+     VALUES (?, ?, 'restricted_pending_user_response', 'under_13', '2020-01-01T00:00:00.000Z', 0, 3)`,
   ).bind(CASE_ID, PUBKEY).run();
   vi.mocked(runBulkModeration).mockReset().mockResolvedValue(DONE as never);
   // Nothing leaves the test: the ban legs have no bindings, and any fetch fails.

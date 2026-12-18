@@ -47,11 +47,14 @@ async function reset() {
   ).run();
 }
 
-async function insertCase(id: string, state: string, deadlineIso: string) {
+// Under 13 by default: since 2026-12-16 the expiry cron closes only under-13
+// cases, and these tests pin that close. Other bands go to a moderator
+// (test/expired-case-review.d1.test.ts).
+async function insertCase(id: string, state: string, deadlineIso: string, band = 'under_13') {
   await DB.prepare(
-    `INSERT INTO age_review_cases (id, pubkey, state, deadline_at, clock_paused)
-     VALUES (?, ?, ?, ?, 0)`,
-  ).bind(id, `pk_${id}`, state, deadlineIso).run();
+    `INSERT INTO age_review_cases (id, pubkey, state, suspected_age_band, deadline_at, clock_paused)
+     VALUES (?, ?, ?, ?, ?, 0)`,
+  ).bind(id, `pk_${id}`, state, band, deadlineIso).run();
 }
 
 async function stateOf(id: string): Promise<string | undefined> {
@@ -619,7 +622,7 @@ describe('age-review cron on real D1', () => {
 
     it('(i) an approval landing while an expiry runs its other legs keeps the subject and the keycast flag', async () => {
       await DB.prepare(`INSERT INTO age_review_cases (id, pubkey, state, suspected_age_band, deadline_at, clock_paused, version)
-        VALUES ('expiring-case', ?, 'restricted_pending_user_response', 'age_13_15', ?, 0, 0)`)
+        VALUES ('expiring-case', ?, 'restricted_pending_user_response', 'under_13', ?, 0, 0)`)
         .bind(P, new Date(Date.now() - 864e5).toISOString()).run();
       let approved = '';
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -818,8 +821,8 @@ describe('age-review cron on real D1', () => {
     it('X1: an expiry clear landing after a racing approval set re-arms the live subject', async () => {
       const P = 'e1'.repeat(32);
       await createSubjectWithBinding(DB, 'onboarding', P);
-      await DB.prepare(`INSERT INTO age_review_cases (id, pubkey, state, deadline_at, clock_paused)
-        VALUES ('x1-expired', ?, 'restricted_pending_user_response', ?, 0)`)
+      await DB.prepare(`INSERT INTO age_review_cases (id, pubkey, state, suspected_age_band, deadline_at, clock_paused)
+        VALUES ('x1-expired', ?, 'restricted_pending_user_response', 'under_13', ?, 0)`)
         .bind(P, new Date(Date.now() - 60_000).toISOString()).run();
       let s2 = '';
       stubKeycast(async (method) => {
@@ -875,8 +878,8 @@ describe('age-review cron on real D1', () => {
     it('an in-doubt clear settled as superseded re-arms the live subject', async () => {
       const P = 'e4'.repeat(32);
       await createSubjectWithBinding(DB, 'onboarding', P);
-      await DB.prepare(`INSERT INTO age_review_cases (id, pubkey, state, deadline_at, clock_paused)
-        VALUES ('x3-expired', ?, 'restricted_pending_user_response', ?, 0)`)
+      await DB.prepare(`INSERT INTO age_review_cases (id, pubkey, state, suspected_age_band, deadline_at, clock_paused)
+        VALUES ('x3-expired', ?, 'restricted_pending_user_response', 'under_13', ?, 0)`)
         .bind(P, new Date(Date.now() - 60_000).toISOString()).run();
       let raced = false;
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {

@@ -1,0 +1,172 @@
+// ABOUTME: Parent-contact after Greenlight retirement (2026-12-15): a claimed
+// ABOUTME: 16+ case still pauses its clock; a parent's email gets 410.
+import { Miniflare } from 'miniflare';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools';
+import type { AgeReviewCase, ModerationStatusResponse } from '../../shared/age-review';
+import { ensureSchema } from '../src/db';
+import { checkAgeReviewDeadlines, type AgeReviewEnv } from '../src/age-review';
+import { partialEnv } from '../src/test-helpers/partial-env';
+import worker from '../src/index';
+
+const HOST = 'https://api-relay-prod.divine.video';
+const ctx = {} as ExecutionContext;
+const secret = generateSecretKey();
+const owner = getPublicKey(secret);
+
+let mf: Miniflare;
+let DB: D1Database;
+beforeAll(async () => {
+  mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("ok"); } };', compatibilityDate: '2024-12-01', d1Databases: ['DB'] });
+  DB = (await mf.getD1Database('DB')) as unknown as D1Database;
+  await ensureSchema(DB);
+});
+afterAll(async () => { await mf.dispose(); });
+beforeEach(async () => { await DB.prepare('DELETE FROM age_review_cases').run(); });
+afterEach(() => { vi.restoreAllMocks(); });
+
+function env() {
+  return { DB, ZENDESK_SUBDOMAIN: 'test', ZENDESK_EMAIL: 'agent@test.com', ZENDESK_API_TOKEN: 'token' };
+}
+
+function signed(url: string, method: string): string {
+  return 'Nostr ' + btoa(JSON.stringify(finalizeEvent({
+    kind: 27235, content: '', created_at: Math.floor(Date.now() / 1000), tags: [['u', url], ['method', method]],
+  }, secret)));
+}
+
+async function restrictedCase(band: 'age_13_15' | 'age_16_plus_claimed', resolution: string, pubkey = owner): Promise<string> {
+  const id = crypto.randomUUID();
+  await DB.prepare(`INSERT INTO age_review_cases
+    (id, pubkey, suspected_age_band, state, allowed_resolution, deadline_at, moderation_started_at, zendesk_ticket_id)
+    VALUES (?, ?, ?, 'restricted_pending_user_response', ?, ?, datetime('now'), 42)`)
+    .bind(id, pubkey, band, resolution, new Date(Date.now() + 5 * 864e5).toISOString()).run();
+  return id;
+}
+
+function contact(caseId: string, email = 'me@example.com') {
+  const url = `${HOST}/v1/minor-review-cases/${caseId}/parent-contact`;
+  return worker.fetch(new Request(url, {
+    method: 'POST',
+    headers: { Authorization: signed(url, 'POST'), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email }),
+  }), env() as never, ctx);
+}
+
+const row = (id: string) => DB.prepare('SELECT * FROM age_review_cases WHERE id = ?').bind(id).first<AgeReviewCase>();
+
+describe('a 16+ claim through parent-contact on a claimed 16+ case', () => {
+  it('pauses the clock, moves the case to restricted_pending_support_email, and updates the ticket', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+
+    const res = await contact(id);
+
+    expect(res.status).toBe(200);
+    const after = await row(id);
+    expect(after).toMatchObject({
+      state: 'restricted_pending_support_email',
+      clock_paused: 1,
+      parent_contact_email: 'me@example.com',
+    });
+    expect(after?.remaining_days_when_paused).toBeGreaterThan(4);
+    // The existing ticket (42) is updated with the contact address.
+    expect(fetchSpy.mock.calls.some(([input]) => String(input).includes('/tickets/42'))).toBe(true);
+  });
+
+  it('is left alone by the deadline cron once paused, while an unpaused expired case goes to a moderator', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const claimed = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+    expect((await contact(claimed)).status).toBe(200);
+    const control = await restrictedCase('age_13_15', 'parent_video_or_email', 'c'.repeat(64));
+    const past = new Date(Date.now() - 864e5).toISOString();
+    await DB.prepare('UPDATE age_review_cases SET deadline_at = ?').bind(past).run();
+
+    await checkAgeReviewDeadlines(partialEnv<AgeReviewEnv>({ DB }));
+
+    expect((await row(control))?.state).toBe('needs_follow_up');
+    expect((await row(claimed))?.state).toBe('restricted_pending_support_email');
+  });
+});
+
+describe('a parent or guardian email through parent-contact', () => {
+  it('answers 410 and leaves the case, its clock and the ticket untouched', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));
+    const id = await restrictedCase('age_13_15', 'parent_video_or_email');
+    const before = await row(id);
+
+    const res = await contact(id, 'parent@example.com');
+
+    expect(res.status).toBe(410);
+    expect(await res.json()).toMatchObject({ code: 'greenlight_retired' });
+    expect(await row(id)).toEqual(before);
+    expect(before?.clock_paused).toBe(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('answers 410 for a case that is not the signer’s, without revealing it', async () => {
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only', 'd'.repeat(64));
+    const before = await row(id);
+    expect((await contact(id)).status).toBe(410);
+    expect(await row(id)).toEqual(before);
+  });
+});
+
+describe('moderation status for restricted cases after retirement', () => {
+  async function status(): Promise<ModerationStatusResponse> {
+    const url = `${HOST}/v1/account/moderation-status`;
+    const res = await worker.fetch(new Request(url, { headers: { Authorization: signed(url, 'GET') } }), env() as never, ctx);
+    return await res.json() as ModerationStatusResponse;
+  }
+
+  it('offers a 13-15 case the support appeal, not the closed parent flows', async () => {
+    await restrictedCase('age_13_15', 'parent_video_or_email');
+    expect((await status()).minorReviewCase?.allowedResolution).toBe('support_review_only');
+  });
+
+  it('leaves a claimed 16+ case on the resolution it was given', async () => {
+    await restrictedCase('age_16_plus_claimed', 'support_review_only');
+    expect((await status()).minorReviewCase?.allowedResolution).toBe('support_review_only');
+  });
+
+  it('keeps an under-13 case on support email only', async () => {
+    await restrictedCase('age_13_15', 'support_email_only');
+    await DB.prepare("UPDATE age_review_cases SET suspected_age_band = 'under_13'").run();
+    expect((await status()).minorReviewCase).toMatchObject({
+      suspectedAgeBand: 'under_13',
+      allowedResolution: 'support_email_only',
+    });
+  });
+});
+
+describe('a 16+ contact that lands while the deadline cron is mid-tick', () => {
+  it('is not overwritten by the move to a moderator, which would leave the case paused and unalerted', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+    await DB.prepare('UPDATE age_review_cases SET deadline_at = ? WHERE id = ?').bind(new Date(Date.now() - 864e5).toISOString(), id).run();
+    // The contact lands after the cron read the case and before its move runs.
+    // Its status is checked after the tick: an assertion thrown in here would
+    // be swallowed by the cron's catch around the move.
+    let contactStatus: number | undefined;
+    const db = new Proxy(DB, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop);
+        if (prop !== 'prepare') return typeof value === 'function' ? value.bind(target) : value;
+        return (sql: string) => (sql.includes("SET state = 'needs_follow_up'")
+          ? { bind: (...args: unknown[]) => ({ run: async () => {
+            contactStatus = (await contact(id)).status;
+            return target.prepare(sql).bind(...args).run();
+          } }) }
+          : target.prepare(sql));
+      },
+    });
+
+    await checkAgeReviewDeadlines(partialEnv<AgeReviewEnv>({ DB: db }));
+
+    expect(contactStatus).toBe(200);
+    expect(await row(id)).toMatchObject({ state: 'restricted_pending_support_email', clock_paused: 1 });
+  });
+});

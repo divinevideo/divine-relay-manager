@@ -1,9 +1,9 @@
 // Real-D1 (Miniflare SQLite) validation that the timed_suspensions migrations and ensureSchema agree.
-import { readFileSync } from 'node:fs';
 import { Miniflare } from 'miniflare';
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { ensureSchema } from '../src/db';
 import { runTimedSuspensionTick, type SuspensionIo } from '../src/timed-suspensions';
+import { loadSchemaMigrations, schemaSql } from './d1-schema-helpers';
 
 // Append each later migration that touches timed_suspensions here.
 const MIGRATIONS = [
@@ -30,36 +30,6 @@ beforeAll(async () => {
 });
 afterAll(async () => { await mf?.dispose(); });
 
-// sqlite_master.sql retains source formatting. Keep quoted text verbatim because
-// whitespace, punctuation and comment markers inside it can change the schema.
-const quotedSql = /'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]/.source;
-const commentsOrQuotedSql = new RegExp(`${quotedSql}|--[^\\n]*|/\\*[\\s\\S]*?\\*/`, 'g');
-const sqlSpace = '[ \\t\\r\\n\\f]';
-const layoutOrQuotedSql = new RegExp(`${quotedSql}|${sqlSpace}*([(),])${sqlSpace}*|(${sqlSpace}+)`, 'g');
-
-const normalizeSql = (sql: string) =>
-  sql
-    .replace(commentsOrQuotedSql, part => part.startsWith('--') || part.startsWith('/*') ? ' ' : part)
-    .replace(layoutOrQuotedSql, (part, punctuation, space) => punctuation ?? (space ? ' ' : part))
-    .replace(/^ | $/g, '');
-
-const loadMigrations = async (db: D1Database, files: string[] = MIGRATIONS) => {
-  for (const f of files) {
-    const sql = readFileSync(new URL(`../migrations/${f}`, import.meta.url), 'utf8');
-    await db.batch(sql.replace(/^\s*--.*$/gm, '').split(';').map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
-  }
-};
-
-// Objects defined in a database, keyed type:name. With `onlyTables` the result is limited to those tables and
-// their indexes. SQLite internals (sqlite_*) and Miniflare/D1 bookkeeping (_cf_*) are never schema under test.
-const schemaSql = async (d: D1Database, onlyTables?: string[]) => {
-  const rows = (await d.prepare(`SELECT type, name, tbl_name, sql FROM sqlite_master
-    WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\'
-    ORDER BY name`).all()).results as { type: string; name: string; tbl_name: string; sql: string }[];
-  return new Map(rows.filter(r => !onlyTables || onlyTables.includes(r.tbl_name))
-    .map(r => [`${r.type}:${r.name}`, normalizeSql(r.sql)]));
-};
-
 const insertRow = (db: D1Database, status = 'active') =>
   db.prepare(`INSERT INTO timed_suspensions (pubkey, status, set_at) VALUES (?, ?, '2026-01-01T00:00:00.000Z')`)
     .bind(PK, status).run();
@@ -69,7 +39,7 @@ describe('timed_suspensions schema', () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
       const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      await loadMigrations(db2);
+      await loadSchemaMigrations(db2, MIGRATIONS);
       // A fresh DB holds only the migrations' objects, so that side is unfiltered; ensureSchema also creates
       // unrelated tables, so that side is limited to the tables the migrations define.
       const fromMigration = await schemaSql(db2);
@@ -84,7 +54,7 @@ describe('timed_suspensions schema', () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
       const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      await loadMigrations(db2, [MIGRATIONS[0]]);
+      await loadSchemaMigrations(db2, [MIGRATIONS[0]]);
       await insertRow(db2);
       await ensureSchema(db2);
       await ensureSchema(db2);
@@ -97,7 +67,7 @@ describe('timed_suspensions schema', () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
       const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      await loadMigrations(db2, [MIGRATIONS[0]]);
+      await loadSchemaMigrations(db2, [MIGRATIONS[0]]);
       await insertRow(db2);
       await ensureSchema(db2);
       await ensureSchema(db2);
@@ -123,7 +93,7 @@ describe('timed_suspensions schema', () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
       const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      await loadMigrations(db2, PRE_0025);
+      await loadSchemaMigrations(db2, PRE_0025);
       await insertAlerted(db2, PK, ALERTED);
       await insertAlerted(db2, 'b2'.repeat(32), null);
       await ensureSchema(db2);
@@ -142,10 +112,10 @@ describe('timed_suspensions schema', () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
       const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      await loadMigrations(db2, PRE_0025);
+      await loadSchemaMigrations(db2, PRE_0025);
       await insertAlerted(db2, PK, ALERTED);
       await insertAlerted(db2, 'b2'.repeat(32), null);
-      await loadMigrations(db2, [MIGRATIONS[3]]);
+      await loadSchemaMigrations(db2, [MIGRATIONS[3]]);
       expect(await promptedAt(db2, PK)).toBe(ALERTED);
       expect(await promptedAt(db2, 'b2'.repeat(32))).toBeNull();
     } finally { await fresh.dispose(); }
@@ -155,7 +125,7 @@ describe('timed_suspensions schema', () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
       const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      await loadMigrations(db2, PRE_0025);
+      await loadSchemaMigrations(db2, PRE_0025);
       await insertAlerted(db2, PK, ALERTED);
       await db2.prepare(`CREATE TRIGGER interrupt_backfill BEFORE UPDATE ON timed_suspensions
         BEGIN SELECT RAISE(ABORT, 'backfill interrupted'); END`).run();
@@ -175,7 +145,7 @@ describe('timed_suspensions schema', () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
       const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      await loadMigrations(db2, PRE_0025);
+      await loadSchemaMigrations(db2, PRE_0025);
       await insertAlerted(db2, PK, ALERTED);
       let raced = false;
       const racing = new Proxy(db2, {
@@ -238,7 +208,7 @@ describe('timed_suspensions schema', () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
       const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      await loadMigrations(db2, PRE_0025);
+      await loadSchemaMigrations(db2, PRE_0025);
       await insertAlerted(db2, PK, ALERTED);
       await ensureSchema(db2);
       const alert = vi.fn(async () => true);
@@ -267,7 +237,7 @@ describe('timed_suspensions schema', () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
       const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      await loadMigrations(db2, [MIGRATIONS[0]]);
+      await loadSchemaMigrations(db2, [MIGRATIONS[0]]);
       await insertRow(db2);
       await ensureSchema(db2);
       await ensureSchema(db2);
@@ -280,7 +250,7 @@ describe('timed_suspensions schema', () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
       const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      await loadMigrations(db2);
+      await loadSchemaMigrations(db2, MIGRATIONS);
       await insertRow(db2);
       await expect(db2.prepare(`UPDATE timed_suspensions SET end_told = NULL WHERE pubkey = ?`).bind(PK).run())
         .rejects.toThrow(/NOT NULL constraint/);
@@ -291,7 +261,7 @@ describe('timed_suspensions schema', () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
       const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      await loadMigrations(db2, [MIGRATIONS[0]]);
+      await loadSchemaMigrations(db2, [MIGRATIONS[0]]);
       await insertRow(db2);
       await ensureSchema(db2);
       await ensureSchema(db2);

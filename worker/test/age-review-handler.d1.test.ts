@@ -8,7 +8,7 @@ import type { ModerationStatusResponse } from '../../shared/age-review';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { disposeDueConsentVideos, trackConsentObject } from '../src/consent-video';
 import { ensureSchema } from '../src/db';
-import { handleUpdateAgeReviewCase, handleAgeReviewReplyWebhook, checkAgeReviewDeadlines, handleGetModerationStatus, handleStartGreenlight } from '../src/age-review';
+import { handleUpdateAgeReviewCase, handleAgeReviewReplyWebhook, checkAgeReviewDeadlines, handleGetModerationStatus } from '../src/age-review';
 import { createSubjectWithBinding, approvalRegistryStatements, resolveByPubkey, clearSubject, markProjectionComplete } from '../src/protected-minors';
 import { submitSignedConsent, consentPayloadHash } from '../src/test-helpers/signed-consent';
 import worker from '../src/index';
@@ -82,10 +82,6 @@ describe('age-review handler on real D1', () => {
       (id, pubkey, state, suspected_age_band, zendesk_ticket_id, deadline_at, clock_paused, version, created_via, greenlight_requested_at)
       VALUES ('consent-case', ?, ?, 'age_13_15', 42, ?, 0, 2, ?, ?)`)
       .bind(owner, initialState, new Date(Date.now() + 9 * 864e5).toISOString(), createdVia, requestedAt).run();
-    if (createdVia === 'report' && initialState === 'open_reported') {
-      await DB.prepare("UPDATE age_review_cases SET greenlight_requested_at = NULL WHERE id = 'consent-case'").run();
-      expect((await handleStartGreenlight(owner, env, cors)).status).toBe(200);
-    }
     const moderated = label.startsWith('moderated');
     if (moderated) {
       await patch('consent-case', { state: 'under_moderator_review' });
