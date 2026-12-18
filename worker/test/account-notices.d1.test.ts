@@ -258,23 +258,28 @@ describe('moderator account messages are recorded', () => {
     const plain = setup();
     const baseline = await suspend(env());
     const baselineTold = await endTold();
+    // The baseline must have recorded, or the failing run below proves nothing about recording.
+    expect(await rows()).toHaveLength(1);
     await DB.prepare('DELETE FROM timed_suspensions').run();
     await DB.prepare('DELETE FROM account_notices').run();
     vi.restoreAllMocks();
 
     const failing = setup();
     vi.spyOn(console, 'error').mockImplementation(() => {});
+    let recordAttempts = 0;
     const throwingDb = new Proxy(DB, {
       get(target, prop) {
         if (prop !== 'prepare') { const v = Reflect.get(target, prop); return typeof v === 'function' ? v.bind(target) : v; }
         return (sql: string) => {
-          if (sql.includes('account_notices')) throw new Error('boom');
+          if (sql.includes('account_notices')) { recordAttempts++; throw new Error('boom'); }
           return target.prepare(sql);
         };
       },
     });
     const res = await suspend(env(throwingDb));
 
+    // The failure was actually hit, not skipped.
+    expect(recordAttempts).toBeGreaterThan(0);
     expect(res.status).toBe(baseline.status);
     expect(normalize(res.json)).toEqual(normalize(baseline.json));
     expect(plain.notifies).toHaveLength(1);
@@ -420,6 +425,30 @@ describe('GET /api/account-notices/:pubkey', () => {
     expect(res.status).toBeLessThanOrEqual(403);
     expect(json.success).toBe(false);
     expect(json.notices).toBeUndefined();
+  });
+
+  it('answers 500 with a name-only log when the read fails', async () => {
+    const detail = 'detail that must not be logged';
+    const failingDb = new Proxy(DB, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop);
+        if (prop !== 'prepare') return typeof v === 'function' ? v.bind(target) : v;
+        return (sql: string) => {
+          if (sql.includes('FROM account_notices')) throw new TypeError(detail);
+          return target.prepare(sql);
+        };
+      },
+    });
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { res, json } = await get(TARGET, { 'X-Admin-Key': 'k' }, env(failingDb));
+      expect(res.status).toBe(500);
+      expect(json).toEqual({ success: false, error: 'Failed to read account notices' });
+      expect(spy).toHaveBeenCalledWith('Get account notices error:', 'TypeError');
+      expect(JSON.stringify(spy.mock.calls)).not.toContain(detail);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('answers 500 without a database', async () => {
