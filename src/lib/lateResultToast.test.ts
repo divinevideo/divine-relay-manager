@@ -3,14 +3,15 @@
 
 import { act } from '@testing-library/react';
 import { createElement } from 'react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { getToasts, toast } from '@/hooks/useToast';
 import { showLateResult } from './lateResultToast';
 
 const POST = '7'.repeat(64);
 const OTHER_POST = '6'.repeat(64);
 // The report pane's Undo names its post the same way.
-const undo = createElement('button', { 'data-event-id': POST }) as unknown as Parameters<typeof toast>[0]['action'];
+const onUndo = vi.fn();
+const undo = createElement('button', { 'data-event-id': POST, onClick: onUndo }) as unknown as Parameters<typeof toast>[0]['action'];
 
 function openToasts() {
   return getToasts().filter((t) => t.open);
@@ -83,6 +84,10 @@ describe('showLateResult', () => {
       title: 'Event deleted',
       description: 'The event has been removed from the relay. Another post: Event restored; audit log not recorded.',
     })]);
+    // The Undo on the updated toast is still the open toast's own.
+    onUndo.mockClear();
+    (openToasts()[0].action as unknown as { props: { onClick: () => void } }).props.onClick();
+    expect(onUndo).toHaveBeenCalledTimes(1);
   });
 
   it('shows the standalone text when the result shows on its own', () => {

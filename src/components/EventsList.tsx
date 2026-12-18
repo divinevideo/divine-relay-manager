@@ -735,7 +735,8 @@ export function EventsList({ relayUrl }: EventsListProps) {
           auditRecorded = false;
           console.warn('[EventsList] audit log failed', error);
         }
-        return earlierRecorded && auditRecorded;
+        // This screen reports both failures, so nothing is carried on.
+        return true;
       });
       return { eventId, action, recorded: applied.recorded, reconciled: applied.reconciled, auditRecorded, earlierRecorded: earlierRowsRecorded };
     },
@@ -781,11 +782,13 @@ export function EventsList({ relayUrl }: EventsListProps) {
           const found = isDeleted
             ? "Event confirmed removed from relay"
             : "Could not confirm event removal - check manually";
-          // The marks it carries were already reported with the first toast.
+          // The marks it carries were already reported with the first toast,
+          // so added to another toast, the check leaves them out.
           showLateResult(toast, eventId, {
             title: withAuditNote(recorded ? checked : `${checked}; human-review mark not recorded`, auditRecorded, earlierRecorded),
             description: recorded ? found : `${found}. ReportWatcher may still reverse this decision.`,
             variant: isDeleted && recorded ? "default" : "destructive",
+            appended: { title: checked, description: found },
           }, !isDeleted);
         } catch {
           setVerificationResult({

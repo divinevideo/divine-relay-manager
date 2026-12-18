@@ -604,6 +604,86 @@ describe('EventDetail late results (#182)', () => {
     }
   });
 
+  it.each([
+    ['not recorded', { success: true, recorded: false, reconciled: true }, 'Restore applied but not recorded'],
+    ['uncertain', { success: true, recorded: true, reconciled: false }, 'Restore recorded; final relay state uncertain'],
+  ] as const)("a restore whose result is %s still reports an earlier queued row's failure", async (_state, restored, title) => {
+    api.restoreEvent.mockResolvedValue(restored);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    let failEarlier!: () => void;
+    void queueEventAudit(client, api.apiUrl, EVENT.id, () => new Promise<boolean>((resolve) => {
+      failEarlier = () => resolve(false);
+    }));
+
+    await run('restore', client, () => failEarlier());
+
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: `${title}; earlier action not recorded in the audit log`,
+    }));
+  });
+
+  it("an unrecorded restore notes its own missing row too", async () => {
+    api.restoreEvent.mockResolvedValue({ success: true, recorded: false, reconciled: true });
+    api.logDecision.mockRejectedValue(new Error('D1 unavailable'));
+
+    await run('restore');
+
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Restore applied but not recorded; audit log not recorded',
+    }));
+  });
+
+  // A failure this screen reports is not carried on, or the next action on
+  // the post would report it again.
+  it.each(['delete', 'restore'] as const)("a %s's reported audit failure is not carried to the next write on the post", async (action) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    let failRow!: () => void;
+    api.logDecision.mockReturnValue(new Promise<void>((_resolve, reject) => {
+      failRow = () => reject(new Error('D1 unavailable'));
+    }));
+    let next!: Promise<boolean>;
+    let carried: boolean | undefined;
+
+    await run(action, client, () => {
+      next = queueEventAudit(client, api.apiUrl, EVENT.id, async (earlierRecorded) => {
+        carried = earlierRecorded;
+        return true;
+      });
+      failRow();
+    });
+    await act(async () => { await next; });
+
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: `Event ${action === 'delete' ? 'deleted' : 'restored'}; audit log not recorded`,
+    }));
+    expect(carried).toBe(true);
+  });
+
+  // One toast never shows the same note twice.
+  it('a failed check after an added delete warning adds only the check', async () => {
+    const store = await vi.importActual<typeof import('@/hooks/useToast')>('@/hooks/useToast');
+    getToasts.mockImplementation(store.getToasts);
+    updateToast.mockImplementation(store.updateToast);
+    toast.mockImplementation(store.toast);
+    try {
+      act(() => { store.toast({ title: 'Event deleted', description: 'Removed.', action: <button data-event-id={'6'.repeat(64)} /> }); });
+      api.logDecision.mockRejectedValue(new Error('D1 unavailable'));
+      api.verifyEventDeleted.mockResolvedValue(false);
+
+      await run('delete');
+
+      expect(store.getToasts().filter((t) => t.open)).toEqual([expect.objectContaining({
+        title: 'Event deleted',
+        description: 'Removed. Another post: Event deleted; audit log not recorded. '
+          + 'Another post: Verification Warning. Event may still be accessible - check relay manually',
+      })]);
+    } finally {
+      toast.mockReset();
+      getToasts.mockReset().mockReturnValue([]);
+      updateToast.mockReset();
+    }
+  });
+
   it.each(['delete', 'restore'] as const)("a %s's carried earlier failure joins another action's open toast", async (action) => {
     getToasts.mockReturnValue([OPEN_UNDO]);
     const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });

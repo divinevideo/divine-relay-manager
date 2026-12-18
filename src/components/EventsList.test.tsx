@@ -526,6 +526,57 @@ describe('EventsList late results (#182)', () => {
     }
   });
 
+  // A failure this screen reports is not carried on, or the next action on
+  // the post would report it again.
+  it.each(['Allow Event', 'Ban Event'] as const)("%s's reported audit failure is not carried to the next write on the post", async (option) => {
+    const client = createQueryClient();
+    let failRow!: () => void;
+    eventModeration.log.mockReturnValue(new Promise<void>((_resolve, reject) => {
+      failRow = () => reject(new Error('D1 unavailable'));
+    }));
+    let carried: boolean | undefined;
+    await moderate(option, client);
+    await waitFor(() => expect(eventModeration.log).toHaveBeenCalled());
+    const next = queueEventAudit(client, moderatorApi.apiUrl, target.id, async (earlierRecorded) => {
+      carried = earlierRecorded;
+      return true;
+    });
+    await act(async () => { failRow(); await next; });
+    await settle(option);
+
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: `Event ${option === 'Allow Event' ? 'approved' : 'banned'}; audit log not recorded`,
+    }));
+    expect(carried).toBe(true);
+  });
+
+  // One toast never shows the same note twice.
+  it('a failed check after an added ban warning adds only the check', async () => {
+    const store = await vi.importActual<typeof import('@/hooks/useToast')>('@/hooks/useToast');
+    getToasts.mockImplementation(store.getToasts);
+    updateToast.mockImplementation(store.updateToast);
+    toast.mockImplementation(store.toast);
+    try {
+      act(() => { store.toast({ title: 'Event deleted', description: 'Removed.', action: <button data-event-id={'6'.repeat(64)} /> }); });
+      eventModeration.hide.mockResolvedValue({ success: true, recorded: false });
+      eventModeration.log.mockRejectedValue(new Error('D1 unavailable'));
+      eventModeration.verifyDeleted.mockResolvedValue(false);
+      await moderate('Ban Event');
+      await settle('Ban Event');
+
+      expect(store.getToasts().filter((t) => t.open)).toEqual([expect.objectContaining({
+        title: 'Event deleted',
+        description: 'Removed. Another post: Action applied; human-review mark not recorded; audit log not recorded. '
+          + 'ReportWatcher may still reverse this decision. '
+          + 'Another post: Verification Warning. Could not confirm event removal - check manually',
+      })]);
+    } finally {
+      toast.mockReset();
+      getToasts.mockReset().mockReturnValue([]);
+      updateToast.mockReset();
+    }
+  });
+
   it.each(['Allow Event', 'Ban Event'] as const)("%s's carried earlier failure joins another action's open toast", async (option) => {
     getToasts.mockReturnValue([OPEN_UNDO]);
     const client = createQueryClient();

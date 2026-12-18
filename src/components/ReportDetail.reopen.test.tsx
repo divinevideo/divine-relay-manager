@@ -233,6 +233,12 @@ describe('ReportDetail recent-post delete undo', () => {
     return action.props.onClick;
   }
 
+  /** The Undo on the open toast as the store holds it now. */
+  function openToastUndo(toasts: Array<{ open?: boolean; action?: unknown }>) {
+    const [shown] = toasts.filter((t) => t.open);
+    return (shown.action as React.ReactElement<{ onClick: () => Promise<void> }>).props.onClick;
+  }
+
   /** The Undo of the `at`th "Event deleted" toast (negative counts from the end). */
   function deletedToastUndo(at: number) {
     const shown = toast.mock.calls.filter(([arg]) => arg.title === 'Event deleted');
@@ -486,7 +492,8 @@ describe('ReportDetail recent-post delete undo', () => {
         title: 'Event deleted',
         description: `The event has been removed from the relay. Another post: ${note}`,
       })]);
-      await act(deletedToastUndo(-1));
+      // The Undo on the updated toast, not the one captured when it opened.
+      await act(openToastUndo(store.getToasts()));
       expect(api.restoreEvent).toHaveBeenLastCalledWith('6'.repeat(64), expect.anything());
     } finally {
       toast.mockReset();
@@ -519,12 +526,48 @@ describe('ReportDetail recent-post delete undo', () => {
         title: 'Event deleted',
         description: 'The event has been removed from the relay. Another post: Action applied; audit log not recorded.',
       })]);
-      await act(deletedToastUndo(-1));
+      await act(openToastUndo(store.getToasts()));
       expect(api.restoreEvent).toHaveBeenLastCalledWith('6'.repeat(64), expect.anything());
     } finally {
       toast.mockReset();
       getToasts.mockReset().mockReturnValue([]);
       updateToast.mockReset();
+    }
+  });
+
+  // A later update of the open toast must not erase a warning added to it.
+  it("a delete's own late warning keeps another post's warning on its toast (#182)", async () => {
+    const store = await vi.importActual<typeof import('@/hooks/useToast')>('@/hooks/useToast');
+    toast.mockImplementation(store.toast);
+    getToasts.mockImplementation(store.getToasts);
+    updateToast.mockImplementation(store.updateToast);
+    try {
+      api.deleteEvent.mockResolvedValue({ success: true });
+      const fails: Array<() => void> = [];
+      api.logDecision.mockImplementation(() => new Promise<void>((_resolve, reject) => {
+        fails.push(() => reject(new Error('D1 unavailable')));
+      }));
+      renderDetail();
+
+      await deleteRecentPost();
+      fireEvent.click(screen.getByRole('button', { name: 'Delete other recent post' }));
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+
+      await act(async () => { fails[0](); await new Promise((resolve) => setTimeout(resolve, 0)); });
+      await act(async () => { fails[1](); await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+      expect(store.getToasts().filter((t) => t.open)).toEqual([expect.objectContaining({
+        title: 'Event deleted; audit log not recorded',
+        description: 'The event has been removed from the relay. Another post: Action applied; audit log not recorded.',
+      })]);
+      api.logDecision.mockResolvedValue(undefined);
+      await act(openToastUndo(store.getToasts()));
+      expect(api.restoreEvent).toHaveBeenLastCalledWith('6'.repeat(64), expect.anything());
+    } finally {
+      toast.mockReset();
+      getToasts.mockReset().mockReturnValue([]);
+      updateToast.mockReset();
+      api.logDecision.mockReset().mockResolvedValue(undefined);
     }
   });
 

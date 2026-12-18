@@ -673,7 +673,8 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
           auditRecorded = false;
           console.warn('[EventDetail] delete audit log failed', error);
         }
-        return earlierRecorded && auditRecorded;
+        // This screen reports both failures, so nothing is carried on.
+        return true;
       });
       return { eventId, auditRecorded, earlierRecorded: earlierRowsRecorded };
     },
@@ -702,13 +703,17 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
               ? 'Event deletion verified - no longer accessible on relay'
               : 'Warning: Event may still be accessible on relay',
         });
-        // A missing audit row was already reported with "Event deleted".
+        const checked = verified ? "Deletion Verified" : "Verification Warning";
+        const found = verified
+          ? "Event is confirmed deleted from relay"
+          : "Event may still be accessible - check relay manually";
+        // A missing audit row was already reported with "Event deleted", so
+        // added to another toast, the check leaves that note out.
         showLateResult(toast, eventId, {
-          title: withAuditNote(verified ? "Deletion Verified" : "Verification Warning", auditRecorded, earlierRecorded),
-          description: verified
-            ? "Event is confirmed deleted from relay"
-            : "Event may still be accessible - check relay manually",
+          title: withAuditNote(checked, auditRecorded, earlierRecorded),
+          description: found,
           variant: verified ? "default" : "destructive",
+          appended: { title: checked, description: found },
         }, verified !== true);
       } catch {
         setVerificationResult({
@@ -814,7 +819,8 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
           auditRecorded = false;
           console.warn('[EventDetail] restore audit log failed', error);
         }
-        return earlierRecorded && auditRecorded;
+        // This screen reports both failures, so nothing is carried on.
+        return true;
       });
       return {
         eventId,
@@ -831,7 +837,8 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       showLateResult(toast, eventId, recorded && reconciled
         ? { title: withAuditNote("Event restored", auditRecorded, earlierRecorded) }
         : {
-            title: recorded ? "Restore recorded; final relay state uncertain" : "Restore applied but not recorded",
+            title: withAuditNote(recorded ? "Restore recorded; final relay state uncertain" : "Restore applied but not recorded",
+              auditRecorded, earlierRecorded),
             description: recorded
               ? "Verify the event state before retrying."
               : "ReportWatcher may reverse this decision.",

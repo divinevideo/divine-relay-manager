@@ -1509,11 +1509,14 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                     const earlierNote = earlierRecorded ? '' : 'Earlier action not recorded in the audit log';
                     // Keep the current delete's Undo available while its toast
                     // is open, even if an earlier action missed its row.
-                    if (shown && getToasts().some(t => t.id === shown.id && t.open)) {
+                    const own = shown && getToasts().find(t => t.id === shown.id && t.open);
+                    if (own) {
+                      // Built on the toast as it is now: it may carry another
+                      // post's warning (showLateResult), which must stay.
                       shown.update({
                         id: shown.id,
                         title: withAuditNote('Event deleted', recorded),
-                        description: ['The event has been removed from the relay.', earlierNote].filter(Boolean).join(' '),
+                        description: [own.description, earlierNote].filter(Boolean).join(' '),
                       });
                     } else {
                       showLateResult(toast, eventId, {
