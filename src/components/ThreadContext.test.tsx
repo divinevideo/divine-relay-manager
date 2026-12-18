@@ -268,9 +268,24 @@ describe('ThreadContext report-tag fallback category', () => {
     { name: 'a relay hint and marker on the target', tags: [['e', 'junk', 'spam'], ['e', ID, 'wss://relay.example', 'root']], shown: 'Spam', hidden: 'root' },
     { name: 'a type only on the p tag', tags: [['e', ID], ['p', PK, 'spam']], shown: 'Spam', hidden: undefined },
     { name: 'no type at all', tags: [['e', ID]], shown: 'Other', hidden: undefined },
+    // The badge reads CSAM here; a card on its own reading would say Spam.
+    { name: 'a high-priority first e and a spam target', tags: [['e', 'junk', 'sexual_minors'], ['e', ID, 'spam']], shown: 'CSAM', hidden: 'Spam' },
   ])('shows $shown for $name', ({ tags, shown, hidden }) => {
     renderThread({ reportedEvent: null, reportTags: tags });
     expect(screen.getByText(shown)).toBeInTheDocument();
     if (hidden) expect(screen.queryByText(hidden)).not.toBeInTheDocument();
+  });
+});
+
+// A relay hint keeps its row whatever its case or spacing, and is never shown
+// as the category.
+describe('ThreadContext report-tag fallback relay hint spelling', () => {
+  const ID = 'ab'.repeat(32);
+  const PK = 'cd'.repeat(32);
+  it.each(['WSS://relay.example', ' wss://relay.example'])('shows %j as the relay hint', hint => {
+    renderThread({ reportedEvent: null, reportTags: [['e', ID, hint], ['p', PK, 'spam']] });
+    expect(screen.getByText('Relay hint:')).toBeInTheDocument();
+    expect(screen.getByText(hint.trim())).toBeInTheDocument();
+    expect(screen.getByText('Spam')).toBeInTheDocument();
   });
 });

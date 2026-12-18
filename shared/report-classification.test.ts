@@ -265,6 +265,40 @@ describe('the report type on the target tag', () => {
   });
 });
 
+// The category is the candidate with the highest priority tier (high, medium,
+// then the rest), keeping the precedence order within a tier (#160). So no
+// reporter-supplied label or type outranks a higher-tier one, and no report
+// reads lower than any value it carries.
+describe('the highest-priority candidate', () => {
+  const NOS = 'social.nos.ontology';
+  it.each([
+    { name: 'a Divine label over a high-priority target', tags: [['e', E, 'sexual_minors'], ['p', P], ['L', NOS], ['l', 'NS-spam', NOS]], category: 'sexual_minors' },
+    { name: 'a report tag over a high-priority target', tags: [['report', 'spam'], ['e', E, 'sexual_minors'], ['p', P]], category: 'sexual_minors' },
+    { name: 'another label over a high-priority target', tags: [['e', E, 'sexual_minors'], ['p', P], ['L', 'MOD'], ['l', 'spam', 'MOD']], category: 'sexual_minors' },
+    { name: 'a medium first e and a spam target', tags: [['e', 'junk', 'doxxing_pii'], ['e', E, 'spam'], ['p', P]], category: 'doxxing_pii' },
+    // Within a tier the precedence order holds: the label still wins.
+    { name: 'a label and a type in the same tier', tags: [['e', E, 'nudity'], ['p', P], ['L', NOS], ['l', 'NS-spam', NOS]], category: 'NS-spam' },
+  ])('reads $category for $name', ({ tags, category }) => {
+    expect(reportCategory({ tags })).toBe(category);
+    expect(classifyReport({ tags, content: '' }).category).toBe(category);
+  });
+
+  // A blank or whitespace-only value is not a category, in any tag.
+  it.each([
+    { name: 'report', tags: [['report', '  '], ['e', E, 'spam'], ['p', P]] },
+    { name: 'Divine label', tags: [['L', NOS], ['l', '  ', NOS], ['e', E, 'spam'], ['p', P]] },
+    { name: 'other label', tags: [['L', 'MOD'], ['l', '  ', 'MOD'], ['e', E, 'spam'], ['p', P]] },
+    { name: 'other label before a typed one', tags: [['L', 'MOD'], ['l', '  ', 'MOD'], ['l', 'spam', 'MOD'], ['e', E], ['p', P]] },
+  ])('skips a whitespace-only $name value', ({ tags }) => {
+    expect(reportCategory({ tags })).toBe('spam');
+  });
+
+  // A relay hint in the type slot is not a type, whatever its case or spacing.
+  it.each(['WSS://relay.example', ' wss://relay.example', ' WS://relay.example '])('skips the relay hint %j', hint => {
+    expect(reportCategory({ tags: [['e', E, hint], ['p', P, 'spam']] })).toBe('spam');
+  });
+});
+
 describe('ageReviewCategory', () => {
   it('takes the first Divine label, in the worker order', () => {
     expect(ageReviewCategory({

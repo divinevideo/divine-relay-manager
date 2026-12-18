@@ -17,6 +17,7 @@ import type { NostrEvent } from "@nostrify/nostrify";
 import { getCategoryLabel, getProfileUrl, getPublicEventUrl, getReportCategory } from "@/lib/constants";
 import type { FetchSource } from "@/hooks/useThread";
 import { getReportTag, getReportTagId } from "../../shared/report-target";
+import { isRelayHint } from "../../shared/report-classification";
 import type { GoneCause } from "@/lib/goneCause";
 
 interface ThreadContextProps {
@@ -205,7 +206,7 @@ function ReportTagsFallback({ reportTags, targetEventId }: { reportTags?: string
   // tag the target came from (#160). The category is the header badge's: the
   // shared classifier's category, under its label.
   const targetTag = getReportTag({ tags: reportTags }, 'e');
-  const relayHint = targetTag?.[2] && (targetTag[2].startsWith('wss://') || targetTag[2].startsWith('ws://')) ? targetTag[2] : null;
+  const relayHint = isRelayHint(targetTag?.[2]) ? targetTag[2] : null;
   const category = getCategoryLabel(getReportCategory({ tags: reportTags }));
   // Chosen as the queue chooses a report's account (#160).
   const reportedPubkey = getReportTagId({ tags: reportTags }, 'p');

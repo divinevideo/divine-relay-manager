@@ -10,6 +10,9 @@ export const HIGH_PRIORITY_CATEGORIES: readonly string[] = [
   'NS-underageUser', 'NS-childSafety',
 ];
 
+// Sorted between the high-priority categories and the rest in the queue.
+export const MEDIUM_PRIORITY_CATEGORIES: readonly string[] = ['doxxing_pii', 'malware_scam', 'illegal_goods'];
+
 // The categories that route a report as CSAM. Deliberately narrower than
 // HIGH_PRIORITY_CATEGORIES: NS-childSafety is not in it. Compared ignoring case.
 export const CSAM_CATEGORIES: readonly string[] = ['sexual_minors', 'csam', 'NS-csam'];
@@ -45,16 +48,32 @@ function tagList(event: { tags?: unknown }): string[][] {
     : [];
 }
 
+// A blank or whitespace-only value is not a category.
+function isCategoryValue(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
 function hasValue(t: string[]): boolean {
-  return typeof t[1] === 'string' && t[1] !== '';
+  return isCategoryValue(t[1]);
 }
 
 // NIP-01 lets an e or p tag carry a relay URL third, where NIP-56 puts the
 // report type. A relay URL there is a hint, not a type.
-const RELAY_HINT = /^wss?:\/\//i;
+// Matched in any case, and after leading whitespace.
+const RELAY_HINT = /^\s*wss?:\/\//i;
+
+export function isRelayHint(value: unknown): value is string {
+  return typeof value === 'string' && RELAY_HINT.test(value);
+}
 
 function isReportType(value: unknown): value is string {
-  return typeof value === 'string' && value.trim() !== '' && !RELAY_HINT.test(value);
+  return isCategoryValue(value) && !isRelayHint(value);
+}
+
+function tierOf(category: string): number {
+  if (HIGH_PRIORITY_CATEGORIES.includes(category)) return 0;
+  if (MEDIUM_PRIORITY_CATEGORIES.includes(category)) return 1;
+  return 2;
 }
 
 function isCsamValue(value: unknown): boolean {
@@ -62,31 +81,29 @@ function isCsamValue(value: unknown): boolean {
     && CSAM_CATEGORIES.some(c => c.toLowerCase() === value.toLowerCase());
 }
 
+// The candidates in precedence order: the first report tag, the Divine
+// labels, the first other label, then the NIP-56 type on the target's tag and
+// on the first tag of that name, e then p (#160; NIP-56 puts the type on the
+// target tag). The category is the candidate in the highest priority tier,
+// the earliest in that order within a tier. So no label or type a reporter
+// adds can outrank a higher-tier one, and a report never reads lower than any
+// value it carries.
 function categoryOf(tags: string[][]): string {
-  const report = tags.find(t => t[0] === 'report');
-  if (report && hasValue(report)) return report[1];
-
-  // Prefer a high-priority Divine label, so a spam label listed first cannot
-  // hide a CSAM label listed second.
-  const nos = tags.filter(t => t[0] === 'l' && t[2] === NOS_NAMESPACE && hasValue(t));
-  const nosPick = nos.find(t => HIGH_PRIORITY_CATEGORIES.includes(t[1])) ?? nos[0];
-  if (nosPick) return nosPick[1];
-
-  const otherLabel = tags.find(t => t[0] === 'l' && t[2] !== NOS_NAMESPACE && hasValue(t));
-  if (otherLabel) return otherLabel[1];
-
-  // NIP-56 puts the report type on the target tag. The candidates are the
-  // target's tag and the first tag of that name, e then p (#160). A
-  // high-priority type on any of them wins, so reading the target's tag never
-  // lowers a report below the first-tag reading; else the first type in order.
+  const candidates = [
+    tags.find(t => t[0] === 'report')?.[1],
+    ...tags.filter(t => t[0] === 'l' && t[2] === NOS_NAMESPACE).map(t => t[1]),
+    tags.find(t => t[0] === 'l' && t[2] !== NOS_NAMESPACE && hasValue(t))?.[1],
+  ].filter(isCategoryValue);
   const types = (['e', 'p'] as const)
     .flatMap(name => [getReportTag({ tags }, name), tags.find(t => t[0] === name)])
     .map(t => t?.[2])
     .filter(isReportType);
-  const type = types.find(t => HIGH_PRIORITY_CATEGORIES.includes(t)) ?? types[0];
-  if (type) return type;
 
-  return 'other';
+  let pick: string | undefined;
+  for (const c of [...candidates, ...types]) {
+    if (pick === undefined || tierOf(c) < tierOf(pick)) pick = c;
+  }
+  return pick ?? 'other';
 }
 
 // The category from the tags alone, without classifyReport's content scan, for

@@ -229,6 +229,12 @@ describe('ReportDetail on a report whose type is on its target tag', () => {
     expect(screen.getByTestId('profile-card').dataset.hide).toBe('true');
   });
 
+  it('hides media when a Divine label names a lower category than the high-priority target', () => {
+    renderDetail(makeReport([['e', E, 'sexual_minors'], ['p', P], ['L', 'social.nos.ontology'], ['l', 'NS-spam', 'social.nos.ontology']], 'bad'));
+    expect(screen.getAllByTestId('media').every(m => m.dataset.show === 'false')).toBe(true);
+    expect(screen.getByTestId('profile-card').dataset.hide).toBe('true');
+  });
+
   it('hides media when a high-priority type on the first e tag meets a spam type on the target', () => {
     renderDetail(makeReport([['e', 'junk', 'sexual_minors'], ['e', E, 'spam'], ['p', P]], 'bad'));
     expect(screen.getAllByTestId('media').every(m => m.dataset.show === 'false')).toBe(true);
