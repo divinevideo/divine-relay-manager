@@ -54,7 +54,7 @@ function hasValue(t: string[]): boolean {
 const RELAY_HINT = /^wss?:\/\//i;
 
 function isReportType(value: unknown): value is string {
-  return typeof value === 'string' && value !== '' && !RELAY_HINT.test(value);
+  return typeof value === 'string' && value.trim() !== '' && !RELAY_HINT.test(value);
 }
 
 function isCsamValue(value: unknown): boolean {
@@ -75,14 +75,16 @@ function categoryOf(tags: string[][]): string {
   const otherLabel = tags.find(t => t[0] === 'l' && t[2] !== NOS_NAMESPACE && hasValue(t));
   if (otherLabel) return otherLabel[1];
 
-  // NIP-56 puts the report type on the target tag. Read it from the tag the
-  // target comes from (#160), then from the first tag of that name, so a
-  // malformed tag before the target cannot hide a high-priority type.
-  for (const name of ['e', 'p'] as const) {
-    const type = [getReportTag({ tags }, name), tags.find(t => t[0] === name)]
-      .map(t => t?.[2]).find(isReportType);
-    if (type) return type;
-  }
+  // NIP-56 puts the report type on the target tag. The candidates are the
+  // target's tag and the first tag of that name, e then p (#160). A
+  // high-priority type on any of them wins, so reading the target's tag never
+  // lowers a report below the first-tag reading; else the first type in order.
+  const types = (['e', 'p'] as const)
+    .flatMap(name => [getReportTag({ tags }, name), tags.find(t => t[0] === name)])
+    .map(t => t?.[2])
+    .filter(isReportType);
+  const type = types.find(t => HIGH_PRIORITY_CATEGORIES.includes(t)) ?? types[0];
+  if (type) return type;
 
   return 'other';
 }

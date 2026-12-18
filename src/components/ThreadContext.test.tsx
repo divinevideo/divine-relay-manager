@@ -256,14 +256,18 @@ describe('ThreadContext report-tag fallback relay hint', () => {
   });
 });
 
-// The card's category reads as the report's category does (#160): the type on
-// the target's e tag, else the type on the first e tag.
+// The card's category is the badge's: the shared classifier's category, under
+// its label (#160).
 describe('ThreadContext report-tag fallback category', () => {
   const ID = 'ab'.repeat(32);
+  const PK = 'cd'.repeat(32);
   it.each([
-    { name: 'a bare e before the target', tags: [['e'], ['e', ID, 'sexual_minors']], shown: 'sexual_minors', hidden: undefined },
-    { name: 'a typed malformed e before the target', tags: [['e', 'junk', 'spam'], ['e', ID, 'sexual_minors']], shown: 'sexual_minors', hidden: 'spam' },
-    { name: 'a type only on a malformed first e', tags: [['e', 'junk', 'sexual_minors'], ['e', ID]], shown: 'sexual_minors', hidden: undefined },
+    { name: 'a bare e before the target', tags: [['e'], ['e', ID, 'sexual_minors']], shown: 'CSAM', hidden: undefined },
+    { name: 'a typed malformed e before the target', tags: [['e', 'junk', 'spam'], ['e', ID, 'sexual_minors']], shown: 'CSAM', hidden: 'Spam' },
+    { name: 'a type only on a malformed first e', tags: [['e', 'junk', 'sexual_minors'], ['e', ID]], shown: 'CSAM', hidden: undefined },
+    { name: 'a relay hint and marker on the target', tags: [['e', 'junk', 'spam'], ['e', ID, 'wss://relay.example', 'root']], shown: 'Spam', hidden: 'root' },
+    { name: 'a type only on the p tag', tags: [['e', ID], ['p', PK, 'spam']], shown: 'Spam', hidden: undefined },
+    { name: 'no type at all', tags: [['e', ID]], shown: 'Other', hidden: undefined },
   ])('shows $shown for $name', ({ tags, shown, hidden }) => {
     renderThread({ reportedEvent: null, reportTags: tags });
     expect(screen.getByText(shown)).toBeInTheDocument();

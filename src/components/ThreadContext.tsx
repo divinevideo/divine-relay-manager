@@ -14,7 +14,7 @@ import {
 import { NoRelayProfileIcon } from "@/components/NoRelayProfileIcon";
 import { useState, type ReactNode } from "react";
 import type { NostrEvent } from "@nostrify/nostrify";
-import { getProfileUrl, getPublicEventUrl } from "@/lib/constants";
+import { getCategoryLabel, getProfileUrl, getPublicEventUrl, getReportCategory } from "@/lib/constants";
 import type { FetchSource } from "@/hooks/useThread";
 import { getReportTag, getReportTagId } from "../../shared/report-target";
 import type { GoneCause } from "@/lib/goneCause";
@@ -202,14 +202,11 @@ function ReportTagsFallback({ reportTags, targetEventId }: { reportTags?: string
   if (!reportTags || reportTags.length === 0) return null;
 
   // The relay hint is for the post the report names, so it comes from the
-  // tag the target came from (#160). The category marker takes the type in
-  // the order shared/report-classification does: the target's tag first,
-  // then the first e tag.
+  // tag the target came from (#160). The category is the header badge's: the
+  // shared classifier's category, under its label.
   const targetTag = getReportTag({ tags: reportTags }, 'e');
   const relayHint = targetTag?.[2] && (targetTag[2].startsWith('wss://') || targetTag[2].startsWith('ws://')) ? targetTag[2] : null;
-  const eTag = reportTags.find(t => t[0] === 'e');
-  const markerOf = (t: string[] | undefined) => t?.[2] && !t[2].startsWith('ws') ? t[2] : t?.[3];
-  const marker = markerOf(targetTag) || markerOf(eTag);
+  const category = getCategoryLabel(getReportCategory({ tags: reportTags }));
   // Chosen as the queue chooses a report's account (#160).
   const reportedPubkey = getReportTagId({ tags: reportTags }, 'p');
 
@@ -240,12 +237,10 @@ function ReportTagsFallback({ reportTags, targetEventId }: { reportTags?: string
               <code className="bg-muted px-1 rounded truncate min-w-0">{relayHint}</code>
             </div>
           )}
-          {marker && (
-            <div className="flex items-center gap-2">
-              <span className="font-medium w-20 shrink-0">Category:</span>
-              <Badge variant="outline" className="text-xs">{marker}</Badge>
-            </div>
-          )}
+          <div className="flex items-center gap-2">
+            <span className="font-medium w-20 shrink-0">Category:</span>
+            <Badge variant="outline" className="text-xs">{category}</Badge>
+          </div>
         </div>
       </CardContent>
     </Card>

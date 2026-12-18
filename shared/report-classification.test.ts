@@ -250,6 +250,15 @@ describe('the report type on the target tag', () => {
     { name: 'a typed malformed e before the target', tags: [['e', 'junk', 'spam'], ['e', E, 'sexual_minors'], ['p', P]], category: 'sexual_minors' },
     // The first tag of that name is still read when the target's tag has no type.
     { name: 'the type on a malformed first e', tags: [['e', 'junk', 'sexual_minors'], ['e', E]], category: 'sexual_minors' },
+    // Reading the target's tag never lowers a report below the first-tag
+    // reading: a high-priority type on any candidate tag wins.
+    { name: 'a high-priority first e and a spam target', tags: [['e', 'junk', 'sexual_minors'], ['e', E, 'spam'], ['p', P]], category: 'sexual_minors' },
+    { name: 'a high-priority first e and a blank target', tags: [['e', 'junk', 'sexual_minors'], ['e', E, '  '], ['p', P]], category: 'sexual_minors' },
+    { name: 'a high-priority p and a spam target e', tags: [['e'], ['e', E, 'spam'], ['p', P, 'sexual_minors']], category: 'sexual_minors' },
+    // With no high-priority type, the target's type comes before the first tag's.
+    { name: 'two ordinary types', tags: [['e', 'junk', 'spam'], ['e', E, 'nudity']], category: 'nudity' },
+    // A blank or whitespace-only value is not a type.
+    { name: 'a blank target type', tags: [['e', 'junk', 'spam'], ['e', E, '  ']], category: 'spam' },
   ])('reads $category for $name', ({ tags, category }) => {
     expect(reportCategory({ tags })).toBe(category);
     expect(classifyReport({ tags, content: '' }).category).toBe(category);

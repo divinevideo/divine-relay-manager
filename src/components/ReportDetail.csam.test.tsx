@@ -228,6 +228,12 @@ describe('ReportDetail on a report whose type is on its target tag', () => {
     expect(screen.getAllByTestId('media').every(m => m.dataset.show === 'false')).toBe(true);
     expect(screen.getByTestId('profile-card').dataset.hide).toBe('true');
   });
+
+  it('hides media when a high-priority type on the first e tag meets a spam type on the target', () => {
+    renderDetail(makeReport([['e', 'junk', 'sexual_minors'], ['e', E, 'spam'], ['p', P]], 'bad'));
+    expect(screen.getAllByTestId('media').every(m => m.dataset.show === 'false')).toBe(true);
+    expect(screen.getByTestId('profile-card').dataset.hide).toBe('true');
+  });
 });
 
 describe('ReportDetail when not all of the target reports may be loaded', () => {
