@@ -326,6 +326,19 @@ describe('timer account messages are recorded', () => {
     expect(await restoreNotice()).toBe('failed');
   });
 
+  it('records the one-time resend of a failed restored message as its own sent row', async () => {
+    // Keycast and the relay already show the account restored, so the resend check is clear.
+    const fake = setup({}, () => ok());
+    await DB.prepare(
+      `INSERT INTO timed_suspensions (pubkey, ends_at, status, set_by, set_at, version, restore_notice, restore_notice_attempts, restore_notice_at)
+       VALUES (?, ?, 'lifted', NULL, ?, 1, 'failed', 1, ?)`,
+    ).bind(TARGET, new Date(Date.now() - 3_600_000).toISOString(), SET_AT, new Date(Date.now() - 300_000).toISOString()).run();
+    await tick();
+    expect(fake.notifyCalls).toHaveLength(1);
+    expect(await rows()).toEqual([{ pubkey: TARGET, kind: 'ACCOUNT_RESTORED', source: 'timer', state: 'sent' }]);
+    expect(await restoreNotice()).toBe('sent');
+  });
+
   it('records one unconfirmed row when the message never answers, as the tick records it', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const fake = dueSetup(() => new Promise<Response>(() => {}));

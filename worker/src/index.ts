@@ -1459,11 +1459,14 @@ export default {
       // and restart catch-up still run if the relay, notify or Keycast calls fail.
       try {
         await ensureSchemaOnce(env.DB);
-        const io = tickSuspensionIo(env, (signal, pk, action, text, end) =>
-          moderationNoticeOutcome(env, pk, action, text, end, signal), undefined,
-        (pk, action, outcome, startedAt) => recordAccountNotice(env.DB, {
-          pubkey: pk, kind: action, source: 'timer', state: noticeStateOf(outcome), startedAt,
-        }));
+        const io = tickSuspensionIo(
+          env,
+          (signal, pk, action, text, end) => moderationNoticeOutcome(env, pk, action, text, end, signal),
+          undefined,
+          (pk, action, outcome, startedAt) => recordAccountNotice(env.DB, {
+            pubkey: pk, kind: action, source: 'timer', state: noticeStateOf(outcome), startedAt,
+          }),
+        );
         const summary = await runTimedSuspensionTick({
           DB: env.DB, ENVIRONMENT: env.ENVIRONMENT, TIMED_SUSPENSION_AUTO_LIFT_ENABLED: env.TIMED_SUSPENSION_AUTO_LIFT_ENABLED,
         }, io);
