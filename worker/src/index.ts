@@ -73,6 +73,7 @@ import { isHex64, isLowerHex64 } from './hex';
 import { resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
 import { runRetentionDisposal } from './retention';
 import { errorNameOnly } from './error-name';
+import { noticeStateOf, readAccountNotices, recordAccountNotice, type AccountNoticeSource, type AccountNoticeState } from './account-notices';
 import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
 import { greenlightRetiredResponse, isClaimed16PlusCase, isRetiredGreenlightIntakePath, parentContactCaseId } from './greenlight-retired';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
@@ -388,8 +389,113 @@ export async function moderationNoticeOutcome(
 }
 
 /**
+ * Send one account message through moderation-service and report what became of it. Never
+ * throws. Sending is the whole job; recording the result is the caller's.
+ * `error` is the original thrown value when the request could not be built (state 'failed') or
+ * the fetch threw, an abort included (state 'unconfirmed'). Nothing is logged on those two paths:
+ * notifyModerationService rethrows it, and its caller logs, exactly as before this existed.
+ * - 'failed': nothing was dispatched (no credentials, a request that could not be built), a 400
+ *   with nothing to retry, or a 2xx with dm_sent false for one of DEFINITE_NOT_SENT_REASONS.
+ * - 'sent': a 2xx with dm_sent true.
+ * - 'unconfirmed': the message may have arrived: the fetch threw, any other non-2xx, a 2xx body
+ *   that is unreadable or not an object, or any other dm_sent false.
+ * `action` in the result is the action of the request whose answer decided the state: a 400 on a
+ * suspension is retried without the reason and note, and the retry may change the action.
+ */
+export async function attemptAccountNotice(
+  env: Env,
+  recipientPubkey: string,
+  action: string,
+  reason: string,
+  o: { sha256?: string; eventId?: string; end?: NoticeEnd; signal?: AbortSignal; suspension?: SuspensionNotice } = {},
+): Promise<{ state: AccountNoticeState; action: string; error?: unknown }> {
+  const { sha256, eventId, end, signal, suspension } = o;
+  let notifyRequest: Request | null;
+  try {
+    notifyRequest = await buildNotifyRequest(env, recipientPubkey, action, reason, o);
+  } catch (error) {
+    return { state: 'failed', action, error };
+  }
+  if (!notifyRequest) return { state: 'failed', action };
+
+  let response: Response;
+  try {
+    response = env.MODERATION_API
+      ? await env.MODERATION_API.fetch(notifyRequest)
+      : await fetch(notifyRequest);
+  } catch (error) {
+    return { state: 'unconfirmed', action, error };
+  }
+
+  // Log free-form response details only when the request carried no note.
+  const hasNote = suspension?.note !== undefined;
+
+  if (!response.ok) {
+    const detail = hasNote ? '' : ` - ${await response.text().catch(() => 'unreadable response body')}`;
+    console.error(`[notifyModerationService] Failed: ${response.status}${detail}`);
+    // A 400 means nothing was sent: an older moderation-service, or one whose rules have drifted
+    // from ours. The person is already suspended, so they get the notice they would have had
+    // without the message, rather than none. Any other failure may have sent it.
+    if (response.status === 400 && suspension) {
+      console.error(`[notifyModerationService] Sending ${recipientPubkey} the suspension notice without the reason and note`);
+      return typeof end === 'object'
+        ? attemptAccountNotice(env, recipientPubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, { sha256, eventId, end, signal })
+        : attemptAccountNotice(env, recipientPubkey, action, reason, { sha256, eventId, end, signal });
+    }
+    return { state: response.status === 400 ? 'failed' : 'unconfirmed', action };
+  }
+  // Only an explicit dm_sent true counts as sent; a body we cannot read is not a send, and
+  // neither is valid JSON that is not an object (null, say).
+  let result: { dm_sent?: unknown; reason?: unknown; suspension_message?: unknown };
+  try {
+    const body: unknown = await response.json();
+    if (body === null || typeof body !== 'object') {
+      console.error('[notifyModerationService] Response body is not an object');
+      return { state: 'unconfirmed', action };
+    }
+    result = body;
+  } catch {
+    console.error('[notifyModerationService] Unreadable response body');
+    return { state: 'unconfirmed', action };
+  }
+  if (suspension && result.suspension_message !== true) {
+    console.error(`[notifyModerationService] moderation-service did not confirm the suspension reason and note for ${recipientPubkey}: `
+      + 'it may predate them and have sent the standard wording');
+  }
+  const sent = result.dm_sent === true;
+  const why = typeof result.reason === 'string' ? result.reason : null;
+  const detail = !hasNote && why ? ` (${why})` : '';
+  console.log(`[notifyModerationService] DM sent=${sent}${detail}`);
+  if (sent) return { state: 'sent', action };
+  return { state: result.dm_sent === false && why !== null && DEFINITE_NOT_SENT_REASONS.has(why) ? 'failed' : 'unconfirmed', action };
+}
+
+/**
+ * Send one account message and record what became of it. Recording is a non-critical side effect
+ * (recordAccountNotice never throws), awaited so it cannot outlive the request or race the
+ * caller. The row is written even when the send threw, and that error is then rethrown so the
+ * caller's own catch and log line behave exactly as before. The recorded kind is the action
+ * that was actually sent: a 400 retry of a withdrawn-end suspension changes it.
+ */
+export async function notifyAndRecord(
+  env: Env,
+  pubkey: string,
+  action: AccountNoticeAction,
+  reason: string,
+  o: { end?: NoticeEnd; suspension?: SuspensionNotice; source: AccountNoticeSource },
+): Promise<boolean> {
+  const startedAt = new Date().toISOString();
+  const r = await attemptAccountNotice(env, pubkey, action, reason, { end: o.end, suspension: o.suspension });
+  await recordAccountNotice(env.DB, {
+    pubkey, kind: r.action as AccountNoticeAction, source: o.source, state: r.state, startedAt,
+  });
+  if ('error' in r) throw r.error;
+  return r.state === 'sent';
+}
+
+/**
  * Notify moderation-service to send a DM to an affected user.
- * Non-critical side effect — caller must wrap in try/catch.
+ * Non-critical side effect: caller must wrap in try/catch.
  *
  * Uses Bearer auth when SERVICE_API_TOKEN is configured,
  * falls back to CF Access headers otherwise.
@@ -407,7 +513,7 @@ export async function notifyModerationService(
   // END_WITHDRAWN, sent as `endDateWithdrawn: true` on an ACCOUNT_SUSPENSION_CHANGED that takes
   // back a stated end. A moderation-service that predates endsAt ignores it on ACCOUNT_SUSPENDED
   // and sends today's wording. One that predates endDateWithdrawn answers a withdrawal with a
-  // 400 (it requires endsAt on ACCOUNT_SUSPENSION_CHANGED), logged below and returned as not sent.
+  // 400 (it requires endsAt on ACCOUNT_SUSPENSION_CHANGED), logged and returned as not sent.
   end?: NoticeEnd,
   // Only the scheduler tick passes one (tickSuspensionIo).
   signal?: AbortSignal,
@@ -415,52 +521,9 @@ export async function notifyModerationService(
   // except that it refuses a withdrawn end on ACCOUNT_SUSPENDED with a 400.
   suspension?: SuspensionNotice
 ): Promise<boolean> {
-  const notifyRequest = await buildNotifyRequest(env, recipientPubkey, action, reason, { sha256, eventId, end, signal, suspension });
-  if (!notifyRequest) return false;
-
-  const response = env.MODERATION_API
-    ? await env.MODERATION_API.fetch(notifyRequest)
-    : await fetch(notifyRequest);
-
-  // Log free-form response details only when the request carried no note.
-  const hasNote = suspension?.note !== undefined;
-
-  if (!response.ok) {
-    const detail = hasNote ? '' : ` - ${await response.text().catch(() => 'unreadable response body')}`;
-    console.error(`[notifyModerationService] Failed: ${response.status}${detail}`);
-    // A 400 means nothing was sent: an older moderation-service, or one whose rules have drifted
-    // from ours. The person is already suspended, so they get the notice they would have had
-    // without the message, rather than none. Any other failure may have sent it.
-    if (response.status === 400 && suspension) {
-      console.error(`[notifyModerationService] Sending ${recipientPubkey} the suspension notice without the reason and note`);
-      return typeof end === 'object'
-        ? notifyModerationService(env, recipientPubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, sha256, eventId, end, signal)
-        : notifyModerationService(env, recipientPubkey, action, reason, sha256, eventId, end, signal);
-    }
-    return false;
-  }
-  // Only an explicit dm_sent true counts as sent; a body we cannot read is not a send, and
-  // neither is valid JSON that is not an object (null, say).
-  let result: { dm_sent?: unknown; reason?: unknown; suspension_message?: unknown };
-  try {
-    const body: unknown = await response.json();
-    if (body === null || typeof body !== 'object') {
-      console.error('[notifyModerationService] Response body is not an object');
-      return false;
-    }
-    result = body;
-  } catch {
-    console.error('[notifyModerationService] Unreadable response body');
-    return false;
-  }
-  if (suspension && result.suspension_message !== true) {
-    console.error(`[notifyModerationService] moderation-service did not confirm the suspension reason and note for ${recipientPubkey}: `
-      + 'it may predate them and have sent the standard wording');
-  }
-  const sent = result.dm_sent === true;
-  const detail = !hasNote && typeof result.reason === 'string' && result.reason ? ` (${result.reason})` : '';
-  console.log(`[notifyModerationService] DM sent=${sent}${detail}`);
-  return sent;
+  const r = await attemptAccountNotice(env, recipientPubkey, action, reason, { sha256, eventId, end, signal, suspension });
+  if ('error' in r) throw r.error;
+  return r.state === 'sent';
 }
 
 /**
@@ -487,7 +550,7 @@ export function notifyAccountState(
     console.warn(`[notifyAccountState] No ExecutionContext; skipping ${action} DM for ${pubkey}`);
     return;
   }
-  const dmPromise = notifyModerationService(env, pubkey, action, reason, undefined, undefined, end, undefined, suspension)
+  const dmPromise = notifyAndRecord(env, pubkey, action, reason, { end, suspension, source: 'moderator' })
     .then(async sent => {
       if (!sent || !onSent) return;
       try {
@@ -937,7 +1000,7 @@ export default {
           }
           if (isList) return handleListSuspensions(env, corsHeaders);
           const io = liveSuspensionIo(env, (pk, action, text, end) =>
-            notifyModerationService(env, pk, action, text, undefined, undefined, end));
+            notifyAndRecord(env, pk, action, text, { end, source: 'moderator' }));
           return handleChangeSuspensionEnd(request, env, corsHeaders, ctx, moderator, io);
         }
       }
@@ -1040,6 +1103,12 @@ export default {
       if (path.startsWith('/api/decisions/') && request.method === 'GET') {
         const rawId = path.replace('/api/decisions/', '');
         return handleGetDecisions(canonicalHex64(rawId) ?? rawId, env, corsHeaders);
+      }
+
+      // The messages sent to an account. A sibling of /api/decisions/, not part of it: the
+      // decision log feeds handled, deleted and auto-hide state, and message rows would change it.
+      if (path.startsWith('/api/account-notices/') && request.method === 'GET') {
+        return handleGetAccountNotices(path.slice('/api/account-notices/'.length), env, corsHeaders);
       }
 
       if (path.startsWith('/api/decisions/') && request.method === 'DELETE') {
@@ -1396,8 +1465,14 @@ export default {
       // and restart catch-up still run if the relay, notify or Keycast calls fail.
       try {
         await ensureSchemaOnce(env.DB);
-        const io = tickSuspensionIo(env, (signal, pk, action, text, end) =>
-          moderationNoticeOutcome(env, pk, action, text, end, signal));
+        const io = tickSuspensionIo(
+          env,
+          (signal, pk, action, text, end) => moderationNoticeOutcome(env, pk, action, text, end, signal),
+          undefined,
+          (pk, action, outcome, startedAt) => recordAccountNotice(env.DB, {
+            pubkey: pk, kind: action, source: 'timer', state: noticeStateOf(outcome), startedAt,
+          }),
+        );
         const summary = await runTimedSuspensionTick({
           DB: env.DB, ENVIRONMENT: env.ENVIRONMENT, TIMED_SUSPENSION_AUTO_LIFT_ENABLED: env.TIMED_SUSPENSION_AUTO_LIFT_ENABLED,
         }, io);
@@ -2456,7 +2531,7 @@ async function runRelayRpc(
     const pubkey = String(body.params[0]);
     const reason = body.params[1] ? String(body.params[1]) : undefined;
     const io = liveSuspensionIo(env, (pk, action, text, end) =>
-      notifyModerationService(env, pk, action, text, undefined, undefined, end));
+      notifyAndRecord(env, pk, action, text, { end, source: 'moderator' }));
 
     // Mirror the resulting relay state into Keycast and send any applicable notice.
     // For unban, a remaining suspension determines the Keycast state and notice.
@@ -3120,6 +3195,31 @@ async function handleGetDecisions(
       500,
       corsHeaders
     );
+  }
+}
+
+async function handleGetAccountNotices(
+  rawId: string,
+  env: Env,
+  corsHeaders: Record<string, string>
+): Promise<Response> {
+  try {
+    if (!env.DB) {
+      return jsonResponse({ success: false, error: 'Database not configured' }, 500, corsHeaders);
+    }
+    const pubkey = canonicalHex64(rawId);
+    if (!pubkey) {
+      return jsonResponse({ success: false, error: 'Invalid pubkey' }, 400, corsHeaders);
+    }
+    await ensureSchemaOnce(env.DB);
+    const notices = await readAccountNotices(env.DB, pubkey);
+    return new Response(JSON.stringify({ success: true, notices }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json', ...corsHeaders, 'Cache-Control': 'private, no-store' },
+    });
+  } catch (error) {
+    console.error('Get account notices error:', errorNameOnly(error));
+    return jsonResponse({ success: false, error: 'Failed to read account notices' }, 500, corsHeaders);
   }
 }
 

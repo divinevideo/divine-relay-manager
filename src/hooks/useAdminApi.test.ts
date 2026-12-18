@@ -28,6 +28,7 @@ const getAgeReviewBulkNotesJob = vi.hoisted(() => vi.fn());
 const fetchReportsNeedingAttention = vi.hoisted(() => vi.fn());
 const fetchResolvedReportsPage = vi.hoisted(() => vi.fn());
 const searchAgeReviewCases = vi.hoisted(() => vi.fn());
+const getAccountNotices = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/adminApi', async (orig) => ({
   ...(await orig<typeof import('@/lib/adminApi')>()),
   deleteDecisions,
@@ -43,6 +44,7 @@ vi.mock('@/lib/adminApi', async (orig) => ({
   fetchReportsNeedingAttention,
   fetchResolvedReportsPage,
   searchAgeReviewCases,
+  getAccountNotices,
 }));
 
 describe('useAdminApi', () => {
@@ -64,6 +66,14 @@ describe('useAdminApi', () => {
 
     // The account, too: dropped, the worker's account check never runs.
     expect(moderateMedia).toHaveBeenCalledWith(API_URL, 'f'.repeat(64), 'SAFE', 'r', 'QUARANTINE', 'a'.repeat(64), { loginToken: 'tok' });
+  });
+
+  it('forwards the pubkey to getAccountNotices', () => {
+    const { result } = renderHook(() => useAdminApi());
+
+    result.current.getAccountNotices('d'.repeat(64));
+
+    expect(getAccountNotices).toHaveBeenCalledWith(API_URL, 'd'.repeat(64));
   });
 
   it('forwards the query to the age-review case search', () => {

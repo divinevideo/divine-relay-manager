@@ -574,6 +574,22 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     note TEXT
   )`).run();
 
+  // The log of messages sent to a person about their account. The state CHECK already lists
+  // 'waiting', 'sending' and 'cancelled' for a later change that sends after a delay, because
+  // SQLite cannot alter a CHECK without rebuilding the table; this version writes only 'sent',
+  // 'failed' and 'unconfirmed'. Keep in sync with migration 0029.
+  await db.prepare(`CREATE TABLE IF NOT EXISTS account_notices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pubkey TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('ACCOUNT_SUSPENDED','ACCOUNT_SUSPENSION_CHANGED','ACCOUNT_RESTORED','ACCOUNT_BANNED')),
+    source TEXT NOT NULL CHECK (source IN ('moderator','timer')),
+    decision_id INTEGER REFERENCES moderation_decisions(id) ON DELETE SET NULL,
+    state TEXT NOT NULL CHECK (state IN ('waiting','sending','sent','failed','unconfirmed','cancelled')),
+    created_at TEXT NOT NULL,
+    state_at TEXT NOT NULL
+  )`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_account_notices_pubkey_created ON account_notices (pubkey, created_at)`).run();
+
   // The relay suspension a lift targets, so the lift removes only that one. Keep in sync with migration 0024.
   try {
     await db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN lift_suspended_at TEXT`).run();

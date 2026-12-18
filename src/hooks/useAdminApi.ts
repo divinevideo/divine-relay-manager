@@ -230,6 +230,8 @@ function buildReadApi(apiUrl: string, relayUrl: string) {
       adminApi.getDecisions(apiUrl, targetId),
     getAllDecisions: (opts?: { timeoutMs?: number }) =>
       adminApi.getAllDecisions(apiUrl, opts),
+    getAccountNotices: (pubkey: string) =>
+      adminApi.getAccountNotices(apiUrl, pubkey),
 
     // Classifier data (scene classification + topic profile)
     getClassifierData: (sha256: string) =>

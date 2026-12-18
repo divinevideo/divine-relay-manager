@@ -62,6 +62,7 @@ import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
 import { AccountHistoryCard } from "@/components/AccountHistory";
+import { useAccountNotices } from "@/hooks/useAccountNotices";
 import { DecisionList } from "@/components/DecisionList";
 import { HiveAIReport } from "@/components/HiveAIReport";
 import { AIDetectionReport } from "@/components/AIDetectionReport";
@@ -151,6 +152,10 @@ const REOPEN_PROMISE_AUTHOR_UNKNOWN =
 
 const ACCOUNT_HANDLED_BEFORE_PROMPT =
   "This account was handled before. Does this report, with the account's current state, change the call?";
+
+// The decisions on an account report are listed by its Decision History, so its messages card
+// reads none of its own.
+const NO_DECISIONS_TO_SHOW = { decisions: [], hasDecisions: false, isPending: false, error: null };
 
 export function ReportDetail({ report, allReportsForTarget, allReportsForTargetTruncated = false, targetReportsMayBePartial = false, targetLeftList = false, onDismiss, switchState, handledBefore, queueHandled = false, authorBanned = null }: ReportDetailProps) {
   const { toast } = useToast();
@@ -365,6 +370,10 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // The resolution banner uses the same account as the live moderation check.
   const historyAccount = context.target?.type === 'event' ? canonicalHex64(reportedPubkey) : null;
   const pubkeyDecisionLog = useDecisionLog(historyAccount);
+  // The messages go to the account either way: an account report's own decisions already show
+  // as the target's Decision History, so only its messages are added for it.
+  const accountReportTarget = context.target?.type === 'pubkey' ? canonicalHex64(context.target.value) : null;
+  const { notices: accountNotices, error: accountNoticesError } = useAccountNotices(historyAccount ?? accountReportTarget);
 
   // Relay is source of truth for current ban/delete status
   // D1 decisions are audit log only, not status indicators
@@ -1550,7 +1559,17 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             <AccountHistoryCard
               account={historyAccount}
               history={pubkeyDecisionLog}
+              notices={accountNotices}
+              noticesError={accountNoticesError}
               title={accountNamedOnly ? 'Actions on the account named by the reporter' : undefined}
+            />
+          )}
+          {accountReportTarget && (
+            <AccountHistoryCard
+              account={accountReportTarget}
+              history={NO_DECISIONS_TO_SHOW}
+              notices={accountNotices}
+              noticesError={accountNoticesError}
             />
           )}
 

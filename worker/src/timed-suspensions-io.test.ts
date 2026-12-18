@@ -441,3 +441,63 @@ describe('tickSuspensionIo time limits', () => {
     expect((spy.mock.calls[0][1] as RequestInit).signal).toBeUndefined();
   });
 });
+
+describe('tickSuspensionIo records each message outcome', () => {
+  const record = () => vi.fn(async (..._a: unknown[]) => {});
+
+  it('passes the pubkey, action, outcome and a start time taken before the send', async () => {
+    const rec = record();
+    const order: string[] = [];
+    const io = tickSuspensionIo(env(), async () => { order.push('send'); return 'sent' as const; }, undefined, async (...a) => {
+      order.push('record'); await rec(...a);
+    });
+    const before = Date.now();
+    expect(await io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r')).toBe('sent');
+    expect(order).toEqual(['send', 'record']);
+    expect(rec).toHaveBeenCalledWith(PK, 'ACCOUNT_RESTORED', 'sent', expect.any(String));
+    const startedAt = Date.parse(String(rec.mock.calls[0][3]));
+    expect(startedAt).toBeGreaterThanOrEqual(before);
+    expect(startedAt).toBeLessThanOrEqual(Date.now());
+  });
+
+  it('records timed_out once, with the start time taken before the send, even if the send answers late', async () => {
+    vi.useFakeTimers();
+    const rec = record();
+    const io = tickSuspensionIo(
+      env(),
+      () => new Promise<'sent'>(resolve => setTimeout(() => resolve('sent'), TICK_NOTICE_TIMEOUT_MS + 1000)),
+      undefined,
+      rec,
+    );
+    const startedBefore = new Date().toISOString();
+    const pending = io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r');
+    await vi.advanceTimersByTimeAsync(TICK_NOTICE_TIMEOUT_MS);
+    expect(await pending).toBe('timed_out');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(rec).toHaveBeenCalledTimes(1);
+    expect(rec).toHaveBeenCalledWith(PK, 'ACCOUNT_RESTORED', 'timed_out', startedBefore);
+  });
+
+  it('waits for the recorder before answering', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const io = tickSuspensionIo(env(), async () => 'sent' as const, undefined, () => gate);
+    let done = false;
+    const pending = io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r').then(v => { done = true; return v; });
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(done).toBe(false);
+    release();
+    expect(await pending).toBe('sent');
+  });
+
+  it.each([['rejects', async () => { throw new Error('boom'); }], ['throws', () => { throw new Error('boom'); }]] as const)(
+    'a recorder that %s does not change the outcome', async (_n, recorder) => {
+      const io = tickSuspensionIo(env(), async () => 'not_sent' as const, undefined, recorder as never);
+      expect(await io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r')).toBe('not_sent');
+    });
+
+  it('works without a recorder', async () => {
+    const io = tickSuspensionIo(env(), async () => 'unknown' as const);
+    expect(await io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r')).toBe('unknown');
+  });
+});
