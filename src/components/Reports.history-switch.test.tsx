@@ -355,8 +355,8 @@ describe('what the pane knows of the selected target', () => {
     expect(incomplete()).toBe('true');
   });
 
-  // A value that is not a hex id is listed as written (TODO(#160)), and the
-  // targeted read asks for it as written, so its report was read in full.
+  // A target with no valid hex id is listed as written, and the targeted
+  // read asks for it as written, so its report was read in full.
   it('credits a non-hex target, which the targeted read asks for as written', async () => {
     const odd = report('e'.repeat(64), 1751000073, [['e', 'NOT-HEX', 'spam'], ['p', '9'.repeat(64), 'spam']]);
     // The stub matches the lowercased request URL.

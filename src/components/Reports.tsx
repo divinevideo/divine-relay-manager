@@ -58,7 +58,7 @@ import { isLoadMoreFailure, rememberLoadMoreFailure } from "@/lib/loadMoreFailur
 import { useResolvedHistory } from "@/hooks/useResolvedHistory";
 import { useBannedPubkeys, useBannedEvents, BAN_LIST_POLL_MS } from "@/hooks/useRelayBanLists";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { HIGH_PRIORITY_CATEGORIES, RESOLUTION_LABEL_READ_TIMEOUT_MS, RESOLUTION_READ_TIMEOUT_MS, getCategoryLabel, getReportCategory, hasCsamSignal } from "@/lib/constants";
+import { HIGH_PRIORITY_CATEGORIES, MEDIUM_PRIORITY_CATEGORIES, RESOLUTION_LABEL_READ_TIMEOUT_MS, RESOLUTION_READ_TIMEOUT_MS, getCategoryLabel, getReportCategory, hasCsamSignal } from "@/lib/constants";
 import { categoryChips, categoryMatchesChip } from "@/lib/categoryChips";
 import { consolidateReports, reportTargetKeys, type ConsolidatedReport } from "@/lib/consolidateReports";
 import { historyCount } from "@/lib/historyCount";
@@ -168,8 +168,6 @@ function writeFiltersOpen(open: boolean): void {
     // Remembering is a convenience; the toggle already changed on screen.
   }
 }
-
-const MEDIUM_PRIORITY_CATEGORIES = ['doxxing_pii', 'malware_scam', 'illegal_goods'];
 
 // How often the queue re-reads the reports that need attention. Each read
 // walks every report on the relay and, inside the worker, every resolution

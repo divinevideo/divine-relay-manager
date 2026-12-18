@@ -71,6 +71,7 @@ import {
   type MediaStatusAction,
 } from './adminApi';
 import { KIND_COUNTS_REQUEST_TIMEOUT_MS } from '../../shared/bulk-moderation';
+import { getReportTarget, reportTargetKey } from '../../shared/report-target';
 
 // Mock fetch globally
 const mockFetch = vi.fn();
@@ -2086,6 +2087,22 @@ describe('adminApi', () => {
       const result = await fetchReportsByTarget(API_URL, { event: 'abc' });
 
       expect(result.reportArrivals).toEqual({});
+    });
+
+    // The worker reads raw relay reports; the browser reads them after this
+    // sanitizer drops any tag holding a non-string element. Both must key a
+    // report by the same target, or a report filed under one key is looked up
+    // under another (#160 review).
+    it('keys a report the same way after sanitizing as the worker does from the raw report', async () => {
+      const id = 'ab'.repeat(32);
+      const raw = { id: 'r1', kind: 1984, pubkey: 'pk', created_at: 1, content: '', sig: '', tags: [['e'], ['e', id, {}]] };
+      mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({ success: true, events: [raw] }) });
+
+      const { events } = await fetchReportsByTarget(API_URL, { event: id });
+
+      const workerTarget = getReportTarget(raw);
+      expect(workerTarget).not.toBeNull();
+      expect(reportTargetKey(getReportTarget(events[0])!)).toBe(reportTargetKey(workerTarget!));
     });
 
     it('requests /api/reports?pubkey= when given a pubkey target', async () => {

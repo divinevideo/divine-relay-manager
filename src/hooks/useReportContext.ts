@@ -9,9 +9,9 @@ import { useThread } from "@/hooks/useThread";
 import { useUserStats } from "@/hooks/useUserStats";
 import { useAppContext } from "@/hooks/useAppContext";
 import type { NostrEvent } from "@nostrify/nostrify";
-import { getReportTarget } from "../../shared/report-target";
+import { getReportTag, getReportTagId, getReportTarget } from "../../shared/report-target";
+import { isRelayHint } from "../../shared/report-classification";
 import { rememberPostAuthor, usePostAuthor } from "@/lib/postAuthors";
-import { canonicalHex64 } from "../../shared/hex-id";
 
 // How long the pane waits to learn who wrote the post before it says it
 // couldn't. Some of the reads have no time limit of their own.
@@ -19,22 +19,20 @@ const AUTHOR_CHECK_LIMIT_MS = 15_000;
 
 // Lowercased when it is a 64-character hex id (#316): cases and the
 // active-case lookup hold pubkeys in lowercase, so the account actions and
-// the Age Review hand-off must not carry the tag's own spelling.
-function getReportedPubkey(event: NostrEvent): string | null {
-  const pTag = event.tags.find(t => t[0] === 'p');
-  if (pTag) return canonicalHex64(pTag[1]) ?? pTag[1];
-  return null;
+// the Age Review hand-off must not carry the tag's own spelling. The p tag is
+// chosen as the queue chooses one (#160).
+function getReportedPubkey(event: NostrEvent): string | null | undefined {
+  return getReportTagId(event, 'p');
 }
 
 function getRelayHint(event: NostrEvent): string | undefined {
-  const eTag = event.tags.find(t => t[0] === 'e');
+  // From the tag the target came from, so the hint is for that post (#160).
+  const eTag = getReportTag(event, 'e');
   // e-tag format: ["e", <event-id>, <relay-url>, <marker>, ...]
-  // relay hint is at index 2 if it looks like a relay URL
+  // relay hint is at index 2 if it looks like a relay URL, read as the
+  // report-tag card reads it, and trimmed for the fetch.
   const hint = eTag?.[2];
-  if (hint && (hint.startsWith('wss://') || hint.startsWith('ws://'))) {
-    return hint;
-  }
-  return undefined;
+  return isRelayHint(hint) ? hint.trim() : undefined;
 }
 
 /**
