@@ -14,8 +14,10 @@ import { getReportTargetIds } from '../../shared/report-target';
 vi.mock('@/hooks/useAppContext', () => ({ useAppContext: () => ({ config: { apiUrl: 'https://api.example.test' } }) }));
 // What the thread read holds right now: a post, a read that found none, or no read.
 const threadState = vi.hoisted(() => ({ event: undefined as NostrEvent | null | undefined, isLoading: false }));
+// Every call's arguments, so a test can see the relay hint the read was given.
+const threadCalls = vi.hoisted(() => [] as unknown[][]);
 vi.mock('@/hooks/useThread', () => ({
-  useThread: () => ({
+  useThread: (...args: unknown[]) => (threadCalls.push(args), {
     data: threadState.event === undefined ? undefined : { event: threadState.event, ancestors: [], replies: [] },
     isLoading: threadState.isLoading,
     error: null,
@@ -293,5 +295,6 @@ describe('useReportContext relay hint', () => {
     const spelled: NostrEvent = { ...report, tags: [['e', 'ab'.repeat(32), hint]] };
     const { result } = renderHook(() => useReportContext(spelled), { wrapper });
     expect(result.current.relayHint).toBe(hint.trim());
+    expect(threadCalls.at(-1)?.[3]).toBe(hint.trim());
   });
 });

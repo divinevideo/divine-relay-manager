@@ -12,6 +12,9 @@ const query = vi.hoisted(() => vi.fn());
 // can come from. Both find nothing unless a test sets them up.
 const fetchRest = vi.hoisted(() => vi.fn());
 const hintQuery = vi.hoisted(() => vi.fn());
+// Called with the hint URL as the relay is made; a test can make it throw, as
+// the real NRelay1 does on a URL it cannot parse.
+const relayCtor = vi.hoisted(() => vi.fn());
 
 vi.mock('@nostrify/react', () => ({
   useNostr: () => ({ nostr: { query } }),
@@ -19,7 +22,7 @@ vi.mock('@nostrify/react', () => ({
 vi.mock('@/lib/funnelcakeApi', () => ({ fetchFunnelcakeEvent: fetchRest }));
 vi.mock('@nostrify/nostrify', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@nostrify/nostrify')>()),
-  NRelay1: class { query = hintQuery; close = vi.fn(); },
+  NRelay1: class { constructor(url: string) { relayCtor(url); } query = hintQuery; close = vi.fn(); },
 }));
 
 // nostr-tools cannot verify under jsdom; this accepts exactly the pre-signed fixtures.
@@ -245,5 +248,24 @@ describe('useThread repost original', () => {
 
     // The whole event, so the id comes back in lower case.
     expect(result.current.data?.repostedEvent).toEqual(SIGNED_VIDEO);
+  });
+});
+
+// A hint is the reporter's text. One the relay client cannot parse must end as
+// a miss, the same as no post found, not fail the whole thread read.
+describe('useThread relay hint that is not a valid URL', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    relayCtor.mockImplementation(() => { throw new TypeError('Invalid URL'); });
+  });
+
+  it('reports the post as not found', async () => {
+    serve([]);
+    const { result } = renderHook(() => useThread(LIST_ID, 3, undefined, 'WSS://'), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(relayCtor).toHaveBeenCalledWith('WSS://');
+    expect(result.current.data?.event).toBeNull();
+    expect(result.current.data?.triedExternalRelay).toBe('WSS://');
   });
 });

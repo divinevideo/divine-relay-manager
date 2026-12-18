@@ -1,7 +1,7 @@
 // ABOUTME: Pins that an old-build CSAM report (NIP-56 'illegal' plus a Reason line) gates media,
 // ABOUTME: styles the header as high priority, and that age review reads the worker's category.
 
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -233,7 +233,9 @@ describe('ReportDetail on a report whose type is on its target tag', () => {
   // The card's half is in ThreadContext.test.tsx, on the same report.
   it('labels a mixed-tier report by its higher tier in the header badge', () => {
     renderDetail(makeReport(MIXED_TIER_TAGS, 'bad'));
-    expect(screen.getAllByText(MIXED_TIER_LABEL)[0].className).toContain('bg-destructive');
+    // The header row is the one holding the target-type badge.
+    const header = within(screen.getByText('Event').parentElement!);
+    expect(header.getByText(MIXED_TIER_LABEL).className).toContain('bg-destructive');
     expect(screen.queryByText(MIXED_TIER_LOWER_LABEL)).not.toBeInTheDocument();
   });
 
