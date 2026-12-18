@@ -10,6 +10,7 @@ import { useAdminApi } from "@/hooks/useAdminApi";
 import { useBannedEvents } from "@/hooks/useRelayBanLists";
 import { invalidateBannedEvents, invalidateDecisionReads } from "@/lib/queueInvalidation";
 import { queueEventAudit } from "@/lib/eventAuditQueue";
+import { showLateResult } from "@/lib/lateResultToast";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -719,7 +720,8 @@ export function EventsList({ relayUrl }: EventsListProps) {
       // After the event's earlier rows (eventAuditQueue): the report pane may
       // still be writing one.
       let auditRecorded = true;
-      await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+      // False if this row or an earlier one for the event was not written.
+      const allRecorded = await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
         try {
           await act.logDecision({
             targetType: 'event',
@@ -733,13 +735,14 @@ export function EventsList({ relayUrl }: EventsListProps) {
         }
         return earlierRecorded && auditRecorded;
       });
-      return { eventId, action, recorded: applied.recorded, reconciled: applied.reconciled, auditRecorded };
+      return { eventId, action, recorded: applied.recorded, reconciled: applied.reconciled, auditRecorded: allRecorded };
     },
     onSuccess: async ({ eventId, action, recorded, reconciled, auditRecorded }) => {
       void invalidateDecisionReads(queryClient);
       void invalidateBannedEvents(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events', relayUrl] });
-      toast({
+      // These results can wait on the queue: see showLateResult.
+      showLateResult(toast, {
         title: withAuditNote(recorded && reconciled
           ? `Event ${action === 'allow' ? 'approved' : 'banned'}`
           : recorded
@@ -751,7 +754,7 @@ export function EventsList({ relayUrl }: EventsListProps) {
             ? 'The final restore reconciliation failed. Verify the event state before retrying.'
             : 'ReportWatcher may still reverse this decision.',
         variant: recorded && reconciled ? 'default' : 'destructive',
-      });
+      }, !(recorded && reconciled && auditRecorded));
 
       // Only verify for ban actions
       if (action === 'ban') {
@@ -772,11 +775,12 @@ export function EventsList({ relayUrl }: EventsListProps) {
           const found = isDeleted
             ? "Event confirmed removed from relay"
             : "Could not confirm event removal - check manually";
-          toast({
+          // The marks it carries were already reported with the first toast.
+          showLateResult(toast, {
             title: withAuditNote(recorded ? checked : `${checked}; human-review mark not recorded`, auditRecorded),
             description: recorded ? found : `${found}. ReportWatcher may still reverse this decision.`,
             variant: isDeleted && recorded ? "default" : "destructive",
-          });
+          }, !isDeleted);
         } catch {
           setVerificationResult({
             eventId,

@@ -43,6 +43,7 @@ import { banFailureToast, banSuccessNote, refreshAfterUnconfirmedBan } from "@/l
 import { withAuditNote } from "@/lib/auditNote";
 import { invalidateDecisionReads } from "@/lib/queueInvalidation";
 import { queueEventAudit } from "@/lib/eventAuditQueue";
+import { showLateResult } from "@/lib/lateResultToast";
 import { authoredContentStat, historyCount, historyStat } from "@/lib/historyCount";
 import { MediaPreview } from "@/components/MediaPreview";
 import { useMediaVisibility } from "@/hooks/useMediaVisibility";
@@ -657,7 +658,8 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       // After the event's earlier rows (eventAuditQueue): the report pane may
       // still be writing one.
       let auditRecorded = true;
-      await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+      // False if this row or an earlier one for the event was not written.
+      const allRecorded = await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
         try {
           await act.logDecision({
             targetType: 'event',
@@ -671,13 +673,14 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
         }
         return earlierRecorded && auditRecorded;
       });
-      return { eventId, auditRecorded };
+      return { eventId, auditRecorded: allRecorded };
     },
     onSuccess: async ({ eventId, auditRecorded }) => {
       void invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events'] });
       moderationStatus.recheckAfterContentAction();
-      toast({ title: withAuditNote("Event deleted", auditRecorded), description: "Verifying..." });
+      // These results can wait on the queue: see showLateResult.
+      showLateResult(toast, { title: withAuditNote("Event deleted", auditRecorded), description: "Verifying..." }, !auditRecorded);
       setConfirmDelete(false);
 
       // Verify the deletion worked
@@ -694,13 +697,14 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
               ? 'Event deletion verified - no longer accessible on relay'
               : 'Warning: Event may still be accessible on relay',
         });
-        toast({
+        // A missing audit row was already reported with "Event deleted".
+        showLateResult(toast, {
           title: withAuditNote(verified ? "Deletion Verified" : "Verification Warning", auditRecorded),
           description: verified
             ? "Event is confirmed deleted from relay"
             : "Event may still be accessible - check relay manually",
           variant: verified ? "default" : "destructive",
-        });
+        }, verified !== true);
       } catch {
         setVerificationResult({
           type: 'delete',
@@ -790,7 +794,8 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       const result = await act.restoreEvent(eventId, 'Restored from event viewer');
       // After the event's earlier rows (eventAuditQueue), as for a delete.
       let auditRecorded = true;
-      await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+      // False if this row or an earlier one for the event was not written.
+      const allRecorded = await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
         try {
           await act.logDecision({
             targetType: 'event',
@@ -808,14 +813,14 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
         eventId,
         recorded: result.recorded === true,
         reconciled: result.reconciled !== false,
-        auditRecorded,
+        auditRecorded: allRecorded,
       };
     },
     onSuccess: async ({ recorded, reconciled, auditRecorded }) => {
       void invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events'] });
       moderationStatus.recheckAfterContentAction();
-      toast(recorded && reconciled
+      showLateResult(toast, recorded && reconciled
         ? { title: auditRecorded ? "Event restored" : "Event restored; audit log not recorded" }
         : {
             title: recorded ? "Restore recorded; final relay state uncertain" : "Restore applied but not recorded",
@@ -823,7 +828,7 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
               ? "Verify the event state before retrying."
               : "ReportWatcher may reverse this decision.",
             variant: "destructive",
-          });
+          }, !(recorded && reconciled && auditRecorded));
     },
     onError: (error: Error) => {
       toast({

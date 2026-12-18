@@ -41,7 +41,10 @@ const moderatorApi = withAsModerator(api);
 beforeEach(() => { session.token = MOD_TOKEN; });
 vi.mock('@/hooks/useAdminApi', () => ({ useAdminApi: () => moderatorApi }));
 const toast = vi.hoisted(() => vi.fn());
-vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ toast }) }));
+// The toasts in the store; a test sets another action's open toast here.
+const getToasts = vi.hoisted(() => vi.fn().mockReturnValue([]));
+const updateToast = vi.hoisted(() => vi.fn());
+vi.mock('@/hooks/useToast', () => ({ getToasts, updateToast, useToast: () => ({ toast }) }));
 vi.mock('@/hooks/useCurrentUser', () => ({
   useCurrentUser: () => ({
     user: { pubkey: MOD_PUBKEY },
@@ -546,6 +549,78 @@ describe('EventDetail joins the event audit queue (#182)', () => {
     await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({
       action: action === 'delete' ? 'delete_event' : 'restore_event',
     })));
+  });
+});
+
+// #182: a result here can wait on the shared queue, so it follows the same
+// late-result rule as the report pane, and it reports the queue's result.
+describe('EventDetail late results (#182)', () => {
+  const OPEN_UNDO = { id: 'other-delete', open: true, action: {}, title: 'Event deleted', description: 'Removed.' };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getToasts.mockReturnValue([]);
+    modStatus.isUserBanned = false;
+    api.deleteEvent.mockResolvedValue(undefined);
+    api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    api.logDecision.mockResolvedValue(undefined);
+    api.verifyEventDeleted.mockResolvedValue(true);
+  });
+
+  async function run(action: 'delete' | 'restore', client?: QueryClient, onApplied?: () => void) {
+    modStatus.isEventGone = action === 'restore';
+    renderDetail(client);
+    if (action === 'delete') await banTheEvent();
+    else await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /^Restore Event$/ })); });
+    if (onApplied) {
+      await waitFor(() => expect(action === 'delete' ? api.deleteEvent : api.restoreEvent).toHaveBeenCalled());
+      await act(async () => { onApplied(); });
+    }
+    await waitFor(() => expect(modStatus.recheckAfterContentAction).toHaveBeenCalled());
+    if (action === 'delete') await waitFor(() => expect(api.verifyEventDeleted).toHaveBeenCalled());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  }
+
+  it.each(['delete', 'restore'] as const)("a %s reports an earlier queued row's failure", async (action) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    // Still pending when this action queues its row; a settled entry is dropped.
+    let failEarlier!: () => void;
+    void queueEventAudit(client, api.apiUrl, EVENT.id, () => new Promise<boolean>((resolve) => {
+      failEarlier = () => resolve(false);
+    }));
+
+    await run(action, client, () => failEarlier());
+
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: action === 'delete' ? 'Event deleted; audit log not recorded' : 'Event restored; audit log not recorded',
+    }));
+  });
+
+  it.each(['delete', 'restore'] as const)("a plain %s result leaves another action's open toast alone", async (action) => {
+    getToasts.mockReturnValue([OPEN_UNDO]);
+
+    await run(action);
+
+    expect(toast).not.toHaveBeenCalled();
+    expect(updateToast).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['delete', 'its audit row fails', () => api.logDecision.mockRejectedValue(new Error('D1 unavailable')), 'Event deleted; audit log not recorded.'],
+    ['delete', 'the relay may still serve it', () => api.verifyEventDeleted.mockResolvedValue(false), 'Verification Warning.'],
+    ['restore', 'its audit row fails', () => api.logDecision.mockRejectedValue(new Error('D1 unavailable')), 'Event restored; audit log not recorded.'],
+    ['restore', 'it is not recorded', () => api.restoreEvent.mockResolvedValue({ success: true, recorded: false, reconciled: true }), 'Restore applied but not recorded.'],
+    ['restore', 'its relay state is uncertain', () => api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: false }), 'Restore recorded; final relay state uncertain.'],
+  ] as const)("a %s warning (%s) joins another action's open toast", async (action, _cause, arrange, note) => {
+    getToasts.mockReturnValue([OPEN_UNDO]);
+    arrange();
+
+    await run(action);
+
+    expect(toast).not.toHaveBeenCalled();
+    expect(updateToast).toHaveBeenCalledWith('other-delete', {
+      description: expect.stringContaining(`Removed. ${note}`),
+    });
   });
 });
 

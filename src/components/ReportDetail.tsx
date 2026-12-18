@@ -59,6 +59,7 @@ import { historyCount } from "@/lib/historyCount";
 import { overflowLine } from "@/lib/overflowLine";
 import { invalidateDecisionReads, invalidateResolutionState } from "@/lib/queueInvalidation";
 import { pendingEventAudit, queueEventAudit } from "@/lib/eventAuditQueue";
+import { showLateResult } from "@/lib/lateResultToast";
 import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
@@ -1515,10 +1516,10 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         description: ['The event has been removed from the relay.', earlierNote].filter(Boolean).join(' '),
                       });
                     } else {
-                      toast({
+                      showLateResult(toast, {
                         title: recorded ? earlierNote : 'Action applied; audit log not recorded',
                         ...(!recorded && earlierNote ? { description: earlierNote } : {}),
-                      });
+                      }, true);
                     }
                   }
                   return allRecorded;
@@ -1571,14 +1572,13 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         // the row lands, even if there is a newer action.
                         handleActionComplete();
                         // The result waited for its row, so another action's
-                        // toast may be open by now. The app shows one toast at
-                        // a time: leave that one, and its Undo, in place.
-                        const otherActionOpen = getToasts().some(t => t.open && t.action);
-                        if (isLatest() && !otherActionOpen) {
+                        // toast may be open by now (showLateResult).
+                        if (isLatest()) {
+                          const restored = result.recorded === true && result.reconciled !== false;
                           const priorNote = priorRecorded
                             ? {}
                             : { description: 'Earlier action not recorded in the audit log' };
-                          toast(result.recorded === true && result.reconciled !== false
+                          showLateResult(toast, restored
                             ? { title: withAuditNote("Event restored", auditRecorded), ...priorNote }
                             : {
                                 title: withAuditNote(result.recorded === true
@@ -1586,7 +1586,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                                   : "Restore applied but not recorded", auditRecorded),
                                 ...priorNote,
                                 variant: "destructive",
-                              });
+                              }, !(restored && auditRecorded && priorRecorded));
                           return true;
                         }
                         return priorRecorded && auditRecorded;

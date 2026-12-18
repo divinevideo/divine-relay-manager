@@ -185,4 +185,9 @@ function getToasts() {
   return memoryState.toasts
 }
 
-export { useToast, toast, getToasts }
+// Changes a toast already in the store, such as another action's open toast.
+function updateToast(id: string, props: Partial<ToasterToast>) {
+  dispatch({ type: "UPDATE_TOAST", toast: { ...props, id } })
+}
+
+export { useToast, toast, getToasts, updateToast }
