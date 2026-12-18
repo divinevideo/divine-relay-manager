@@ -72,7 +72,7 @@ describe('AccountHistory', () => {
     ]);
     show(PUBKEY);
     expect(await screen.findByText('Messages to this account')).toBeInTheDocument();
-    expect(screen.getByText(/Suspension message: Sent to the person's relays/)).toBeInTheDocument();
+    expect(screen.getByText(/Suspension message: Sent to a relay/)).toBeInTheDocument();
     expect(getAccountNotices).toHaveBeenCalledWith(PUBKEY);
   });
 
@@ -124,14 +124,12 @@ describe('AccountHistory', () => {
     expect(screen.getByText('Actions on this account could not be loaded.')).toBeInTheDocument();
   });
 
-  it('does not claim a messages failure while the decisions are still loading', async () => {
+  it('says the messages failed even while the decisions are still loading', async () => {
     getDecisions.mockReturnValue(new Promise(() => {}));
     getAccountNotices.mockRejectedValue(new Error('down'));
     show(PUBKEY);
-    // Let the failed read land before asserting an absence.
-    await waitFor(() => expect(getAccountNotices).toHaveBeenCalled());
-    await new Promise(resolve => setTimeout(resolve, 50));
-    expect(screen.queryByText('Messages to this account could not be loaded.')).toBeNull();
+    expect(await screen.findByText('Messages to this account could not be loaded.')).toBeInTheDocument();
+    expect(screen.getByText('Loading actions on this account...')).toBeInTheDocument();
   });
 
   it.each([

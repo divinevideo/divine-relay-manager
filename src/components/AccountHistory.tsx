@@ -37,10 +37,9 @@ export function AccountHistoryCard({ account, history, notices = [], noticesErro
   // The same account, worded for the messages: the default title keeps its own phrasing.
   const noticesTitle = title === DEFAULT_TITLE ? 'Messages to this account' : title.replace(/^Actions on/, 'Messages to');
   const noticesFailed = noticesError != null && noticesError !== false;
-  // A failed messages read is said once the decisions have settled, loaded or failed: while they
-  // still load, the one line saying so is enough.
-  const decisionsSettled = !isPending;
-  if (!hasDecisions && notices.length === 0 && !(noticesFailed && decisionsSettled)) {
+  // A failed messages read is said at once, beside the decisions' own loading line: it is a
+  // separate read, and hiding it would leave the moderator reading nothing sent.
+  if (!hasDecisions && notices.length === 0 && !noticesFailed) {
     return status && <p className="text-xs text-muted-foreground">{status}</p>;
   }
   return (

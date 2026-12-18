@@ -25,7 +25,7 @@ describe('AccountNoticeList', () => {
   });
 
   it.each([
-    ['sent', "Sent to the person's relays"],
+    ['sent', "Sent to a relay"],
     ['failed', 'Not sent: failed'],
     ['unconfirmed', 'Unconfirmed: may have been sent'],
   ] as const)('words %s as %s', (state, text) => {
