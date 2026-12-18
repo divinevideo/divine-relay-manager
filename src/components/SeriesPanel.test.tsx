@@ -12,7 +12,9 @@ const OTHER_AUTHOR = 'b2'.repeat(32);
 const LIST: { kind: 30005; pubkey: string; d: string } = { kind: 30005, pubkey: LIST_AUTHOR, d: 'show' };
 
 const seriesState = vi.hoisted(() => ({ value: { status: 'loading' } as SeriesState }));
-const banned = vi.hoisted(() => ({ value: { isError: false, data: [] as { id: string }[] | undefined } }));
+const banned = vi.hoisted(() => ({
+  value: { isError: false, data: [] as { id: string }[] | undefined, fetchStatus: 'idle' as 'idle' | 'fetching' | 'paused' },
+}));
 const mediaCalls = vi.hoisted(() => ({ hashes: [] as string[][] }));
 const actionProps = vi.hoisted(() => ({ calls: [] as Record<string, unknown>[] }));
 
@@ -65,7 +67,7 @@ function renderPanel(extra: Partial<React.ComponentProps<typeof SeriesPanel>> = 
 
 beforeEach(() => {
   seriesState.value = { status: 'loading' };
-  banned.value = { isError: false, data: [] };
+  banned.value = { isError: false, data: [], fetchStatus: 'idle' };
   mediaCalls.hashes = [];
   actionProps.calls = [];
 });
@@ -135,7 +137,7 @@ describe('SeriesPanel', () => {
   });
 
   it('shows Banned from the loaded banned-events list', () => {
-    banned.value = { isError: false, data: [{ id: '1'.repeat(64) }] };
+    banned.value = { isError: false, data: [{ id: '1'.repeat(64) }], fetchStatus: 'idle' };
     seriesState.value = ready(seriesVersion(), [
       { event: video('1', LIST_AUTHOR, 'Pilot'), address: addr(LIST_AUTHOR, '1') },
       { event: video('2', LIST_AUTHOR, 'Second'), address: addr(LIST_AUTHOR, '2') },
@@ -148,19 +150,35 @@ describe('SeriesPanel', () => {
   });
 
   it('says ban status is unknown when the list has not answered', () => {
-    banned.value = { isError: true, data: undefined };
+    banned.value = { isError: true, data: undefined, fetchStatus: 'idle' };
     seriesState.value = ready(seriesVersion(), [{ event: video('1', LIST_AUTHOR, 'Pilot'), address: addr(LIST_AUTHOR, '1') }]);
     renderPanel();
     expect(screen.getByText('Ban status unknown')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Pilot/ }));
     expect(actionProps.calls.at(-1)?.isEventBanned).toBeNull();
+    // Settled: the actions say the status could not be confirmed.
+    expect(actionProps.calls.at(-1)?.statusPending).toBe(false);
+  });
+
+  // While the list is still being read (a first read, or a retry after a
+  // failure), the actions say they are checking, not that the check failed.
+  it.each([
+    { name: 'a first read', value: { isError: false, data: undefined, fetchStatus: 'fetching' as const } },
+    { name: 'a retry after a failed refresh', value: { isError: true, data: [{ id: '1'.repeat(64) }], fetchStatus: 'fetching' as const } },
+  ])('tells the actions the status is still being checked during $name', ({ value }) => {
+    banned.value = value;
+    seriesState.value = ready(seriesVersion(), [{ event: video('1', LIST_AUTHOR, 'Pilot'), address: addr(LIST_AUTHOR, '1') }]);
+    renderPanel();
+    fireEvent.click(screen.getByRole('button', { name: /Pilot/ }));
+    expect(actionProps.calls.at(-1)?.isEventBanned).toBeNull();
+    expect(actionProps.calls.at(-1)?.statusPending).toBe(true);
   });
 
   // A refresh that failed keeps the last list, which can predate a restore: its
   // "banned" is not confirmed, so the row neither says Banned nor offers only
   // Restore (EventActions keeps Ban and Delete for an unknown status).
   it('says ban status is unknown, not Banned, when a refresh failed and kept an older list naming the video', () => {
-    banned.value = { isError: true, data: [{ id: '1'.repeat(64) }] };
+    banned.value = { isError: true, data: [{ id: '1'.repeat(64) }], fetchStatus: 'idle' };
     seriesState.value = ready(seriesVersion(), [{ event: video('1', LIST_AUTHOR, 'Pilot'), address: addr(LIST_AUTHOR, '1') }]);
     renderPanel();
     const row = screen.getByRole('listitem');

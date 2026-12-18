@@ -164,6 +164,9 @@ function EpisodeRow({
   // A list whose refresh failed confirms nothing: its "banned" can predate a
   // restore, so the row reads unknown, as the report pane's actions do.
   const banned = bannedEvents.isError ? null : listMembership(bannedEvents, (e) => e.id.toLowerCase() === eventId);
+  // While the list is still being read (a first read, or a retry), an unknown
+  // status is said as checking, not as a check that failed.
+  const statusPending = bannedEvents.fetchStatus === 'fetching';
   const title = extractEventTitle(event) || 'Untitled video';
 
   return (
@@ -187,6 +190,7 @@ function EpisodeRow({
           key={`${eventId}:${seriesAddress ?? ''}`}
           event={event}
           banned={banned}
+          statusPending={statusPending}
           seriesAddress={seriesAddress}
           onActionComplete={onActionComplete}
         />
@@ -199,11 +203,13 @@ function EpisodeRow({
 function EpisodeActions({
   event,
   banned,
+  statusPending,
   seriesAddress,
   onActionComplete,
 }: {
   event: NostrEvent;
   banned: boolean | null;
+  statusPending: boolean;
   seriesAddress?: string;
   onActionComplete?: () => void;
 }) {
@@ -222,6 +228,7 @@ function EpisodeActions({
         thumbnailHashes={files.thumbnails}
         mediaHashStatuses={mediaStatus.results}
         isEventBanned={banned}
+        statusPending={statusPending}
         hasBlockedMedia={videoStatuses.some((r) => r.isBlocked)}
         hasRestrictedMedia={videoStatuses.some((r) => r.isRestricted)}
         mediaStatusLoading={mediaStatus.isPending || mediaStatus.isFetching || mediaStatus.isPaused}
