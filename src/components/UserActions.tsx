@@ -11,7 +11,7 @@ import { suspendBannedEventReads, useBannedEventApiUrl } from '@/lib/bannedEvent
 import { markRestored, resetAccountContentReads, runHidingAction, useRestoreEnvironment } from '@/lib/userStatsCache';
 import { banFailureToast, banSuccessNote, refreshAfterUnconfirmedBan } from '@/lib/banFeedback';
 import { invalidateResolutionState } from '@/lib/queueInvalidation';
-import { AUDIT_NOT_RECORDED } from '@/lib/auditToast';
+import { AUDIT_NOT_RECORDED, withAuditNote } from '@/lib/auditToast';
 import { bulkJobLanded, listNotMarkedToast, recordOnSeries } from '@/lib/seriesDecision';
 import { isTerminal, useBulkModerateJob } from '@/hooks/useBulkModerateJob';
 import { useBulkJobNotes } from '@/hooks/useBulkJobNotes';
@@ -171,6 +171,10 @@ export function UserActions({
   const bulkActRef = useRef<ModeratorApi>();
   // The list address the job was started from, for the same reason.
   const bulkSeriesRef = useRef<string>();
+  // The account whose finished bulk job, inside a list item, is still writing
+  // its audit and address rows. Its bulk buttons stay off until they settle, or
+  // a second job could start and the first one's late toast replace its result.
+  const [bulkWritesFor, setBulkWritesFor] = useState<string | null>(null);
   const navigate = useNavigate();
 
   // An under-16 report must be worked through the Age Review flow, not the
@@ -513,15 +517,20 @@ export function UserActions({
       const bulkAction = job.action === 'delete-all' ? 'bulk_delete' : 'bulk_age_restrict';
       const bulkReason = `Bulk ${job.action}: ${job.mediaProcessed} media file(s)`;
       // Outside a list item the toast shows now and the writes run on their own.
-      // Inside one, the toast and done wait for them: one toast, carrying a
-      // failed address write, and the host refreshes once the item is marked.
-      if (!listAddress) toast(bulkToast);
+      // Inside one, the toast and done wait for them: one toast, carrying what
+      // failed, and the host refreshes once the item is marked.
+      if (listAddress) setBulkWritesFor(job.pubkey);
+      else toast(bulkToast);
+      let accountLogged = true;
       let listNotMarked = false;
       const writes = Promise.resolve()
         .then(() => act.logDecision({ targetType: 'pubkey', targetId: pubkey, action: bulkAction, reason: bulkReason }))
         .then(() => {
           queryClient.invalidateQueries({ queryKey: ['decisions', job.pubkey], exact: true });
-        }, (e) => console.warn('[UserActions] bulk audit log failed', e))
+        }, (e) => {
+          console.warn('[UserActions] bulk audit log failed', e);
+          accountLogged = false;
+        })
         .then(async () => {
           // Inside a list's report item, then on the list's address, after the
           // account write settles. The queue is refreshed only once it lands.
@@ -543,7 +552,9 @@ export function UserActions({
         .catch((e) => console.warn('[UserActions] audit refresh failed', e));
       if (listAddress) {
         await writes;
-        toast(listNotMarked ? listNotMarkedToast(bulkToast) : bulkToast);
+        const shown = accountLogged ? bulkToast : withAuditNote(bulkToast);
+        toast(listNotMarked ? listNotMarkedToast(shown) : shown);
+        setBulkWritesFor((held) => (held === job.pubkey ? null : held));
       }
       onActionComplete?.(job.action === 'delete-all'
         ? { accountStatusChanged: false, action: 'delete-all' }
@@ -615,8 +626,9 @@ export function UserActions({
   // Lost tracking keeps only the bulk buttons (and Delete All Content's confirm,
   // which their disabled trigger can't open) off: a second bulk job could start
   // under one that is still going. Ban, Suspend and Unban stay on their usual
-  // rule; Ban is the severe-action escape hatch.
-  const bulkBlocked = anyPending || bulkJob.trackingLost;
+  // rule; Ban is the severe-action escape hatch. A finished job's list writes
+  // still running keep them off too (bulkWritesFor).
+  const bulkBlocked = anyPending || bulkJob.trackingLost || bulkWritesFor === pubkey;
 
   // A default-parameter value applies to `undefined`, not to `null`, so a caller
   // that passes an explicit null keeps it and lands here.

@@ -2,6 +2,7 @@
 // ABOUTME: own decision, and the list's address, which is what the queue groups by.
 
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { startTransition, useLayoutEffect, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -321,6 +322,7 @@ describe('ReportDetail inside a list item', () => {
     await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
     await new Promise((r) => setTimeout(r, 20));
     expect(onDismiss).not.toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalled();
 
     await act(async () => { failAddress(); });
 
@@ -349,6 +351,62 @@ describe('ReportDetail inside a list item', () => {
     expect(onDismiss).not.toHaveBeenCalled();
   });
 
+  // TanStack hands the mutation the latest callbacks in a passive effect, after
+  // the render that shows the new report has committed. A write that settles in
+  // that gap must still see the new report, not the one in the old callbacks.
+  it('does not close a report that was shown in the same moment the address write settled', async () => {
+    let settleAddress!: () => void;
+    api.logDecision
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { settleAddress = resolve; }));
+    const onDismiss = vi.fn();
+    const OTHER = { ...REPORT, id: '9'.repeat(64) };
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    let show!: (r: typeof REPORT) => void;
+    // Settles the write as the other report commits. The commit then runs past
+    // React's 5ms slice, as a full pane render can, so React yields before the
+    // passive effects and the write's callbacks run in between.
+    function SettleOnCommit({ id }: { id: string }) {
+      useLayoutEffect(() => {
+        if (id !== OTHER.id) return;
+        settleAddress();
+        const until = performance.now() + 20;
+        while (performance.now() < until) { /* hold the commit task past the slice */ }
+      }, [id]);
+      return null;
+    }
+    function Host() {
+      const [shown, setShown] = useState(REPORT);
+      show = setShown;
+      return (
+        <QueryClientProvider client={qc}>
+          <TooltipProvider>
+            <ReportDetail report={shown} groupTarget={{ type: 'address', value: ADDR }} onDismiss={onDismiss} />
+            <SettleOnCommit id={shown.id} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      );
+    }
+    render(<Host />);
+
+    dismiss();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    // Outside act and as a non-urgent update (a queue refresh, not a click), so
+    // React runs the passive effects as a task of their own after the commit.
+    const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    const wasAct = env.IS_REACT_ACT_ENVIRONMENT;
+    env.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      startTransition(() => show(OTHER));
+      await new Promise((r) => setTimeout(r, 50));
+    } finally {
+      env.IS_REACT_ACT_ENVIRONMENT = wasAct;
+    }
+
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(onDismiss).not.toHaveBeenCalled();
+  });
+
   // A visibility warning keeps the pane open, but Dismiss is still running
   // until its writes settle, and says so once, with what happened to them.
   it('with a visibility warning, keeps Dismiss running until the address write settles, then shows one toast', async () => {
@@ -364,6 +422,7 @@ describe('ReportDetail inside a list item', () => {
     await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.getByRole('button', { name: 'Dismiss Report' })).toBeDisabled();
+    expect(toast).not.toHaveBeenCalled();
 
     await act(async () => { settleAddress(); });
 

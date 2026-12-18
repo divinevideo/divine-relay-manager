@@ -374,6 +374,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   if (selection.current.eventId !== targetEventId) {
     selection.current = { eventId: targetEventId, epoch: selection.current.epoch + 1 };
   }
+  // The report on screen, read when an action finishes. Set during render: a
+  // mutation's callbacks are only refreshed in a passive effect, after the
+  // render that shows another report has committed, so their `report` can
+  // still be the old one.
+  const shownReportId = useRef(report?.id);
+  shownReportId.current = report?.id;
   const mountedRef = useRef(false);
   useEffect(() => {
     mountedRef.current = true;
@@ -742,7 +748,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       toast(shown);
       if (shown.variant === 'destructive') return;
       // Close only the report this Dismiss was for, if it is still the one shown.
-      if (!mountedRef.current || started?.reportId !== report?.id) return;
+      if (!mountedRef.current || started?.reportId !== shownReportId.current) return;
       onDismiss?.();
     },
     onError: (error: Error) => {
@@ -1882,6 +1888,12 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 // joins it, and only then is the delete done (handleActionComplete
                 // refreshes the queue, which must not read the item before its
                 // address row exists).
+                // Known residual, left as is: Undo is offered before these writes
+                // settle, so the delete's late audit warning and Undo's own toast
+                // can race on the same post, and the later one replaces the other.
+                // The post's relay state is right either way; only the newest log
+                // entry or toast can disagree with it. The real fix is the worker
+                // writing the log entry with the action itself, server side.
                 if (audited) {
                   const notes = await audited;
                   if (notes.auditFailed || notes.listNotMarked) {

@@ -2503,11 +2503,12 @@ describe('UserActions inside a list item', () => {
   });
 
   // The host refreshes the queue when told the job is done, which must not read
-  // the item before its address row exists.
+  // the item before its address row exists. Until then the job is still
+  // running: no toast yet, and neither bulk button can start another.
   it.each([
     { name: 'Age Restrict All', job: 'age-gate-all' as const, button: /Age Restrict All/i },
     { name: 'Delete All Content', job: 'delete-all' as const, button: /Delete All/i },
-  ])('$name does not report done before the address write settles', async ({ job, button }) => {
+  ])('$name stays running, with no toast and no done, until the address write settles', async ({ job, button }) => {
     api.getBulkJobStatus.mockResolvedValue(doneJob(job));
     let settleAddress!: () => void;
     const addressHeld = new Promise<void>(resolve => { settleAddress = resolve; });
@@ -2521,9 +2522,15 @@ describe('UserActions inside a list item', () => {
     await waitFor(() => expect(addressWrites()).toHaveLength(1));
     await new Promise(r => setTimeout(r, 20));
     expect(onActionComplete).not.toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: /Age Restrict All/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Delete All Content/i })).toBeDisabled();
 
     await act(async () => { settleAddress(); });
     await waitFor(() => expect(onActionComplete).toHaveBeenCalledTimes(1));
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: /Age Restrict All/i })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /Delete All Content/i })).toBeEnabled();
   });
 
   it('without a seriesAddress, a bulk action writes its account decision and nothing on an address', async () => {
@@ -2623,6 +2630,36 @@ describe('UserActions inside a list item: what the moderator is told, and in wha
         description: expect.stringContaining('Bulk age-restrict stopped before it finished'),
         variant: 'destructive',
       })));
+      await new Promise(r => setTimeout(r, 20));
+      expect(toast).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("a bulk job's failed account write joins its one toast", () => {
+    it('says so when only the account write fails', async () => {
+      api.logDecision.mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce(undefined);
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith({
+        title: 'Age-restricted 2 media file(s) across 3 events',
+        description: 'Audit log not recorded',
+      }));
+      await new Promise(r => setTimeout(r, 20));
+      expect(toast).toHaveBeenCalledTimes(1);
+    });
+
+    it('says both when the account and address writes fail', async () => {
+      api.logDecision.mockRejectedValue(new Error('down'));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith({
+        title: SERIES,
+        description: 'Age-restricted 2 media file(s) across 3 events. Audit log not recorded',
+      }));
       await new Promise(r => setTimeout(r, 20));
       expect(toast).toHaveBeenCalledTimes(1);
     });
