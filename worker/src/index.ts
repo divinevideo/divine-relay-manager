@@ -74,7 +74,7 @@ import { isHex64, isLowerHex64 } from './hex';
 import { resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
 import { runRetentionDisposal } from './retention';
 import { errorNameOnly } from './error-name';
-import { noticeStateOf, recordAccountNotice, type AccountNoticeSource, type AccountNoticeState } from './account-notices';
+import { noticeStateOf, readAccountNotices, recordAccountNotice, type AccountNoticeSource, type AccountNoticeState } from './account-notices';
 import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
 import { greenlightRetiredResponse, isClaimed16PlusCase, isRetiredGreenlightIntakePath, parentContactCaseId } from './greenlight-retired';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
@@ -1143,6 +1143,12 @@ export default {
           targetId = address;
         }
         return handleReopenTarget(targetId, env, corsHeaders, moderator, targetType);
+      }
+
+      // The messages sent to an account. A sibling of /api/decisions/, not part of it: the
+      // decision log feeds handled, deleted and auto-hide state, and message rows would change it.
+      if (path.startsWith('/api/account-notices/') && request.method === 'GET') {
+        return handleGetAccountNotices(path.slice('/api/account-notices/'.length), env, corsHeaders);
       }
 
       if (path.startsWith('/api/check-result/') && request.method === 'GET') {
@@ -3240,6 +3246,31 @@ async function handleGetDecisions(
       500,
       corsHeaders
     );
+  }
+}
+
+async function handleGetAccountNotices(
+  rawId: string,
+  env: Env,
+  corsHeaders: Record<string, string>
+): Promise<Response> {
+  try {
+    if (!env.DB) {
+      return jsonResponse({ success: false, error: 'Database not configured' }, 500, corsHeaders);
+    }
+    const pubkey = canonicalHex64(rawId);
+    if (!pubkey) {
+      return jsonResponse({ success: false, error: 'Invalid pubkey' }, 400, corsHeaders);
+    }
+    await ensureSchemaOnce(env.DB);
+    const notices = await readAccountNotices(env.DB, pubkey);
+    return new Response(JSON.stringify({ success: true, notices }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json', ...corsHeaders, 'Cache-Control': 'private, no-store' },
+    });
+  } catch (error) {
+    console.error('Get account notices error:', errorNameOnly(error));
+    return jsonResponse({ success: false, error: 'Failed to read account notices' }, 500, corsHeaders);
   }
 }
 
