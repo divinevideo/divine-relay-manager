@@ -265,7 +265,8 @@ describe('a 16+ contact whose case changes between the read and the write', () =
         const res = await contactWith(id, racing(moderatorCloses(id, closed)));
 
         expect(res.status).toBe(409);
-        expect(await res.json()).toMatchObject({ success: false });
+        // Not "; retry": the case can no longer take the contact at all.
+        expect(await res.json()).toEqual({ success: false, error: 'Case changed during submission' });
         expect(await row(id)).toMatchObject({
           state: closed,
           parent_contact_email: null,
@@ -337,8 +338,9 @@ describe('a 16+ contact whose case changes between the read and the write', () =
   it('still lands when the concurrent write left the case open to the contact', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 200 }));
     const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
-    const bump = () => DB.prepare("UPDATE age_review_cases SET resolution_note = 'note', version = version + 1 WHERE id = ?").bind(id).run();
-
+    // The concurrent write also links a different ticket, so the outreach
+    // must follow the row the retry wrote, not the one first read.
+    const bump = () => DB.prepare("UPDATE age_review_cases SET resolution_note = 'note', zendesk_ticket_id = 43, version = version + 1 WHERE id = ?").bind(id).run();
     const before = await row(id);
     const race = racing(bump);
 
@@ -355,8 +357,10 @@ describe('a 16+ contact whose case changes between the read and the write', () =
       parent_contact_email: 'me@example.com',
       clock_paused: 1,
       resolution_note: 'note',
+      zendesk_ticket_id: 43,
     });
-    expect(fetchSpy.mock.calls.some(([input]) => String(input).includes('/tickets/42'))).toBe(true);
+    expect(fetchSpy.mock.calls.some(([input]) => String(input).includes('/tickets/43'))).toBe(true);
+    expect(fetchSpy.mock.calls.some(([input]) => String(input).includes('/tickets/42'))).toBe(false);
   });
 
   it('answers 409 after a second miss, without using the database again or touching the ticket', async () => {
@@ -369,6 +373,8 @@ describe('a 16+ contact whose case changes between the read and the write', () =
     const res = await contactWith(id, race);
 
     expect(res.status).toBe(409);
+    // Still eligible, just changed twice: worth a retry.
+    expect(await res.json()).toEqual({ success: false, error: 'Case changed during submission; retry' });
     expect(race.writes.map((w) => w.changes)).toEqual([0, 0]);
     expect(race.afterSecondWrite).toEqual([]);
     expect(await row(id)).toMatchObject({

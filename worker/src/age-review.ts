@@ -1625,8 +1625,11 @@ export async function handleParentContact(
   let current: AgeReviewCase | null = activeCase;
   let written: AgeReviewCase | null = null;
   for (let attempt = 0; attempt < 2 && current; attempt++) {
-    // A closed case has no transitions, so canTakeContact also refuses it.
-    if (attempt > 0 && !canTakeContact(current)) break;
+    // Closed, or in a state that cannot take the contact: nothing to retry,
+    // as on the consent path. A closed case has no transitions.
+    if (attempt > 0 && !canTakeContact(current)) {
+      return json({ success: false, error: 'Case changed during submission' }, 409, corsHeaders);
+    }
 
     let result: D1Result;
     if (current.clock_paused) {
