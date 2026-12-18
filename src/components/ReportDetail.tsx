@@ -64,6 +64,7 @@ import { useDecisionLog } from "@/hooks/useDecisionLog";
 import { AUDIT_NOT_RECORDED, withAuditNote } from "@/lib/auditToast";
 import { latestHandlingAcross, listNotMarkedAloneToast, listNotMarkedToast, recordOnSeries } from "@/lib/seriesDecision";
 import { AccountHistoryCard } from "@/components/AccountHistory";
+import { useAccountNotices } from "@/hooks/useAccountNotices";
 import { DecisionList } from "@/components/DecisionList";
 import { HiveAIReport } from "@/components/HiveAIReport";
 import { AIDetectionReport } from "@/components/AIDetectionReport";
@@ -572,6 +573,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // The resolution banner uses the same account as the live moderation check.
   const historyAccount = context.target?.type === 'event' ? canonicalHex64(reportedPubkey) : null;
   const pubkeyDecisionLog = useDecisionLog(historyAccount);
+  const { notices: accountNotices } = useAccountNotices(historyAccount);
 
   // Relay is source of truth for current ban/delete status
   // D1 decisions are audit log only, not status indicators
@@ -1925,6 +1927,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             <AccountHistoryCard
               account={historyAccount}
               history={pubkeyDecisionLog}
+              notices={accountNotices}
               title={accountNamedOnly ? 'Actions on the account named by the reporter' : undefined}
             />
           )}
