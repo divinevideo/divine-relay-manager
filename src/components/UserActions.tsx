@@ -179,6 +179,11 @@ export function UserActions({
   // The jobs started from a list item, by the id their enqueue returned. A
   // failed enqueue adds none, so the job still shown from before (a regular
   // report's) is never taken for a list job with writes pending.
+  // Ids are never removed: one stays per successful list enqueue until this
+  // component unmounts. Each is a fresh job id, so a stale one never matches a
+  // later job and cannot affect the buttons; the only cost is a few bytes per
+  // enqueue, bounded by the bulk jobs started in one pane session, so pruning
+  // is not worth the extra state.
   const listJobIds = useRef(new Set<string>());
   const navigate = useNavigate();
 
