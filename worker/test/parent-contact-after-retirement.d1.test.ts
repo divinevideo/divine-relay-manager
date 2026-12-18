@@ -175,12 +175,28 @@ describe('a 16+ contact whose case changes between the read and the write', () =
   // Runs `between` just before each of the handler's first `times` contact
   // writes, as a concurrent writer committing after the handler read the case.
   // Records each write's bound version and whether it applied, and every use
-  // of the database once a second contact write has been attempted.
+  // of the database once a second contact write has been attempted: a new
+  // statement, or a statement prepared earlier and executed only now.
   function racing(between: () => Promise<unknown>, { times = 1 } = {}) {
     let fired = 0;
     let attempts = 0;
     const writes: { version: unknown; changes: number | undefined }[] = [];
     const afterSecondWrite: string[] = [];
+    const executions = new Set(['first', 'all', 'run', 'raw']);
+    const tracked = (statement: D1PreparedStatement, sql: string): D1PreparedStatement => new Proxy(statement, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop);
+        if (typeof value !== 'function') return value;
+        if (prop === 'bind') return (...args: unknown[]) => tracked(target.bind(...args), sql);
+        if (executions.has(String(prop))) {
+          return (...args: unknown[]) => {
+            if (attempts >= 2) afterSecondWrite.push(`${String(prop)}: ${sql}`);
+            return value.apply(target, args);
+          };
+        }
+        return value.bind(target);
+      },
+    });
     const db = new Proxy(DB, {
       get(target, prop) {
         if (attempts >= 2) afterSecondWrite.push(String(prop));
@@ -197,7 +213,7 @@ describe('a 16+ contact whose case changes between the read and the write', () =
               return result;
             } }) };
           }
-          return target.prepare(sql);
+          return tracked(target.prepare(sql), sql);
         };
       },
     });
