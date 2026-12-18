@@ -38,6 +38,7 @@ const api = vi.hoisted(() => ({
   getDecisions: vi.fn(),
 }));
 const toast = vi.hoisted(() => vi.fn());
+const getToasts = vi.hoisted(() => vi.fn().mockReturnValue([]));
 
 // The account-type label has its own tests; here it would need the account-status query.
 vi.mock('@/components/AccountTypeBadge', () => ({ AccountTypeLabel: () => null }));
@@ -50,7 +51,7 @@ const MOD_TOKEN = 'moderator-login-token';
 const session = vi.hoisted(() => ({ token: undefined as string | undefined }));
 const moderatorApi = withAsModerator(api);
 vi.mock('@/hooks/useAdminApi', () => ({ useAdminApi: () => moderatorApi }));
-vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ toast }) }));
+vi.mock('@/hooks/useToast', () => ({ getToasts, useToast: () => ({ toast }) }));
 vi.mock('@/hooks/useCurrentUser', () => ({
   useCurrentUser: () => ({ user: { pubkey: MOD_PUBKEY }, getModeratorToken: () => session.token }),
 }));
@@ -357,6 +358,42 @@ describe('ReportDetail recent-post delete undo', () => {
     expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'Event deleted' }));
   });
 
+  it.each(['delete', 'restore'])('carries a superseded %s audit failure to the latest delete (#182)', async (failedAction) => {
+    api.deleteEvent.mockResolvedValue({ success: true });
+    api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    let finishFirstRow!: () => void;
+    api.logDecision.mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+      finishFirstRow = failedAction === 'delete' ? () => reject(new Error('D1 unavailable')) : resolve;
+    }));
+    if (failedAction === 'restore') api.logDecision.mockRejectedValueOnce(new Error('D1 unavailable'));
+    renderDetail();
+
+    const undo = await deleteRecentPost();
+    const undone = undo();
+    await waitFor(() => expect(api.restoreEvent).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole('button', { name: 'Delete recent post' }));
+    await waitFor(() => expect(toast.mock.calls.filter(([arg]) => arg.title === 'Event deleted')).toHaveLength(2));
+    await act(async () => { finishFirstRow(); await undone; });
+
+    await waitFor(() => expect(toast).toHaveBeenLastCalledWith({ title: 'Earlier action not recorded in the audit log' }));
+    expect(api.logDecision.mock.calls.map(([row]) => row.action)).toEqual(['delete_event', 'restore_event', 'delete_event']);
+  });
+
+  it('keeps Undo on the open delete toast when its audit row fails (#182)', async () => {
+    api.deleteEvent.mockResolvedValue({ success: true });
+    api.logDecision.mockRejectedValueOnce(new Error('D1 unavailable'));
+    const update = vi.fn();
+    toast.mockReturnValueOnce({ id: 'delete-toast', update });
+    getToasts.mockReturnValueOnce([{ id: 'delete-toast', open: true }]);
+    renderDetail();
+
+    await deleteRecentPost();
+    await waitFor(() => expect(update).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Event deleted; audit log not recorded',
+    })));
+    expect(toast).toHaveBeenCalledTimes(1);
+  });
+
   // The post comes back on screen when the restore lands, not after the
   // audit writes.
   it('an Undo re-reads the restored post before the audit writes finish (#182)', async () => {
@@ -392,7 +429,7 @@ describe('ReportDetail recent-post delete undo', () => {
 
     expect(toast).toHaveBeenLastCalledWith({
       title: 'Event restored',
-      description: 'Earlier delete not recorded in the audit log',
+      description: 'Earlier action not recorded in the audit log',
     });
   });
 
@@ -418,7 +455,7 @@ describe('ReportDetail recent-post delete undo', () => {
 
     expect(toast).toHaveBeenLastCalledWith({
       title: 'Event restored',
-      description: 'Earlier delete not recorded in the audit log',
+      description: 'Earlier action not recorded in the audit log',
     });
   });
 
@@ -442,7 +479,7 @@ describe('ReportDetail recent-post delete undo', () => {
 
     expect(toast).toHaveBeenLastCalledWith({
       title: 'Event restored',
-      description: 'Earlier delete not recorded in the audit log',
+      description: 'Earlier action not recorded in the audit log',
     });
   });
 

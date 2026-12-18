@@ -21,7 +21,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useToast } from "@/hooks/useToast";
+import { getToasts, useToast } from "@/hooks/useToast";
 import { ToastAction } from "@/components/ui/toast";
 import { useReportContext } from "@/hooks/useReportContext";
 import { isRepostKind, looksLikeEventCopy, verifiedRepostedEvent } from "@/lib/nip18";
@@ -199,8 +199,8 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const auditWrites = recentPostAuditWrites;
 
   // Enqueue immediately after each relay action succeeds. Only the newest
-  // action may show its result toast. A delete returns the combined success
-  // of the pending deletes, and an Undo consumes that warning.
+  // action may show its result toast. Carry any failed write forward until
+  // the latest action can display its warning.
   const queueRecentPostAudit = (
     key: string,
     write: (earlierRecorded: boolean, isLatest: () => boolean) => Promise<boolean>,
@@ -1533,10 +1533,26 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                     reportId: report?.id,
                   }, false);
                   const allRecorded = earlierRecorded && recorded;
-                  if (!allRecorded && isLatest()) toast({ title: 'Action applied; audit log not recorded' });
+                  if (!allRecorded && isLatest()) {
+                    const earlierNote = earlierRecorded ? '' : 'Earlier action not recorded in the audit log';
+                    // Keep the current delete's Undo available while its toast
+                    // is open, even if an earlier action missed its row.
+                    if (shown && getToasts().some(t => t.id === shown.id && t.open)) {
+                      shown.update({
+                        id: shown.id,
+                        title: withAuditNote('Event deleted', recorded),
+                        description: ['The event has been removed from the relay.', earlierNote].filter(Boolean).join(' '),
+                      });
+                    } else {
+                      toast({
+                        title: recorded ? earlierNote : 'Action applied; audit log not recorded',
+                        ...(!recorded && earlierNote ? { description: earlierNote } : {}),
+                      });
+                    }
+                  }
                   return allRecorded;
                 });
-                toast({
+                const shown = toast({
                   title: "Event deleted",
                   description: "The event has been removed from the relay.",
                   action: (
@@ -1566,7 +1582,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                       // Reserve the restore row before waiting for earlier
                       // deletes, so a later delete cannot overtake it.
                       await queueRecentPostAudit(auditKey, async (earlierRecorded, isLatest) => {
-                        const deleteRecorded = earlierRecorded && (await deleteWrites) !== false;
+                        const priorRecorded = earlierRecorded && (await deleteWrites) !== false;
                         let auditRecorded = true;
                         try {
                           await undo.logDecision({
@@ -1584,20 +1600,21 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         // the row lands, even if there is a newer action.
                         handleActionComplete();
                         if (isLatest()) {
-                          const deleteNote = deleteRecorded
+                          const priorNote = priorRecorded
                             ? {}
-                            : { description: 'Earlier delete not recorded in the audit log' };
+                            : { description: 'Earlier action not recorded in the audit log' };
                           toast(result.recorded === true && result.reconciled !== false
-                            ? { title: withAuditNote("Event restored", auditRecorded), ...deleteNote }
+                            ? { title: withAuditNote("Event restored", auditRecorded), ...priorNote }
                             : {
                                 title: withAuditNote(result.recorded === true
                                   ? "Restore recorded; final relay state uncertain"
                                   : "Restore applied but not recorded", auditRecorded),
-                                ...deleteNote,
+                                ...priorNote,
                                 variant: "destructive",
                               });
+                          return true;
                         }
-                        return true;
+                        return priorRecorded && auditRecorded;
                       });
                     }}>
                       Undo
