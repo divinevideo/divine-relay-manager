@@ -234,27 +234,32 @@ export function UserActions({
   // Inside a list's report item (`seriesAddress`), the same action is then
   // recorded on the list's address, after the account write settles whether or
   // not it succeeded: the address write is what moves the item out of the queue,
-  // so a failed account audit must not skip it, and it has a toast of its own.
+  // so a failed account audit must not skip it.
   // The queue is refreshed only once the address write has landed, or the
   // refresh would read the item as still open.
-  // With an address it returns the writes, which never reject, so the action
-  // reports done only once the address write has settled. Without one there is
-  // nothing to wait for (undefined).
+  // Inside a list item nothing here shows a toast: it returns the writes, which
+  // never reject, resolving to the one warning that stands in for the action's
+  // own toast (undefined when both landed). The action shows a single toast and
+  // reports done only once they have settled. Outside one it returns undefined
+  // and a failure has its toast here, as before.
+  type ActionToast = { title: string; description?: string; variant?: 'destructive' };
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
-    failToast: { title: string; description?: string; variant?: 'destructive' },
+    failToast: ActionToast,
     // What the action itself told the moderator, for a list item that was not
     // marked handled to carry. Where the audit write failed too, `failToast`
     // already carries it, and says so.
-    done: { title: string; description?: string; variant?: 'destructive' },
-  ): Promise<void> | undefined => {
+    done: ActionToast,
+  ): Promise<ActionToast | undefined> | undefined => {
+    let warning: ActionToast | undefined;
     // Started from a resolved promise so that even a synchronous throw lands in
     // the handler below rather than failing the action.
     const writes = Promise.resolve().then(() => act.logDecision(params))
       .then(() => true, (e) => {
         console.warn('[UserActions] audit log failed', e);
-        toast(failToast);
+        if (seriesAddress) warning = failToast;
+        else toast(failToast);
         return false;
       })
       .then(async (accountLogged) => {
@@ -269,7 +274,7 @@ export function UserActions({
               onFailed: (e) => {
                 console.warn('[UserActions] list audit log failed', e);
                 // One toast, saying both where both writes failed.
-                toast(listNotMarkedToast(accountLogged ? done : failToast));
+                warning = listNotMarkedToast(accountLogged ? done : failToast);
               },
             },
           );
@@ -279,7 +284,8 @@ export function UserActions({
           invalidateResolutionState(queryClient);
         }
       })
-      .catch((e) => console.warn('[UserActions] audit refresh failed', e));
+      .catch((e) => console.warn('[UserActions] audit refresh failed', e))
+      .then(() => warning);
     return seriesAddress ? writes : undefined;
   };
 
@@ -368,9 +374,9 @@ export function UserActions({
       // A manual unsuspend also cancels the account's timer. Reset, not
       // invalidate: if the re-read fails, the old end must not stay on screen.
       void queryClient.resetQueries({ queryKey: TIMED_SUSPENSIONS_KEY });
-      toast({ title: 'User unsuspended' });
-      // Inside a list item, done only once the address write has settled.
-      if (listWrite) await listWrite;
+      // Inside a list item, one toast once the writes have settled.
+      const warning = listWrite ? await listWrite : undefined;
+      toast(warning ?? { title: 'User unsuspended' });
       onActionComplete?.({ ...target, accountStatusChanged: true, action: 'unsuspend' });
     },
     onError: (error: Error, { pubkey: target }) => {
@@ -394,9 +400,9 @@ export function UserActions({
       return { outcome, listWrite };
     },
     onSuccess: async ({ outcome, listWrite }, target) => {
-      toast({ title: 'User banned from relay', description: banSuccessNote(outcome) });
-      // Inside a list item, done only once the address write has settled.
-      if (listWrite) await listWrite;
+      // Inside a list item, one toast once the writes have settled.
+      const warning = listWrite ? await listWrite : undefined;
+      toast(warning ?? { title: 'User banned from relay', description: banSuccessNote(outcome) });
       onActionComplete?.({ ...target, accountStatusChanged: true, action: 'ban' });
     },
     onError: (error: Error) => {
@@ -440,9 +446,9 @@ export function UserActions({
       // Reset, not invalidate: the unban may have ended or changed the timer,
       // and a failed re-read must not leave the old end on screen as current.
       void queryClient.resetQueries({ queryKey: TIMED_SUSPENSIONS_KEY });
-      toast(outcomeToast);
-      // Inside a list item, done only once the address write has settled.
-      if (listWrite) await listWrite;
+      // Inside a list item, one toast once the writes have settled.
+      const warning = listWrite ? await listWrite : undefined;
+      toast(warning ?? outcomeToast);
       onActionComplete?.({ ...accountOf(variables), accountStatusChanged: true, action: 'unban', ...(suspensionEnded && { suspensionEnded }) });
     },
     onError: async (error: Error, { pubkey: target }) => {
@@ -464,7 +470,7 @@ export function UserActions({
   // hook polls until the queue consumer finishes and reports the outcome.
   const bulkJob = useBulkModerateJob({
     pubkey,
-    onComplete: (job) => {
+    onComplete: async (job) => {
       const partial = job.status === 'failed' || job.failures.length > 0;
       // Files the worker left alone because a decision it must not override was
       // already in place (#291). Absent from a worker that predates the count.
@@ -497,8 +503,7 @@ export function UserActions({
         const extra = [pointer, leftAlone].filter(Boolean).join(' ') || undefined;
         bulkToast = { title: `${verb} ${job.mediaProcessed} media file(s) across ${job.eventsProcessed} events`, description: extra };
       }
-      toast(bulkToast);
-      // Non-critical audit log; never block the action. Attribute to the
+      // Non-critical audit log; never fails the action. Attribute to the
       // login taken at job START (not now), so a mid-job logout/switch can't
       // retarget it. With no start on record, the write carries no login rather
       // than whoever is signed in now: unattributed, or refused (and only
@@ -507,7 +512,12 @@ export function UserActions({
       const listAddress = bulkSeriesRef.current;
       const bulkAction = job.action === 'delete-all' ? 'bulk_delete' : 'bulk_age_restrict';
       const bulkReason = `Bulk ${job.action}: ${job.mediaProcessed} media file(s)`;
-      void Promise.resolve()
+      // Outside a list item the toast shows now and the writes run on their own.
+      // Inside one, the toast and done wait for them: one toast, carrying a
+      // failed address write, and the host refreshes once the item is marked.
+      if (!listAddress) toast(bulkToast);
+      let listNotMarked = false;
+      const writes = Promise.resolve()
         .then(() => act.logDecision({ targetType: 'pubkey', targetId: pubkey, action: bulkAction, reason: bulkReason }))
         .then(() => {
           queryClient.invalidateQueries({ queryKey: ['decisions', job.pubkey], exact: true });
@@ -526,11 +536,15 @@ export function UserActions({
             },
             onFailed: (e) => {
               console.warn('[UserActions] list audit log failed', e);
-              toast(listNotMarkedToast(bulkToast));
+              listNotMarked = true;
             },
           });
         })
         .catch((e) => console.warn('[UserActions] audit refresh failed', e));
+      if (listAddress) {
+        await writes;
+        toast(listNotMarked ? listNotMarkedToast(bulkToast) : bulkToast);
+      }
       onActionComplete?.(job.action === 'delete-all'
         ? { accountStatusChanged: false, action: 'delete-all' }
         : { accountStatusChanged: false });

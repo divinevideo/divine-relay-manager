@@ -2502,6 +2502,30 @@ describe('UserActions inside a list item', () => {
     expect(refreshedQueue()).toBe(true);
   });
 
+  // The host refreshes the queue when told the job is done, which must not read
+  // the item before its address row exists.
+  it.each([
+    { name: 'Age Restrict All', job: 'age-gate-all' as const, button: /Age Restrict All/i },
+    { name: 'Delete All Content', job: 'delete-all' as const, button: /Delete All/i },
+  ])('$name does not report done before the address write settles', async ({ job, button }) => {
+    api.getBulkJobStatus.mockResolvedValue(doneJob(job));
+    let settleAddress!: () => void;
+    const addressHeld = new Promise<void>(resolve => { settleAddress = resolve; });
+    api.logDecision.mockImplementation((p: { targetType: string }) => (p.targetType === 'address' ? addressHeld : Promise.resolve()));
+    const onActionComplete = vi.fn();
+    renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} onActionComplete={onActionComplete} />);
+
+    fireEvent.click(screen.getByRole('button', { name: button }));
+    const confirm = screen.queryByRole('alertdialog');
+    if (confirm) fireEvent.click(within(confirm).getByRole('button', { name: 'Confirm Delete' }));
+    await waitFor(() => expect(addressWrites()).toHaveLength(1));
+    await new Promise(r => setTimeout(r, 20));
+    expect(onActionComplete).not.toHaveBeenCalled();
+
+    await act(async () => { settleAddress(); });
+    await waitFor(() => expect(onActionComplete).toHaveBeenCalledTimes(1));
+  });
+
   it('without a seriesAddress, a bulk action writes its account decision and nothing on an address', async () => {
     renderWithProvider(<UserActions pubkey={PUBKEY} />);
     fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
@@ -2543,6 +2567,8 @@ describe('UserActions inside a list item: what the moderator is told, and in wha
         title: SERIES,
         description: expect.stringContaining(`User banned from relay. ${banSuccessNote({ unconfirmed: 'removal_error' })}`),
       })));
+      await new Promise(r => setTimeout(r, 20));
+      expect(toast).toHaveBeenCalledTimes(1);
     });
 
     it('Unban keeps its outcome', async () => {
@@ -2567,6 +2593,22 @@ describe('UserActions inside a list item: what the moderator is told, and in wha
         title: SERIES,
         description: expect.stringMatching(/audit log not recorded/i),
       })));
+      await new Promise(r => setTimeout(r, 20));
+      expect(toast).toHaveBeenCalledTimes(1);
+    });
+
+    // The account write failed and the address write landed: the audit
+    // warning is what stays on screen, not a plain success after it.
+    it('Ban keeps the audit warning when only the account write fails', async () => {
+      api.logDecision.mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce(undefined);
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      banThroughDialog();
+
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+      await new Promise(r => setTimeout(r, 20));
+      expect(toast).toHaveBeenCalledTimes(1);
+      expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Action applied; audit log not recorded' }));
     });
 
     it('a bulk job that stopped keeps "stopped before it finished" and its severity', async () => {
@@ -2581,6 +2623,8 @@ describe('UserActions inside a list item: what the moderator is told, and in wha
         description: expect.stringContaining('Bulk age-restrict stopped before it finished'),
         variant: 'destructive',
       })));
+      await new Promise(r => setTimeout(r, 20));
+      expect(toast).toHaveBeenCalledTimes(1);
     });
   });
 

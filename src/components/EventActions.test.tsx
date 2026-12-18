@@ -2226,7 +2226,11 @@ describe('EventActions inside a list item', () => {
 
     await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
     expect(api.logDecision.mock.calls[1][0]).toMatchObject({ targetType: 'address', targetId: ADDR });
-    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringMatching(/audit log not recorded/i) }));
+    // One toast, after both writes: the audit failure joins Ban's own toast
+    // rather than showing first and being replaced by plain success.
+    await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: 'Event banned from relay', description: 'Audit log not recorded' }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(toast).toHaveBeenCalledTimes(1);
   });
 
   it('refreshes the queue only after the address write has landed', async () => {
@@ -2255,27 +2259,19 @@ describe('EventActions inside a list item', () => {
     await waitFor(() => expect(invalidate.mock.calls.some(([f]) => f?.queryKey?.[0] === 'resolution-state')).toBe(true));
   });
 
-  // The app shows one toast at a time, and the address write settles after the
-  // action's own toast, so its failure joins that toast instead of replacing it.
+  // The app shows one toast at a time. Inside a list item the action's toast
+  // waits for its writes, so it shows once and carries whatever failed.
   const slowFailure = () => new Promise((_, reject) => setTimeout(() => reject(new Error('down')), 20));
-  const openToast = (id = 'action-toast') => {
-    toastsOnScreen.value = [{ id, open: true }];
-    return { id, update: vi.fn(), dismiss: vi.fn() };
-  };
+  const SERIES = "Action applied; the list's report item was not marked handled";
 
-  it("adds a failed address write to Ban Event's own toast instead of replacing it", async () => {
+  it("shows Ban Event's toast once, carrying a failed address write", async () => {
     api.logDecision.mockResolvedValueOnce(undefined).mockImplementationOnce(slowFailure);
-    const shown = openToast();
-    toast.mockReturnValueOnce(shown);
     renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} />);
 
     fireEvent.click(screen.getByRole('button', { name: /Ban Event/i }));
 
-    await waitFor(() => expect(shown.update).toHaveBeenCalledWith({
-      id: 'action-toast',
-      title: "Action applied; the list's report item was not marked handled",
-      description: 'Event banned from relay',
-    }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: SERIES, description: 'Event banned from relay' }));
+    await new Promise((r) => setTimeout(r, 30));
     expect(toast).toHaveBeenCalledTimes(1);
   });
 
@@ -2285,20 +2281,18 @@ describe('EventActions inside a list item', () => {
       return { success: true };
     });
     api.logDecision.mockResolvedValueOnce(undefined).mockImplementationOnce(slowFailure);
-    const shown = openToast('warning-toast');
-    toast.mockReturnValueOnce(shown);
     renderWithProvider(
       <EventActions eventId="event-1" pubkey={'a'.repeat(64)} mediaHashes={['video']} thumbnailHashes={['thumb']} seriesAddress={ADDR} />
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Age Restrict (2)' }));
 
-    await waitFor(() => expect(shown.update).toHaveBeenCalledWith(expect.objectContaining({
-      id: 'warning-toast',
-      title: "Action applied; the list's report item was not marked handled",
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: SERIES,
       description: expect.stringContaining('Video age restricted; thumbnail NOT age restricted'),
       variant: 'destructive',
     })));
+    await new Promise((r) => setTimeout(r, 30));
     expect(toast).toHaveBeenCalledTimes(1);
   });
 
@@ -2307,12 +2301,10 @@ describe('EventActions inside a list item', () => {
   it.each([
     ['Unblock Media', { isBlocked: true, isRestricted: false, action: 'PERMANENT_BAN' }, 'SAFE', 'Media unblocked'],
     ['Unblock thumbnail (1)', { isBlocked: false, isRestricted: false, action: 'SAFE' }, 'PERMANENT_BAN', 'Thumbnail unblocked'],
-  ] as const)("adds a failed address write to %s's own toast instead of replacing it", async (button, video, thumbAction, title) => {
+  ] as const)("shows %s's toast once, carrying a failed address write", async (button, video, thumbAction, title) => {
     const VIDEO_HASH = 'b1'.repeat(32);
     const THUMB_HASH = 'b2'.repeat(32);
     api.logDecision.mockResolvedValueOnce(undefined).mockImplementationOnce(slowFailure);
-    const shown = openToast();
-    toast.mockReturnValueOnce(shown);
     renderWithProvider(
       <EventActions eventId="event-1" pubkey={'a'.repeat(64)} mediaHashes={[VIDEO_HASH]} thumbnailHashes={[THUMB_HASH]}
         hasBlockedMedia={video.isBlocked} seriesAddress={ADDR}
@@ -2324,49 +2316,70 @@ describe('EventActions inside a list item', () => {
 
     fireEvent.click(screen.getByRole('button', { name: button }));
 
-    await waitFor(() => expect(shown.update).toHaveBeenCalledWith(expect.objectContaining({
-      id: 'action-toast',
-      title: "Action applied; the list's report item was not marked handled",
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: SERIES,
       description: expect.stringContaining(title),
     })));
+    await new Promise((r) => setTimeout(r, 30));
     expect(toast).toHaveBeenCalledTimes(1);
   });
 
-  // The app shows one toast at a time and only changes one in place when it is a
-  // warning (Ban's "review state not recorded"), so that is the toast that can
-  // still be open when both audit writes fail.
-  it('says both when the audit write and the address write fail, in the warning toast', async () => {
+  it('says both in the warning toast when the audit write and the address write fail', async () => {
     api.hideEvent.mockResolvedValue({ success: true, recorded: false });
     api.logDecision.mockImplementation(slowFailure);
-    const shown = openToast();
-    toast.mockReturnValueOnce(shown);
     renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} />);
 
     fireEvent.click(screen.getByRole('button', { name: /Ban Event/i }));
 
-    // The audit failure changed the warning first; the last word is the address
-    // failure, which keeps the warning, its severity and the audit failure.
-    await waitFor(() => expect(shown.update).toHaveBeenLastCalledWith({
-      id: 'action-toast',
-      title: "Action applied; the list's report item was not marked handled",
+    await waitFor(() => expect(toast).toHaveBeenCalledWith({
+      title: SERIES,
       description: 'Event banned; review state not recorded. Audit log not recorded',
       variant: 'destructive',
     }));
+    await new Promise((r) => setTimeout(r, 30));
     expect(toast).toHaveBeenCalledTimes(1);
   });
 
-  it('says both on a toast of its own once the action toast is closed', async () => {
+  it('says both in one toast when the audit write and the address write fail', async () => {
     api.logDecision.mockImplementation(slowFailure);
-    toastsOnScreen.value = [{ id: 'action-toast', open: false }];
-    toast.mockReturnValueOnce({ id: 'action-toast', update: vi.fn(), dismiss: vi.fn() });
     renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} seriesAddress={ADDR} />);
 
     fireEvent.click(screen.getByRole('button', { name: /Ban Event/i }));
 
-    await waitFor(() => expect(toast).toHaveBeenLastCalledWith({
-      title: "Action applied; the list's report item was not marked handled",
-      description: 'Audit log not recorded',
+    await waitFor(() => expect(toast).toHaveBeenCalledWith({
+      title: SERIES,
+      description: 'Event banned from relay. Audit log not recorded',
     }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(toast).toHaveBeenCalledTimes(1);
+  });
+
+  // Delete Event & Media writes the delete's own row, then the whole action's,
+  // then the address. A failure of the first, landing last, must not take the
+  // address failure off the toast.
+  it('keeps a failed address write on a partial Delete Event & Media when the first audit write fails last', async () => {
+    api.deleteMedia.mockRejectedValue(new Error('moderation down'));
+    api.logDecision.mockImplementation((p: { targetType: string; action: string }) => {
+      if (p.targetType === 'address') return Promise.reject(new Error('address down'));
+      if (p.action === 'delete_event') return new Promise((_, reject) => setTimeout(() => reject(new Error('late')), 40));
+      return Promise.resolve();
+    });
+    const handle = { id: 'action-toast', update: vi.fn(), dismiss: vi.fn() };
+    toastsOnScreen.value = [{ id: 'action-toast', open: true }];
+    toast.mockReturnValue(handle);
+    renderWithProvider(<EventActions eventId="event-1" pubkey={'a'.repeat(64)} mediaHashes={['video']} seriesAddress={ADDR} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Event & Media' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm Delete' }));
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: SERIES,
+      description: 'Partially completed. Event was deleted but media deletion failed: moderation down; audit log not recorded',
+      variant: 'destructive',
+    })));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(handle.update).not.toHaveBeenCalled();
   });
 
   // The address row is what marks the list's item handled, so an action is done

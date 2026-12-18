@@ -307,18 +307,73 @@ describe('ReportDetail inside a list item', () => {
     await waitFor(() => expect(onDismiss).toHaveBeenCalledTimes(1));
   });
 
-  it('still closes the pane when the address write fails, with the warning as the last toast', async () => {
-    api.logDecision.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('down'));
+  it('closes the pane only once the address write has failed, with its warning already shown', async () => {
+    let failAddress!: () => void;
+    api.logDecision
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => new Promise<void>((_, reject) => { failAddress = () => reject(new Error('down')); }));
+    // What was on screen when the pane closed.
+    let lastToastAtClose: unknown;
+    const onDismiss = vi.fn(() => { lastToastAtClose = toast.mock.calls.at(-1)?.[0]; });
+    renderDetail({ onDismiss });
+
+    dismiss();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    await act(async () => { failAddress(); });
+
+    await waitFor(() => expect(onDismiss).toHaveBeenCalledTimes(1));
+    expect(lastToastAtClose).toEqual({
+      title: "Action applied; the list's report item was not marked handled",
+      description: 'Marked as false positive. A resolution label has been created',
+    });
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to mark as reviewed' }));
+  });
+
+  it('does not close another report the moderator opened while the address write ran', async () => {
+    let settleAddress!: () => void;
+    api.logDecision
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { settleAddress = resolve; }));
+    const onDismiss = vi.fn();
+    const { rerender } = renderDetail({ onDismiss });
+
+    dismiss();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    rerender({ onDismiss, report: { ...REPORT, id: '9'.repeat(64) } });
+    await act(async () => { settleAddress(); });
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(onDismiss).not.toHaveBeenCalled();
+  });
+
+  // A visibility warning keeps the pane open, but Dismiss is still running
+  // until its writes settle, and says so once, with what happened to them.
+  it('with a visibility warning, keeps Dismiss running until the address write settles, then shows one toast', async () => {
+    api.markAsReviewed.mockResolvedValue({ recorded: true, reconciled: false });
+    let settleAddress!: () => void;
+    api.logDecision
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { settleAddress = resolve; }));
     const onDismiss = vi.fn();
     renderDetail({ onDismiss });
 
     dismiss();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByRole('button', { name: 'Dismiss Report' })).toBeDisabled();
 
-    await waitFor(() => expect(onDismiss).toHaveBeenCalledTimes(1));
-    expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({
-      title: "Action applied; the list's report item was not marked handled",
+    await act(async () => { settleAddress(); });
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Dismiss Report' })).toBeEnabled());
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Resolution saved; visibility needs attention',
+      variant: 'destructive',
     }));
-    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: 'Failed to mark as reviewed' }));
+    expect(onDismiss).not.toHaveBeenCalled();
   });
 
   it("adds a failed address write to Dismiss's own toast instead of replacing it", async () => {
@@ -358,6 +413,8 @@ describe('ReportDetail inside a list item', () => {
       title: "Action applied; the list's report item was not marked handled",
       description: 'Marked as false positive. A resolution label has been created; audit log not recorded',
     }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(toast).toHaveBeenCalledTimes(1);
   });
 
   it("keeps Dismiss's own toast when only the version write fails", async () => {
@@ -370,6 +427,8 @@ describe('ReportDetail inside a list item', () => {
       title: 'Marked as false positive',
       description: 'A resolution label has been created; audit log not recorded',
     }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(toast).toHaveBeenCalledTimes(1);
   });
 
   it('without a list address, Dismiss writes only the version decision', async () => {
@@ -952,6 +1011,26 @@ describe("ReportDetail: a delete from the account's card keeps its Undo", () => 
     toast.mockImplementation((arg: { title?: string }) => (arg.title === 'Event deleted' ? handle : { id: 'other', update: vi.fn(), dismiss: vi.fn() }));
     return handle;
   };
+
+  // handleActionComplete refreshes the queue, which must not read the item
+  // before its address row exists.
+  it('reports the delete done only once the address write has settled', async () => {
+    let settleAddress!: () => void;
+    api.logDecision
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { settleAddress = resolve; }));
+    shownDelete();
+    const { invalidate } = renderDetail();
+    const completed = () => invalidate.mock.calls.some(([f]) => f?.queryKey?.[0] === 'linked-tickets');
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(completed()).toBe(false);
+
+    await act(async () => { settleAddress(); });
+    await waitFor(() => expect(completed()).toBe(true));
+  });
 
   it("adds a failed address write to the delete's toast, which keeps its Undo", async () => {
     api.logDecision.mockResolvedValueOnce(undefined).mockImplementationOnce(slowFailure);

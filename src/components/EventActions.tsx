@@ -59,10 +59,11 @@ interface ShownToast {
    */
   auditSeparate?: boolean;
   /**
-   * The writes that end in the list's address write, while they run. They never
-   * reject. The action reports done only once they have settled.
+   * Inside a list's report item, every audit write the action started. They
+   * never reject. The toast waits for all of them, so it shows once and carries
+   * whatever failed, and the action reports done only after it.
    */
-  listWrite?: Promise<void>;
+  writes?: Promise<void>[];
 }
 
 interface EventActionsProps {
@@ -393,22 +394,25 @@ export function EventActions({
   // click: Delete Event & Media logs the delete and then the whole action, and
   // the list's item is marked handled once, by the whole action. On a list
   // version there is no address write at all (listVersion).
-  // Where there is an address write, the writes go on the holder (listWrite),
-  // so the action reports done only once that write has settled (each write is
-  // bounded by the API timeout).
+  // Inside a list's report item (not on a list version), the writes go on the
+  // holder (`writes`): the toast waits for them, so every failure lands on it
+  // before it shows, and the action reports done only after that (each write is
+  // bounded by the API timeout). An audit failure then joins the toast even for
+  // the actions that otherwise give it a toast of its own (auditSeparate).
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
     shown?: ShownToast,
     { recordOnList = true }: { recordOnList?: boolean } = {},
   ) => {
-    const listAddress = recordOnList && !listVersion ? seriesAddress : undefined;
+    const inList = !!seriesAddress && !listVersion;
+    const listAddress = inList && recordOnList ? seriesAddress : undefined;
     // Started from a resolved promise so that even a synchronous throw lands in
     // the handler below rather than failing the action.
     const writes = Promise.resolve().then(() => act.logDecision(params))
       .then(() => true, (e) => {
         console.warn('[EventActions] audit log failed', e);
-        if (shown && !shown.handle && !shown.auditSeparate) {
+        if (shown && !shown.handle && (!shown.auditSeparate || inList)) {
           shown.auditFailed = true;
           return false;
         }
@@ -444,7 +448,7 @@ export function EventActions({
         }
       })
       .catch((e) => console.warn('[EventActions] audit refresh failed', e));
-    if (listAddress && shown) shown.listWrite = writes;
+    if (inList && shown) (shown.writes ??= []).push(writes);
   };
 
   // The address write failed. The app shows one toast at a time, so this joins
@@ -482,10 +486,10 @@ export function EventActions({
     }
   };
 
-  // Inside a list item, done only once the address write has settled (listWrite).
+  // Inside a list item, the toast and done wait for the action's writes.
   const showDone = async (shown: ShownToast) => {
+    if (shown.writes) await Promise.all(shown.writes);
     showToastFor(shown);
-    if (shown.listWrite) await shown.listWrite;
     onActionComplete?.();
   };
 
@@ -510,10 +514,10 @@ export function EventActions({
       return shown;
     },
     onSuccess: async (shown, bannedId) => {
-      // A failure of the list write before this shows goes on this toast.
+      // Inside a list item the toast waits for the writes, and carries a failure.
+      if (shown.writes) await Promise.all(shown.writes);
       showToastFor(shown);
       onEventBanned?.(bannedId);
-      if (shown.listWrite) await shown.listWrite;
       onActionComplete?.();
     },
     onError: (error: Error) => {
@@ -547,9 +551,9 @@ export function EventActions({
       return shown;
     },
     onSuccess: async (shown, restoredId) => {
+      if (shown.writes) await Promise.all(shown.writes);
       showToastFor(shown);
       onEventRestored?.(restoredId);
-      if (shown.listWrite) await shown.listWrite;
       onActionComplete?.();
     },
     onError: (error: Error) => {
@@ -574,9 +578,9 @@ export function EventActions({
       return shown;
     },
     onSuccess: async (shown, bannedId) => {
+      if (shown.writes) await Promise.all(shown.writes);
       showToastFor(shown);
       onEventBanned?.(bannedId);
-      if (shown.listWrite) await shown.listWrite;
       onActionComplete?.();
     },
     onError: (error: Error) => {
