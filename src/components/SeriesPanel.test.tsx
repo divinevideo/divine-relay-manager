@@ -156,6 +156,20 @@ describe('SeriesPanel', () => {
     expect(actionProps.calls.at(-1)?.isEventBanned).toBeNull();
   });
 
+  // A refresh that failed keeps the last list, which can predate a restore: its
+  // "banned" is not confirmed, so the row neither says Banned nor offers only
+  // Restore (EventActions keeps Ban and Delete for an unknown status).
+  it('says ban status is unknown, not Banned, when a refresh failed and kept an older list naming the video', () => {
+    banned.value = { isError: true, data: [{ id: '1'.repeat(64) }] };
+    seriesState.value = ready(seriesVersion(), [{ event: video('1', LIST_AUTHOR, 'Pilot'), address: addr(LIST_AUTHOR, '1') }]);
+    renderPanel();
+    const row = screen.getByRole('listitem');
+    expect(row).toHaveTextContent('Ban status unknown');
+    expect(row).not.toHaveTextContent('Banned');
+    fireEvent.click(screen.getByRole('button', { name: /Pilot/ }));
+    expect(actionProps.calls.at(-1)?.isEventBanned).toBeNull();
+  });
+
   it("offers no actions for an episode the relay didn't return, and never says it isn't banned", () => {
     // Fails if a null event renders EventActions or a "not banned" state.
     seriesState.value = ready(seriesVersion(), [{ event: null, address: addr(LIST_AUTHOR, '1') }]);

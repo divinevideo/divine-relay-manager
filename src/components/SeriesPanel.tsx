@@ -161,7 +161,9 @@ function EpisodeRow({
   }
 
   const eventId = event.id.toLowerCase();
-  const banned = listMembership(bannedEvents, (e) => e.id.toLowerCase() === eventId);
+  // A list whose refresh failed confirms nothing: its "banned" can predate a
+  // restore, so the row reads unknown, as the report pane's actions do.
+  const banned = bannedEvents.isError ? null : listMembership(bannedEvents, (e) => e.id.toLowerCase() === eventId);
   const title = extractEventTitle(event) || 'Untitled video';
 
   return (
