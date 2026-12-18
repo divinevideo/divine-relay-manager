@@ -116,6 +116,14 @@ describe('AccountHistory', () => {
     expect(await screen.findByText('Messages to this account could not be loaded.')).toBeInTheDocument();
   });
 
+  it('says both reads failed when the decisions and the messages both could not be loaded', async () => {
+    getDecisions.mockRejectedValue(new Error('down'));
+    getAccountNotices.mockRejectedValue(new Error('down'));
+    show(PUBKEY);
+    expect(await screen.findByText('Messages to this account could not be loaded.')).toBeInTheDocument();
+    expect(screen.getByText('Actions on this account could not be loaded.')).toBeInTheDocument();
+  });
+
   it('does not claim a messages failure while the decisions are still loading', async () => {
     getDecisions.mockReturnValue(new Promise(() => {}));
     getAccountNotices.mockRejectedValue(new Error('down'));
