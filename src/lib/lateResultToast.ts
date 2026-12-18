@@ -10,11 +10,6 @@ interface ResultToast {
   variant?: 'default' | 'destructive';
   /** Shown only in the result's own toast, such as "Verifying...", which a later toast follows up. */
   standaloneText?: string;
-  /**
-   * What to add to another toast instead of the title and description, for a
-   * second result (a check) whose notes the action's first result added already.
-   */
-  appended?: { title: string; description?: string };
 }
 
 /**
@@ -29,12 +24,12 @@ interface ResultToast {
  * post: a warning added to another post's toast says so.
  */
 export function showLateResult(
-  toast: (props: Omit<ResultToast, 'standaloneText' | 'appended'>) => unknown,
+  toast: (props: Omit<ResultToast, 'standaloneText'>) => unknown,
   eventId: string,
   result: ResultToast,
   warning: boolean,
 ): void {
-  const { standaloneText, appended, ...shown } = result;
+  const { standaloneText, ...shown } = result;
   const open = getToasts().find((t) => t.open && t.action);
   if (!open) {
     toast({ ...shown, description: [shown.description, standaloneText].filter(Boolean).join(' ') || undefined });
@@ -45,8 +40,7 @@ export function showLateResult(
   // toast carries an action, and its description is text.
   const openPost = isValidElement<Record<string, unknown>>(open.action) ? open.action.props['data-event-id'] : undefined;
   const about = openPost === eventId ? '' : 'Another post: ';
-  const added = appended ?? shown;
   updateToast(open.id, {
-    description: [open.description, `${about}${added.title}.`, added.description].filter(Boolean).join(' '),
+    description: [open.description, `${about}${shown.title}.`, shown.description].filter(Boolean).join(' '),
   });
 }

@@ -673,8 +673,9 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
           auditRecorded = false;
           console.warn('[EventDetail] delete audit log failed', error);
         }
-        // This screen reports both failures, so nothing is carried on.
-        return true;
+        // Passed on even though this screen reports it: its toast can be
+        // replaced before it is seen, so a repeat beats a lost warning.
+        return earlierRecorded && auditRecorded;
       });
       return { eventId, auditRecorded, earlierRecorded: earlierRowsRecorded };
     },
@@ -703,17 +704,14 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
               ? 'Event deletion verified - no longer accessible on relay'
               : 'Warning: Event may still be accessible on relay',
         });
-        const checked = verified ? "Deletion Verified" : "Verification Warning";
-        const found = verified
-          ? "Event is confirmed deleted from relay"
-          : "Event may still be accessible - check relay manually";
-        // A missing audit row was already reported with "Event deleted", so
-        // added to another toast, the check leaves that note out.
+        // The first toast may be replaced before it is seen (one toast at a
+        // time), so the check repeats the audit notes rather than lose them.
         showLateResult(toast, eventId, {
-          title: withAuditNote(checked, auditRecorded, earlierRecorded),
-          description: found,
+          title: withAuditNote(verified ? "Deletion Verified" : "Verification Warning", auditRecorded, earlierRecorded),
+          description: verified
+            ? "Event is confirmed deleted from relay"
+            : "Event may still be accessible - check relay manually",
           variant: verified ? "default" : "destructive",
-          appended: { title: checked, description: found },
         }, verified !== true);
       } catch {
         setVerificationResult({
@@ -819,8 +817,9 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
           auditRecorded = false;
           console.warn('[EventDetail] restore audit log failed', error);
         }
-        // This screen reports both failures, so nothing is carried on.
-        return true;
+        // Passed on even though this screen reports it: its toast can be
+        // replaced before it is seen, so a repeat beats a lost warning.
+        return earlierRecorded && auditRecorded;
       });
       return {
         eventId,

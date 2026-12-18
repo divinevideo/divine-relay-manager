@@ -633,9 +633,10 @@ describe('EventDetail late results (#182)', () => {
     }));
   });
 
-  // A failure this screen reports is not carried on, or the next action on
-  // the post would report it again.
-  it.each(['delete', 'restore'] as const)("a %s's reported audit failure is not carried to the next write on the post", async (action) => {
+  // "Repeat rather than lose": the toast that reports a failure can be
+  // replaced before it is seen (one toast at a time), so the failure is still
+  // passed to the next write on the post, whose result shows it again.
+  it.each(['delete', 'restore'] as const)("a %s passes its audit failure to the next write on the post", async (action) => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
     let failRow!: () => void;
     api.logDecision.mockReturnValue(new Promise<void>((_resolve, reject) => {
@@ -653,29 +654,33 @@ describe('EventDetail late results (#182)', () => {
     });
     await act(async () => { await next; });
 
-    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
-      title: `Event ${action === 'delete' ? 'deleted' : 'restored'}; audit log not recorded`,
-    }));
-    expect(carried).toBe(true);
+    expect(carried).toBe(false);
   });
 
-  // One toast never shows the same note twice.
-  it('a failed check after an added delete warning adds only the check', async () => {
+  // The first warning can be replaced before it is seen, so a failed check
+  // added to another toast repeats the audit note.
+  it("a failed check keeps the delete's audit note when its first warning was replaced", async () => {
     const store = await vi.importActual<typeof import('@/hooks/useToast')>('@/hooks/useToast');
     getToasts.mockImplementation(store.getToasts);
     updateToast.mockImplementation(store.updateToast);
     toast.mockImplementation(store.toast);
     try {
-      act(() => { store.toast({ title: 'Event deleted', description: 'Removed.', action: <button data-event-id={'6'.repeat(64)} /> }); });
       api.logDecision.mockRejectedValue(new Error('D1 unavailable'));
-      api.verifyEventDeleted.mockResolvedValue(false);
+      let answerCheck!: (found: boolean) => void;
+      api.verifyEventDeleted.mockReturnValue(new Promise<boolean>((resolve) => { answerCheck = resolve; }));
+      modStatus.isEventGone = false;
+      renderDetail();
+      await banTheEvent();
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event deleted; audit log not recorded' })));
 
-      await run('delete');
+      // Another post's delete toast takes the only slot before this one is seen.
+      act(() => { store.toast({ title: 'Event deleted', description: 'Removed.', action: <button data-event-id={'6'.repeat(64)} /> }); });
+      await act(async () => { answerCheck(false); });
 
       expect(store.getToasts().filter((t) => t.open)).toEqual([expect.objectContaining({
         title: 'Event deleted',
-        description: 'Removed. Another post: Event deleted; audit log not recorded. '
-          + 'Another post: Verification Warning. Event may still be accessible - check relay manually',
+        description: 'Removed. Another post: Verification Warning; audit log not recorded. '
+          + 'Event may still be accessible - check relay manually',
       })]);
     } finally {
       toast.mockReset();
