@@ -730,7 +730,7 @@ export function EventsList({ relayUrl }: EventsListProps) {
       return { eventId, action, recorded: applied.recorded, reconciled: applied.reconciled, auditRecorded };
     },
     onSuccess: async ({ eventId, action, recorded, reconciled, auditRecorded }) => {
-      invalidateDecisionReads(queryClient);
+      void invalidateDecisionReads(queryClient);
       void invalidateBannedEvents(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events', relayUrl] });
       toast({

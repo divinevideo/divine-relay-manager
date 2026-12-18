@@ -57,7 +57,7 @@ import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useAppContext } from "@/hooks/useAppContext";
 import { historyCount } from "@/lib/historyCount";
 import { overflowLine } from "@/lib/overflowLine";
-import { invalidateResolutionState } from "@/lib/queueInvalidation";
+import { invalidateDecisionReads, invalidateResolutionState } from "@/lib/queueInvalidation";
 import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
@@ -181,12 +181,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
     // the catch below rather than failing the action.
     Promise.resolve().then(() => act.logDecision(params))
       .then(() => {
-        queryClient.invalidateQueries({ queryKey: ['decisions'] });
-        // The queue reads its resolved set from the resolution-state
-        // projection, not the decision log, and the worker filters both
-        // report feeds by the same decisions, so all of them need refreshing
-        // or the target stays listed until the next poll.
-        invalidateResolutionState(queryClient);
+        void invalidateDecisionReads(queryClient);
         return true;
       })
       .catch((e) => {
@@ -808,8 +803,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // Content identifies itself so the pane can refresh banned-event reads.
   const handleActionComplete = (change?: UserActionChange) => {
     queryClient.invalidateQueries({ queryKey: ['banned-users'] });
-    queryClient.invalidateQueries({ queryKey: ['decisions'] });
-    invalidateResolutionState(queryClient);
+    void invalidateDecisionReads(queryClient);
     queryClient.invalidateQueries({ queryKey: ['media-status'] });
     // Reflect any ticket the action auto-closed so the panel flips to "Closed ✓".
     queryClient.invalidateQueries({ queryKey: ['linked-tickets'] });

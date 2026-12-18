@@ -601,7 +601,7 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       return { pubkey, outcome, auditRecorded };
     },
     onSuccess: async ({ pubkey, outcome, auditRecorded }) => {
-      invalidateDecisionReads(queryClient);
+      void invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['banned-users'] });
       // Re-reads the account lists itself, from after the action.
       moderationStatus.recheckAfterAction();
@@ -668,7 +668,7 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       return { eventId, auditRecorded };
     },
     onSuccess: async ({ eventId, auditRecorded }) => {
-      invalidateDecisionReads(queryClient);
+      void invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events'] });
       moderationStatus.recheckAfterContentAction();
       toast({ title: withAuditNote("Event deleted", auditRecorded), description: "Verifying..." });
@@ -739,7 +739,7 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       return { pubkey, auditRecorded };
     },
     onSuccess: async ({ pubkey, auditRecorded }) => {
-      invalidateDecisionReads(queryClient);
+      void invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['banned-users'] });
       // Re-reads the account lists itself, from after the action.
       moderationStatus.recheckAfterAction();
@@ -802,7 +802,7 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       };
     },
     onSuccess: async ({ recorded, reconciled, auditRecorded }) => {
-      invalidateDecisionReads(queryClient);
+      void invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events'] });
       moderationStatus.recheckAfterContentAction();
       toast(recorded && reconciled
