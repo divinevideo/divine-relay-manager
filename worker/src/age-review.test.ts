@@ -1641,8 +1641,9 @@ describe('handleParentContact', () => {
     vi.useRealTimers();
   });
 
-  it('saves email and pauses clock for age_13_15 case', async () => {
+  it('saves email and pauses clock for a claimed 16+ case', async () => {
     const c = makeCase({
+      suspected_age_band: 'age_16_plus_claimed',
       state: 'restricted_pending_user_response',
       deadline_at: '2026-08-25T12:00:00.000Z',
       version: 7,
@@ -1681,7 +1682,7 @@ describe('handleParentContact', () => {
     );
   });
 
-  it('rejects request for under_13 case', async () => {
+  it('gives a case that is not a claimed 16+ account the route\'s 410', async () => {
     const c = makeCase({ suspected_age_band: 'under_13', state: 'restricted_pending_user_response' });
     const db = createMockDb([c]);
     db.prepare.mockImplementation((sql: string) => ({
@@ -1697,9 +1698,8 @@ describe('handleParentContact', () => {
       body: JSON.stringify({ email: 'parent@example.com' }),
     });
     const res = await handleParentContact(req, 'case-1', c.pubkey, makeEnv(db), corsHeaders);
-    expect(res.status).toBe(400);
-    const body = await res.json() as { error: string };
-    expect(body.error).toContain('Under-13');
+    expect(res.status).toBe(410);
+    expect(await res.json()).toMatchObject({ code: 'greenlight_retired' });
   });
 
   it('rejects wrong pubkey (cannot access another user case)', async () => {
@@ -1721,7 +1721,7 @@ describe('handleParentContact', () => {
   });
 
   it('rejects closed case', async () => {
-    const c = makeCase({ state: 'denied_closed' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'denied_closed' });
     const db = createMockDb([c]);
     db.prepare.mockImplementation((sql: string) => ({
       bind: vi.fn().mockReturnValue({
@@ -1742,7 +1742,7 @@ describe('handleParentContact', () => {
   });
 
   it('rejects parent contact from invalid state (open_reported)', async () => {
-    const c = makeCase({ state: 'open_reported' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'open_reported' });
     const db = createMockDb([c]);
     db.prepare.mockImplementation((sql: string) => ({
       bind: vi.fn().mockReturnValue({
@@ -1764,7 +1764,7 @@ describe('handleParentContact', () => {
   });
 
   it('rejects invalid email', async () => {
-    const c = makeCase({ state: 'restricted_pending_user_response' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response' });
     const db = createMockDb([c]);
     db.prepare.mockImplementation((sql: string) => ({
       bind: vi.fn().mockReturnValue({
@@ -2941,7 +2941,7 @@ describe('parent contact record', () => {
   // address is the join key and is safe there; the handle is not, until the
   // parent has replied.
   it('names the contact by address alone at attach time, never by handle', async () => {
-    const c = makeCase({ state: 'restricted_pending_user_response', account_name: 'Some One' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response', account_name: 'Some One' });
     const mockFetch = makeZendeskFetch();
     vi.stubGlobal('fetch', mockFetch);
 
@@ -2959,7 +2959,7 @@ describe('parent contact record', () => {
   });
 
   it('writes the identity block to the contact notes', async () => {
-    const c = makeCase({ state: 'restricted_pending_user_response', account_name: 'Some One' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response', account_name: 'Some One' });
     const mockFetch = makeZendeskFetch();
     vi.stubGlobal('fetch', mockFetch);
 
@@ -2976,7 +2976,7 @@ describe('parent contact record', () => {
 
   // notes is a single free-text field an agent may already have written in.
   it('appends to existing contact notes rather than clobbering them', async () => {
-    const c = makeCase({ state: 'restricted_pending_user_response', account_name: 'Some One' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response', account_name: 'Some One' });
     const mockFetch = makeZendeskFetch('Spoke to this parent on the phone 2026-08-01.');
     vi.stubGlobal('fetch', mockFetch);
 
@@ -2995,7 +2995,7 @@ describe('parent contact record', () => {
   // this function throws -- so assert the failure was contained at the contact
   // write itself, and that the ticket the parent was mailed still got recorded.
   it('contains a contact-write failure without disturbing the outreach', async () => {
-    const c = makeCase({ state: 'restricted_pending_user_response', account_name: 'Some One' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response', account_name: 'Some One' });
     const db = makeParentDb(c);
     const mockFetch = vi.fn().mockImplementation((url: string) => {
       if (url.includes('/users/')) return Promise.reject(new Error('Zendesk user API down'));
@@ -3031,7 +3031,7 @@ describe('parent contact record', () => {
     ['contact read', 'GET'],
     ['contact write', 'PUT'],
   ])('surfaces a rejected %s rather than failing silently', async (_label, failingMethod) => {
-    const c = makeCase({ state: 'restricted_pending_user_response', account_name: 'Some One' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response', account_name: 'Some One' });
     const mockFetch = vi.fn().mockImplementation((url: string, init?: { method?: string }) => {
       const method = init?.method ?? 'GET';
       if (url.includes('/users/') && method === failingMethod) {
@@ -3075,7 +3075,7 @@ describe('parent contact record', () => {
     ['no requester id on the ticket', { ticket: { id: 42 } }],
     ['no requester id at all', { ticket: { id: 42, requester_id: null } }],
   ])('writes no contact notes when the ticket yields %s', async (_label, ticketBody) => {
-    const c = makeCase({ state: 'restricted_pending_user_response', account_name: 'Some One' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response', account_name: 'Some One' });
     const mockFetch = vi.fn().mockImplementation((url: string) => {
       if (url.includes('/users/')) {
         return Promise.resolve({
@@ -3094,7 +3094,7 @@ describe('parent contact record', () => {
   });
 
   it('writes no contact notes when the case has no pubkey to identify', async () => {
-    const c = makeCase({ state: 'restricted_pending_user_response', account_name: 'Some One', pubkey: '' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response', account_name: 'Some One', pubkey: '' });
     const mockFetch = makeZendeskFetch();
     vi.stubGlobal('fetch', mockFetch);
 
@@ -3104,7 +3104,7 @@ describe('parent contact record', () => {
   });
 
   it('refuses to write to a contact that is not an end user', async () => {
-    const c = makeCase({ state: 'restricted_pending_user_response', account_name: 'Some One' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response', account_name: 'Some One' });
     const mockFetch = vi.fn().mockImplementation((url: string, init?: { method?: string }) => {
       if (url.includes('/users/') && (init?.method ?? 'GET') === 'GET') {
         return Promise.resolve({
@@ -3128,7 +3128,7 @@ describe('parent contact record', () => {
   // Belt and braces on the same attack: even an end user must be the address we
   // were actually given, or the ticket's requester is not who we think.
   it('refuses to write to a contact whose email is not the parent address', async () => {
-    const c = makeCase({ state: 'restricted_pending_user_response', account_name: 'Some One' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response', account_name: 'Some One' });
     const mockFetch = vi.fn().mockImplementation((url: string, init?: { method?: string }) => {
       if (url.includes('/users/') && (init?.method ?? 'GET') === 'GET') {
         return Promise.resolve({
@@ -3188,7 +3188,7 @@ describe('parent contact record', () => {
 
 describe('handleParentContact Zendesk integration', () => {
   it('creates Zendesk ticket on parent email submission', async () => {
-    const c = makeCase({ state: 'restricted_pending_user_response' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response' });
     const runMock = vi.fn().mockResolvedValue({ meta: { changes: 1 } });
     const db = {
       prepare: vi.fn().mockImplementation((sql: string) => ({
@@ -3237,7 +3237,7 @@ describe('handleParentContact Zendesk integration', () => {
   });
 
   it('succeeds even when Zendesk ticket creation fails', async () => {
-    const c = makeCase({ state: 'restricted_pending_user_response' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response' });
     const db = {
       prepare: vi.fn().mockImplementation((sql: string) => ({
         bind: vi.fn().mockReturnValue({
@@ -3273,7 +3273,7 @@ describe('handleParentContact Zendesk integration', () => {
   });
 
   it('skips Zendesk when credentials missing', async () => {
-    const c = makeCase({ state: 'restricted_pending_user_response' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response' });
     const db = {
       prepare: vi.fn().mockImplementation((sql: string) => ({
         bind: vi.fn().mockReturnValue({
@@ -3302,7 +3302,7 @@ describe('handleParentContact Zendesk integration', () => {
   });
 
   it('updates existing Zendesk ticket when case already has a zendesk_ticket_id', async () => {
-    const c = makeCase({ state: 'restricted_pending_user_response', zendesk_ticket_id: 99 });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response', zendesk_ticket_id: 99 });
     const db = {
       prepare: vi.fn().mockImplementation((sql: string) => ({
         bind: vi.fn().mockReturnValue({
@@ -3355,6 +3355,7 @@ describe('handleParentContact Zendesk integration', () => {
   // it was previously reachable only through a test whose mock aborted it.
   it('attaches identity on the existing-ticket branch without leaking a handle', async () => {
     const c = makeCase({
+      suspected_age_band: 'age_16_plus_claimed',
       state: 'restricted_pending_user_response',
       zendesk_ticket_id: 99,
       account_name: 'Some One',
@@ -3418,7 +3419,7 @@ describe('handleParentContact Zendesk integration', () => {
   });
 
   it('sends the outreach as html_body so Zendesk renders it as rich mail', async () => {
-    const c = makeCase({ state: 'restricted_pending_user_response' });
+    const c = makeCase({ suspected_age_band: 'age_16_plus_claimed', state: 'restricted_pending_user_response' });
     const db = {
       prepare: vi.fn().mockImplementation((sql: string) => ({
         bind: vi.fn().mockReturnValue({

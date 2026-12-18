@@ -52,6 +52,7 @@ import {
 import { digestProvisioningFingerprint, findProvisioningTombstone, resolveTombstoneKey } from './retention';
 import { errorNameOnly } from './error-name';
 import { noteClaimedModerator } from './moderator-identity';
+import { greenlightRetiredResponse } from './greenlight-retired';
 import {
   parseConsentMultipart,
   trackConsentObject,
@@ -1565,10 +1566,11 @@ export async function handleGetModerationStatus(
 }
 
 // Since Divine Greenlight was retired (2026-12-15), index.ts routes here only
-// for a case marked as a claimed 16+ account (age_16_plus_claimed). That branch
-// pauses the clock and moves the case to restricted_pending_support_email, so a
-// 16+ account holder can stop the automatic close. Every other case gets 410
-// before reaching here, so the 13-15 parental-consent branch below is unreachable.
+// for a case marked as a claimed 16+ account (age_16_plus_claimed). This pauses
+// the clock and moves the case to restricted_pending_support_email, so a 16+
+// account holder can stop the automatic close. Every other case gets 410.
+// The route checks the band on a read of its own, and a moderator can change
+// the band after that, so this handler checks it again on every read it acts on.
 export async function handleParentContact(
   request: Request,
   caseId: string,
@@ -1586,12 +1588,13 @@ export async function handleParentContact(
     return json({ success: false, error: 'Case not found' }, 404, corsHeaders);
   }
 
-  if (TERMINAL_STATES.includes(activeCase.state as AgeReviewState)) {
-    return json({ success: false, error: 'Case is already closed' }, 400, corsHeaders);
+  // The same answer the route gives a case that is not a claimed 16+ account.
+  if (activeCase.suspected_age_band !== 'age_16_plus_claimed') {
+    return greenlightRetiredResponse(corsHeaders);
   }
 
-  if (activeCase.suspected_age_band === 'under_13') {
-    return json({ success: false, error: 'Under-13 cases require support review only' }, 400, corsHeaders);
+  if (TERMINAL_STATES.includes(activeCase.state as AgeReviewState)) {
+    return json({ success: false, error: 'Case is already closed' }, 400, corsHeaders);
   }
 
   const body = await request.json() as { email?: string };
@@ -1602,13 +1605,9 @@ export async function handleParentContact(
     return json({ success: false, error: 'Invalid email format' }, 400, corsHeaders);
   }
 
-  // Validate state transition before modifying the case
-  const canTakeContact = (c: AgeReviewCase) => {
-    const targetState: AgeReviewState = c.suspected_age_band === 'age_13_15'
-      ? 'restricted_pending_parental_consent'
-      : 'restricted_pending_support_email';
-    return VALID_TRANSITIONS[c.state as AgeReviewState]?.includes(targetState) ?? false;
-  };
+  // Validate the band and the state transition before modifying the case
+  const canTakeContact = (c: AgeReviewCase) => c.suspected_age_band === 'age_16_plus_claimed'
+    && (VALID_TRANSITIONS[c.state as AgeReviewState]?.includes('restricted_pending_support_email') ?? false);
   if (!canTakeContact(activeCase)) {
     return json({
       success: false,
@@ -1623,13 +1622,14 @@ export async function handleParentContact(
   //
   // Compare-and-swap on the version we read: without it, a moderator who
   // cleared or denied the case after our read would see it put back under
-  // restriction. On a miss, re-read once and re-check, like the consent and
-  // parent-reply paths, so an unrelated bump does not fail the submission.
+  // restriction. On a miss, re-read once and re-check (band included), like the
+  // consent and parent-reply paths, so an unrelated bump does not fail the
+  // submission.
   let current: AgeReviewCase | null = activeCase;
   let written: AgeReviewCase | null = null;
   for (let attempt = 0; attempt < 2 && current; attempt++) {
     // A closed case has no transitions, so canTakeContact also refuses it.
-    if (attempt > 0 && (current.suspected_age_band === 'under_13' || !canTakeContact(current))) break;
+    if (attempt > 0 && !canTakeContact(current)) break;
 
     let result: D1Result;
     if (current.clock_paused) {
@@ -1637,11 +1637,7 @@ export async function handleParentContact(
       result = await env.DB.prepare(`
         UPDATE age_review_cases
         SET parent_contact_email = ?,
-            state = CASE
-              WHEN suspected_age_band = 'age_13_15' THEN 'restricted_pending_parental_consent'
-              WHEN suspected_age_band = 'age_16_plus_claimed' THEN 'restricted_pending_support_email'
-              ELSE state
-            END,
+            state = 'restricted_pending_support_email',
             updated_at = datetime('now'), version = version + 1
         WHERE id = ? AND version = ?
       `).bind(body.email, caseId, current.version).run();
@@ -1658,11 +1654,7 @@ export async function handleParentContact(
             clock_paused = 1,
             clock_paused_at = ?,
             remaining_days_when_paused = ?,
-            state = CASE
-              WHEN suspected_age_band = 'age_13_15' THEN 'restricted_pending_parental_consent'
-              WHEN suspected_age_band = 'age_16_plus_claimed' THEN 'restricted_pending_support_email'
-              ELSE state
-            END,
+            state = 'restricted_pending_support_email',
             updated_at = datetime('now'), version = version + 1
         WHERE id = ? AND version = ?
       `).bind(body.email, now.toISOString(), remainingDays, caseId, current.version).run();

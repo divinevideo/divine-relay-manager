@@ -191,6 +191,25 @@ describe('a 16+ contact whose case changes between the read and the write', () =
     return { ...env(), DB: db };
   }
 
+  // Runs `between` once, after the route's band check and before the
+  // handler's own first read of the case.
+  function racingFirstRead(between: () => Promise<unknown>) {
+    let fired = false;
+    const db = new Proxy(DB, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop);
+        if (prop !== 'prepare') return typeof value === 'function' ? value.bind(target) : value;
+        return (sql: string) => (sql.startsWith('SELECT * FROM age_review_cases WHERE id = ? AND pubkey = ?')
+          ? { bind: (...args: unknown[]) => ({ first: async () => {
+            if (!fired) { fired = true; await between(); }
+            return target.prepare(sql).bind(...args).first();
+          } }) }
+          : target.prepare(sql));
+      },
+    });
+    return { ...env(), DB: db };
+  }
+
   function contactWith(caseId: string, raceEnv: ReturnType<typeof racing>) {
     const url = `${HOST}/v1/minor-review-cases/${caseId}/parent-contact`;
     return worker.fetch(new Request(url, {
@@ -245,6 +264,42 @@ describe('a 16+ contact whose case changes between the read and the write', () =
       parent_contact_email: null,
       clock_paused: 0,
     });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  // The route admits only a claimed 16+ case, on a read of its own. A
+  // moderator moving the case to 13-15 after that check must not open the
+  // retired parental-consent branch.
+  const rebandedTo1315 = (id: string) => () => DB.prepare(
+    "UPDATE age_review_cases SET suspected_age_band = 'age_13_15', version = version + 1 WHERE id = ?",
+  ).bind(id).run();
+  const untouchedBut1315 = {
+    suspected_age_band: 'age_13_15',
+    state: 'restricted_pending_user_response',
+    parent_contact_email: null,
+    clock_paused: 0,
+  };
+
+  it('refuses a case moved to 13-15 after the route checked its band', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+
+    const res = await contactWith(id, racingFirstRead(rebandedTo1315(id)));
+
+    expect(res.status).toBe(410);
+    expect(await res.json()).toMatchObject({ code: 'greenlight_retired' });
+    expect(await row(id)).toMatchObject(untouchedBut1315);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('refuses a case moved to 13-15 between the read and the write', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+
+    const res = await contactWith(id, racing(rebandedTo1315(id)));
+
+    expect(res.status).toBe(409);
+    expect(await row(id)).toMatchObject(untouchedBut1315);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
