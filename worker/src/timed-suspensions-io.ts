@@ -7,7 +7,7 @@ import { errorNameOnly } from './error-name';
 import { getUserStatus, suspendUser, unsuspendUser } from './keycast-client';
 import { RELAY_NOT_SUSPENDED, RELAY_SUSPENSION_CHANGED, readPubkeyBan, unsuspendPubkey, unsuspendPubkeyIf } from './nip86';
 import { readSuspensionEntry } from './suspended-content';
-import type { ConditionalLift, KeycastStatusRead, KeycastStatusVersioned, NoticeOutcome, SuspensionIo } from './timed-suspensions';
+import type { AccountNoticeAction, ConditionalLift, KeycastStatusRead, KeycastStatusVersioned, NoticeOutcome, SuspensionIo } from './timed-suspensions';
 
 // getUserStatus has no default timeout (see keycast-client.ts), and the scheduler reads
 // Keycast for every due row, so one hung call must not stall the whole tick. A timeout
@@ -157,15 +157,32 @@ export function tickSuspensionIo(
   env: SuspensionIoEnv,
   notify: (signal: AbortSignal, ...args: Parameters<SuspensionIo['notify']>) => Promise<NoticeOutcome>,
   limits = { noticeMs: TICK_NOTICE_TIMEOUT_MS, keycastWriteMs: TICK_KEYCAST_WRITE_TIMEOUT_MS },
+  record?: (pubkey: string, action: AccountNoticeAction, outcome: NoticeOutcome, startedAt: string) => Promise<void>,
 ): SuspensionIo {
   // Never rejects: a timeout or a throw may have sent the message, so neither is 'not_sent'.
-  const outcome = async (...args: Parameters<SuspensionIo['notify']>): Promise<NoticeOutcome> => {
+  const send = async (...args: Parameters<SuspensionIo['notify']>): Promise<NoticeOutcome> => {
     try {
       return await withTimeLimit('restored message', limits.noticeMs, signal => notify(signal, ...args));
     } catch (error) {
       console.error('[tickSuspensionIo] message outcome unknown:', errorNameOnly(error));
       return errorNameOnly(error) === 'TimeoutError' ? 'timed_out' : 'unknown';
     }
+  };
+  // The message log is written here, not inside `notify`: withTimeLimit walks away from a send that
+  // timed out, so a write chained onto it would run unawaited after the tick moved on. Here it is
+  // awaited in the tick's own chain, with the outcome the tick itself acts on (timed_out included).
+  // A non-critical side effect: it never changes the outcome and never throws into the tick.
+  const outcome = async (...args: Parameters<SuspensionIo['notify']>): Promise<NoticeOutcome> => {
+    const startedAt = new Date().toISOString();
+    const result = await send(...args);
+    if (record) {
+      try {
+        await record(args[0], args[1], result, startedAt);
+      } catch (error) {
+        console.error('[tickSuspensionIo] message log write failed:', errorNameOnly(error));
+      }
+    }
+    return result;
   };
   return {
     ...liveSuspensionIo(env, async (...args) => (await outcome(...args)) === 'sent', outcome),

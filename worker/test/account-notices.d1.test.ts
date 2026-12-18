@@ -285,3 +285,56 @@ describe('moderator account messages are recorded', () => {
     expect(await rows()).toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Task 4: the timer's own restored messages are recorded, including one that timed out.
+// ---------------------------------------------------------------------------
+
+describe('timer account messages are recorded', () => {
+  const SET_AT = '2026-11-30T12:00:00.000Z';
+  const seedDue = () => DB.prepare(
+    `INSERT INTO timed_suspensions (pubkey, ends_at, status, set_by, set_at, version) VALUES (?, ?, 'active', NULL, ?, 1)`,
+  ).bind(TARGET, new Date(Date.now() - 60_000).toISOString(), SET_AT).run();
+  const tick = () => worker.scheduled({ scheduledTime: Date.UTC(2027, 0, 1, 14, 5) } as ScheduledEvent, env() as never,
+    { waitUntil() {} } as never);
+  const restoreNotice = async () => (await DB.prepare('SELECT restore_notice FROM timed_suspensions WHERE pubkey = ?')
+    .bind(TARGET).first<{ restore_notice: string | null }>())?.restore_notice;
+  const dueSetup = (notify: NotifyStub) =>
+    setup({ keycast: new Map([[TARGET, 'suspended']]), suspended: new Map([[TARGET, suspension('policy', SET_AT)]]) }, notify);
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    for (const table of ['account_notices', 'timed_suspensions', 'moderation_decisions', 'moderation_targets']) {
+      await DB.prepare(`DELETE FROM ${table}`).run();
+    }
+  });
+
+  it('records a sent restored message with source timer', async () => {
+    dueSetup(() => ok());
+    await seedDue();
+    await tick();
+    expect(await rows()).toEqual([{ pubkey: TARGET, kind: 'ACCOUNT_RESTORED', source: 'timer', state: 'sent' }]);
+    expect(await restoreNotice()).toBe('sent');
+  });
+
+  it('records a definite refusal as failed', async () => {
+    dueSetup(() => ok({ dm_sent: false, reason: 'Rate limited' }));
+    await seedDue();
+    await tick();
+    expect((await rows()).map(r => r.state)).toEqual(['failed']);
+    expect(await restoreNotice()).toBe('failed');
+  });
+
+  it('records one unconfirmed row when the message never answers, as the tick records it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const fake = dueSetup(() => new Promise<Response>(() => {}));
+    await seedDue();
+    const running = tick();
+    await vi.waitFor(() => expect(fake.notifyCalls).toHaveLength(1));
+    await vi.advanceTimersByTimeAsync(15_000);
+    await running;
+    expect(await rows()).toEqual([{ pubkey: TARGET, kind: 'ACCOUNT_RESTORED', source: 'timer', state: 'unconfirmed' }]);
+    expect(await restoreNotice()).toBe('unconfirmed');
+  });
+});
