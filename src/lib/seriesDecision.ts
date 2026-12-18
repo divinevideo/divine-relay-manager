@@ -87,6 +87,17 @@ export function listNotMarkedAloneToast(auditFailed: boolean): { title: string; 
   return { title: SERIES_NOT_MARKED_HANDLED, ...(auditFailed && withAuditNote({})) };
 }
 
+/** Per account, its latest list bulk job and whether that job's writes have settled. */
+export type BulkWrites = Record<string, { jobId: string; settled: boolean }>;
+
+/**
+ * Marks an account's list bulk writes settled, only while they are still the
+ * settling job's: an older job settling leaves a newer one's hold in place.
+ */
+export function settleBulkWrites(writes: BulkWrites, pubkey: string, jobId: string): BulkWrites {
+  return writes[pubkey]?.jobId === jobId ? { ...writes, [pubkey]: { jobId, settled: true } } : writes;
+}
+
 /**
  * Whether a bulk job got anywhere, whatever its status: a write landed, or a
  * file was already in the requested state (mediaSkipped, which is the job

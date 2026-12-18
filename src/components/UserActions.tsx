@@ -12,7 +12,7 @@ import { markRestored, resetAccountContentReads, runHidingAction, useRestoreEnvi
 import { banFailureToast, banSuccessNote, refreshAfterUnconfirmedBan } from '@/lib/banFeedback';
 import { invalidateResolutionState } from '@/lib/queueInvalidation';
 import { AUDIT_NOT_RECORDED, withAuditNote } from '@/lib/auditToast';
-import { bulkJobLanded, listNotMarkedToast, recordOnSeries } from '@/lib/seriesDecision';
+import { bulkJobLanded, listNotMarkedToast, recordOnSeries, settleBulkWrites, type BulkWrites } from '@/lib/seriesDecision';
 import { isTerminal, useBulkModerateJob } from '@/hooks/useBulkModerateJob';
 import { useBulkJobNotes } from '@/hooks/useBulkJobNotes';
 import { countIssues } from '../../shared/bulk-moderation';
@@ -175,7 +175,11 @@ export function UserActions({
   // that job's audit and address writes have settled. Its bulk buttons stay
   // off until they have, or a second job could start and the first one's late
   // toast replace its result. Released only by the job that set it.
-  const [bulkWrites, setBulkWrites] = useState<Record<string, { jobId: string; settled: boolean }>>({});
+  const [bulkWrites, setBulkWrites] = useState<BulkWrites>({});
+  // The jobs started from a list item, by the id their enqueue returned. A
+  // failed enqueue adds none, so the job still shown from before (a regular
+  // report's) is never taken for a list job with writes pending.
+  const listJobIds = useRef(new Set<string>());
   const navigate = useNavigate();
 
   // An under-16 report must be worked through the Age Review flow, not the
@@ -555,9 +559,7 @@ export function UserActions({
         await writes;
         const shown = accountLogged ? bulkToast : withAuditNote(bulkToast);
         toast(listNotMarked ? listNotMarkedToast(shown) : shown);
-        setBulkWrites((w) => (w[job.pubkey]?.jobId === job.jobId
-          ? { ...w, [job.pubkey]: { jobId: job.jobId, settled: true } }
-          : w));
+        setBulkWrites((w) => settleBulkWrites(w, job.pubkey, job.jobId));
       }
       onActionComplete?.(job.action === 'delete-all'
         ? { accountStatusChanged: false, action: 'delete-all' }
@@ -633,11 +635,22 @@ export function UserActions({
   // still running keep them off too (bulkWrites), from the render that shows
   // the job finished: that render comes before onComplete records the writes.
   const heldWrites = bulkWrites[pubkey];
-  const finishedListJob = !!bulkSeriesRef.current && bulkJob.job?.pubkey === pubkey && isTerminal(bulkJob.job.status)
-    ? bulkJob.job : undefined;
+  const finishedListJob = !!bulkJob.job && listJobIds.current.has(bulkJob.job.jobId)
+    && bulkJob.job.pubkey === pubkey && isTerminal(bulkJob.job.status) ? bulkJob.job : undefined;
   const bulkWritesPending = (!!heldWrites && !heldWrites.settled)
     || (!!finishedListJob && heldWrites?.jobId !== finishedListJob.jobId);
   const bulkBlocked = anyPending || bulkJob.trackingLost || bulkWritesPending;
+
+  // Starts a bulk job with the login and list taken at the click; a list job is
+  // recorded by its own id once the enqueue returns one (listJobIds).
+  const startBulkJob = async (action: 'age-gate-all' | 'delete-all') => {
+    const token = getModeratorToken();
+    const address = seriesAddress;
+    bulkActRef.current = api.asModerator(token);
+    bulkSeriesRef.current = address;
+    const { jobId } = await bulkJob.startAsync(action, undefined, token);
+    if (address) listJobIds.current.add(jobId);
+  };
 
   // A default-parameter value applies to `undefined`, not to `null`, so a caller
   // that passes an explicit null keeps it and lands here.
@@ -819,7 +832,7 @@ export function UserActions({
           <Tooltip>
             <TooltipTrigger asChild>
               <Button variant="outline" className="border-orange-500 text-orange-600 hover:bg-orange-50"
-                onClick={() => { const token = getModeratorToken(); bulkActRef.current = api.asModerator(token); bulkSeriesRef.current = seriesAddress; bulkJob.start('age-gate-all', undefined, token); }} disabled={bulkBlocked}>
+                onClick={() => { void startBulkJob('age-gate-all').catch(() => { /* the hook's onError reports it */ }); }} disabled={bulkBlocked}>
                 <ShieldAlert className="h-4 w-4 mr-1" />
                 {bulkJob.runningAction === 'age-gate-all' ? 'Restricting...' : 'Age Restrict All'}
               </Button>
@@ -839,7 +852,7 @@ export function UserActions({
             summary="This will permanently delete all events and media from this user. This cannot be undone."
             confirmLabel="Confirm Delete"
             pendingLabel="Starting..."
-            onConfirm={async () => { const token = getModeratorToken(); bulkActRef.current = api.asModerator(token); bulkSeriesRef.current = seriesAddress; await bulkJob.startAsync('delete-all', undefined, token); }}
+            onConfirm={() => startBulkJob('delete-all')}
             isPending={bulkJob.runningAction === 'delete-all'}
           />
         </>

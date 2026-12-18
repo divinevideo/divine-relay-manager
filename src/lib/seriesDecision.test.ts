@@ -3,7 +3,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import type { ModeratorApi } from '@/hooks/useAdminApi';
-import { recordOnSeries, latestHandlingAcross, listNotMarkedAloneToast, SERIES_NOT_MARKED_HANDLED, bulkJobLanded } from './seriesDecision';
+import { recordOnSeries, latestHandlingAcross, listNotMarkedAloneToast, SERIES_NOT_MARKED_HANDLED, bulkJobLanded, settleBulkWrites } from './seriesDecision';
 import { VERSION_DECISIONS_COUNT_BEFORE } from '../../shared/handling';
 
 const ADDR = '30005:' + 'a1'.repeat(32) + ':faves';
@@ -15,6 +15,26 @@ function api(logDecision: ReturnType<typeof vi.fn>) {
 // What each bulk action's counters mean (worker/src/bulk-moderate.ts): for a delete,
 // eventsProcessed counts successful bans; for a media-only action it counts the
 // videos enumerated, so only mediaProcessed (files changed) says a write landed.
+describe('settleBulkWrites', () => {
+  const A = 'a'.repeat(64);
+  const B = 'b'.repeat(64);
+
+  it("marks the account's writes settled when they are the settling job's", () => {
+    expect(settleBulkWrites({ [A]: { jobId: 'job-1', settled: false } }, A, 'job-1'))
+      .toEqual({ [A]: { jobId: 'job-1', settled: true } });
+  });
+
+  it('leaves a newer job for the same account held when an older one settles', () => {
+    const writes = { [A]: { jobId: 'job-2', settled: false } };
+    expect(settleBulkWrites(writes, A, 'job-1')).toBe(writes);
+  });
+
+  it("leaves other accounts' holds as they are", () => {
+    const writes = { [A]: { jobId: 'job-1', settled: false }, [B]: { jobId: 'job-9', settled: false } };
+    expect(settleBulkWrites(writes, A, 'job-1')[B]).toEqual({ jobId: 'job-9', settled: false });
+  });
+});
+
 describe('bulkJobLanded', () => {
   const job = (action: string, eventsProcessed: number, mediaProcessed: number) =>
     ({ action, eventsProcessed, mediaProcessed }) as Parameters<typeof bulkJobLanded>[0];

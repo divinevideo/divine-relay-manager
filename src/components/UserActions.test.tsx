@@ -2731,6 +2731,29 @@ describe('UserActions inside a list item: what the moderator is told, and in wha
       await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
     });
 
+    // The click records the list before the enqueue answers; a failed enqueue
+    // leaves the earlier, regular-report job selected, which is not a list job.
+    it('leaves them enabled when a list enqueue fails after a regular-report job finished', async () => {
+      const qc = client();
+      const ui = (address?: string) => (
+        <QueryClientProvider client={qc}>
+          <TooltipProvider><UserActions pubkey={PUBKEY} seriesAddress={address} /></TooltipProvider>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(ui());
+      startBulk(/Age Restrict All/i);
+      await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
+      await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
+
+      rerender(ui(ADDR));
+      api.bulkModerate.mockRejectedValueOnce(new Error('enqueue down'));
+      startBulk(/Age Restrict All/i);
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Bulk action failed' })));
+      await new Promise(r => setTimeout(r, 20));
+      bulkButtons().forEach((b) => expect(b).toBeEnabled());
+    });
+
     it("keeps one account's hold when another account's job finishes meanwhile", async () => {
       const OTHER_PUBKEY = 'b'.repeat(64);
       api.bulkModerate.mockResolvedValueOnce({ success: true, jobId: 'job-a' }).mockResolvedValueOnce({ success: true, jobId: 'job-b' });
