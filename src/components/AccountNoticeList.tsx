@@ -1,5 +1,5 @@
-// ABOUTME: Lists the messages sent to an account and whether each reached the person's relays.
-// ABOUTME: Wording stays at what is known: sent to relays, nothing about arrival or reading.
+// ABOUTME: Lists the messages sent to an account and whether each was sent to a relay.
+// ABOUTME: Wording stays at what is known: sent to a relay, nothing about arrival or reading.
 import type { AccountNotice } from '@/lib/adminApi';
 import { toUtcIso } from '../../shared/age-review';
 
@@ -11,7 +11,7 @@ const KIND_LABELS: Record<AccountNotice['kind'], string> = {
 };
 
 const STATE_TEXT: Record<AccountNotice['state'], string> = {
-  sent: "Sent to the person's relays",
+  sent: 'Sent to a relay',
   failed: 'Not sent: failed',
   unconfirmed: 'Unconfirmed: may have been sent',
 };

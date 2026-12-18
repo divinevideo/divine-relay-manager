@@ -72,7 +72,10 @@ vi.mock('@/hooks/useDecisionLog', () => ({
   },
 }));
 vi.mock('@/hooks/useAccountNotices', () => ({
-  useAccountNotices: () => ({ notices: history.notices, isPending: false, error: history.noticesError }),
+  // Like the real hook, nothing is read without an account to read.
+  useAccountNotices: (pubkey: string | null) => ({
+    notices: pubkey ? history.notices : [], isPending: false, error: pubkey ? history.noticesError : null,
+  }),
 }));
 vi.mock('@/hooks/useModerationStatus', () => ({
   useModerationStatus: () => ({ isUserBanned: history.userBanned, isEventGone: history.eventGone, recheck: vi.fn() }),
@@ -411,7 +414,7 @@ describe('ReportDetail account messages', () => {
     ];
     renderDetail();
 
-    expect(screen.getByText(/Ban message: Sent to the person's relays/)).toBeInTheDocument();
+    expect(screen.getByText(/Ban message: Sent to a relay/)).toBeInTheDocument();
   });
 
   it('says the messages could not be loaded when that read failed', () => {
@@ -419,5 +422,26 @@ describe('ReportDetail account messages', () => {
     renderDetail();
 
     expect(screen.getByText('Messages to the account named by the reporter could not be loaded.')).toBeInTheDocument();
+  });
+
+  // An account report's own decisions already show as Decision History; the messages are read
+  // for the target account itself. Dropping that wiring leaves the event path green.
+  it('lists the messages sent to the account an account report is about', () => {
+    history.target = { type: 'pubkey', value: REPORTED_PUBKEY };
+    history.notices = [
+      { id: 1, kind: 'ACCOUNT_BANNED', source: 'moderator', state: 'sent', createdAt: '2026-12-18 10:00:00', stateAt: '2026-12-18 10:00:00' },
+    ];
+    renderDetail();
+
+    expect(screen.getByText('Messages to this account')).toBeInTheDocument();
+    expect(screen.getByText(/Ban message: Sent to a relay/)).toBeInTheDocument();
+  });
+
+  it('says the messages could not be loaded on an account report', () => {
+    history.target = { type: 'pubkey', value: REPORTED_PUBKEY };
+    history.noticesError = new Error('down');
+    renderDetail();
+
+    expect(screen.getByText('Messages to this account could not be loaded.')).toBeInTheDocument();
   });
 });
