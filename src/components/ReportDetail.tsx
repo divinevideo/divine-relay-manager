@@ -1599,7 +1599,11 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         // Re-read the decision log and resolution state after
                         // the row lands, even if there is a newer action.
                         handleActionComplete();
-                        if (isLatest()) {
+                        // The result waited for its row, so another action's
+                        // toast may be open by now. The app shows one toast at
+                        // a time: leave that one, and its Undo, in place.
+                        const otherActionOpen = getToasts().some(t => t.open && t.action);
+                        if (isLatest() && !otherActionOpen) {
                           const priorNote = priorRecorded
                             ? {}
                             : { description: 'Earlier action not recorded in the audit log' };

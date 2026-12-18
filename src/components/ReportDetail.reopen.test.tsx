@@ -134,7 +134,12 @@ vi.mock('@/components/ThreadContext', () => ({ ThreadContext: () => null }));
 // Only its delete-a-recent-post hook is exercised here.
 vi.mock('@/components/UserProfileCard', () => ({
   UserProfileCard: ({ onDeleteEvent }: { onDeleteEvent?: (eventId: string) => void }) => (
-    onDeleteEvent ? <button onClick={() => onDeleteEvent('7'.repeat(64))}>Delete recent post</button> : null
+    onDeleteEvent ? (
+      <>
+        <button onClick={() => onDeleteEvent('7'.repeat(64))}>Delete recent post</button>
+        <button onClick={() => onDeleteEvent('6'.repeat(64))}>Delete other recent post</button>
+      </>
+    ) : null
   ),
 }));
 vi.mock('@/components/AISummary', () => ({ AISummary: () => null }));
@@ -377,6 +382,71 @@ describe('ReportDetail recent-post delete undo', () => {
 
     await waitFor(() => expect(toast).toHaveBeenLastCalledWith({ title: 'Earlier action not recorded in the audit log' }));
     expect(api.logDecision.mock.calls.map(([row]) => row.action)).toEqual(['delete_event', 'restore_event', 'delete_event']);
+  });
+
+  // The app shows one toast at a time. An Undo's result waits for its row,
+  // so by then another post's "Event deleted" toast may be open, and
+  // replacing it would take that post's Undo away.
+  it("a delayed Undo result does not replace another post's open delete toast (#182)", async () => {
+    const store = await vi.importActual<typeof import('@/hooks/useToast')>('@/hooks/useToast');
+    toast.mockImplementation(store.toast);
+    getToasts.mockImplementation(store.getToasts);
+    try {
+      api.deleteEvent.mockResolvedValue({ success: true });
+      api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+      let finishFirstRow!: () => void;
+      api.logDecision.mockReturnValueOnce(new Promise<void>((resolve) => { finishFirstRow = resolve; }));
+      renderDetail();
+
+      const undoFirst = await deleteRecentPost();
+      const undone = undoFirst();
+      await waitFor(() => expect(api.restoreEvent).toHaveBeenCalledWith('7'.repeat(64), expect.anything()));
+      fireEvent.click(screen.getByRole('button', { name: 'Delete other recent post' }));
+      await waitFor(() => expect(api.deleteEvent).toHaveBeenCalledWith('6'.repeat(64), expect.anything()));
+      await waitFor(() => expect(toast.mock.calls.filter(([arg]) => arg.title === 'Event deleted')).toHaveLength(2));
+
+      await act(async () => { finishFirstRow(); await undone; });
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'restore_event' })));
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+      const open = store.getToasts().filter((t) => t.open);
+      expect(open).toHaveLength(1);
+      expect(open[0]).toEqual(expect.objectContaining({ title: 'Event deleted' }));
+      expect(open[0].action).toBeTruthy();
+      // The open toast's Undo is the second post's.
+      await act(deletedToastUndo(-1));
+      expect(api.restoreEvent).toHaveBeenLastCalledWith('6'.repeat(64), expect.anything());
+    } finally {
+      toast.mockReset();
+      getToasts.mockReset().mockReturnValue([]);
+    }
+  });
+
+  // Only another action's Undo is kept: a plain notice gives way as usual.
+  it('a delayed Undo result still replaces an open toast with no action (#182)', async () => {
+    const store = await vi.importActual<typeof import('@/hooks/useToast')>('@/hooks/useToast');
+    toast.mockImplementation(store.toast);
+    getToasts.mockImplementation(store.getToasts);
+    try {
+      api.deleteEvent.mockResolvedValue({ success: true });
+      api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+      let finishFirstRow!: () => void;
+      api.logDecision.mockReturnValueOnce(new Promise<void>((resolve) => { finishFirstRow = resolve; }));
+      renderDetail();
+
+      const undone = (await deleteRecentPost())();
+      await waitFor(() => expect(api.restoreEvent).toHaveBeenCalled());
+      act(() => { store.toast({ title: 'Some other notice' }); });
+
+      await act(async () => { finishFirstRow(); await undone; });
+
+      expect(store.getToasts().filter((t) => t.open)).toEqual([
+        expect.objectContaining({ title: 'Event restored' }),
+      ]);
+    } finally {
+      toast.mockReset();
+      getToasts.mockReset().mockReturnValue([]);
+    }
   });
 
   it('keeps Undo on the open delete toast when its audit row fails (#182)', async () => {
