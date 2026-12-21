@@ -154,12 +154,11 @@ REQUIRE_MODERATOR_LOGIN = "false"
 PROTECTED_MINOR_REPLACEMENT_ENABLED = "false"
 # Timed suspensions: "true" lets the scheduler lift a suspension when its end passes,
 # and the person's messages state the end date. The relay lift only goes ahead if the
-# suspension is still the one the timer read (#488). Keycast's activate is conditional
-# on the account still being suspended, and on its status_version once Keycast includes
-# keycast#478. Until then, a re-suspend landing within seconds of a lift can leave
-# Keycast active while the relay stays suspended. Set to "false" and redeploy to stop
-# automatic lifts: a passed end then waits for a moderator to unsuspend by hand.
-# Anything other than "true" is off.
+# suspension is still the one the timer read (#488), and Keycast's activate is
+# conditional on the account still being suspended at the status_version read before
+# the lift (keycast#478). Set to "false" and redeploy to stop automatic lifts: passed
+# ends then wait for a moderator to unsuspend by hand, and pending Keycast retries
+# and restore-notice resends pause until re-enabled. Anything other than "true" is off.
 TIMED_SUSPENSION_AUTO_LIFT_ENABLED = "true"
 # Greenlight consent reviewer playback: the dedicated Access application's
 # team domain. CONSENT_ACCESS_AUD is set only once that path-scoped Access
