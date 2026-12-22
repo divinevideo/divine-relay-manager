@@ -14,8 +14,8 @@ import { parseKind0Profile, type ReportedProfile } from './report-note';
 // flag-based contract keep type-checking; it is an alias of the confirmed path.
 //
 // `opts.timeoutMs` bounds connect + query + streaming together. The default
-// stays 5000 for every caller that does not ask; only the paged walks behind
-// the queue pass a longer one (RELAY_WALK_PAGE_TIMEOUT_MS).
+// stays 5000 for callers that use the default. Paged reads and reconciliation
+// supply their own timeouts.
 //
 // `opts.byteBudget` caps how much event text one read holds: the relay sends a
 // whole page at once and every event is kept until the read ends, so a page of
@@ -26,12 +26,18 @@ import { parseKind0Profile, type ReportedProfile } from './report-note';
 // keeps the first event, so a caller can make progress whatever the budget.
 // Measured as the length of each EVENT frame's text in UTF-16 code units,
 // close to its size in bytes for ASCII. No budget by default.
+//
+// `opts.strict` fails the read, at once, on a frame it cannot use: one that is
+// not JSON text, or is neither a JSON array nor an object, and an EVENT for
+// another subscription. Such a frame may have held one of the events, and an
+// EOSE after it would confirm the set without that event. Other frames (NOTICE,
+// AUTH) still pass. Off by default: a read ignores those frames, as before.
 export const DEFAULT_QUERY_TIMEOUT_MS = 5000;
 
 export async function queryRelay(
   filter: object,
   relayUrl: string,
-  opts?: { timeoutMs?: number; byteBudget?: number }
+  opts?: { timeoutMs?: number; byteBudget?: number; strict?: boolean }
 ): Promise<{ success: boolean; events?: object[]; error?: string; complete?: boolean; byteBudgetReached?: true; cutAt?: number }> {
   return new Promise((resolve) => {
     try {
@@ -64,48 +70,73 @@ export async function queryRelay(
         ws.send(JSON.stringify(['REQ', subId, filter]));
       });
 
+      // opts.strict only: the frame may have held one of the events.
+      const refuseFrame = (what: string) => {
+        clearTimeout(timeout);
+        resolved = true;
+        resolve({ success: false, events: events.slice(), error: `Relay sent ${what} (${events.length} events received)` });
+        closeQuietly();
+      };
+
       ws.addEventListener('message', (msg) => {
         if (resolved) return;
+        let data;
         try {
-          const data = JSON.parse(msg.data as string);
-          if (data[0] === 'EVENT' && data[1] === subId) {
-            // A text frame: JSON.parse above has already read it as a string.
-            const frameBytes = (msg.data as string).length;
-            if (opts?.byteBudget !== undefined && events.length > 0 && eventBytes + frameBytes > opts.byteBudget) {
-              clearTimeout(timeout);
-              resolved = true;
-              const droppedAt = (data[2] as { created_at?: unknown } | null)?.created_at;
-              resolve({
-                success: false,
-                events: events.slice(),
-                error: `Relay read stopped at its byte budget of ${opts.byteBudget} (${events.length} events kept)`,
-                byteBudgetReached: true,
-                ...(typeof droppedAt === 'number' && Number.isFinite(droppedAt) ? { cutAt: droppedAt } : {}),
-              });
-              closeQuietly();
-              return;
-            }
-            eventBytes += frameBytes;
-            events.push(data[2]);
-          } else if (data[0] === 'EOSE' && data[1] === subId) {
-            clearTimeout(timeout);
-            resolved = true;
-            // EOSE = relay confirmed end of stored events, so an empty result is real.
-            resolve({ success: true, events, complete: true });
-            closeQuietly();
-          } else if (data[0] === 'CLOSED' && data[1] === subId) {
-            // NIP-01: the relay ended the subscription instead of fulfilling it,
-            // with a machine-readable reason. Without this branch the socket sits
-            // until the timeout, so a failure the relay already reported gets
-            // called a timeout instead, 5s later than it needed to be.
-            clearTimeout(timeout);
-            resolved = true;
-            const reason = typeof data[2] === 'string' && data[2] ? data[2] : 'no reason given';
-            resolve({ success: false, events: events.slice(), error: `Relay closed the subscription: ${reason}` });
-            closeQuietly();
-          }
+          // A binary frame is not JSON text either.
+          if (typeof msg.data !== 'string') throw new TypeError('Not a text frame');
+          data = JSON.parse(msg.data);
         } catch {
-          // Ignore parse errors
+          // Ignore parse errors, unless the read is strict.
+          if (opts?.strict) refuseFrame('a frame that is not JSON text');
+          return;
+        }
+        // No frame to read in a JSON value that is neither an array nor an object.
+        if (data === null || typeof data !== 'object') {
+          if (opts?.strict) refuseFrame('a frame that is neither a JSON array nor an object');
+          return;
+        }
+        // Only EOSE, the frame that ends a read successfully, must be a real
+        // array (NIP-01): an object with the same numeric keys cannot confirm
+        // a page early. EVENT and CLOSED keep any outer shape: the caller
+        // verifies an EVENT's payload, and a CLOSED in either shape fails the
+        // read. The check is of the outer shape only.
+        if (data[0] === 'EVENT' && data[1] === subId) {
+          // A text frame: JSON.parse above has already read it as a string.
+          const frameBytes = (msg.data as string).length;
+          if (opts?.byteBudget !== undefined && events.length > 0 && eventBytes + frameBytes > opts.byteBudget) {
+            clearTimeout(timeout);
+            resolved = true;
+            const droppedAt = (data[2] as { created_at?: unknown } | null)?.created_at;
+            resolve({
+              success: false,
+              events: events.slice(),
+              error: `Relay read stopped at its byte budget of ${opts.byteBudget} (${events.length} events kept)`,
+              byteBudgetReached: true,
+              ...(typeof droppedAt === 'number' && Number.isFinite(droppedAt) ? { cutAt: droppedAt } : {}),
+            });
+            closeQuietly();
+            return;
+          }
+          eventBytes += frameBytes;
+          events.push(data[2]);
+        } else if (Array.isArray(data) && data[0] === 'EOSE' && data[1] === subId) {
+          clearTimeout(timeout);
+          resolved = true;
+          // EOSE = relay confirmed end of stored events, so an empty result is real.
+          resolve({ success: true, events, complete: true });
+          closeQuietly();
+        } else if (data[0] === 'CLOSED' && data[1] === subId) {
+          // NIP-01: the relay ended the subscription instead of fulfilling it,
+          // with a machine-readable reason. Without this branch the socket sits
+          // until the timeout, so a failure the relay already reported gets
+          // called a timeout instead, 5s later than it needed to be.
+          clearTimeout(timeout);
+          resolved = true;
+          const reason = typeof data[2] === 'string' && data[2] ? data[2] : 'no reason given';
+          resolve({ success: false, events: events.slice(), error: `Relay closed the subscription: ${reason}` });
+          closeQuietly();
+        } else if (opts?.strict && data[0] === 'EVENT') {
+          refuseFrame('an EVENT for another subscription');
         }
       });
 

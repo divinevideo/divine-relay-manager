@@ -4,7 +4,20 @@
 import { verifyEvent, type Event as NostrEvent } from 'nostr-tools';
 import { callNip86Rpc, type Nip86Env } from './nip86';
 import { ensureSchema } from './db';
-import { reportArrivalStatements } from './report-arrivals';
+import {
+  REPORT_PROCESSING_GRACE_SECONDS,
+  REPORT_RETRY_BACKOFF_SECONDS,
+  REPORT_RETRY_BATCH_SIZE,
+  REPORT_RETRY_KEYCAST_TIMEOUT_MS,
+  REPORT_RETRY_MAX_ATTEMPTS,
+  findAbandonedReports,
+  findUnprocessedReportIds,
+  markReportProcessed,
+  markRetryAlerted,
+  markRetryAttempt,
+  refundRetryAttempt,
+  reportArrivalStatements,
+} from './report-arrivals';
 import { metaStatement, readMeta, reportIndexRefStatements, reportIndexRowStatements, runStatements, type ReportIndexSource, type SignedReport } from './report-index';
 import {
   CATCHUP_INDEX_BATCH_SIZE,
@@ -18,6 +31,7 @@ import {
   stoppedPeriodReachFloor,
   type StoppedPeriod,
   planCatchUpWindow,
+  reportHandlerEnabled,
   runPendingCatchUp,
   type CatchUpSummary,
   type CatchUpWindow,
@@ -39,7 +53,7 @@ import { AUTOMATED_MODERATOR } from '../../shared/automated-decision';
 import { isLowerHex64 } from './hex';
 import { canonicalHex64 } from '../../shared/hex-id';
 import { type KeycastEnv } from './keycast-client';
-import { openReportedAgeReviewCase } from './reported-age-review';
+import { KeycastLookupTimeoutError, openReportedAgeReviewCase } from './reported-age-review';
 import { SexualQuarantine, OutsideVideoScope, ConfirmedAbsentTarget, TargetEvidenceLimit, QuarantineConflict, adultSexualCategory, type QuarantineSnapshot } from './sexual-quarantine';
 import { createQuarantineIO, type SexualQuarantineEnv } from './sexual-quarantine-io';
 import { replayAdultReports, replayReachFloor, reportCategory } from './sexual-report-replay';
@@ -142,6 +156,15 @@ export interface ReportEvent {
   created_at: number;
   sig?: string;
 }
+
+interface ReportHandlingOptions {
+  source?: ReportIndexSource;
+  /** Catch-up or retry already claimed this report. */
+  preClaimed?: boolean;
+  sideEffects?: boolean;
+  retry?: boolean;
+}
+
 export type { AutoHideConfig, AutoHideTier } from '../../shared/autohide';
 
 type StoredAutoHideTier = Omit<AutoHideTier, 'kind'> & { kind?: string };
@@ -173,7 +196,7 @@ const DELIBERATE_STOP_KEY = 'report-watcher-deliberate-stop';
 const START_AFTER_STOP_KEY = 'report-watcher-start-after-stop';
 
 /** Report ids claimed by the live path or catch-up, kept in insertion order up to this many. */
-const CLAIMED_REPORT_IDS_CAP = 5000;
+export const CLAIMED_REPORT_IDS_CAP = 5000;
 
 /** Thrown from the replay's ingest when the watcher stopped mid-replay. */
 class ReplayStopped extends Error {}
@@ -217,7 +240,12 @@ export class ReportWatcher implements DurableObject {
   // Every report id the live path or catch-up has taken in this instance, so a
   // report found both ways is handled once. In memory only: after a restart,
   // report_arrivals and report_index carry the same guarantee.
-  private claimedReportIds = new Map<string, number>();
+  private claimedReportIds = new Map<string, 'handler' | 'retry' | 'needs-stamp'>();
+  // Reports whose handler is running right now, by id, counted so a second
+  // delivery of the same id cannot clear the first one's mark. The retry skips
+  // these; a claim alone only says the id was taken once, not that its
+  // handling is still going.
+  private inFlightReportIds = new Map<string, number>();
   // One catch-up pass at a time: the connect and the cron can both ask.
   private catchUpInFlight: Promise<CatchUpSummary> | null = null;
   // While a catch-up pass runs: report ids that took an automated hide action
@@ -1118,7 +1146,7 @@ export class ReportWatcher implements DurableObject {
     this.autoActionedReportIds = autoActioned;
     const pass = (async (): Promise<CatchUpSummary> => {
       try {
-        return await runPendingCatchUp({
+        const summary = await runPendingCatchUp({
           db,
           relayUrl: this.env.RELAY_URL,
           storage: this.state.storage,
@@ -1147,6 +1175,10 @@ export class ReportWatcher implements DurableObject {
           alert: (text) => sendReportIndexAlert(this.env, text),
           nowMs: () => Date.now(),
         });
+        // Only when this call read no relay pages: a pass can use most of the
+        // invocation's D1 budget, and the retry waits for the next cron then.
+        if (!summary.ran) await this.retryUnprocessedReports(db);
+        return summary;
       } catch (error) {
         console.error('[ReportWatcher] Restart catch-up pass failed:', error);
         return { ...IDLE_CATCHUP };
@@ -1165,10 +1197,10 @@ export class ReportWatcher implements DurableObject {
   }
 
   /** True the first time an id is claimed in this instance. */
-  private claimReport(id: string): boolean {
+  private claimReport(id: string, source: 'handler' | 'retry' = 'handler'): boolean {
     const key = canonicalHex64(id) ?? String(id);
     if (this.claimedReportIds.has(key)) return false;
-    this.claimedReportIds.set(key, Date.now());
+    this.claimedReportIds.set(key, source);
     if (this.claimedReportIds.size > CLAIMED_REPORT_IDS_CAP) {
       const oldest = this.claimedReportIds.keys().next().value;
       if (oldest !== undefined) this.claimedReportIds.delete(oldest);
@@ -1176,7 +1208,7 @@ export class ReportWatcher implements DurableObject {
     return true;
   }
 
-  /** Releases an in-memory claim when catch-up failed to record the report in D1. */
+  /** Releases an in-memory claim taken for a report that was then not handled. */
   private unclaimReport(id: string): void {
     this.claimedReportIds.delete(canonicalHex64(id) ?? String(id));
   }
@@ -1362,12 +1394,26 @@ export class ReportWatcher implements DurableObject {
   }
 
   /**
-   * Handle a kind 1984 report event
+   * Handle a kind 1984 report event, marked in flight while it runs.
    */
   private async handleReportEvent(
     event: ReportEvent,
-    // preClaimed: catch-up already claimed this id.
-    opts: { source?: ReportIndexSource; preClaimed?: boolean; sideEffects?: boolean } = {},
+    opts: ReportHandlingOptions = {},
+  ): Promise<void> {
+    const key = canonicalHex64(event.id) ?? String(event.id);
+    this.inFlightReportIds.set(key, (this.inFlightReportIds.get(key) ?? 0) + 1);
+    try {
+      await this.processReportEvent(event, opts);
+    } finally {
+      const left = (this.inFlightReportIds.get(key) ?? 1) - 1;
+      if (left > 0) this.inFlightReportIds.set(key, left);
+      else this.inFlightReportIds.delete(key);
+    }
+  }
+
+  private async processReportEvent(
+    event: ReportEvent,
+    opts: ReportHandlingOptions,
   ): Promise<void> {
     const { source = 'live', sideEffects = true, preClaimed = false } = opts;
     // The live path claims before any await, so a report catch-up is handling
@@ -1417,6 +1463,9 @@ export class ReportWatcher implements DurableObject {
     // write errors so unrecorded reports remain pending for retry. Only a
     // verified event is recorded, since the relay does not vouch for the id.
     const db = this.activeDb;
+    // Whether this report has an arrival row to stamp processed at the end. A
+    // retry records again; INSERT OR IGNORE keeps the original rows.
+    let recorded = false;
     if (db) {
       try {
         if (verifyEvent(event as unknown as NostrEvent)) {
@@ -1424,6 +1473,7 @@ export class ReportWatcher implements DurableObject {
           // verifyEvent above only passes a signed event, so sig is present.
           const signed = { ...event, sig: event.sig as string };
           await this.recordVerifiedReports([signed], source, now, db);
+          recorded = true;
         }
       } catch (error) {
         console.error('[ReportWatcher] Failed to record report arrival and index row:', error);
@@ -1434,8 +1484,65 @@ export class ReportWatcher implements DurableObject {
       }
     }
 
-    if (!sideEffects) return;
+    if (sideEffects) {
+      // Finish age review after a recorded ban outcome. An accepted ban
+      // belongs to this report even if a moderator later issued a raw allow
+      // or its visibility outcome was unresolved.
+      // On a lookup failure, leave the retry unstamped for another attempt.
+      const recordedHideOutcome = opts.retry && db && targetEventId && await db.prepare(`SELECT 1 FROM moderation_decisions
+        WHERE report_id = ? AND target_type = 'event' AND target_id = ? AND action IN (?, ?, ?, ?, ?) LIMIT 1`)
+        .bind(event.id, targetEventId, AUTO_HIDE_ACTION.hidden, AUTO_HIDE_ACTION.failed, AUTO_HIDE_ACTION.unresolved,
+          AUTO_HIDE_ACTION.restoreFailed, AUTO_HIDE_ACTION.reversed).first();
+      const ageReviewDeferred = await this.runReportSideEffects(
+        event, category, recordedHideOutcome ? null : targetEventId, targetPubkeyTag, opts.retry === true);
+      // Another report was opening this account's case and may not finish (a
+      // retry's Keycast lookup can time out). Leave this one unstamped, and
+      // claimed as a retry so the retry runs it again rather than skipping it.
+      // A claim evicted meanwhile is not put back: that would grow the list
+      // past its cap, and the retry already runs an unclaimed report.
+      if (ageReviewDeferred) {
+        const reportId = canonicalHex64(event.id) ?? event.id;
+        if (this.claimedReportIds.has(reportId)) this.claimedReportIds.set(reportId, 'retry');
+        return;
+      }
+    }
 
+    // Processed, whatever the side effects decided: a ban the relay rejected is
+    // logged and left to moderators, never retried. Only a report recorded
+    // and then never stamped (the listener was evicted in between, or this
+    // write failed) is picked up by retryUnprocessedReports. A handler still
+    // remembered by this listener only needs its stamp written again.
+    // Two exceptions return or throw before here, so they are tried again: a
+    // retry whose Keycast lookup timed out (runReportSideEffects), and a report
+    // whose age-review intake another report for the account was running.
+    if (db && recorded) {
+      await this.stampReportProcessed(db, canonicalHex64(event.id) ?? event.id);
+    }
+  }
+
+  private async stampReportProcessed(db: D1Database, reportId: string): Promise<void> {
+    try {
+      await markReportProcessed(db, reportId, Math.floor(Date.now() / 1000));
+      if (this.claimedReportIds.get(reportId) === 'needs-stamp') this.claimedReportIds.set(reportId, 'handler');
+    } catch (error) {
+      if (this.claimedReportIds.has(reportId)) this.claimedReportIds.set(reportId, 'needs-stamp');
+      console.error('[ReportWatcher] Failed to stamp report processed:', error);
+    }
+  }
+
+  /**
+   * Auto-hide, then age-review intake. Each logs its own failure and never
+   * throws, except a retry whose Keycast lookup timed out, which is left
+   * unprocessed for its next try. Returns true when intake was skipped because
+   * another report for the same account was already in it.
+   */
+  private async runReportSideEffects(
+    event: ReportEvent,
+    category: string,
+    targetEventId: string | null,
+    targetPubkeyTag: string[] | undefined,
+    retry = false,
+  ): Promise<boolean> {
     // Process auto-hide if enabled and category qualifies
     if (targetEventId) {
       try {
@@ -1455,16 +1562,20 @@ export class ReportWatcher implements DurableObject {
     if (isUnderageReport && targetPubkeyTag && !reportedPubkey) {
       console.log('[ReportWatcher] Report p tag is not a 64-character hex id, skipping age review');
     }
-    if (isUnderageReport && reportedPubkey && !this.pendingAgeReviewPubkeys.has(reportedPubkey)) {
+    if (isUnderageReport && reportedPubkey && this.pendingAgeReviewPubkeys.has(reportedPubkey)) return true;
+    if (isUnderageReport && reportedPubkey) {
       this.pendingAgeReviewPubkeys.add(reportedPubkey);
       try {
-        await this.createAgeReviewCase(event, reportedPubkey);
+        await this.createAgeReviewCase(event, reportedPubkey, retry);
       } catch (error) {
+        // A retry whose Keycast lookup timed out stays unprocessed for its next try.
+        if (error instanceof KeycastLookupTimeoutError) throw error;
         console.error('[ReportWatcher] Age review case creation failed:', error);
       } finally {
         this.pendingAgeReviewPubkeys.delete(reportedPubkey);
       }
     }
+    return false;
   }
 
   private canBatchCatchUpReport(event: ReportEvent, handlerEnabled: boolean): boolean {
@@ -1490,9 +1601,116 @@ export class ReportWatcher implements DurableObject {
         verified.push({ ...report, sig: report.sig as string });
       }
     }
-    await this.recordVerifiedReports(verified, 'catchup', Math.floor(Date.now() / 1000), db);
+    // These need no auto-hide or age review (canBatchCatchUpReport), so they
+    // are stamped processed as they are recorded.
+    await this.recordVerifiedReports(verified, 'catchup', Math.floor(Date.now() / 1000), db, true);
     this.lastEventAt = Date.now();
     this.eventsProcessed += reports.length;
+  }
+
+  /**
+   * Runs the handler again on reports recorded but never stamped processed,
+   * past the grace period: the listener was evicted between recording a report
+   * and finishing its handler, or the stamp failed. A batch per call. Never
+   * throws.
+   *
+   * Nothing can hold the batch back for good. A report whose handler is still
+   * running is skipped, and the read fetches that many extra rows so the
+   * batch stays full. Each try is counted before the handler runs, reports
+   * tried least go first, a report is tried again only after
+   * REPORT_RETRY_BACKOFF_SECONDS, and after REPORT_RETRY_MAX_ATTEMPTS tries it
+   * is given up and a person is alerted once (alertAbandonedReports).
+   *
+   * A re-run must not act twice, and relies on the handler's own checks: a
+   * target already auto-hidden is skipped (isAlreadyAutoHidden), as is one a
+   * moderator has since handled (hasBlockingHumanResolution); the threshold
+   * tier counts distinct reporters, so a second pending row for the same
+   * report does not move the count; the sexual quarantine keeps per-report
+   * markers in storage; and age-review intake opens no case while the account
+   * has an active one, nor (with its report guard) one this report already
+   * opened or was attached to. A report created in a deliberate stop gets no
+   * automation, as in catch-up.
+   */
+  private async retryUnprocessedReports(db: D1Database): Promise<void> {
+    const now = Math.floor(Date.now() / 1000);
+    await this.alertAbandonedReports(db, now);
+    let reportIds: string[];
+    try {
+      reportIds = await findUnprocessedReportIds(
+        db,
+        now - REPORT_PROCESSING_GRACE_SECONDS,
+        now - REPORT_RETRY_BACKOFF_SECONDS,
+        REPORT_RETRY_BATCH_SIZE + this.inFlightReportIds.size,
+      );
+    } catch (error) {
+      console.error('[ReportWatcher] Could not read unprocessed reports:', error);
+      return;
+    }
+    let tried = 0;
+    for (const reportId of reportIds) {
+      if (tried >= REPORT_RETRY_BATCH_SIZE || !this.running) return;
+      if (this.inFlightReportIds.has(reportId)) continue;
+      // Timed when this try starts: earlier reports in the batch can take a
+      // while, and the backoff and give-up alert count from this try.
+      const triedAt = Math.floor(Date.now() / 1000);
+      try {
+        // Count the attempt and read the current copy together. A parse failure
+        // counts toward the cap. A report already stamped by a live handler
+        // does not count or run.
+        const row = await markRetryAttempt(db, reportId, triedAt);
+        if (!row) continue;
+        tried += 1;
+        const stoppedPeriods = await this.currentStoppedPeriods();
+        // A stop may land while the attempt is counted. Give it back so it
+        // does not count toward giving up. The backoff time stays.
+        if (!this.running) {
+          await refundRetryAttempt(db, reportId);
+          return;
+        }
+        // A live copy may have started while the attempt was counted.
+        if (this.inFlightReportIds.has(reportId)) continue;
+        const claim = this.claimedReportIds.get(reportId);
+        if (claim === 'needs-stamp') {
+          await this.stampReportProcessed(db, reportId);
+          continue;
+        }
+        // A normal handler already ran here. Only incomplete retry handlers
+        // and reports this listener has never claimed can run again.
+        if (claim === 'handler') continue;
+        const report = row.event_json === null ? null : JSON.parse(row.event_json) as SignedReport;
+        if (!report || report.kind !== 1984 || canonicalHex64(report.id) !== reportId || !verifyEvent(report)) {
+          // A missing, erased or invalid copy cannot authorize moderation.
+          console.warn('[ReportWatcher] Unprocessed report has no valid stored copy; marking it processed');
+          await markReportProcessed(db, reportId, triedAt);
+          continue;
+        }
+        this.claimReport(reportId, 'retry');
+        const handlerEnabled = reportHandlerEnabled(report.created_at, stoppedPeriods);
+        console.log('[ReportWatcher] Processing a report that was recorded but never processed');
+        await this.handleReportEvent(report, { source: 'catchup', preClaimed: true, sideEffects: handlerEnabled, retry: true });
+      } catch (error) {
+        console.error('[ReportWatcher] Retry of an unprocessed report failed:', error);
+      }
+    }
+  }
+
+  /** One alert for reports the retry has given up on, so a person reviews them. Never throws. */
+  private async alertAbandonedReports(db: D1Database, now: number): Promise<void> {
+    try {
+      const ids = await findAbandonedReports(db, now - REPORT_RETRY_BACKOFF_SECONDS, 20);
+      if (ids.length === 0) return;
+      const delivered = await sendReportIndexAlert(
+        this.env,
+        `${ids.length === 1 ? 'A report was' : `${ids.length} reports were`} recorded but could not be processed after `
+        + `${REPORT_RETRY_MAX_ATTEMPTS} tries, so auto-hide and age-review intake may not have run for `
+        + `${ids.length === 1 ? 'it' : 'them'}, and nothing will retry them. They still show in the moderator queue: `
+        + 'review them by hand. Report ids: '
+        + `${ids.join(', ')}`,
+      );
+      if (delivered) await markRetryAlerted(db, ids, now);
+    } catch (error) {
+      console.error('[ReportWatcher] Could not alert about given-up reports:', error);
+    }
   }
 
   private async recordVerifiedReports(
@@ -1500,6 +1718,9 @@ export class ReportWatcher implements DurableObject {
     source: ReportIndexSource,
     now: number,
     db: D1Database,
+    // True when the reports have nothing to run, so they are stamped processed
+    // in the same write that records them.
+    processed = false,
   ): Promise<void> {
     if (reports.length === 0) return;
     if (!this.schemaReady) {
@@ -1509,12 +1730,13 @@ export class ReportWatcher implements DurableObject {
     for (let i = 0; i < reports.length; i += CATCHUP_INDEX_BATCH_SIZE) {
       const chunk = reports.slice(i, i + CATCHUP_INDEX_BATCH_SIZE);
       // First batch: arrivals and index rows, atomic and well within D1's
-      // 50-statement and 100-parameter limits (1 arrival statement + up to 5
-      // index-row statements for 50 reports). Anyone can publish a kind 1984
-      // with thousands of e/p tags, and putting refs in the same batch would
-      // overflow D1's 50-statement limit and leave the report unseen.
+      // 50-statement and 100-parameter limits (1 arrival statement, or 2 when
+      // stamped processed, + up to 5 index-row statements for 50 reports).
+      // Anyone can publish a kind 1984 with thousands of e/p tags, and putting
+      // refs in the same batch would overflow D1's 50-statement limit and
+      // leave the report unseen.
       await db.batch([
-        ...reportArrivalStatements(db, chunk.map(r => r.id), now),
+        ...reportArrivalStatements(db, chunk.map(r => r.id), now, processed ? now : undefined),
         ...reportIndexRowStatements(db, chunk, source, now),
       ]);
       // Write refs separately after recording the report as seen. Catch-up
@@ -2124,7 +2346,7 @@ export class ReportWatcher implements DurableObject {
     return `event-visibility:${eventId}`;
   }
 
-  private async createAgeReviewCase(event: ReportEvent, reportedPubkey: string): Promise<void> {
+  private async createAgeReviewCase(event: ReportEvent, reportedPubkey: string, retry = false): Promise<void> {
     // Every case lookup is by lowercase pubkey (#313). handleReportEvent
     // lowercases the tag; this holds any other caller to the same form.
     if (!isLowerHex64(reportedPubkey)) {
@@ -2154,6 +2376,7 @@ export class ReportWatcher implements DurableObject {
       { kind: 'report', reportEventId: event.id, reporterPubkey: event.pubkey },
       (decision) => this.logDecision(decision),
       '[ReportWatcher]',
+      retry ? { keycastTimeoutMs: REPORT_RETRY_KEYCAST_TIMEOUT_MS } : {},
     );
   }
 

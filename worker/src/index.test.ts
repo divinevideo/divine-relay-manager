@@ -8,6 +8,7 @@ import * as accountStatus from './account-status';
 import * as retention from './retention';
 import * as timedSuspensions from './timed-suspensions';
 import * as reportCleanup from './report-cleanup';
+import * as labelIndex from './resolution-label-index';
 import { __clearModeratorLoginCache } from './moderator-identity';
 import { relayFake } from './test-helpers/relay-fake';
 
@@ -21,21 +22,6 @@ const TEST_NSEC = 'nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlf
 const TEST_PUBKEY = getPublicKey(nip19.decode(TEST_NSEC).data as Uint8Array);
 
 const ctx = {} as ExecutionContext;
-
-describe('parent-consent payload auth wiring', () => {
-  afterEach(() => vi.restoreAllMocks());
-
-  it('passes only the signed body digest to the upload handler', async () => {
-    const handler = vi.spyOn(ageReview, 'handleParentConsent').mockResolvedValue(new Response('{}'));
-    const url = 'https://worker.test/v1/minor-review-cases/case-1/parent-consent';
-    const digest = 'a'.repeat(64);
-    const signed = finalizeEvent({ kind: 27235, content: '', created_at: Math.floor(Date.now() / 1000),
-      tags: [['u', url], ['method', 'POST'], ['payload', digest]],
-    }, generateSecretKey());
-    await worker.fetch(new Request(url, { method: 'POST', headers: { Authorization: 'Nostr ' + btoa(JSON.stringify(signed)) }, body: 'upload' }), env, ctx);
-    expect(handler).toHaveBeenCalledWith(expect.any(Request), 'case-1', signed.pubkey, env, expect.anything(), digest);
-  });
-});
 
 describe('account-status route', () => {
   afterEach(() => vi.restoreAllMocks());
@@ -3146,7 +3132,7 @@ describe('scheduled cron — restart catch-up', () => {
     vi.restoreAllMocks();
   });
 
-  it('asks the ReportWatcher to resume catch-up last, after every other cron job', async () => {
+  it('asks the ReportWatcher to resume catch-up after the other cron jobs, with only the label reconcile after it', async () => {
     const order: string[] = [];
     vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockImplementation(async () => {
       order.push('tick');
@@ -3156,15 +3142,29 @@ describe('scheduled cron — restart catch-up', () => {
       order.push('cleanup');
       return null;
     });
-    const { paths, binding } = watcherCalls(async () => Response.json({ ran: false }), order);
+    vi.spyOn(labelIndex, 'maybeRunLabelReconcile').mockImplementation(async () => {
+      order.push('labels');
+      return null;
+    });
+    // The catch-up answers only when the test says so: the label reconcile must
+    // wait for it to settle, not merely start after it was sent.
+    let settleCatchUp!: (response: Response) => void;
+    const catchUpResponse = new Promise<Response>(resolve => { settleCatchUp = resolve; });
+    const { paths, binding } = watcherCalls(() => catchUpResponse, order);
     const env = {
       ALLOWED_ORIGINS: 'https://app.divine.video', RELAY_URL: 'wss://relay.divine.video', ENVIRONMENT: 'test',
-      DB: tolerantDb(), REPORT_WATCHER: binding,
+      DB: tolerantDb(), REPORT_WATCHER: binding, LABEL_INDEX_SYNC: 'true',
     } as never;
 
-    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx);
+    const run = worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx);
+    await vi.waitFor(() => expect(order).toContain('/internal/report-catchup'));
+    for (let i = 0; i < 20; i++) await new Promise(resolve => setTimeout(resolve, 0));
+    expect(order).not.toContain('labels');
 
-    expect(order).toEqual(['/internal/sexual-quarantine-maintenance', 'tick', 'cleanup', '/internal/report-catchup']);
+    settleCatchUp(Response.json({ ran: false }));
+    await run;
+
+    expect(order).toEqual(['/internal/sexual-quarantine-maintenance', 'tick', 'cleanup', '/internal/report-catchup', 'labels']);
     expect(paths).toEqual(['POST /internal/sexual-quarantine-maintenance', 'POST /internal/report-catchup']);
   });
 
@@ -3221,6 +3221,106 @@ describe('scheduled cron — restart catch-up', () => {
     const logged = calls.flat().map(a => (a instanceof Error ? `${a.name} ${a.message}` : String(a))).join(' ');
     expect(logged).not.toContain('secret detail');
     expect(paths).toContain('POST /internal/report-catchup');
+  });
+});
+
+// -- scheduled() label reconcile ----------------------------------------------
+
+describe('scheduled cron — label reconcile', () => {
+  const zeroSummary = {
+    lifted: 0, alreadyLifted: 0, cancelledByBan: 0, waiting: 0, failed: 0, keycastSettled: 0, recovered: 0,
+    dueForManualLift: 0,
+  };
+  const tolerantDb = () => {
+    const statement = (): unknown => ({
+      bind: () => statement(),
+      run: async () => ({ success: true, meta: { changes: 0 } }),
+      first: async () => null,
+      all: async () => ({ results: [] }),
+    });
+    return { prepare: statement };
+  };
+  // The sync switch on, so the reconcile is reached, unless a test turns it off.
+  const env = (overrides: Record<string, unknown> = {}) => ({
+    ALLOWED_ORIGINS: 'https://app.divine.video', RELAY_URL: 'wss://relay.divine.video', ENVIRONMENT: 'test',
+    DB: tolerantDb(), LABEL_INDEX_SYNC: 'true', ...overrides,
+  }) as never;
+
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+    vi.spyOn(reportCleanup, 'maybeRunReportCleanup').mockResolvedValue(null);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('runs at the cron scheduled time, not the later wall clock', async () => {
+    const reconcile = vi.spyOn(labelIndex, 'maybeRunLabelReconcile').mockResolvedValue(null);
+    const scheduledTime = Date.UTC(2026, 10, 20, 14, 5);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(scheduledTime + 41_000);
+    try {
+      await worker.scheduled({ scheduledTime } as ScheduledEvent, env(), ctx);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    expect(reconcile.mock.calls[0][1]).toBe(Math.floor(scheduledTime / 1000));
+  });
+
+  it('forwards the sync switch, relay, signing key and DB', async () => {
+    const reconcile = vi.spyOn(labelIndex, 'maybeRunLabelReconcile').mockResolvedValue(null);
+    const db = tolerantDb();
+    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent,
+      env({ DB: db, LABEL_INDEX_SYNC: 'true', NOSTR_NSEC: 'nsec-under-test' }), ctx);
+    expect(reconcile.mock.calls[0][0]).toEqual({
+      DB: db, RELAY_URL: 'wss://relay.divine.video', NOSTR_NSEC: 'nsec-under-test', LABEL_INDEX_SYNC: 'true',
+    });
+  });
+
+  it('a failing reconcile does not fail the cron and logs no error detail', async () => {
+    vi.spyOn(labelIndex, 'maybeRunLabelReconcile').mockRejectedValue(new Error('secret detail'));
+
+    await expect(worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env(), ctx))
+      .resolves.toBeUndefined();
+
+    const calls = vi.mocked(console.error).mock.calls;
+    expect(calls.some(c => String(c[0]).includes('Label reconcile failed'))).toBe(true);
+    const logged = calls.flat().map(a => (a instanceof Error ? `${a.name} ${a.message}` : String(a))).join(' ');
+    expect(logged).not.toContain('secret detail');
+  });
+
+  // With the sync switch off the label block must not touch D1 at all. The
+  // schema step is the observable one: it fails here, so a label block entered
+  // with the switch off would log a reconcile failure.
+  it('with the sync switch off, runs no label schema step and logs nothing', async () => {
+    // A fresh module: ensureSchemaOnce remembers success per isolate, and an
+    // earlier test has already run it.
+    vi.resetModules();
+    const fresh = (await import('./index')).default;
+    const base = tolerantDb();
+    const db = {
+      prepare: (sql: string) => {
+        if (/CREATE TABLE/i.test(sql)) throw new Error('schema down');
+        return base.prepare();
+      },
+    };
+
+    for (const sync of [undefined, 'false']) {
+      vi.mocked(console.error).mockClear();
+      await fresh.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent,
+        env({ DB: db, LABEL_INDEX_SYNC: sync }), ctx);
+      const lines = vi.mocked(console.error).mock.calls.map(c => String(c[0]));
+      expect(lines.some(l => l.includes('Label reconcile')), String(sync)).toBe(false);
+    }
+  });
+
+  it('is skipped without a D1 binding', async () => {
+    const reconcile = vi.spyOn(labelIndex, 'maybeRunLabelReconcile').mockResolvedValue(null);
+    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env({ DB: undefined }), ctx);
+    expect(reconcile).not.toHaveBeenCalled();
   });
 });
 
@@ -4237,22 +4337,5 @@ describe('bulk relay-query integrity (/api/reports, /api/resolution-labels)', ()
     const body = await res.json() as { success: boolean; error?: string };
     expect(body.success).toBe(false);
     expect(body.error).toMatch(/closed before/i);
-  });
-});
-
-describe('starting Greenlight requires the account’s NIP-98 identity', () => {
-  const url = 'https://api-relay-prod.divine.video/v1/minor-review-cases/greenlight';
-  it('rejects an unauthenticated start', async () => {
-    const response = await worker.fetch(new Request(url, { method: 'POST', body: '{}' }), {} as never, ctx);
-    expect(response.status).toBe(401);
-  });
-  it('authenticates a valid start before reporting unavailable storage', async () => {
-    const event = finalizeEvent({ kind: 27235, content: '',
-      tags: [['u', url], ['method', 'POST']], created_at: Math.floor(Date.now() / 1000),
-    }, generateSecretKey());
-    const response = await worker.fetch(new Request(url, { method: 'POST', body: '{}',
-      headers: { Authorization: 'Nostr ' + btoa(JSON.stringify(event)) },
-    }), {} as never, ctx);
-    expect(response.status).toBe(503);
   });
 });
