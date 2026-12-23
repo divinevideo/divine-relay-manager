@@ -1,5 +1,5 @@
 // ABOUTME: Drives the report pane's own delete and Undo with its real action bar on one post.
-// ABOUTME: A warning about an earlier action's missing row or a late failure must not be lost.
+// ABOUTME: A missing row, a late failure or a restore's relay state must not be lost.
 
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -191,5 +191,29 @@ describe("the report pane's delete and Undo meet its action bar on one post (#18
     expect(open[0]).toMatchObject({ title: 'Event deleted' });
     expect(open[0].action).toBeTruthy();
     expect(String(open[0].description)).toMatch(/Action applied; audit log not recorded/);
+  });
+
+  it("keeps an Undo's uncertain relay state when the action bar's row queues behind it", async () => {
+    api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: false });
+    let finishUndoRow!: () => void;
+    api.logDecision
+      .mockResolvedValueOnce(undefined) // the delete's row
+      .mockReturnValueOnce(new Promise<void>((resolve) => { finishUndoRow = resolve; })) // the Undo's row
+      .mockResolvedValue(undefined);
+    renderPane();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    await settle();
+    const undo = openToasts().find((t) => t.title === 'Event deleted')!.action as unknown as React.ReactElement<{ onClick: () => Promise<void> }>;
+    const undone = act(undo.props.onClick);
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await banFromActionBar();
+
+    await act(async () => { finishUndoRow(); await undone; });
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(3));
+    await settle();
+
+    expect(shownText()).toMatch(/Restore recorded; final relay state uncertain/);
   });
 });

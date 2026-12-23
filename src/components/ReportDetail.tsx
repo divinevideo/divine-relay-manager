@@ -1910,22 +1910,32 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         // the rows land, even if there is a newer action.
                         handleActionComplete();
                         // The result waited for its row, so another action's
-                        // toast may be open by now (showLateResult).
+                        // toast may be open by now (showLateResult). Only the
+                        // post's newest action reports a missing row, and then
+                        // nothing is queued behind it to pass it on to. The
+                        // restore's relay state and an unmarked list item are its
+                        // own to say, since no later action carries them.
+                        const restored = result.recorded === true && result.reconciled !== false;
+                        const relayCopy = result.recorded === true
+                          ? "Restore recorded; final relay state uncertain"
+                          : "Restore applied but not recorded";
                         if (isLatest()) {
-                          const restored = result.recorded === true && result.reconciled !== false;
                           const priorNote = priorRecorded
                             ? {}
                             : { description: EARLIER_NOT_RECORDED };
                           showLateResult(toast, eventId, withListNote(restored
                             ? { title: withAuditTitle("Event restored", auditRecorded), ...priorNote }
                             : {
-                                title: withAuditTitle(result.recorded === true
-                                  ? "Restore recorded; final relay state uncertain"
-                                  : "Restore applied but not recorded", auditRecorded),
+                                title: withAuditTitle(relayCopy, auditRecorded),
                                 ...priorNote,
                                 variant: "destructive" as const,
                               }, listNotMarked), !(restored && auditRecorded && priorRecorded && !listNotMarked));
                           return true;
+                        }
+                        if (!restored || listNotMarked) {
+                          showLateResult(toast, eventId, withListNote(restored
+                            ? { title: "Event restored" }
+                            : { title: relayCopy, variant: "destructive" as const }, listNotMarked), true);
                         }
                         return priorRecorded && auditRecorded;
                       });
