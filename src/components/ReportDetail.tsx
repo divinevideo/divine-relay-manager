@@ -1027,6 +1027,26 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // and unsuspend change the account's status, and it says so. The rest (post,
   // media and bulk content actions) preserve the account status. Delete All
   // Content identifies itself so the pane can refresh banned-event reads.
+  const handleSuspendApplied = (target: {
+    pubkey: string;
+    reportTarget?: { eventId?: string; selection?: number };
+    apiUrl?: string;
+  }) => {
+    const apiUrl = target.apiUrl ?? config.apiUrl;
+    // Only what the pane shows is kept, and only by the report the Suspend
+    // was taken from, in the same environment.
+    // A Suspend can land after this pane was closed (a mutation outlives its
+    // component and runs its last callbacks): a reopened pane keeps nothing
+    // of it and needs its fresh read. And the post must be the suspended
+    // account's: a report's p tag can name someone else.
+    const keeps = mountedRef.current && apiUrl === config.apiUrl && isDisplayedEventBanned && !!bannedEvent && !!targetEventId
+      && target.reportTarget?.eventId === targetEventId
+      && target.reportTarget.selection === selection.current.epoch
+      && bannedEvent.pubkey?.toLowerCase() === target.pubkey.toLowerCase();
+    if (keeps) setRetainedBanned({ eventId: targetEventId, event: bannedEvent });
+    suspendBannedEventReads(queryClient, apiUrl, target.pubkey, keeps ? targetEventId : undefined);
+  };
+
   const handleActionComplete = (change?: UserActionChange) => {
     queryClient.invalidateQueries({ queryKey: ['banned-users'] });
     queryClient.invalidateQueries({ queryKey: ['decisions'] });
@@ -1053,19 +1073,8 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       // After an account Ban the read stays usable (the worker refuses
       // getbannedevent only for a suspended author). A post Ban marks the
       // post's read stale (markBannedEventStale).
-      if (change.action === 'suspend') {
-        // Only what the pane shows is kept, and only by the report the Suspend
-        // was taken from.
-        // A Suspend can land after this pane was closed (a mutation outlives its
-        // component and runs its last callbacks): a reopened pane keeps nothing
-        // of it and needs its fresh read. And the post must be the suspended
-        // account's: a report's p tag can name someone else.
-        const keeps = mountedRef.current && isDisplayedEventBanned && !!bannedEvent && !!targetEventId
-          && change.reportTarget?.eventId === targetEventId
-          && change.reportTarget.selection === selection.current.epoch
-          && bannedEvent.pubkey?.toLowerCase() === change.pubkey.toLowerCase();
-        if (keeps) setRetainedBanned({ eventId: targetEventId, event: bannedEvent });
-        suspendBannedEventReads(queryClient, config.apiUrl, change.pubkey, keeps ? targetEventId : undefined);
+      if (change.action === 'suspend' && !change.suspendReadsHandled) {
+        handleSuspendApplied(change);
       }
       if (change.action === 'unsuspend' || (change.action === 'unban' && change.suspensionEnded)) {
         // The live read works again: drop a kept snapshot of that author's
@@ -2149,6 +2158,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 isSuspended={moderationStatus.isUserSuspended}
                 statusPending={moderationStatus.isAccountStatusLoading}
                 statusStale={moderationStatus.isUserBannedStale || moderationStatus.isUserSuspendedStale}
+                onSuspendApplied={handleSuspendApplied}
                 onActionComplete={handleActionComplete}
                 seriesAddress={accountSeriesAddress}
               />

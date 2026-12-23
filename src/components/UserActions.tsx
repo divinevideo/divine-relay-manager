@@ -95,6 +95,12 @@ interface UserActionsProps {
   /** The actions' group, for a host that moves focus to it. */
   groupRef?: RefObject<HTMLDivElement>;
   reportTarget?: AccountActionTarget['reportTarget'];
+  /**
+   * Called as soon as a Suspend succeeds on the worker, before any list address
+   * write settles, so the report pane can taint cached banned-event reads right
+   * away while keeping the post it shows (#445).
+   */
+  onSuspendApplied?: (target: AccountActionTarget & { apiUrl?: string }) => void;
   onActionComplete?: (change: UserActionChange) => void;
   /**
    * The address of the list this account's report item is about, when the host
@@ -139,6 +145,8 @@ export type UserActionChange =
     action: 'suspend' | 'unsuspend' | 'ban' | 'unban';
     /** An unban whose outcome confirms the suspension ended too. */
     suspensionEnded?: boolean;
+    /** A suspend whose banned-event read tainting was already handled via onSuspendApplied. */
+    suspendReadsHandled?: boolean;
   });
 
 // Only the account and report a change reports, not the action's other
@@ -156,6 +164,7 @@ export function UserActions({
   undoOnly = false,
   groupRef,
   reportTarget,
+  onSuspendApplied,
   onActionComplete,
   seriesAddress,
 }: UserActionsProps) {
@@ -320,6 +329,20 @@ export function UserActions({
       return runHidingAction(queryClient, target, env, () => act.suspendPubkey(target, 'Suspended by moderator', duration, message));
     },
     onSuccess: async (outcome, variables, started) => {
+      // A banned-event read cached before this Suspend must not show the
+      // author's post outside the audited viewer, in any host (#445). Taint
+      // immediately when the suspend succeeds — before awaiting any list
+      // address write — so navigating to another report while the address
+      // write is still in flight cannot render a stale cached banned post.
+      // The report pane handles this itself (via onSuspendApplied) so it can
+      // keep the post it shows.
+      if (context !== 'report') {
+        if (started?.bannedEventApiUrl) {
+          suspendBannedEventReads(queryClient, started.bannedEventApiUrl, variables.pubkey);
+        }
+      } else {
+        onSuspendApplied?.({ ...accountOf(variables), apiUrl: started?.bannedEventApiUrl });
+      }
       // The worker writes the account's own row, so there is no browser audit
       // write to chain onto; inside a list's report item the address write is
       // awaited here (it never rejects), so the item is marked before the host
@@ -351,13 +374,12 @@ export function UserActions({
       // One toast shows at a time, so a list item that was not marked handled
       // carries what the suspend showed rather than replacing it.
       toast(listNotMarked ? listNotMarkedToast(shown) : shown);
-      onActionComplete?.({ ...accountOf(variables), accountStatusChanged: true, action: 'suspend' });
-      // A banned-event read cached before this Suspend must not show the
-      // author's post outside the audited viewer, in any host (#445). The report
-      // pane does this itself, and keeps the post it shows.
-      if (context !== 'report' && started?.bannedEventApiUrl) {
-        suspendBannedEventReads(queryClient, started.bannedEventApiUrl, variables.pubkey);
-      }
+      onActionComplete?.({
+        ...accountOf(variables),
+        accountStatusChanged: true,
+        action: 'suspend',
+        ...(context === 'report' && onSuspendApplied && { suspendReadsHandled: true }),
+      });
     },
     onError: (error: Error, { pubkey: target }, started) => {
       // A suspend that errored or timed out may still have applied: one re-read

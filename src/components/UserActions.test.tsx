@@ -2243,6 +2243,56 @@ describe('UserActions suspend and cached banned-event reads', () => {
     expect(isBannedEventReadTainted(qc, API, EVENT)).toBe(false);
   });
 
+  it('calls onSuspendApplied immediately in report context while the list address write is still pending', async () => {
+    let settleAddress!: () => void;
+    api.logDecision.mockImplementation(() => new Promise<void>(resolve => { settleAddress = resolve; }));
+    const onSuspendApplied = vi.fn();
+    const onActionComplete = vi.fn();
+    const qc = newClient();
+    const target = { eventId: EVENT, selection: 2 };
+    renderInEnv(
+      qc,
+      <UserActions
+        pubkey={PUBKEY}
+        context="report"
+        reportTarget={target}
+        seriesAddress={'30005:' + 'b'.repeat(64) + ':s1'}
+        onSuspendApplied={onSuspendApplied}
+        onActionComplete={onActionComplete}
+      />,
+    );
+
+    suspendThroughDialog();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    expect(onSuspendApplied).toHaveBeenCalledTimes(1);
+    expect(onSuspendApplied).toHaveBeenCalledWith({ pubkey: PUBKEY, reportTarget: target, apiUrl: API });
+    expect(onActionComplete).not.toHaveBeenCalled();
+
+    await act(async () => { settleAddress(); });
+    await waitFor(() => expect(onActionComplete).toHaveBeenCalledTimes(1));
+    expect(onActionComplete).toHaveBeenCalledWith(expect.objectContaining({
+      pubkey: PUBKEY,
+      accountStatusChanged: true,
+      action: 'suspend',
+      suspendReadsHandled: true,
+    }));
+  });
+
+  it('taints cached posts immediately in non-report contexts before a list address write settles', async () => {
+    let settleAddress!: () => void;
+    api.logDecision.mockImplementation(() => new Promise<void>(resolve => { settleAddress = resolve; }));
+    const qc = newClient();
+    qc.setQueryData(bannedEventQueryKey(API, EVENT), post(PUBKEY));
+    renderInEnv(qc, <UserActions pubkey={PUBKEY} seriesAddress={'30005:' + 'b'.repeat(64) + ':s1'} />);
+
+    suspendThroughDialog();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    expect(isBannedEventReadTainted(qc, API, EVENT)).toBe(true);
+
+    await act(async () => { settleAddress(); });
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringMatching(/^User suspended/) })));
+  });
+
   // Pubkeys differ in case between hosts and relays; the author match ignores it.
   it.each([
     ['an uppercase account on the action', 'A'.repeat(64), 'a'.repeat(64)],

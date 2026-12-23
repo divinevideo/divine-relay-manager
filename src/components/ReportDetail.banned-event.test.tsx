@@ -117,8 +117,14 @@ const completion = vi.hoisted(() => ({
   started: undefined as undefined | { eventId?: string; selection?: number },
 }));
 vi.mock('@/components/UserActions', () => ({
-  UserActions: ({ onActionComplete, reportTarget }: { onActionComplete?: (c: UserActionChange) => void; reportTarget?: { eventId?: string; selection?: number } }) => (completion.latest = onActionComplete, completion.target = reportTarget, (
+  UserActions: ({ onSuspendApplied, onActionComplete, reportTarget }: {
+    onSuspendApplied?: (t: { pubkey: string; reportTarget?: { eventId?: string; selection?: number }; apiUrl?: string }) => void;
+    onActionComplete?: (c: UserActionChange) => void;
+    reportTarget?: { eventId?: string; selection?: number };
+  }) => (completion.latest = onActionComplete, completion.target = reportTarget, (
     <>
+      <button onClick={() => onSuspendApplied?.({ pubkey: REPORTED_PUBKEY, reportTarget, apiUrl: relay.apiUrl ?? API_URL })}>Apply suspend</button>
+      <button onClick={() => onActionComplete?.({ accountStatusChanged: true, action: 'suspend', pubkey: REPORTED_PUBKEY, reportTarget, suspendReadsHandled: true })}>Finish handled suspend</button>
       <button onClick={() => onActionComplete?.({ accountStatusChanged: true, action: 'suspend', pubkey: '6'.repeat(64), reportTarget })}>Suspend p-tag account</button>
       <button onClick={() => onActionComplete?.({ accountStatusChanged: true, action: 'suspend', pubkey: REPORTED_PUBKEY, reportTarget: { eventId: EVENT_ID } })}>Suspend from the first report</button>
       <button onClick={() => { completion.started = reportTarget; }}>Start suspend</button>
@@ -864,6 +870,26 @@ describe('ReportDetail banned-post reads and a Suspend', () => {
     await openBanned();
     fireEvent.click(screen.getByRole('button', { name: 'Ban Event' }));
     expect(client.getQueryState(bannedEventQueryKey(API_URL, EVENT_ID))?.isInvalidated).toBe(true);
+  });
+
+  it('taints cached posts via onSuspendApplied before onActionComplete, while keeping the originating pane post', async () => {
+    await openBanned();
+    client.setQueryData(bannedEventQueryKey(API_URL, OTHER_ID), { ...POST, id: OTHER_ID });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Apply suspend' }));
+
+    // Both cached posts are tainted at once (before onActionComplete fires),
+    // while the originating pane retains the post it was showing.
+    expect(isBannedEventReadTainted(client, API_URL, OTHER_ID)).toBe(true);
+    expect(isBannedEventReadTainted(client, API_URL, EVENT_ID)).toBe(true);
+    expect(screen.getByText(POST_TEXT)).toBeInTheDocument();
+    expect(relay.bannedReads).toBe(1);
+
+    // When onActionComplete later runs with suspendReadsHandled, it does not re-read.
+    fireEvent.click(screen.getByRole('button', { name: 'Finish handled suspend' }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(relay.bannedReads).toBe(1);
+    expect(screen.getByText(POST_TEXT)).toBeInTheDocument();
   });
 
   // Each marking is scoped to this pane's environment.
