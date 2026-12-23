@@ -730,9 +730,9 @@ export function AgeReviewDetail({ caseData: c }: Props) {
           {c.parent_contact_email && (
             <div className="text-xs text-muted-foreground">
               {/* A claimed 16+ account holder gives their own address through the
-                  same field; only a 13-15 case's address came from a parent. */}
-              {c.suspected_age_band === 'age_13_15' ? 'Parent email' : 'Contact email'}:{' '}
-              <span className="font-medium">{c.parent_contact_email}</span>
+                  same field, and changing the band keeps it, so nothing says
+                  whether a parent supplied it. */}
+              Contact email: <span className="font-medium">{c.parent_contact_email}</span>
             </div>
           )}
         </div>

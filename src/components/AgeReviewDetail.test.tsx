@@ -164,14 +164,10 @@ describe('AgeReviewDetail', () => {
     expect(screen.queryByText(RETIRED_CONSENT_NOTE)).not.toBeInTheDocument();
   });
 
-  it('labels the contact address on a 13-15 case as the parent email', () => {
-    renderDetail(makeCase({ parent_contact_email: 'family@example.com' }));
-    expect(screen.getByText(/^Parent email:/)).toBeInTheDocument();
-    expect(screen.queryByText(/^Contact email:/)).not.toBeInTheDocument();
-  });
-
-  it('labels the contact address on a claimed 16+ case as the account holder contact email', () => {
-    renderDetail(makeCase({ suspected_age_band: 'age_16_plus_claimed', parent_contact_email: 'holder@example.com' }));
+  // Nothing records who supplied the address, and changing the band keeps it,
+  // so a 16+ holder's own address can sit on a case later moved to 13-15.
+  it.each(['age_13_15', 'age_16_plus_claimed'] as const)('labels the contact address on a %s case as a contact email', (suspected_age_band) => {
+    renderDetail(makeCase({ suspected_age_band, parent_contact_email: 'someone@example.com' }));
     expect(screen.getByText(/^Contact email:/)).toBeInTheDocument();
     expect(screen.queryByText(/^Parent email:/)).not.toBeInTheDocument();
   });
