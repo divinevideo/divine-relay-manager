@@ -105,7 +105,7 @@ import {
 } from './timed-suspensions';
 import { maybeRunReportCleanup } from './report-cleanup';
 import { liveCleanupIo } from './report-cleanup-io';
-import { liveSuspensionIo, tickSuspensionIo } from './timed-suspensions-io';
+import { awaitBestEffortWrite, liveSuspensionIo, MESSAGE_LOG_WRITE_TIMEOUT_MS, tickSuspensionIo } from './timed-suspensions-io';
 import {
   checkSuspensionDuration, DURATION_ERROR, isUnbanSuspensionChoice, SUSPENSION_ACTIONS, suspensionEndsAt,
   type SuspensionDuration, type UnbanSuspensionChoice, type UnbanSuspensionState,
@@ -473,23 +473,29 @@ export async function attemptAccountNotice(
 
 /**
  * Send one account message and record what became of it. Recording is a non-critical side effect
- * (recordAccountNotice never throws), awaited so it cannot outlive the request or race the
- * caller. The row is written even when the send threw, and that error is then rethrown so the
- * caller's own catch and log line behave exactly as before. The recorded kind is the action
- * that was actually sent: a 400 retry of a withdrawn-end suspension changes it.
+ * (recordAccountNotice never throws), awaited for at most MESSAGE_LOG_WRITE_TIMEOUT_MS so a
+ * stalled insert cannot hold up the caller's follow-up bookkeeping; one still pending then is
+ * handed to `keepAlive` (the request's waitUntil) to finish on its own. The row is written even
+ * when the send threw, and that error is then rethrown so the caller's own catch and log line
+ * behave exactly as before. The recorded kind is the action that was actually sent: a 400 retry
+ * of a withdrawn-end suspension changes it.
  */
 export async function notifyAndRecord(
   env: Env,
   pubkey: string,
   action: AccountNoticeAction,
   reason: string,
-  o: { end?: NoticeEnd; suspension?: SuspensionNotice; source: AccountNoticeSource },
+  o: {
+    end?: NoticeEnd; suspension?: SuspensionNotice; source: AccountNoticeSource;
+    keepAlive?: (pending: Promise<unknown>) => void;
+  },
 ): Promise<boolean> {
   const startedAt = new Date().toISOString();
   const r = await attemptAccountNotice(env, pubkey, action, reason, { end: o.end, suspension: o.suspension });
-  await recordAccountNotice(env.DB, {
-    pubkey, kind: r.action as AccountNoticeAction, source: o.source, state: r.state, startedAt,
-  });
+  await awaitBestEffortWrite('[notifyAndRecord] message log write', MESSAGE_LOG_WRITE_TIMEOUT_MS,
+    () => recordAccountNotice(env.DB, {
+      pubkey, kind: r.action as AccountNoticeAction, source: o.source, state: r.state, startedAt,
+    }), o.keepAlive);
   if ('error' in r) throw r.error;
   return r.state === 'sent';
 }
@@ -551,7 +557,9 @@ export function notifyAccountState(
     console.warn(`[notifyAccountState] No ExecutionContext; skipping ${action} DM for ${pubkey}`);
     return;
   }
-  const dmPromise = notifyAndRecord(env, pubkey, action, reason, { end, suspension, source: 'moderator' })
+  const dmPromise = notifyAndRecord(env, pubkey, action, reason, {
+    end, suspension, source: 'moderator', keepAlive: pending => ctx.waitUntil(pending),
+  })
     .then(async sent => {
       if (!sent || !onSent) return;
       try {
@@ -1001,7 +1009,7 @@ export default {
           }
           if (isList) return handleListSuspensions(env, corsHeaders);
           const io = liveSuspensionIo(env, (pk, action, text, end) =>
-            notifyAndRecord(env, pk, action, text, { end, source: 'moderator' }));
+            notifyAndRecord(env, pk, action, text, { end, source: 'moderator', keepAlive: pending => ctx.waitUntil(pending) }));
           return handleChangeSuspensionEnd(request, env, corsHeaders, ctx, moderator, io);
         }
       }
@@ -1431,7 +1439,7 @@ export default {
   // restores its relay connection on construction, and repairs a missing
   // case-recovery alarm, including on an already-resident DO with watching and
   // new admission disabled.
-  async scheduled(event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
+  async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
     if (env.REPORT_WATCHER) {
       try {
         const id = env.REPORT_WATCHER.idFromName('singleton');
@@ -1495,6 +1503,7 @@ export default {
           (pk, action, outcome, startedAt) => recordAccountNotice(env.DB, {
             pubkey: pk, kind: action, source: 'timer', state: noticeStateOf(outcome), startedAt,
           }),
+          pending => ctx.waitUntil(pending),
         );
         const summary = await runTimedSuspensionTick({
           DB: env.DB, ENVIRONMENT: env.ENVIRONMENT, TIMED_SUSPENSION_AUTO_LIFT_ENABLED: env.TIMED_SUSPENSION_AUTO_LIFT_ENABLED,
@@ -2554,7 +2563,7 @@ async function runRelayRpc(
     const pubkey = String(body.params[0]);
     const reason = body.params[1] ? String(body.params[1]) : undefined;
     const io = liveSuspensionIo(env, (pk, action, text, end) =>
-      notifyAndRecord(env, pk, action, text, { end, source: 'moderator' }));
+      notifyAndRecord(env, pk, action, text, { end, source: 'moderator', keepAlive: ctx && (pending => ctx.waitUntil(pending)) }));
 
     // Mirror the resulting relay state into Keycast and send any applicable notice.
     // For unban, a remaining suspension determines the Keycast state and notice.

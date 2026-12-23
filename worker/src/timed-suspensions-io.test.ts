@@ -2,7 +2,7 @@
 // ABOUTME: the Keycast status timeout, the tick's time limits, the fail-closed age-review check, and the Slack alert.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
-  liveSuspensionIo, tickSuspensionIo, KEYCAST_STATUS_TIMEOUT_MS, TICK_KEYCAST_WRITE_TIMEOUT_MS, TICK_NOTICE_TIMEOUT_MS,
+  liveSuspensionIo, tickSuspensionIo, KEYCAST_STATUS_TIMEOUT_MS, TICK_KEYCAST_WRITE_TIMEOUT_MS, TICK_NOTICE_TIMEOUT_MS, MESSAGE_LOG_WRITE_TIMEOUT_MS,
   type SuspensionIoEnv,
 } from './timed-suspensions-io';
 import { RELAY_NOT_SUSPENDED, RELAY_SUSPENSION_CHANGED } from './nip86';
@@ -443,6 +443,7 @@ describe('tickSuspensionIo time limits', () => {
 });
 
 describe('tickSuspensionIo records each message outcome', () => {
+  afterEach(() => { vi.useRealTimers(); });
   const record = () => vi.fn(async (..._a: unknown[]) => {});
 
   it('passes the pubkey, action, outcome and a start time taken before the send', async () => {
@@ -488,6 +489,31 @@ describe('tickSuspensionIo records each message outcome', () => {
     expect(done).toBe(false);
     release();
     expect(await pending).toBe('sent');
+  });
+
+  // The log write is a side effect: a stalled D1 insert must not hold the tick past its budget
+  // for the other accounts. Past the limit the tick answers and the write is kept alive instead.
+  it('stops waiting for a recorder that never settles, answers, and keeps the write alive', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const stalled = new Promise<void>(() => {});
+    const keepAlive = vi.fn();
+    const io = tickSuspensionIo(env(), async () => 'sent' as const, undefined, () => stalled, keepAlive);
+    let answer: string | undefined;
+    const pending = io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r').then(v => { answer = v; return v; });
+    await vi.advanceTimersByTimeAsync(MESSAGE_LOG_WRITE_TIMEOUT_MS - 1);
+    expect(answer).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toBe('sent');
+    expect(keepAlive).toHaveBeenCalledTimes(1);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('message log write'), 'TimeoutError');
+  });
+
+  it('does not keep alive a recorder that settled in time', async () => {
+    const keepAlive = vi.fn();
+    const io = tickSuspensionIo(env(), async () => 'sent' as const, undefined, async () => {}, keepAlive);
+    expect(await io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r')).toBe('sent');
+    expect(keepAlive).not.toHaveBeenCalled();
   });
 
   it.each([['rejects', async () => { throw new Error('boom'); }], ['throws', () => { throw new Error('boom'); }]] as const)(

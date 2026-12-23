@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { noticeStateOf, recordAccountNotice } from './account-notices';
 import { attemptAccountNotice, notifyAndRecord } from './index';
+import { MESSAGE_LOG_WRITE_TIMEOUT_MS } from './timed-suspensions-io';
 
 const PK = 'a'.repeat(64);
 
@@ -282,5 +283,27 @@ describe('notifyAndRecord', () => {
     release();
     await p;
     expect(settled).toBe(true);
+  });
+
+  // The confirmed-send bookkeeping (end_told) runs after this settles, so a stalled insert must not
+  // hold it: past the limit the send's answer comes back and the insert is kept alive on its own.
+  it('answers after MESSAGE_LOG_WRITE_TIMEOUT_MS when the insert never settles, keeping the insert alive', async () => {
+    quiet();
+    vi.useFakeTimers();
+    try {
+      const { db } = fakeDb(() => new Promise(() => {}));
+      const env = envWith(vi.fn().mockResolvedValue(json({ dm_sent: true })), { DB: db });
+      const keepAlive = vi.fn();
+      let sent: boolean | undefined;
+      const p = notifyAndRecord(env, PK, 'ACCOUNT_BANNED', 'r', { source: 'moderator', keepAlive })
+        .then(v => { sent = v; return v; });
+      await vi.advanceTimersByTimeAsync(MESSAGE_LOG_WRITE_TIMEOUT_MS - 1);
+      expect(sent).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await p).toBe(true);
+      expect(keepAlive).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

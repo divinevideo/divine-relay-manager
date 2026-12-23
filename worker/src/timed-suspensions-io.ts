@@ -27,6 +27,9 @@ export const TICK_NOTICE_TIMEOUT_MS = 15_000;
 // Keycast write: longer than the 5s read, because giving up on a write leaves it unknown whether
 // it landed and puts the account's login off to the next tick.
 export const TICK_KEYCAST_WRITE_TIMEOUT_MS = 10_000;
+// The message log is a best-effort D1 insert that normally takes milliseconds. Its caller waits at
+// most this long, so a stalled write cannot hold up the tick or a moderator's follow-up bookkeeping.
+export const MESSAGE_LOG_WRITE_TIMEOUT_MS = 2_000;
 
 export type SuspensionIoEnv = AgeReviewEnv & { ENVIRONMENT?: string };
 
@@ -143,6 +146,32 @@ export async function withTimeLimit<T>(what: string, ms: number, work: (signal: 
 }
 
 /**
+ * Waits at most `ms` for a best-effort write, such as the message log. Never throws: a failed
+ * write is logged by its error name. A write still pending after `ms` is handed to `keepAlive`
+ * (the Worker's waitUntil) so it can finish on its own, and the caller carries on without it.
+ */
+export async function awaitBestEffortWrite(
+  what: string,
+  ms: number,
+  write: () => Promise<unknown>,
+  keepAlive?: (pending: Promise<unknown>) => void,
+): Promise<void> {
+  let settled: Promise<unknown>;
+  try {
+    settled = write().catch(error => console.error(`${what} failed:`, errorNameOnly(error)));
+  } catch (error) {
+    console.error(`${what} failed:`, errorNameOnly(error));
+    return;
+  }
+  try {
+    await withTimeLimit(what, ms, () => settled);
+  } catch (error) {
+    console.error(`${what} still pending, continuing without it:`, errorNameOnly(error));
+    keepAlive?.(settled);
+  }
+}
+
+/**
  * liveSuspensionIo for the scheduler tick: the same calls, with time limits on the message and the
  * Keycast write, so one that hangs does not hold up the other accounts. Moderator actions keep
  * liveSuspensionIo: there a message that timed out but was delivered would not be recorded as sent.
@@ -158,6 +187,7 @@ export function tickSuspensionIo(
   notify: (signal: AbortSignal, ...args: Parameters<SuspensionIo['notify']>) => Promise<NoticeOutcome>,
   limits = { noticeMs: TICK_NOTICE_TIMEOUT_MS, keycastWriteMs: TICK_KEYCAST_WRITE_TIMEOUT_MS },
   record?: (pubkey: string, action: AccountNoticeAction, outcome: NoticeOutcome, startedAt: string) => Promise<void>,
+  keepAlive?: (pending: Promise<unknown>) => void,
 ): SuspensionIo {
   // Never rejects: a timeout or a throw may have sent the message, so neither is 'not_sent'.
   const send = async (...args: Parameters<SuspensionIo['notify']>): Promise<NoticeOutcome> => {
@@ -170,17 +200,15 @@ export function tickSuspensionIo(
   };
   // The message log is written here, not inside `notify`: withTimeLimit walks away from a send that
   // timed out, so a write chained onto it would run unawaited after the tick moved on. Here it is
-  // awaited in the tick's own chain, with the outcome the tick itself acts on (timed_out included).
+  // awaited in the tick's own chain, with the outcome the tick itself acts on (timed_out included),
+  // for at most MESSAGE_LOG_WRITE_TIMEOUT_MS; a write still pending then is kept alive instead.
   // A non-critical side effect: it never changes the outcome and never throws into the tick.
   const outcome = async (...args: Parameters<SuspensionIo['notify']>): Promise<NoticeOutcome> => {
     const startedAt = new Date().toISOString();
     const result = await send(...args);
     if (record) {
-      try {
-        await record(args[0], args[1], result, startedAt);
-      } catch (error) {
-        console.error('[tickSuspensionIo] message log write failed:', errorNameOnly(error));
-      }
+      await awaitBestEffortWrite('[tickSuspensionIo] message log write', MESSAGE_LOG_WRITE_TIMEOUT_MS,
+        () => record(args[0], args[1], result, startedAt), keepAlive);
     }
     return result;
   };
