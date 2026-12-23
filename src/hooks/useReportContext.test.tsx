@@ -2,17 +2,22 @@
 // ABOUTME: profile lookup answers, so report detail shows no relay-profile badge early (#132).
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { renderHook } from '@testing-library/react';
+import { render, renderHook, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { useReportContext } from './useReportContext';
+import { ReportDetailErrorFallback } from '@/components/ReportDetailErrorFallback';
+import { consolidateReports } from '@/lib/consolidateReports';
+import { getReportTargetIds } from '../../shared/report-target';
 
 vi.mock('@/hooks/useAppContext', () => ({ useAppContext: () => ({ config: { apiUrl: 'https://api.example.test' } }) }));
 // What the thread read holds right now: a post, a read that found none, or no read.
 const threadState = vi.hoisted(() => ({ event: undefined as NostrEvent | null | undefined, isLoading: false }));
+// Every call's arguments, so a test can see the relay hint the read was given.
+const threadCalls = vi.hoisted(() => [] as unknown[][]);
 vi.mock('@/hooks/useThread', () => ({
-  useThread: () => ({
+  useThread: (...args: unknown[]) => (threadCalls.push(args), {
     data: threadState.event === undefined ? undefined : { event: threadState.event, ancestors: [], replies: [] },
     isLoading: threadState.isLoading,
     error: null,
@@ -226,5 +231,70 @@ describe('useReportContext reported account on a banned post', () => {
   it('asks for the banned post once the thread read finds none', () => {
     renderHook(() => useReportContext(postReport), { wrapper });
     expect(bannedState.asked).toBe(true);
+  });
+});
+
+// Issue #160's acceptance: the queue, the report pane and the crash fallback
+// name the same post and account for a report, hostile shapes included. The
+// queue groups by consolidateReports' target and author; the pane reads this
+// hook; the fallback reads getReportTargetIds.
+describe('the queue, the report pane and the crash fallback agree on a report', () => {
+  const ID = 'ab'.repeat(32);
+  const PK = 'cd'.repeat(32);
+
+  it.each([
+    ['["e"] then a valid e', [['e'], ['e', ID]]],
+    ['["e", ""] then a valid e', [['e', ''], ['e', ID]]],
+    ['["e"] then a valid p', [['e'], ['p', PK]]],
+    ['every tag valueless', [['e'], ['p']]],
+    ['a valid e, ["p"], then a valid p', [['e', ID], ['p'], ['p', PK]]],
+  ])('for %s', (_shape, tags) => {
+    const hostile: NostrEvent = { ...report, tags };
+    const [group] = consolidateReports([hostile]);
+    const { result } = renderHook(() => useReportContext(hostile), { wrapper });
+    const ids = getReportTargetIds(hostile);
+
+    // The post: the queue's group, the pane's target and the fallback's row.
+    expect(result.current.target).toEqual(group.target);
+    expect(group.target.type).toBe('event');
+    expect(group.target.value).toBe(ids.eventId?.toLowerCase());
+    // The account: the pane's reported user, the group's author and the
+    // fallback's row (no post was read, so the pane falls back to the tag).
+    expect(result.current.reportedUser.pubkey ?? undefined).toBe(ids.pubkey?.toLowerCase());
+    expect(group.authorPubkey).toBe(ids.pubkey?.toLowerCase());
+
+    // What the crash fallback shows: the same kind of report as the queue
+    // and the pane, and the post's id only when it is a valid one.
+    render(<ReportDetailErrorFallback report={hostile} onRetry={() => {}} onDismiss={() => {}} />);
+    expect(screen.getByText('a post')).toBeInTheDocument();
+    expect(screen.queryByText('an account')).not.toBeInTheDocument();
+    if (ids.eventId) expect(screen.getByText(ids.eventId.toLowerCase())).toBeInTheDocument();
+    else expect(screen.queryByText(/target event/)).not.toBeInTheDocument();
+  });
+
+  it('shows an account report as one in the crash fallback', () => {
+    const accountReport: NostrEvent = { ...report, tags: [['p'], ['p', PK]] };
+    expect(consolidateReports([accountReport])[0].target).toEqual({ type: 'pubkey', value: PK });
+    render(<ReportDetailErrorFallback report={accountReport} onRetry={() => {}} onDismiss={() => {}} />);
+    expect(screen.getByText('an account')).toBeInTheDocument();
+    expect(screen.queryByText('a post')).not.toBeInTheDocument();
+  });
+});
+
+// The relay hint belongs to the post the report names, so it is read from the
+// tag the target came from (#160 review), not from an earlier malformed one.
+describe('useReportContext relay hint', () => {
+  it("comes from the target's e tag when a malformed e tag comes first", () => {
+    const hostile: NostrEvent = { ...report, tags: [['e', 'junk', 'wss://a.example'], ['e', 'ab'.repeat(32), 'wss://b.example']] };
+    const { result } = renderHook(() => useReportContext(hostile), { wrapper });
+    expect(result.current.relayHint).toBe('wss://b.example');
+  });
+
+  // Read as the report-tag card reads it, and trimmed for the fetch.
+  it.each(['WSS://b.example', ' wss://b.example '])('takes %j as a relay hint, trimmed', hint => {
+    const spelled: NostrEvent = { ...report, tags: [['e', 'ab'.repeat(32), hint]] };
+    const { result } = renderHook(() => useReportContext(spelled), { wrapper });
+    expect(result.current.relayHint).toBe(hint.trim());
+    expect(threadCalls.at(-1)?.[3]).toBe(hint.trim());
   });
 });

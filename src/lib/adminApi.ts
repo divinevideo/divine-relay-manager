@@ -23,6 +23,7 @@ import {
 import type { AgeReviewCaseResponse, AgeReviewSearchResponse } from "../../shared/age-review";
 import { REOPENED_ACTION, type HandlingRow } from "../../shared/handling";
 import type { SexualCase } from "../../shared/sexual-quarantine";
+import { isStringTag } from "../../shared/report-target";
 import type {
   SuspensionDuration, TimedSuspensionList, TimedSuspensionView, UnbanSuspensionChoice, UnbanSuspensionState,
 } from "../../shared/suspension";
@@ -733,7 +734,8 @@ export async function listSuspendedPubkeys(
 // parsing, the crash fallback) assumes `tags` is string[][]. Without this,
 // one malformed or hostile report crashes the whole reports list — a single
 // bad event hiding the entire moderation queue (#161 review). Same
-// element-level validation as parseRepostedEvent in lib/nip18.
+// element-level validation as parseRepostedEvent in lib/nip18. The predicate
+// is shared with the worker's report reader, so both skip the same tags.
 function sanitizeRelayEvents(events: unknown): NostrEvent[] {
   if (!Array.isArray(events)) return [];
   return events
@@ -741,7 +743,7 @@ function sanitizeRelayEvents(events: unknown): NostrEvent[] {
     .map(e => ({
       ...e,
       tags: Array.isArray(e.tags)
-        ? e.tags.filter((t): t is string[] => Array.isArray(t) && t.every(x => typeof x === 'string'))
+        ? e.tags.filter(isStringTag)
         : [],
     }));
 }

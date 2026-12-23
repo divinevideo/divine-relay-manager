@@ -36,6 +36,13 @@ describe('verifiedRepostedEvent', () => {
     expect(verifiedRepostedEvent(repostOf(JSON.stringify([original])))).toBeNull();
   });
 
+  it('refuses, without throwing, an e tag value that is not a string', () => {
+    // A one-element array holding the right id reads as that id to a bare
+    // RegExp.test, which coerces it; the id check must take strings only.
+    const tags = [['e', [original.id]], ['p', original.pubkey]] as unknown as string[][];
+    expect(verifiedRepostedEvent({ content: JSON.stringify(original), tags })).toBeNull();
+  });
+
   it('refuses a copy when the repost names no event', () => {
     expect(verifiedRepostedEvent({ content: JSON.stringify(original), tags: [['p', original.pubkey]] })).toBeNull();
   });
@@ -169,6 +176,14 @@ describe('getRepostTargetCoordinate', () => {
     expect(getRepostTargetCoordinate([['a', `notakind:${PK}:d`]])).toBeUndefined();
     expect(getRepostTargetCoordinate([['a', '34236:shortpubkey:d']])).toBeUndefined();
   });
+
+  it('takes a 64-hex pubkey in either case, and nothing one character off or non-hex', () => {
+    const upper = 'AB'.repeat(32);
+    expect(getRepostTargetCoordinate([['a', `34236:${upper}:d`]])).toBe(`34236:${upper}:d`);
+    expect(getRepostTargetCoordinate([['a', `34236:${PK.slice(1)}:d`]])).toBeUndefined();
+    expect(getRepostTargetCoordinate([['a', `34236:${PK}b:d`]])).toBeUndefined();
+    expect(getRepostTargetCoordinate([['a', `34236:g${PK.slice(1)}:d`]])).toBeUndefined();
+  });
 });
 
 describe('describeRepostTarget', () => {
@@ -253,6 +268,14 @@ describe('describeRepostTarget hostile-tag hardening', () => {
     expect(describeRepostTarget([['e', junk]])).toBeUndefined();
     expect(describeRepostTarget([['e', junk], ['a', `34236:${'b'.repeat(64)}:d`]]))
       .toBe(`34236:${'b'.repeat(64)}:d`);
+  });
+});
+
+describe('describeRepostTarget non-string e tag', () => {
+  it('does not describe an e tag value that is not a string as an event', () => {
+    const id = 'c'.repeat(64);
+    const tags = [['e', [id]]] as unknown as string[][];
+    expect(describeRepostTarget(tags)).toBeUndefined();
   });
 });
 

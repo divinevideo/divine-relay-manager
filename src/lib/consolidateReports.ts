@@ -2,8 +2,8 @@
 // ABOUTME: The queue's grouped rows, its counts and its sorts are all built from these entries.
 
 import type { NostrEvent } from '@nostrify/nostrify';
-import { getReportCategory, getReportTargetIds } from '@/lib/constants';
-import { getReportTarget, reportTargetKey, type ReportTarget } from '../../shared/report-target';
+import { getReportCategory } from '@/lib/constants';
+import { getReportTarget, getReportTargetIds, reportTargetKey, type ReportTarget } from '../../shared/report-target';
 
 export interface ConsolidatedReport {
   target: ReportTarget;
