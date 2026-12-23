@@ -246,6 +246,14 @@ describe('UI-hostname path prefix', () => {
     expect(await rpc('https://api.test/staging-api/api/relay-rpc')).toBe(404);
   });
 
+  // Only a whole path segment is the prefix. Dropping the prefix's letters from
+  // /staging-apiapi/relay-rpc would leave api/relay-rpc, which the URL reads as
+  // /api/relay-rpc, a real route.
+  it('leaves a path that only starts with the prefix\'s letters alone', async () => {
+    expect(await rpc('https://relay.admin.test/staging-apiapi/relay-rpc')).toBe(404);
+    expect(await rpc('https://relay.admin.test/staging-apix/api/relay-rpc')).toBe(404);
+  });
+
   it('does nothing when no prefix is configured', async () => {
     const env = { ...baseEnv, UI_HOSTNAME: 'relay.admin.test' };
     expect(await rpc('https://relay.admin.test/staging-api/api/relay-rpc', env)).toBe(404);
