@@ -136,6 +136,25 @@ describe('AgeReviewDetail', () => {
   const PRIVATE_REPORT_LABEL = 'Private DM report: the reporter named this account in an encrypted message. '
     + 'It is an unverified allegation, and nothing was published.';
 
+  // The worker approves only a lowercase 64-hex pubkey, so the Approve button
+  // is offered for that shape alone; anything else gets the explanation.
+  it('offers Approve as protected minor for a lowercase 64-hex pubkey', () => {
+    renderDetail(makeCase({ pubkey: 'a'.repeat(64), suspected_age_band: 'age_13_15' }));
+    expect(screen.getByRole('button', { name: /Approve as protected minor/ })).toBeInTheDocument();
+    expect(screen.queryByText(/is not lowercase 64-character hex/)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['uppercase', 'A'.repeat(64)],
+    ['63 characters', 'a'.repeat(63)],
+    ['65 characters', 'a'.repeat(65)],
+    ['a non-hex character', 'g' + 'a'.repeat(63)],
+  ])('withholds Approve as protected minor for a pubkey of %s', (_shape, pubkey) => {
+    renderDetail(makeCase({ pubkey, suspected_age_band: 'age_13_15' }));
+    expect(screen.queryByRole('button', { name: /Approve as protected minor/ })).not.toBeInTheDocument();
+    expect(screen.getByText(/is not lowercase 64-character hex/)).toBeInTheDocument();
+  });
+
   it('marks a case opened by a private DM report as an unverified, unpublished allegation', () => {
     // A private report has no public report event, so no report_id.
     renderDetail(makeCase({ created_via: 'private_report', report_id: null }));

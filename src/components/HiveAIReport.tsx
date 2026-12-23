@@ -8,6 +8,7 @@ import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Bot, ShieldCheck, ShieldAlert, ShieldX, Eye, Clock } from "lucide-react";
 import { CopyableId } from "@/components/CopyableId";
+import { extractSha256FromTags } from "@/lib/sha256FromTags";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 
 interface HiveAIReportProps {
@@ -37,42 +38,6 @@ interface ModerationResult {
   // When the record was written, not always a scan: a report writes it and a later
   // report can move it forward, while a moderator action leaves it as it was.
   moderated_at?: string;
-}
-
-// Extract sha256 from event tags (x tag, imeta, or URL patterns)
-function extractSha256FromTags(tags: string[][]): string | null {
-  // Check for 'x' tag (file hash)
-  const xTag = tags.find(t => t[0] === 'x');
-  if (xTag?.[1] && /^[a-f0-9]{64}$/i.test(xTag[1])) {
-    return xTag[1].toLowerCase();
-  }
-
-  // Check imeta tags for sha256
-  for (const tag of tags) {
-    if (tag[0] === 'imeta') {
-      for (let i = 1; i < tag.length; i++) {
-        const part = tag[i];
-        if (part.startsWith('x ')) {
-          const hash = part.slice(2);
-          if (/^[a-f0-9]{64}$/i.test(hash)) {
-            return hash.toLowerCase();
-          }
-        }
-      }
-    }
-  }
-
-  // Check URLs for sha256 patterns (divine.video URLs often include hash)
-  for (const tag of tags) {
-    if (tag[0] === 'url' || tag[0] === 'imeta') {
-      const urlMatch = tag.join(' ').match(/([a-f0-9]{64})/i);
-      if (urlMatch) {
-        return urlMatch[1].toLowerCase();
-      }
-    }
-  }
-
-  return null;
 }
 
 // Category display configuration

@@ -28,4 +28,17 @@ describe("a report's target", () => {
 
     expect(offenders).toEqual([]);
   });
+
+  it('has its strict ids, for the crash fallback and the group author, defined nowhere in the browser code', () => {
+    // getReportTargetIds lives beside getReportTarget in shared/report-target.ts,
+    // so the presence-based target and the validated ids are read from one place
+    // and their documented differences stay side by side (#160).
+    const IDS_DEFINITION = /\bfunction\s+getReportTargetIds\s*\(|\b(?:const|let|var)\s+getReportTargetIds\s*=/;
+    const srcRoot = join(process.cwd(), 'src');
+    const offenders = sourceFiles(srcRoot)
+      .filter(path => IDS_DEFINITION.test(readFileSync(path, 'utf8')))
+      .map(path => relative(srcRoot, path));
+
+    expect(offenders).toEqual([]);
+  });
 });
