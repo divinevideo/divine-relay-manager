@@ -117,7 +117,12 @@ vi.mock('@/hooks/useReportContext', () => ({
 // The report pane's writer: deleting the post from the reported user's card.
 vi.mock('@/components/UserProfileCard', () => ({
   UserProfileCard: ({ onDeleteEvent }: { onDeleteEvent?: (eventId: string) => void }) => (
-    onDeleteEvent ? <button onClick={() => onDeleteEvent('c'.repeat(64))}>Delete recent post</button> : null
+    onDeleteEvent ? (
+      <>
+        <button onClick={() => onDeleteEvent('c'.repeat(64))}>Delete recent post</button>
+        <button onClick={() => onDeleteEvent('e'.repeat(64))}>Delete other recent post</button>
+      </>
+    ) : null
   ),
 }));
 
@@ -273,5 +278,35 @@ describe("the report pane's delete and Undo meet its action bar on one post (#18
     await settle();
 
     expect(shownText()).toMatch(/the list's report item was not marked handled/);
+  });
+
+  it("waits for an open warning without an Undo before showing a recent-post delete's late audit failure", async () => {
+    let failDeleteRow!: () => void;
+    api.hideEvent.mockResolvedValueOnce({ success: true, recorded: false });
+    api.logDecision
+      .mockReturnValueOnce(new Promise<void>((_resolve, reject) => { failDeleteRow = () => reject(new Error('D1 unavailable')); }))
+      .mockResolvedValue(undefined);
+    renderPane();
+
+    // Delete another recent post (not the reported one) so Ban Event on the
+    // reported post does not supersede its queue entry.
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete other recent post' }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+
+    // Ban Event shows a red warning toast without an action, replacing the delete toast.
+    await banFromActionBar();
+    await settle();
+    expect(shownText()).toMatch(/Event banned; review state not recorded/);
+
+    // The delete's late audit failure must not replace that open red warning.
+    await act(async () => { failDeleteRow(); });
+    await settle();
+    expect(shownText()).toMatch(/Event banned; review state not recorded/);
+    expect(shownText()).not.toMatch(/Action applied; audit log not recorded/);
+
+    // Once the warning closes, the deferred audit failure appears.
+    await act(async () => { openToasts()[0].onOpenChange?.(false); });
+    await settle();
+    expect(shownText()).toMatch(/Action applied; audit log not recorded/);
   });
 });

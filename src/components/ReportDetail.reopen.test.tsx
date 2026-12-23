@@ -52,7 +52,12 @@ const MOD_TOKEN = 'moderator-login-token';
 const session = vi.hoisted(() => ({ token: undefined as string | undefined }));
 const moderatorApi = withAsModerator(api);
 vi.mock('@/hooks/useAdminApi', () => ({ useAdminApi: () => moderatorApi }));
-vi.mock('@/hooks/useToast', () => ({ getToasts, updateToast, useToast: () => ({ toast }) }));
+vi.mock('@/hooks/useToast', () => ({
+  getToasts,
+  updateToast,
+  whenNoToastOpen: (run: () => void) => run(),
+  useToast: () => ({ toast }),
+}));
 vi.mock('@/hooks/useCurrentUser', () => ({
   useCurrentUser: () => ({ user: { pubkey: MOD_PUBKEY }, getModeratorToken: () => session.token }),
 }));

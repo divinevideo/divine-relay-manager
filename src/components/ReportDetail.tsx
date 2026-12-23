@@ -1983,7 +1983,14 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                   }
                   if (isLatest() && !(earlierRecorded && eventLogged)) {
                     const gaps: AuditGaps = { auditFailed: !eventLogged, earlierFailed: !earlierRecorded, listNotMarked: false };
-                    if (!onDeleteToast(gaps)) showLateResult(toast, eventId, gapsAloneToast(gaps), true);
+                    if (!onDeleteToast(gaps)) {
+                      const alone = gapsAloneToast(gaps);
+                      if (getToasts().some((t) => t.open && t.action)) {
+                        showLateResult(toast, eventId, alone, true);
+                      } else {
+                        whenNoToastOpen(() => toast(alone));
+                      }
+                    }
                   }
                   return earlierRecorded && eventLogged;
                 });
