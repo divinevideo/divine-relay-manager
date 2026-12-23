@@ -169,21 +169,23 @@ async function findKey(
   return refreshed.keys.find((k) => k.kid === kid) ?? 'unknown-key';
 }
 
-// Returns the token's claims when it verifies against `audience`, otherwise null
-// (and tells onReject why). Missing configuration refuses: nothing is accepted
-// without both settings.
+// Returns the token's claims when it verifies against `audience` (any one of
+// them, when given a list), otherwise null (and tells onReject why). Missing
+// configuration refuses: nothing is accepted without a team domain and at
+// least one audience.
 export async function verifyAccessJwt(
   token: string,
-  config: { teamDomain?: string; audience?: string; onReject?: (reason: AccessJwtRejection) => void },
+  config: { teamDomain?: string; audience?: string | readonly string[]; onReject?: (reason: AccessJwtRejection) => void },
   fetchFn: FetchFn = fetch as FetchFn,
   now: () => number = Date.now,
 ): Promise<AccessClaims | null> {
-  const { teamDomain, audience } = config;
+  const { teamDomain } = config;
+  const accepted = (typeof config.audience === 'string' ? [config.audience] : config.audience ?? []).filter(Boolean);
   const reject = (reason: AccessJwtRejection) => {
     config.onReject?.(reason);
     return null;
   };
-  if (!teamDomain || !audience) return reject('not-configured');
+  if (!teamDomain || accepted.length === 0) return reject('not-configured');
   const parts = token.split('.');
   if (parts.length !== 3 || !parts.every((part) => B64URL.test(part))) return reject('malformed');
   const [headerPart, payloadPart, signaturePart] = parts;
@@ -208,7 +210,7 @@ export async function verifyAccessJwt(
 
     if (payload.iss !== `https://${teamDomain}`) return reject('issuer');
     const audiences = (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).filter((a): a is string => typeof a === 'string');
-    if (!audiences.includes(audience)) return reject('audience');
+    if (!audiences.some((a) => accepted.includes(a))) return reject('audience');
     const nowS = Math.floor(now() / 1000);
     if (typeof payload.exp !== 'number' || payload.exp <= nowS) return reject('expired');
     // RFC 7519 permits small clock-skew leeway for an optional NumericDate nbf.

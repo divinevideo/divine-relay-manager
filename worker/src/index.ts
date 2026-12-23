@@ -206,6 +206,15 @@ interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLo
   // verifyAdminAccess to accept a Cf-Access-Jwt-Assertion.
   ACCESS_TEAM_DOMAIN?: string;
   API_ACCESS_AUD?: string;
+  // The admin UI's own Access application (relay.admin.divine.video). When the
+  // UI calls this Worker on its own hostname, Access issues each moderator's
+  // token for that application, so its tag is accepted alongside API_ACCESS_AUD.
+  UI_ACCESS_AUD?: string;
+  // The admin UI's hostname, and the path prefix this Worker is routed under
+  // there (staging serves the UI at /staging-api). The prefix is dropped only on
+  // that hostname, before routing; unset, nothing is dropped.
+  UI_HOSTNAME?: string;
+  UI_API_PATH_PREFIX?: string;
   // Blossom admin bypass (for proxying blocked media to moderators)
   BLOSSOM_WEBHOOK_SECRET?: string | SecretStoreSecret;
   CDN_DOMAIN?: string;
@@ -675,7 +684,9 @@ const ACCESS_UNAVAILABLE = {
 //      is true for divine-moderation-service's calls to /api/relay-rpc (#170),
 //      /api/moderate-media/lift-check and /api/internal/private-reports
 //   3. A Cf-Access-Jwt-Assertion that verifies (signature, then issuer, audience, exp, nbf) for the
-//      main API's Access application (API_ACCESS_AUD on ACCESS_TEAM_DOMAIN). The
+//      main API's Access application (API_ACCESS_AUD on ACCESS_TEAM_DOMAIN), or for
+//      the admin UI's own application (UI_ACCESS_AUD) when the UI calls this Worker on
+//      its hostname. The
 //      header alone proves nothing: service bindings reach this Worker without
 //      passing through Access, and so would workers.dev or preview URLs.
 // The keys are checked first so server-to-server calls never fetch Access certs.
@@ -710,12 +721,12 @@ async function verifyAdminAccess(
 
   const accessJwt = request.headers.get('Cf-Access-Jwt-Assertion');
   if (!accessJwt) return UNAUTHORIZED_ADMIN;
-  const audience = env.API_ACCESS_AUD;
-  if (!env.ACCESS_TEAM_DOMAIN || !audience) {
+  const audience = [env.API_ACCESS_AUD, env.UI_ACCESS_AUD].filter((a): a is string => !!a);
+  if (!env.ACCESS_TEAM_DOMAIN || audience.length === 0) {
     // Fails closed: without both settings no Access token is accepted, so a
     // deploy missing them locks moderators out. Name every missing one in the
     // logs, so fixing one doesn't take a second deploy to find the other.
-    const missing = [!env.ACCESS_TEAM_DOMAIN && 'ACCESS_TEAM_DOMAIN', !audience && 'API_ACCESS_AUD'].filter(Boolean);
+    const missing = [!env.ACCESS_TEAM_DOMAIN && 'ACCESS_TEAM_DOMAIN', audience.length === 0 && 'API_ACCESS_AUD'].filter(Boolean);
     console.error(`[auth] Cf-Access-Jwt-Assertion refused: ${missing.join(' and ')} ${missing.length > 1 ? 'are' : 'is'} not set`);
     return UNAUTHORIZED_ADMIN;
   }
@@ -729,14 +740,29 @@ async function verifyAdminAccess(
       console.warn(`[auth] Cf-Access-Jwt-Assertion refused: ${reason}`);
     },
   });
-  // The claims aren't kept: the admin UI reaches this API with a shared
-  // Access service token, so they name that token, not a moderator.
+  // The claims aren't kept. On the API hostname the admin UI still sends a
+  // shared Access service token, so they name that token, not a moderator; the
+  // moderator is identified by the Divine login instead.
   if (claims) return { via: 'access' };
   return unavailable ? ACCESS_UNAVAILABLE : UNAUTHORIZED_ADMIN;
 }
 
+// On the admin UI's hostname the staging Worker is routed under a path prefix
+// (/staging-api), so the UI can reach both environments from its own origin.
+// Drop it there, before anything reads the URL, so routing and every handler
+// see the same paths as on the API hostname.
+function withoutUiPathPrefix(request: Request, env: Env): Request {
+  const prefix = env.UI_API_PATH_PREFIX;
+  if (!prefix || !env.UI_HOSTNAME) return request;
+  const url = new URL(request.url);
+  if (url.hostname !== env.UI_HOSTNAME || !url.pathname.startsWith(`${prefix}/`)) return request;
+  url.pathname = url.pathname.slice(prefix.length);
+  return new Request(url.toString(), request);
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    request = withoutUiPathPrefix(request, env);
     // When this request arrived, for work that must answer the moderator before
     // the admin UI gives up on it (the Zendesk sync's deadline).
     const receivedAt = Date.now();

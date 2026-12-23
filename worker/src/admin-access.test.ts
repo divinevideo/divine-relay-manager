@@ -122,6 +122,69 @@ describe('verifyAdminAccess: Cloudflare Access JWT', () => {
   });
 });
 
+// The admin UI reaches this Worker on its own hostname (relay.admin.divine.video),
+// where each moderator's own Access session yields a token for the UI's Access
+// application. That audience is accepted alongside the API's own.
+describe('verifyAdminAccess: the admin UI Access application', () => {
+  const UI_AUDIENCE = 'aud-admin-ui';
+  const uiEnv = { ...baseEnv, UI_ACCESS_AUD: UI_AUDIENCE };
+
+  it('authorizes a token issued for the admin UI application', async () => {
+    const signer = await makeAccessJwtSigner();
+    vi.stubGlobal('fetch', signer.fetchFn);
+    const token = await signer.sign({ payload: { aud: [UI_AUDIENCE] } });
+    expect(await status({ 'Cf-Access-Jwt-Assertion': token }, uiEnv)).toBe(404);
+  });
+
+  it('still authorizes a token for the API application', async () => {
+    const signer = await makeAccessJwtSigner();
+    vi.stubGlobal('fetch', signer.fetchFn);
+    expect(await status({ 'Cf-Access-Jwt-Assertion': await signer.sign() }, uiEnv)).toBe(404);
+  });
+
+  it('refuses a token for any other application', async () => {
+    const signer = await makeAccessJwtSigner();
+    vi.stubGlobal('fetch', signer.fetchFn);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const token = await signer.sign({ payload: { aud: ['aud-consent'] } });
+    expect(await status({ 'Cf-Access-Jwt-Assertion': token }, uiEnv)).toBe(401);
+    expect(warn).toHaveBeenCalledWith('[auth] Cf-Access-Jwt-Assertion refused: audience');
+  });
+
+  it('refuses a UI-application token when UI_ACCESS_AUD is unset', async () => {
+    const signer = await makeAccessJwtSigner();
+    vi.stubGlobal('fetch', signer.fetchFn);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const token = await signer.sign({ payload: { aud: [UI_AUDIENCE] } });
+    expect(await status({ 'Cf-Access-Jwt-Assertion': token })).toBe(401);
+  });
+});
+
+// The staging Worker serves the admin UI under /staging-api on the UI hostname,
+// so it drops that prefix there before routing. Nowhere else.
+describe('UI-hostname path prefix', () => {
+  const prefixEnv = { ...baseEnv, UI_HOSTNAME: 'relay.admin.test', UI_API_PATH_PREFIX: '/staging-api' };
+  // An authorized empty RPC payload reaches /api/relay-rpc's validation (400);
+  // any other path is an unknown route (404).
+  const rpc = async (url: string, env: Record<string, unknown> = prefixEnv) => (await worker.fetch(new Request(url, {
+    method: 'POST', headers: { 'X-Admin-Key': 'admin-key' }, body: '{}',
+  }), env as never, ctx)).status;
+
+  it('drops the prefix on the UI hostname, keeping the method, headers and body', async () => {
+    expect(await rpc('https://relay.admin.test/staging-api/api/relay-rpc')).toBe(400);
+  });
+
+  it('leaves the path alone on any other hostname', async () => {
+    expect(await rpc('https://api.test/staging-api/api/relay-rpc')).toBe(404);
+  });
+
+  it('does nothing when no prefix is configured', async () => {
+    const env = { ...baseEnv, UI_HOSTNAME: 'relay.admin.test' };
+    expect(await rpc('https://relay.admin.test/staging-api/api/relay-rpc', env)).toBe(404);
+    expect(await rpc('https://relay.admin.test/api/relay-rpc', env)).toBe(400);
+  });
+});
+
 describe('consent-video route sits before the admin gate', () => {
   it('answers a consent-audience token in the consent handler, never with the gate\'s 401', async () => {
     // The consent route has its own Access application (CONSENT_ACCESS_AUD), so
