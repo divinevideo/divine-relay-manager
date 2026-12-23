@@ -10,6 +10,7 @@ import type { ExpectedMediaState, ModerationAction } from '@/lib/adminApi';
 import { describeStateRefusal, expectedStateOf } from '@/lib/mediaState';
 import { DeleteConfirmDialog } from './DeleteConfirmDialog';
 import { invalidateResolutionState } from '@/lib/queueInvalidation';
+import { queueEventAudit } from '@/lib/eventAuditQueue';
 import { ApiError } from '@/lib/adminApi';
 import { ShieldX, Undo2, Video, ShieldAlert, Unlock, Trash2 } from 'lucide-react';
 
@@ -340,32 +341,38 @@ export function EventActions({
   // usual toast, and an out-of-date warning never comes back. A failure before
   // the action's toast shows goes on that toast. The toasts are read from the
   // store when the write settles, so this holds after the panel unmounts too.
+  // The write waits for the post's earlier rows (eventAuditQueue), so another
+  // screen's queued row cannot land after it. An earlier row's failure is
+  // passed on to the post's next action, which reports it.
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
     shown?: ShownToast,
   ) =>
-    // Started from a resolved promise so that even a synchronous throw lands in
-    // the catch below rather than failing the action.
-    void Promise.resolve().then(() => act.logDecision(params))
-      .then(() => {
-        queryClient.invalidateQueries({ queryKey: ['decisions'] });
-        invalidateResolutionState(queryClient);
-      })
-      .catch((e) => {
-        console.warn('[EventActions] audit log failed', e);
-        if (shown && !shown.handle) {
-          shown.auditFailed = true;
-          return;
-        }
-        const warning = shown?.toast?.variant === 'destructive' ? shown.toast : undefined;
-        const handle = shown?.handle;
-        if (warning && handle && getToasts().some((t) => t.id === handle.id && t.open)) {
-          handle.update({ ...withAuditNote(warning), id: handle.id });
-        } else {
-          toast({ title: 'Action applied; audit log not recorded' });
-        }
-      });
+    void queueEventAudit(queryClient, api.apiUrl, params.targetId, (earlierRecorded) =>
+      // Started from a resolved promise so that even a synchronous throw lands in
+      // the catch below rather than failing the action.
+      Promise.resolve().then(() => act.logDecision(params))
+        .then(() => {
+          queryClient.invalidateQueries({ queryKey: ['decisions'] });
+          invalidateResolutionState(queryClient);
+          return earlierRecorded;
+        })
+        .catch((e) => {
+          console.warn('[EventActions] audit log failed', e);
+          if (shown && !shown.handle) {
+            shown.auditFailed = true;
+            return false;
+          }
+          const warning = shown?.toast?.variant === 'destructive' ? shown.toast : undefined;
+          const handle = shown?.handle;
+          if (warning && handle && getToasts().some((t) => t.id === handle.id && t.open)) {
+            handle.update({ ...withAuditNote(warning), id: handle.id });
+          } else {
+            toast({ title: 'Action applied; audit log not recorded' });
+          }
+          return false;
+        }));
 
   const withAuditNote = (done: DoneToast): DoneToast => ({
     ...done,
