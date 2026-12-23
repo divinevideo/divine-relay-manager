@@ -6,7 +6,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAdminApi, type ModeratorApi } from "@/hooks/useAdminApi";
 import { isTerminal, useBulkModerateJob } from "@/hooks/useBulkModerateJob";
 import { useAgeReviewGuardRedirect } from "@/hooks/useAgeReviewGuardRedirect";
-import { bulkJobLanded, listNotMarkedToast, recordOnSeries } from "@/lib/seriesDecision";
+import { bulkJobLanded, listNotMarkedToast, recordOnSeries, settleBulkWrites, type BulkWrites } from "@/lib/seriesDecision";
 import { useToast } from "@/hooks/useToast";
 import { getKindName } from "@/lib/kindNames";
 import { ApiError, type BulkJob } from "@/lib/adminApi";
@@ -194,9 +194,16 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     refetchOnWindowFocus: false,
   });
 
-  // The login, the list and the report the job was started from, taken at the click: the
-  // job finishes later, and the pane may be on another report by then.
-  const listRef = useRef<{ act: ModeratorApi; address: string; reportId?: string }>();
+  // The login, the list and the report each list job was started from, keyed by
+  // job id: the job finishes later, and the pane may be on another report by
+  // then, or a failed second enqueue must not overwrite an earlier job's context.
+  const listByJobRef = useRef(new Map<string, { act: ModeratorApi; address: string; reportId?: string }>());
+  // Per account, its latest finished list job and whether that job's address
+  // write has settled. Delete stays off until the write settles and recounting
+  // starts, mirroring UserActions' write-settlement hold.
+  const [bulkWrites, setBulkWrites] = useState<BulkWrites>({});
+  // The jobs started from a list item, by the id their enqueue returned.
+  const listJobIds = useRef(new Set<string>());
 
   const finishJob = async (job: BulkJob) => {
     const outcome = describeOutcome(job, expected, contentHidden);
@@ -210,30 +217,41 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     // The outcome toast waits for that write, so the moderator hears about the
     // job no later than the write's own request timeout (API_TIMEOUT_MS in
     // adminApi), which bounds it.
-    const list = listRef.current;
-    let listNotMarked = false;
-    if (list && bulkJobLanded(job)) {
-      await recordOnSeries(list.act, list.address, {
-        action: "bulk_delete_kind",
-        reason: `Bulk delete: kind ${job.kind ?? expected?.kind}, ${job.eventsProcessed} event(s)`,
-        reportId: list.reportId,
-      }, {
-        onRecorded: () => {},
-        onFailed: (e) => {
-          console.warn("[BulkDeleteByKind] list audit log failed", e);
-          listNotMarked = true;
-        },
-      });
+    const list = listByJobRef.current.get(job.jobId);
+    const needsListWrite = !!list && bulkJobLanded(job);
+    if (needsListWrite) {
+      setBulkWrites((w) => ({ ...w, [job.pubkey]: { jobId: job.jobId, settled: false } }));
     }
-    toast(listNotMarked ? listNotMarkedToast(outcomeToast) : outcomeToast);
-    queryClient.invalidateQueries({ queryKey: ["bulk-kind-counts", pubkey] });
-    queryClient.invalidateQueries({ queryKey: ["user-stats"] });
-    queryClient.invalidateQueries({ queryKey: ["relay-events"] });
-    if (outcome.clean) {
-      setReason("");
-      setDialogOpen(false);
+    try {
+      let listNotMarked = false;
+      if (needsListWrite) {
+        await recordOnSeries(list.act, list.address, {
+          action: "bulk_delete_kind",
+          reason: `Bulk delete: kind ${job.kind ?? expected?.kind}, ${job.eventsProcessed} event(s)`,
+          reportId: list.reportId,
+        }, {
+          onRecorded: () => {},
+          onFailed: (e) => {
+            console.warn("[BulkDeleteByKind] list audit log failed", e);
+            listNotMarked = true;
+          },
+        });
+      }
+      toast(listNotMarked ? listNotMarkedToast(outcomeToast) : outcomeToast);
+      queryClient.invalidateQueries({ queryKey: ["bulk-kind-counts", pubkey] });
+      queryClient.invalidateQueries({ queryKey: ["user-stats"] });
+      queryClient.invalidateQueries({ queryKey: ["relay-events"] });
+      if (outcome.clean) {
+        setReason("");
+        setDialogOpen(false);
+      }
+      onComplete?.();
+    } finally {
+      listByJobRef.current.delete(job.jobId);
+      if (needsListWrite) {
+        setBulkWrites((w) => settleBulkWrites(w, job.pubkey, job.jobId));
+      }
     }
-    onComplete?.();
   };
 
   const bulkJob = useBulkModerateJob({
@@ -264,14 +282,20 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
   // says counting, failed, or hidden, no earlier number shows anywhere.
   const countsCurrent = !!counts && !recounting && !countsQuery.isError && !contentHidden;
   const selectedCount = counts ? counts.counts[selectedKind] ?? 0 : undefined;
-  const isRunning = bulkJob.isRunning || starting;
+  const job = bulkJob.job;
+  const heldWrites = bulkWrites[pubkey];
+  const finishedListJob = !!job && listJobIds.current.has(job.jobId)
+    && job.pubkey === pubkey && isTerminal(job.status) && bulkJobLanded(job) ? job : undefined;
+  const bulkWritesPending = (!!heldWrites && !heldWrites.settled)
+    || (!!finishedListJob && heldWrites?.jobId !== finishedListJob.jobId);
+  const isRunning = bulkJob.isRunning || starting || bulkWritesPending;
   // Delete is on only while a current count is shown, so any state that hides
   // the numbers also turns it off. A cut-short listing may have missed events
   // of this kind, so it does not rule a delete out even at zero. A lost status
-  // poll keeps Delete off: the job may still be running.
+  // poll keeps Delete off: the job may still be running. A finished list job
+  // whose address write is still settling keeps Delete off until recounting starts.
   const canDelete = countsCurrent && (selectedCount! > 0 || !counts.complete) && !isRunning && !bulkJob.trackingLost;
   const kindName = getKindName(parseInt(selectedKind) || 0);
-  const job = bulkJob.job;
   const outcome = job && isTerminal(job.status) && (job.kind !== undefined || expected?.kind !== undefined)
     ? describeOutcome(job, expected, contentHidden)
     : null;
@@ -280,16 +304,20 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     if (!counts) return;
     const loginToken = getModeratorToken(); // take the login at the click
     const kind = Number(selectedKind);
-    listRef.current = seriesAddress ? { act: api.asModerator(loginToken), address: seriesAddress, reportId } : undefined;
+    const list = seriesAddress ? { act: api.asModerator(loginToken), address: seriesAddress, reportId } : undefined;
     setStarting(true);
     try {
       const confirmed = { count: selectedCount ?? 0, complete: counts.complete, kind };
       try {
-        await bulkJob.startAsync("delete-kind", {
+        const { jobId } = await bulkJob.startAsync("delete-kind", {
           kind,
           reason: reason.trim() || `Bulk delete: kind ${kind}`,
           reportId,
         }, loginToken);
+        if (list) {
+          listJobIds.current.add(jobId);
+          listByJobRef.current.set(jobId, list);
+        }
         setExpected(confirmed);
       } catch {
         // The hook's onError has reported it; the previous job's outcome stands.
@@ -299,7 +327,7 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     }
   };
 
-  const processed = job && !isTerminal(job.status) ? job.eventsProcessed : 0;
+  const processed = job && (!isTerminal(job.status) || bulkWritesPending) ? job.eventsProcessed : 0;
   const progressValue = expected && expected.count > 0 ? Math.min(100, (processed / expected.count) * 100) : 0;
   const deleteLabel = !countsCurrent
     ? "Delete events"

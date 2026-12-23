@@ -939,9 +939,44 @@ describe('BulkDeleteByKind inside a list item', () => {
     expect(onComplete).not.toHaveBeenCalled();
     expect(toast).not.toHaveBeenCalled();
 
+    // While the list address write is pending, Delete stays disabled against
+    // the stale pre-job count so a second job cannot be started.
+    const deleteBtn = screen.getByRole('button', { name: /Deleting/i });
+    expect(deleteBtn).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Reaction \(3\)/ })).toBeDisabled();
+    expect(screen.getByLabelText('Reason')).toBeDisabled();
+    fireEvent.click(deleteBtn);
+    expect(api.bulkModerate).toHaveBeenCalledTimes(1);
+
     await act(async () => { settle(); });
     await waitFor(() => expect(onComplete).toHaveBeenCalledTimes(1));
     await closed();
+  });
+
+  it('re-enables Delete on a partial failure only after the address write settles and recount finishes', async () => {
+    let settleAddress!: () => void;
+    api.logDecision.mockImplementation(() => new Promise<void>((resolve) => { settleAddress = resolve; }));
+    let resolveRecount!: (v: { counts: Record<number, number>; complete: boolean }) => void;
+    api.getBulkKindCounts
+      .mockResolvedValueOnce({ counts: { 1: 800, 7: 3 }, complete: true })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveRecount = resolve; }));
+
+    await run({ status: 'done', eventsProcessed: 1, failures: ['event:' + EVENT_ID + ':boom'] });
+
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    // Still disabled while address write is pending.
+    expect(screen.getByRole('button', { name: /Deleting/i })).toBeDisabled();
+    expect(api.getBulkKindCounts).toHaveBeenCalledTimes(1);
+
+    // Address write settles -> recount starts, keeping Delete disabled until fresh count arrives.
+    await act(async () => { settleAddress(); });
+    await waitFor(() => expect(api.getBulkKindCounts).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole('button', { name: 'Delete events' })).toBeDisabled();
+
+    // Fresh count arrives -> Delete re-enables with the updated count.
+    await act(async () => { resolveRecount({ counts: { 1: 800, 7: 2 }, complete: true }); });
+    const reenabled = await screen.findByRole('button', { name: 'Delete 2 Reaction events' });
+    expect(reenabled).toBeEnabled();
   });
 
   it('keeps the outcome, and its severity, when the address write fails', async () => {
