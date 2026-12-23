@@ -1,11 +1,12 @@
 // ABOUTME: Bulk delete all events of a specific kind from a user
 // ABOUTME: Runs as the worker's async bulk-moderate job; counts come from a full relay listing
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useAdminApi } from "@/hooks/useAdminApi";
+import { useAdminApi, type ModeratorApi } from "@/hooks/useAdminApi";
 import { isTerminal, useBulkModerateJob } from "@/hooks/useBulkModerateJob";
 import { useAgeReviewGuardRedirect } from "@/hooks/useAgeReviewGuardRedirect";
+import { bulkJobLanded, listNotMarkedToast, recordOnSeries, settleBulkWrites, type BulkWrites } from "@/lib/seriesDecision";
 import { useToast } from "@/hooks/useToast";
 import { getKindName } from "@/lib/kindNames";
 import { ApiError, type BulkJob } from "@/lib/adminApi";
@@ -78,6 +79,10 @@ interface BulkDeleteByKindProps {
   /** Hide the button and close the dialog: the host hasn't confirmed this is the
    *  right account. Kept mounted meanwhile, so a running job is still followed. */
   withheld?: boolean;
+  /** The address of the list whose report item this is taken from. A job that
+   *  got anywhere (bulkJobLanded) is then recorded on the address too, so the item leaves
+   *  the queue. Omitted everywhere else. */
+  seriesAddress?: string;
 }
 
 // What the moderator confirmed when the job started: the count and the kind.
@@ -151,7 +156,7 @@ function describeOutcome(job: BulkJob, expected: ExpectedCount | undefined, cont
   };
 }
 
-export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorToken, isBanned, isSuspended, withheld = false }: BulkDeleteByKindProps) {
+export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorToken, isBanned, isSuspended, withheld = false, seriesAddress }: BulkDeleteByKindProps) {
   const api = useAdminApi();
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -189,13 +194,50 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     refetchOnWindowFocus: false,
   });
 
-  const bulkJob = useBulkModerateJob({
-    pubkey,
-    onComplete: (job) => {
-      const outcome = describeOutcome(job, expected, contentHidden);
-      toast(outcome.clean || outcome.neutral
-        ? { title: outcome.title, description: outcome.description }
-        : { title: outcome.title, description: outcome.description, variant: "destructive", className: WRAP_IDS });
+  // The login, the list and the report each list job was started from, keyed by
+  // job id: the job finishes later, and the pane may be on another report by
+  // then, or a failed second enqueue must not overwrite an earlier job's context.
+  const listByJobRef = useRef(new Map<string, { act: ModeratorApi; address: string; reportId?: string }>());
+  // Per account, its latest finished list job and whether that job's address
+  // write has settled. Delete stays off until the write settles and recounting
+  // starts, mirroring UserActions' write-settlement hold.
+  const [bulkWrites, setBulkWrites] = useState<BulkWrites>({});
+  // The jobs started from a list item, by the id their enqueue returned.
+  const listJobIds = useRef(new Set<string>());
+
+  const finishJob = async (job: BulkJob) => {
+    const outcome = describeOutcome(job, expected, contentHidden);
+    const outcomeToast = outcome.clean || outcome.neutral
+      ? { title: outcome.title, description: outcome.description }
+      : { title: outcome.title, description: outcome.description, variant: "destructive" as const, className: WRAP_IDS };
+    // Inside a list's report item, a job that got anywhere (bulkJobLanded) is
+    // recorded on the list's address, awaited (it never rejects) so the queue is
+    // refreshed only once it has landed. A job whose every write failed marks
+    // nothing handled.
+    // The outcome toast waits for that write, so the moderator hears about the
+    // job no later than the write's own request timeout (API_TIMEOUT_MS in
+    // adminApi), which bounds it.
+    const list = listByJobRef.current.get(job.jobId);
+    const needsListWrite = !!list && bulkJobLanded(job);
+    if (needsListWrite) {
+      setBulkWrites((w) => ({ ...w, [job.pubkey]: { jobId: job.jobId, settled: false } }));
+    }
+    try {
+      let listNotMarked = false;
+      if (needsListWrite) {
+        await recordOnSeries(list.act, list.address, {
+          action: "bulk_delete_kind",
+          reason: `Bulk delete: kind ${job.kind ?? expected?.kind}, ${job.eventsProcessed} event(s)`,
+          reportId: list.reportId,
+        }, {
+          onRecorded: () => {},
+          onFailed: (e) => {
+            console.warn("[BulkDeleteByKind] list audit log failed", e);
+            listNotMarked = true;
+          },
+        });
+      }
+      toast(listNotMarked ? listNotMarkedToast(outcomeToast) : outcomeToast);
       queryClient.invalidateQueries({ queryKey: ["bulk-kind-counts", pubkey] });
       queryClient.invalidateQueries({ queryKey: ["user-stats"] });
       queryClient.invalidateQueries({ queryKey: ["relay-events"] });
@@ -204,6 +246,20 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
         setDialogOpen(false);
       }
       onComplete?.();
+    } finally {
+      listByJobRef.current.delete(job.jobId);
+      if (needsListWrite) {
+        setBulkWrites((w) => settleBulkWrites(w, job.pubkey, job.jobId));
+      }
+    }
+  };
+
+  const bulkJob = useBulkModerateJob({
+    pubkey,
+    // useBulkModerateJob calls this as (job) => void, so a rejection would go
+    // unhandled; log it here instead.
+    onComplete: (job) => {
+      finishJob(job).catch((e) => console.error("[BulkDeleteByKind] completing the job failed", e));
     },
     onError: (error, target) => {
       // Like Delete All Content, the worker refuses a bulk job on an account
@@ -226,14 +282,20 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
   // says counting, failed, or hidden, no earlier number shows anywhere.
   const countsCurrent = !!counts && !recounting && !countsQuery.isError && !contentHidden;
   const selectedCount = counts ? counts.counts[selectedKind] ?? 0 : undefined;
-  const isRunning = bulkJob.isRunning || starting;
+  const job = bulkJob.job;
+  const heldWrites = bulkWrites[pubkey];
+  const finishedListJob = !!job && listJobIds.current.has(job.jobId)
+    && job.pubkey === pubkey && isTerminal(job.status) && bulkJobLanded(job) ? job : undefined;
+  const bulkWritesPending = (!!heldWrites && !heldWrites.settled)
+    || (!!finishedListJob && heldWrites?.jobId !== finishedListJob.jobId);
+  const isRunning = bulkJob.isRunning || starting || bulkWritesPending;
   // Delete is on only while a current count is shown, so any state that hides
   // the numbers also turns it off. A cut-short listing may have missed events
   // of this kind, so it does not rule a delete out even at zero. A lost status
-  // poll keeps Delete off: the job may still be running.
+  // poll keeps Delete off: the job may still be running. A finished list job
+  // whose address write is still settling keeps Delete off until recounting starts.
   const canDelete = countsCurrent && (selectedCount! > 0 || !counts.complete) && !isRunning && !bulkJob.trackingLost;
   const kindName = getKindName(parseInt(selectedKind) || 0);
-  const job = bulkJob.job;
   const outcome = job && isTerminal(job.status) && (job.kind !== undefined || expected?.kind !== undefined)
     ? describeOutcome(job, expected, contentHidden)
     : null;
@@ -242,15 +304,20 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     if (!counts) return;
     const loginToken = getModeratorToken(); // take the login at the click
     const kind = Number(selectedKind);
+    const list = seriesAddress ? { act: api.asModerator(loginToken), address: seriesAddress, reportId } : undefined;
     setStarting(true);
     try {
       const confirmed = { count: selectedCount ?? 0, complete: counts.complete, kind };
       try {
-        await bulkJob.startAsync("delete-kind", {
+        const { jobId } = await bulkJob.startAsync("delete-kind", {
           kind,
           reason: reason.trim() || `Bulk delete: kind ${kind}`,
           reportId,
         }, loginToken);
+        if (list) {
+          listJobIds.current.add(jobId);
+          listByJobRef.current.set(jobId, list);
+        }
         setExpected(confirmed);
       } catch {
         // The hook's onError has reported it; the previous job's outcome stands.
@@ -260,7 +327,7 @@ export function BulkDeleteByKind({ pubkey, onComplete, reportId, getModeratorTok
     }
   };
 
-  const processed = job && !isTerminal(job.status) ? job.eventsProcessed : 0;
+  const processed = job && (!isTerminal(job.status) || bulkWritesPending) ? job.eventsProcessed : 0;
   const progressValue = expected && expected.count > 0 ? Math.min(100, (processed / expected.count) * 100) : 0;
   const deleteLabel = !countsCurrent
     ? "Delete events"

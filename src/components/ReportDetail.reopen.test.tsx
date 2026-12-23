@@ -557,8 +557,8 @@ describe('ReportDetail recent-post delete undo', () => {
       await act(async () => { fails[1](); await new Promise((resolve) => setTimeout(resolve, 0)); });
 
       expect(store.getToasts().filter((t) => t.open)).toEqual([expect.objectContaining({
-        title: 'Event deleted; audit log not recorded',
-        description: 'The event has been removed from the relay. Another post: Action applied; audit log not recorded.',
+        title: 'Event deleted',
+        description: 'The event has been removed from the relay. Another post: Action applied; audit log not recorded.; audit log not recorded',
       })]);
       api.logDecision.mockResolvedValue(undefined);
       await act(openToastUndo(store.getToasts()));
@@ -581,7 +581,8 @@ describe('ReportDetail recent-post delete undo', () => {
 
     await deleteRecentPost();
     await waitFor(() => expect(update).toHaveBeenCalledWith(expect.objectContaining({
-      title: 'Event deleted; audit log not recorded',
+      title: 'Event deleted',
+      description: expect.stringMatching(/audit log not recorded$/),
     })));
     expect(toast).toHaveBeenCalledTimes(1);
   });

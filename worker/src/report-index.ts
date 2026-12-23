@@ -67,6 +67,8 @@ export function reportIndexRowStatements(
     const chunk = reports.slice(i, i + INDEX_ROWS_PER_STATEMENT);
     const params: unknown[] = [];
     for (const r of chunk) {
+      // target_id is write-once (INSERT OR IGNORE) and nothing reads it today,
+      // so rows indexed before the valid-id rule (#160) keep their old value.
       const target = getReportTarget(r);
       const eventJson = JSON.stringify({
         id: r.id, pubkey: r.pubkey, created_at: r.created_at, kind: r.kind,

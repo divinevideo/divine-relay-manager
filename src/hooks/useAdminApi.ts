@@ -169,7 +169,7 @@ function buildAttributionApi(apiUrl: string, loginToken?: string) {
       adminApi.unblockMedia(apiUrl, sha256, reason, login),
 
     // Decision log cleanup and AI detection: writes, so they carry the login too.
-    deleteDecisions: (targetId: string, targetType?: 'event' | 'pubkey') =>
+    deleteDecisions: (targetId: string, targetType?: 'event' | 'pubkey' | 'address') =>
       adminApi.deleteDecisions(apiUrl, targetId, targetType, login),
     submitAIDetection: (videoUrl: string, sha256: string, eventId?: string) =>
       adminApi.submitAIDetection(apiUrl, videoUrl, sha256, eventId, login),
@@ -229,8 +229,8 @@ function buildReadApi(apiUrl: string, relayUrl: string) {
       adminApi.readMediaStatus(apiUrl, sha256),
 
     // Decision log
-    getDecisions: (targetId: string) =>
-      adminApi.getDecisions(apiUrl, targetId),
+    getDecisions: (targetId: string, targetType?: 'event' | 'pubkey' | 'address') =>
+      adminApi.getDecisions(apiUrl, targetId, targetType),
     getAllDecisions: (opts?: { timeoutMs?: number }) =>
       adminApi.getAllDecisions(apiUrl, opts),
 

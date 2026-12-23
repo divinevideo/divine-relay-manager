@@ -23,6 +23,7 @@ import {
 import type { AgeReviewCaseResponse, AgeReviewSearchResponse } from "../../shared/age-review";
 import { REOPENED_ACTION, type HandlingRow } from "../../shared/handling";
 import type { SexualCase } from "../../shared/sexual-quarantine";
+import { isStringTag } from "../../shared/report-target";
 import type {
   SuspensionDuration, TimedSuspensionList, TimedSuspensionView, UnbanSuspensionChoice, UnbanSuspensionState,
 } from "../../shared/suspension";
@@ -733,7 +734,8 @@ export async function listSuspendedPubkeys(
 // parsing, the crash fallback) assumes `tags` is string[][]. Without this,
 // one malformed or hostile report crashes the whole reports list — a single
 // bad event hiding the entire moderation queue (#161 review). Same
-// element-level validation as parseRepostedEvent in lib/nip18.
+// element-level validation as parseRepostedEvent in lib/nip18. The predicate
+// is shared with the worker's report reader, so both skip the same tags.
 function sanitizeRelayEvents(events: unknown): NostrEvent[] {
   if (!Array.isArray(events)) return [];
   return events
@@ -741,7 +743,7 @@ function sanitizeRelayEvents(events: unknown): NostrEvent[] {
     .map(e => ({
       ...e,
       tags: Array.isArray(e.tags)
-        ? e.tags.filter((t): t is string[] => Array.isArray(t) && t.every(x => typeof x === 'string'))
+        ? e.tags.filter(isStringTag)
         : [],
     }));
 }
@@ -1054,7 +1056,8 @@ export async function fetchResolutionState(
 
 export interface ResolutionLabelTargetsResult {
   // `at` (#324): unix seconds of the newest label on the target.
-  targets: Array<{ type: 'event' | 'pubkey'; value: string; at: number }>;
+  // listAt: see HandlingLabel (shared/handling.ts).
+  targets: Array<{ type: 'event' | 'pubkey'; value: string; at: number; listAt?: number }>;
   truncated: boolean;
   oldestCovered: number | null;
 }
@@ -1081,7 +1084,8 @@ export async function fetchResolutionLabelTargets(
   // un-hide handled work (#221).
   const targets = data.targets;
   if (!Array.isArray(targets)) throw new ApiError('Resolution label targets response has no targets');
-  if (targets.some(t => typeof t.at !== 'number' || !Number.isFinite(t.at))) {
+  const isDate = (at: unknown) => typeof at === 'number' && Number.isFinite(at);
+  if (targets.some(t => !isDate(t.at) || (t.listAt !== undefined && !isDate(t.listAt)))) {
     throw new ApiError('Resolution label targets include one with no date');
   }
 
@@ -1266,7 +1270,7 @@ export async function unblockMedia(apiUrl: string, sha256: string, reason?: stri
 // Decision log types
 export interface ModerationDecision {
   id: number;
-  target_type: 'event' | 'pubkey' | 'media';
+  target_type: 'event' | 'pubkey' | 'media' | 'address';
   target_id: string;
   action: string;
   reason?: string;
@@ -1279,7 +1283,7 @@ export interface ModerationDecision {
 
 // Log a moderation decision
 export async function logDecision(apiUrl: string, params: {
-  targetType: 'event' | 'pubkey' | 'media';
+  targetType: 'event' | 'pubkey' | 'media' | 'address';
   targetId: string;
   action: string;
   reason?: string;
@@ -1323,10 +1327,17 @@ export async function confirmAutoHide(apiUrl: string, params: {
 }
 
 // Get decisions for a target
-export async function getDecisions(apiUrl: string, targetId: string): Promise<ModerationDecision[]> {
+// Pass targetType 'address' to canonicalize the list coordinate and scope
+// the history to address decisions.
+export async function getDecisions(
+  apiUrl: string,
+  targetId: string,
+  targetType?: 'event' | 'pubkey' | 'address',
+): Promise<ModerationDecision[]> {
+  const qs = targetType ? `?targetType=${targetType}` : '';
   const data = await apiRequest<{ success: boolean; decisions: ModerationDecision[] }>(
     apiUrl,
-    `/api/decisions/${targetId}`,
+    `/api/decisions/${encodeURIComponent(targetId)}${qs}`,
     'GET'
   );
   return data.decisions || [];
@@ -1368,13 +1379,13 @@ export async function getAllDecisions(
 export async function deleteDecisions(
   apiUrl: string,
   targetId: string,
-  targetType?: 'event' | 'pubkey',
+  targetType?: 'event' | 'pubkey' | 'address',
   opts?: LoginOpts,
 ): Promise<{ deleted: number }> {
   const qs = targetType ? `?targetType=${targetType}` : '';
   const data = await apiRequest<{ success: boolean; deleted: number }>(
     apiUrl,
-    `/api/decisions/${targetId}${qs}`,
+    `/api/decisions/${encodeURIComponent(targetId)}${qs}`,
     'DELETE',
     undefined,
     opts,

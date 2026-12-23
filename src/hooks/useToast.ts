@@ -123,9 +123,9 @@ let memoryState: State = { toasts: [] }
 
 function dispatch(action: Action) {
   memoryState = reducer(memoryState, action)
-  listeners.forEach((listener) => {
-    listener(memoryState)
-  })
+  // A copy: a listener may remove itself while it runs (whenNoToastOpen), and
+  // removing from the array being walked would skip the one after it.
+  for (const listener of [...listeners]) listener(memoryState)
 }
 
 type Toast = Omit<ToasterToast, "id">
@@ -190,4 +190,23 @@ function updateToast(id: string, props: Partial<ToasterToast>) {
   dispatch({ type: "UPDATE_TOAST", toast: { ...props, id } })
 }
 
-export { useToast, toast, getToasts, updateToast }
+// Runs `run` once no toast is open: at once if none is, else when the open one
+// closes. One toast shows at a time, so a warning that arrives late (an audit
+// write that settles after the action's own toast has gone) waits for whatever
+// is on screen now rather than replacing it.
+function whenNoToastOpen(run: () => void) {
+  const noneOpen = (state: State) => !state.toasts.some((t) => t.open)
+  if (noneOpen(memoryState)) {
+    run()
+    return
+  }
+  const listener = (state: State) => {
+    if (!noneOpen(state)) return
+    const index = listeners.indexOf(listener)
+    if (index > -1) listeners.splice(index, 1)
+    run()
+  }
+  listeners.push(listener)
+}
+
+export { useToast, toast, getToasts, updateToast, whenNoToastOpen }

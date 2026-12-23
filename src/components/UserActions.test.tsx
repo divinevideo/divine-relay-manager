@@ -2243,6 +2243,56 @@ describe('UserActions suspend and cached banned-event reads', () => {
     expect(isBannedEventReadTainted(qc, API, EVENT)).toBe(false);
   });
 
+  it('calls onSuspendApplied immediately in report context while the list address write is still pending', async () => {
+    let settleAddress!: () => void;
+    api.logDecision.mockImplementation(() => new Promise<void>(resolve => { settleAddress = resolve; }));
+    const onSuspendApplied = vi.fn();
+    const onActionComplete = vi.fn();
+    const qc = newClient();
+    const target = { eventId: EVENT, selection: 2 };
+    renderInEnv(
+      qc,
+      <UserActions
+        pubkey={PUBKEY}
+        context="report"
+        reportTarget={target}
+        seriesAddress={'30005:' + 'b'.repeat(64) + ':s1'}
+        onSuspendApplied={onSuspendApplied}
+        onActionComplete={onActionComplete}
+      />,
+    );
+
+    suspendThroughDialog();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    expect(onSuspendApplied).toHaveBeenCalledTimes(1);
+    expect(onSuspendApplied).toHaveBeenCalledWith({ pubkey: PUBKEY, reportTarget: target, apiUrl: API });
+    expect(onActionComplete).not.toHaveBeenCalled();
+
+    await act(async () => { settleAddress(); });
+    await waitFor(() => expect(onActionComplete).toHaveBeenCalledTimes(1));
+    expect(onActionComplete).toHaveBeenCalledWith(expect.objectContaining({
+      pubkey: PUBKEY,
+      accountStatusChanged: true,
+      action: 'suspend',
+      suspendReadsHandled: true,
+    }));
+  });
+
+  it('taints cached posts immediately in non-report contexts before a list address write settles', async () => {
+    let settleAddress!: () => void;
+    api.logDecision.mockImplementation(() => new Promise<void>(resolve => { settleAddress = resolve; }));
+    const qc = newClient();
+    qc.setQueryData(bannedEventQueryKey(API, EVENT), post(PUBKEY));
+    renderInEnv(qc, <UserActions pubkey={PUBKEY} seriesAddress={'30005:' + 'b'.repeat(64) + ':s1'} />);
+
+    suspendThroughDialog();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    expect(isBannedEventReadTainted(qc, API, EVENT)).toBe(true);
+
+    await act(async () => { settleAddress(); });
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringMatching(/^User suspended/) })));
+  });
+
   // Pubkeys differ in case between hosts and relays; the author match ignores it.
   it.each([
     ['an uppercase account on the action', 'A'.repeat(64), 'a'.repeat(64)],
@@ -2347,3 +2397,624 @@ describe('UserActions with only undo offered', () => {
     expect(group()).not.toBeInTheDocument();
   });
 });
+
+// Inside a list's report item, an account action also records on the list's
+// address, so the item leaves the queue (series reports).
+describe('UserActions inside a list item', () => {
+  const ADDR = '30005:' + 'a1'.repeat(32) + ':faves';
+  const addressWrites = () => api.logDecision.mock.calls.map(([p]) => p).filter(p => p.targetType === 'address');
+
+  it.each([
+    { action: 'ban_user', call: 'banPubkey', props: {}, button: /Ban User/i, confirm: true },
+    { action: 'unsuspend_user', call: 'unsuspendPubkey', props: { isSuspended: true }, button: /Unsuspend User/i, confirm: false },
+    { action: 'unban_user', call: 'unbanPubkey', props: { isBanned: true }, button: /Unban User/i, confirm: false },
+  ] as const)('$action from a list item writes the account decision, then the address decision', async ({ action, call, props, button, confirm }) => {
+    renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} {...props} />);
+    fireEvent.click(screen.getByRole('button', { name: button }));
+    if (confirm) fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Ban User' }));
+    await waitFor(() => expect(api[call]).toHaveBeenCalled());
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    expect(api.logDecision.mock.calls.map(([p]) => [p.targetType, p.targetId, p.action])).toEqual([
+      ['pubkey', PUBKEY, action],
+      ['address', ADDR, action],
+    ]);
+  });
+
+  it('Ban from a list item records ban_user on the address once', async () => {
+    renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+    fireEvent.click(screen.getByRole('button', { name: /Ban User/i }));
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Ban User' }));
+    await waitFor(() => expect(addressWrites()).toHaveLength(1));
+    await new Promise(r => setTimeout(r, 20));
+    expect(addressWrites()).toEqual([expect.objectContaining({ targetId: ADDR, action: 'ban_user' })]);
+  });
+
+  it('refreshes the queue only after Ban\'s address write has landed', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidate = vi.spyOn(qc, 'invalidateQueries');
+    let settleAddress!: () => void;
+    api.logDecision
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => new Promise<void>(resolve => { settleAddress = resolve; }));
+    renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />, qc);
+    const refreshedQueue = () => invalidate.mock.calls.some(([f]) => f?.queryKey?.[0] === 'resolution-state');
+
+    fireEvent.click(screen.getByRole('button', { name: /Ban User/i }));
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Ban User' }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await new Promise(r => setTimeout(r, 20));
+    expect(refreshedQueue()).toBe(false);
+    await act(async () => { settleAddress(); });
+    expect(refreshedQueue()).toBe(true);
+  });
+
+  it('refreshes the queue when Ban\'s address write lands although the account write failed', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidate = vi.spyOn(qc, 'invalidateQueries');
+    api.logDecision.mockRejectedValueOnce(new Error('account audit down'));
+    renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />, qc);
+
+    fireEvent.click(screen.getByRole('button', { name: /Ban User/i }));
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Ban User' }));
+
+    await waitFor(() => expect(invalidate.mock.calls.some(([f]) => f?.queryKey?.[0] === 'resolution-state')).toBe(true));
+  });
+
+  // The address row is what marks the list's item handled, so an action is done
+  // only once that write has been tried and has settled, behind the account's own.
+  it.each([
+    { action: 'ban_user', props: {}, button: /Ban User/i, confirm: true },
+    { action: 'unsuspend_user', props: { isSuspended: true }, button: /Unsuspend User/i, confirm: false },
+    { action: 'unban_user', props: { isBanned: true }, button: /Unban User/i, confirm: false },
+  ] as const)('$action does not report done before the account write, then the address write, has settled', async ({ props, button, confirm }) => {
+    let openAccount!: () => void;
+    const accountHeld = new Promise<void>(resolve => { openAccount = resolve; });
+    let settleAddress!: () => void;
+    const addressHeld = new Promise<void>(resolve => { settleAddress = resolve; });
+    api.logDecision.mockImplementation((p: { targetType: string }) => (p.targetType === 'address' ? addressHeld : accountHeld));
+    const onActionComplete = vi.fn();
+    renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} onActionComplete={onActionComplete} {...props} />);
+
+    fireEvent.click(screen.getByRole('button', { name: button }));
+    if (confirm) fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Ban User' }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    await new Promise(r => setTimeout(r, 20));
+    expect(onActionComplete).not.toHaveBeenCalled();
+
+    await act(async () => { openAccount(); });
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await new Promise(r => setTimeout(r, 20));
+    expect(onActionComplete).not.toHaveBeenCalled();
+
+    await act(async () => { settleAddress(); });
+    await waitFor(() => expect(onActionComplete).toHaveBeenCalledTimes(1));
+  });
+
+  it('Suspend from a list item records suspend_user on the address', async () => {
+    renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+    suspendThroughDialog();
+    await waitFor(() => expect(addressWrites()).toHaveLength(1));
+    expect(addressWrites()[0]).toMatchObject({ targetType: 'address', targetId: ADDR, action: 'suspend_user' });
+    // The worker writes the account's own row; the browser writes none for it.
+    expect(api.logDecision).toHaveBeenCalledTimes(1);
+  });
+
+  it('Suspend does not report done before the address write settles', async () => {
+    let settle!: () => void;
+    api.logDecision.mockImplementation(() => new Promise<void>(resolve => { settle = resolve; }));
+    const onActionComplete = vi.fn();
+    renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} onActionComplete={onActionComplete} />);
+    suspendThroughDialog();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    await new Promise(r => setTimeout(r, 20));
+    expect(onActionComplete).not.toHaveBeenCalled();
+    await act(async () => { settle(); });
+    await waitFor(() => expect(onActionComplete).toHaveBeenCalledTimes(1));
+  });
+
+  it('Suspend shows one toast, naming the list item, when the address write fails', async () => {
+    api.logDecision.mockRejectedValue(new Error('address down'));
+    const onActionComplete = vi.fn();
+    renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} onActionComplete={onActionComplete} />);
+    suspendThroughDialog();
+    await waitFor(() => expect(onActionComplete).toHaveBeenCalledTimes(1));
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Action applied; the list's report item was not marked handled",
+    }));
+  });
+
+  it('a bulk action from a list item records on the address after the bulk audit write', async () => {
+    renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+    fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    expect(api.logDecision.mock.calls.map(([p]) => [p.targetType, p.targetId, p.action])).toEqual([
+      ['pubkey', PUBKEY, 'bulk_age_restrict'],
+      ['address', ADDR, 'bulk_age_restrict'],
+    ]);
+  });
+
+  it('refreshes the queue only after a bulk action\'s address write has landed', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidate = vi.spyOn(qc, 'invalidateQueries');
+    let settleAddress!: () => void;
+    api.logDecision
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => new Promise<void>(resolve => { settleAddress = resolve; }));
+    renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />, qc);
+    const refreshedQueue = () => invalidate.mock.calls.some(([f]) => f?.queryKey?.[0] === 'resolution-state');
+
+    fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await new Promise(r => setTimeout(r, 20));
+    expect(refreshedQueue()).toBe(false);
+    await act(async () => { settleAddress(); });
+    expect(refreshedQueue()).toBe(true);
+  });
+
+  // The host refreshes the queue when told the job is done, which must not read
+  // the item before its address row exists. Until then the job is still
+  // running: no toast yet, and neither bulk button can start another.
+  it.each([
+    { name: 'Age Restrict All', job: 'age-gate-all' as const, button: /Age Restrict All/i },
+    { name: 'Delete All Content', job: 'delete-all' as const, button: /Delete All/i },
+  ])('$name stays running, with no toast and no done, until the address write settles', async ({ job, button }) => {
+    api.getBulkJobStatus.mockResolvedValue(doneJob(job));
+    let settleAddress!: () => void;
+    const addressHeld = new Promise<void>(resolve => { settleAddress = resolve; });
+    api.logDecision.mockImplementation((p: { targetType: string }) => (p.targetType === 'address' ? addressHeld : Promise.resolve()));
+    const onActionComplete = vi.fn();
+    renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} onActionComplete={onActionComplete} />);
+
+    fireEvent.click(screen.getByRole('button', { name: button }));
+    const confirm = screen.queryByRole('alertdialog');
+    if (confirm) fireEvent.click(within(confirm).getByRole('button', { name: 'Confirm Delete' }));
+    await waitFor(() => expect(addressWrites()).toHaveLength(1));
+    await new Promise(r => setTimeout(r, 20));
+    expect(onActionComplete).not.toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: /Age Restrict All/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Delete All Content/i })).toBeDisabled();
+
+    await act(async () => { settleAddress(); });
+    await waitFor(() => expect(onActionComplete).toHaveBeenCalledTimes(1));
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: /Age Restrict All/i })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /Delete All Content/i })).toBeEnabled();
+  });
+
+  it('without a seriesAddress, a bulk action writes its account decision and nothing on an address', async () => {
+    renderWithProvider(<UserActions pubkey={PUBKEY} />);
+    fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action: 'bulk_age_restrict' })));
+    await new Promise(r => setTimeout(r, 20));
+    expect(api.logDecision).toHaveBeenCalledTimes(1);
+    expect(addressWrites()).toEqual([]);
+  });
+
+  it('without a seriesAddress, no action writes on an address', async () => {
+    renderWithProvider(<UserActions pubkey={PUBKEY} />);
+    fireEvent.click(screen.getByRole('button', { name: /Ban User/i }));
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Ban User' }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    await new Promise(r => setTimeout(r, 20));
+    expect(addressWrites()).toEqual([]);
+  });
+});
+
+describe('UserActions inside a list item: what the moderator is told, and in what order', () => {
+  const ADDR = '30005:' + 'a1'.repeat(32) + ':faves';
+  const SERIES = "Action applied; the list's report item was not marked handled";
+  const addressWrites = () => api.logDecision.mock.calls.map(([p]) => p).filter(p => p.targetType === 'address');
+  const banThroughDialog = () => {
+    fireEvent.click(screen.getByRole('button', { name: /Ban User/i }));
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Ban User' }));
+  };
+  const client = () => new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 }, mutations: { retry: false } } });
+
+  describe('a failed address write joins the action\'s own toast', () => {
+    it('Ban keeps its note', async () => {
+      api.banPubkey.mockResolvedValue({ unconfirmed: 'removal_error' });
+      api.logDecision.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('down'));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      banThroughDialog();
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+        title: SERIES,
+        description: expect.stringContaining(`User banned from relay. ${banSuccessNote({ unconfirmed: 'removal_error' })}`),
+      })));
+      await new Promise(r => setTimeout(r, 20));
+      expect(toast).toHaveBeenCalledTimes(1);
+    });
+
+    it('Unban keeps its outcome', async () => {
+      api.logDecision.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('down'));
+      renderWithProvider(<UserActions pubkey={PUBKEY} isBanned seriesAddress={ADDR} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Unban User/i }));
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+        title: SERIES,
+        description: expect.stringContaining('User unbanned'),
+      })));
+    });
+
+    it('says both, in one toast, when the account write and the address write both fail', async () => {
+      api.logDecision.mockRejectedValue(new Error('down'));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      banThroughDialog();
+
+      await waitFor(() => expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({
+        title: SERIES,
+        description: expect.stringMatching(/audit log not recorded/i),
+      })));
+      await new Promise(r => setTimeout(r, 20));
+      expect(toast).toHaveBeenCalledTimes(1);
+    });
+
+    // The account write failed and the address write landed: the audit
+    // warning is what stays on screen, not a plain success after it.
+    it('Ban keeps the audit warning when only the account write fails', async () => {
+      api.logDecision.mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce(undefined);
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      banThroughDialog();
+
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+      await new Promise(r => setTimeout(r, 20));
+      expect(toast).toHaveBeenCalledTimes(1);
+      expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Action applied; audit log not recorded' }));
+    });
+
+    it('a bulk job that stopped keeps "stopped before it finished" and its severity', async () => {
+      api.getBulkJobStatus.mockResolvedValue(doneJob('age-gate-all', { status: 'failed', failures: ['media:x:boom'] }));
+      api.logDecision.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('down'));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+        title: SERIES,
+        description: expect.stringContaining('Bulk age-restrict stopped before it finished'),
+        variant: 'destructive',
+      })));
+      await new Promise(r => setTimeout(r, 20));
+      expect(toast).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  const BULK = [
+    { name: 'Age Restrict All', job: 'age-gate-all' as const, button: /Age Restrict All/i, done: 'Age-restricted 2 media file(s) across 3 events' },
+    { name: 'Delete All Content', job: 'delete-all' as const, button: /Delete All Content/i, done: 'Deleted 2 media file(s) across 3 events' },
+  ];
+  const startBulk = (button: RegExp) => {
+    fireEvent.click(screen.getByRole('button', { name: button }));
+    const confirm = screen.queryByRole('alertdialog');
+    if (confirm) fireEvent.click(within(confirm).getByRole('button', { name: 'Confirm Delete' }));
+  };
+  const bulkButtons = () => [
+    screen.getByRole('button', { name: /Age Restrict All|Restricting/i }),
+    screen.getByRole('button', { name: /Delete All Content|Deleting/i }),
+  ];
+
+  describe("a bulk job's failed account write joins its one toast", () => {
+    it.each(BULK)('$name says so when only the account write fails', async ({ job, button, done }) => {
+      api.getBulkJobStatus.mockResolvedValue(doneJob(job));
+      api.logDecision.mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce(undefined);
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      startBulk(button);
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: done, description: 'Audit log not recorded' }));
+      await new Promise(r => setTimeout(r, 20));
+      expect(toast).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(BULK)('$name says both when the account and address writes fail', async ({ job, button, done }) => {
+      api.getBulkJobStatus.mockResolvedValue(doneJob(job));
+      api.logDecision.mockRejectedValue(new Error('down'));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      startBulk(button);
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith({ title: SERIES, description: `${done}. Audit log not recorded` }));
+      await new Promise(r => setTimeout(r, 20));
+      expect(toast).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // A finished job inside a list item holds both bulk buttons until its writes
+  // settle, from the render that shows it finished, per account and per job.
+  describe("a list item's bulk job holds the bulk buttons until its writes settle", () => {
+    it('never enables them between the job finishing and its writes settling', async () => {
+      let finish!: (job: unknown) => void;
+      api.getBulkJobStatus.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+      let settleAddress!: () => void;
+      api.logDecision.mockImplementation((p: { targetType: string }) => (p.targetType === 'address'
+        ? new Promise<void>((resolve) => { settleAddress = resolve; })
+        : Promise.resolve()));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      startBulk(/Age Restrict All/i);
+      await waitFor(() => expect(api.getBulkJobStatus).toHaveBeenCalled());
+      const buttons = bulkButtons();
+      buttons.forEach((b) => expect(b).toBeDisabled());
+      const flips: MutationRecord[] = [];
+      const watch = new MutationObserver((records) => flips.push(...records));
+      buttons.forEach((b) => watch.observe(b, { attributes: true, attributeFilter: ['disabled'] }));
+
+      await act(async () => { finish(doneJob('age-gate-all')); });
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+      await new Promise(r => setTimeout(r, 20));
+      watch.disconnect();
+      expect(flips).toEqual([]);
+
+      await act(async () => { settleAddress(); });
+      await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
+    });
+
+    it('holds them while the account write, before the address write, is pending', async () => {
+      let settleAccount!: () => void;
+      api.logDecision.mockImplementationOnce(() => new Promise<void>((resolve) => { settleAccount = resolve; }));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      startBulk(/Age Restrict All/i);
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      await new Promise(r => setTimeout(r, 20));
+      bulkButtons().forEach((b) => expect(b).toBeDisabled());
+
+      await act(async () => { settleAccount(); });
+      await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
+    });
+
+    it('releases them once a failed address write has settled', async () => {
+      api.logDecision.mockImplementation((p: { targetType: string }) => (p.targetType === 'address'
+        ? Promise.reject(new Error('down'))
+        : Promise.resolve()));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      startBulk(/Age Restrict All/i);
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: SERIES })));
+      await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
+    });
+
+    // The click records the list before the enqueue answers; a failed enqueue
+    // leaves the earlier, regular-report job selected, which is not a list job.
+    it('leaves them enabled when a list enqueue fails after a regular-report job finished', async () => {
+      const qc = client();
+      const ui = (address?: string) => (
+        <QueryClientProvider client={qc}>
+          <TooltipProvider><UserActions pubkey={PUBKEY} seriesAddress={address} /></TooltipProvider>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(ui());
+      startBulk(/Age Restrict All/i);
+      await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
+      await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
+
+      rerender(ui(ADDR));
+      api.bulkModerate.mockRejectedValueOnce(new Error('enqueue down'));
+      startBulk(/Age Restrict All/i);
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Bulk action failed' })));
+      await new Promise(r => setTimeout(r, 20));
+      bulkButtons().forEach((b) => expect(b).toBeEnabled());
+    });
+
+    it("keeps one account's hold when another account's job finishes meanwhile", async () => {
+      const OTHER_PUBKEY = 'b'.repeat(64);
+      api.bulkModerate.mockResolvedValueOnce({ success: true, jobId: 'job-a' }).mockResolvedValueOnce({ success: true, jobId: 'job-b' });
+      api.getBulkJobStatus.mockImplementation((id: string) => Promise.resolve(id === 'job-a'
+        ? doneJob('age-gate-all', { jobId: 'job-a' })
+        : doneJob('age-gate-all', { jobId: 'job-b', pubkey: OTHER_PUBKEY })));
+      let settleFirst!: () => void;
+      let addressCalls = 0;
+      api.logDecision.mockImplementation((p: { targetType: string }) => {
+        if (p.targetType !== 'address') return Promise.resolve();
+        addressCalls += 1;
+        return addressCalls === 1 ? new Promise<void>((resolve) => { settleFirst = resolve; }) : Promise.resolve();
+      });
+      const qc = client();
+      const ui = (pk: string) => (
+        <QueryClientProvider client={qc}>
+          <TooltipProvider><UserActions pubkey={pk} seriesAddress={ADDR} /></TooltipProvider>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(ui(PUBKEY));
+
+      startBulk(/Age Restrict All/i);
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+
+      rerender(ui(OTHER_PUBKEY));
+      await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
+      startBulk(/Age Restrict All/i);
+      await waitFor(() => expect(addressWrites()).toHaveLength(2));
+      await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
+
+      rerender(ui(PUBKEY));
+      await new Promise(r => setTimeout(r, 20));
+      bulkButtons().forEach((b) => expect(b).toBeDisabled());
+
+      await act(async () => { settleFirst(); });
+      await waitFor(() => bulkButtons().forEach((b) => expect(b).toBeEnabled()));
+    });
+  });
+
+  describe('the address write waits for the account write', () => {
+    it('Ban: the address write does not start before the account write settles', async () => {
+      let settleAccount!: () => void;
+      api.logDecision.mockImplementationOnce(() => new Promise<void>(resolve => { settleAccount = resolve; }));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      banThroughDialog();
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      await new Promise(r => setTimeout(r, 20));
+      expect(api.logDecision).toHaveBeenCalledTimes(1);
+
+      await act(async () => { settleAccount(); });
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+    });
+
+    it('a bulk action: the address write does not start before the account write settles', async () => {
+      let settleAccount!: () => void;
+      api.logDecision.mockImplementationOnce(() => new Promise<void>(resolve => { settleAccount = resolve; }));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      await new Promise(r => setTimeout(r, 20));
+      expect(api.logDecision).toHaveBeenCalledTimes(1);
+
+      await act(async () => { settleAccount(); });
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+    });
+  });
+
+  describe('a bulk job that changed nothing', () => {
+    it('a failed job that processed nothing writes its account row but no address row', async () => {
+      api.getBulkJobStatus.mockResolvedValue(doneJob('age-gate-all', {
+        status: 'failed', eventsProcessed: 0, mediaProcessed: 0, failures: ['job:boom'],
+      }));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      await new Promise(r => setTimeout(r, 20));
+      expect(addressWrites()).toEqual([]);
+    });
+
+    it('a failed job that changed a file does write the address row', async () => {
+      api.getBulkJobStatus.mockResolvedValue(doneJob('age-gate-all', {
+        status: 'failed', eventsProcessed: 0, mediaProcessed: 1, failures: ['job:boom'],
+      }));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+    });
+
+    it('a finished media job whose every write failed writes no address row', async () => {
+      // eventsProcessed counts the videos enumerated, not writes: fails if it is read as success.
+      api.getBulkJobStatus.mockResolvedValue(doneJob('age-gate-all', {
+        eventsProcessed: 3, mediaProcessed: 0, failures: ['media:x:boom', 'media:y:boom'],
+      }));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      await new Promise(r => setTimeout(r, 20));
+      expect(addressWrites()).toEqual([]);
+    });
+
+    it('a finished media job whose only outcome was files already in that state writes the address row', async () => {
+      api.getBulkJobStatus.mockResolvedValue(doneJob('age-gate-all', {
+        eventsProcessed: 3, mediaProcessed: 0, mediaSkipped: 2, failures: [],
+      }));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+    });
+
+    it('a finished media job that changed some files writes the address row', async () => {
+      api.getBulkJobStatus.mockResolvedValue(doneJob('age-gate-all', {
+        eventsProcessed: 3, mediaProcessed: 1, failures: ['media:y:boom'],
+      }));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+    });
+
+    it('a job that finished with problems does write the address row', async () => {
+      api.getBulkJobStatus.mockResolvedValue(doneJob('age-gate-all', { failures: ['media:x:boom'] }));
+      renderWithProvider(<UserActions pubkey={PUBKEY} seriesAddress={ADDR} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /Age Restrict All/i }));
+
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+    });
+  });
+
+  describe('Change end date', () => {
+    function changeTo(length: string, unit: 'days' | 'hours') {
+      fireEvent.click(screen.getByRole('button', { name: 'Change end date' }));
+      const dialog = screen.getByRole('dialog');
+      fireEvent.change(within(dialog).getByRole('combobox', { name: 'Unit' }), { target: { value: unit } });
+      fireEvent.change(within(dialog).getByLabelText('Length'), { target: { value: length } });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Change end date' }));
+    }
+
+    it('records change_suspension_end on the address once, after the worker call', async () => {
+      renderWithProvider(<UserActions pubkey={PUBKEY} isSuspended seriesAddress={ADDR} />, client());
+
+      changeTo('12', 'hours');
+
+      await waitFor(() => expect(addressWrites()).toHaveLength(1));
+      expect(addressWrites()[0]).toMatchObject({ targetType: 'address', targetId: ADDR, action: 'change_suspension_end' });
+      expect(api.logDecision).toHaveBeenCalledTimes(1);
+      expect(tokensFor(moderatorApi, 'logDecision')).toEqual([MOD_TOKEN]);
+    });
+
+    it('writes nothing when the worker refuses the change', async () => {
+      api.changeSuspensionEnd.mockRejectedValue(new ApiError('no', 409, 'Conflict', 'not_suspended'));
+      renderWithProvider(<UserActions pubkey={PUBKEY} isSuspended seriesAddress={ADDR} />, client());
+
+      changeTo('12', 'hours');
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ variant: 'destructive' })));
+      expect(api.logDecision).not.toHaveBeenCalled();
+    });
+
+    it('refreshes the queue only after the address write has landed', async () => {
+      const qc = client();
+      const invalidate = vi.spyOn(qc, 'invalidateQueries');
+      let settle!: () => void;
+      api.logDecision.mockImplementation(() => new Promise<void>(resolve => { settle = resolve; }));
+      renderWithProvider(<UserActions pubkey={PUBKEY} isSuspended seriesAddress={ADDR} />, qc);
+      const refreshedQueue = () => invalidate.mock.calls.some(([f]) => f?.queryKey?.[0] === 'resolution-state');
+
+      changeTo('12', 'hours');
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      await new Promise(r => setTimeout(r, 20));
+      expect(refreshedQueue()).toBe(false);
+      expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringMatching(/^End date changed/) }));
+
+      await act(async () => { settle(); });
+      await waitFor(() => expect(refreshedQueue()).toBe(true));
+    });
+
+    it('keeps the new end in the toast when the address write fails', async () => {
+      const endsAt = threeDaysOut();
+      api.changeSuspensionEnd.mockResolvedValue({ endsAt, decisionRecorded: true });
+      api.logDecision.mockRejectedValue(new Error('down'));
+      renderWithProvider(<UserActions pubkey={PUBKEY} isSuspended seriesAddress={ADDR} />, client());
+
+      changeTo('12', 'hours');
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith({
+        title: SERIES,
+        description: `End date changed to ${formatSuspensionEnd(endsAt)}`,
+      }));
+      expect(toast).toHaveBeenCalledTimes(1);
+    });
+
+    it('without a seriesAddress, writes nothing on an address', async () => {
+      renderWithProvider(<UserActions pubkey={PUBKEY} isSuspended />, client());
+
+      changeTo('12', 'hours');
+
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringMatching(/^End date changed/) })));
+      expect(api.logDecision).not.toHaveBeenCalled();
+    });
+  });
+});
+

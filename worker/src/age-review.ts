@@ -34,7 +34,6 @@ import { ageReviewNotesJobId, autoDeletePendingWarning, bulkLegStoppedWarning, M
 import { suspendUser, unsuspendUser, banUser, clearVerifiedMinor, setVerifiedMinor, createMinorAccount, HEX_64, type KeycastEnv, type KeycastReason, type KeycastResult } from './keycast-client';
 import { suspendPubkey, unsuspendPubkey, banPubkey, type BanPubkeyResult, type SecretStoreSecret } from './nip86';
 import { buildAgeReviewIdentityBlock, buildClaimedParentName, toNpub } from './report-note';
-import { fetchAccountIdentity } from './relay-profile';
 import {
   approvalRegistryStatements,
   convergeProjection,
@@ -53,6 +52,7 @@ import {
 import { digestProvisioningFingerprint, findProvisioningTombstone, resolveTombstoneKey } from './retention';
 import { errorNameOnly } from './error-name';
 import { noteClaimedModerator } from './moderator-identity';
+import { greenlightRetiredResponse } from './greenlight-retired';
 import {
   parseConsentMultipart,
   trackConsentObject,
@@ -1488,56 +1488,6 @@ export async function handleCreateMinorAccount(
 // Mobile-facing endpoints (behind NIP-98 user auth)
 // ---------------------------------------------------------------------------
 
-/** Opens the same private 13–15 consent review used by the email path.
- * A voluntary application is not a moderator-imposed restriction or approval.
- * The conditional insert runs atomically so retried starts reuse one case.
- */
-export async function handleStartGreenlight(
-  userPubkey: string,
-  env: AgeReviewEnv,
-  corsHeaders: Record<string, string>,
-): Promise<Response> {
-  if (!env.DB) return json({ success: false, error: 'Database not configured' }, 503, corsHeaders);
-  // A moderator may restrict this case, and suspension hides the profile, so
-  // capture a readable identifier while it is visible, as the report path does.
-  // An existing case captured when it opened. Null unless the relay answered.
-  const lookup = await getActiveAgeReviewCase(userPubkey, env)
-    ? null
-    : await fetchAccountIdentity(userPubkey, env.RELAY_URL).catch(() => ({ completed: false, profile: null }));
-  const identity = lookup?.profile;
-  const identityCapturedAt = lookup?.completed ? new Date().toISOString() : null;
-  const result = await env.DB.prepare(`INSERT INTO age_review_cases
-    (id, pubkey, suspected_age_band, state, allowed_resolution, created_via, greenlight_requested_at,
-     account_name, account_nip05, account_vine_username, identity_captured_at)
-    SELECT ?, ?, 'age_13_15', 'open_reported', 'parent_video_or_email', 'greenlight_application', datetime('now'), ?, ?, ?, ?
-    WHERE NOT EXISTS (SELECT 1 FROM age_review_cases WHERE pubkey = ?
-      AND state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')}))`)
-    .bind(crypto.randomUUID(), userPubkey, identity?.name ?? null, identity?.nip05 ?? null, identity?.vineUsername ?? null,
-      identityCapturedAt, userPubkey, ...TERMINAL_STATES).run();
-  // A report case may have opened during the lookup. Keep this capture if it has none.
-  if (result.meta?.changes === 0 && identityCapturedAt) {
-    await env.DB.prepare(`UPDATE age_review_cases
-      SET account_name = ?, account_nip05 = ?, account_vine_username = ?, identity_captured_at = ?
-      WHERE pubkey = ? AND state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')}) AND identity_captured_at IS NULL`)
-      .bind(identity?.name ?? null, identity?.nip05 ?? null, identity?.vineUsername ?? null, identityCapturedAt,
-        userPubkey, ...TERMINAL_STATES).run();
-  }
-  // A report may already exist before a moderator has reviewed it. Attach
-  // the family's request to that case rather than replacing the report or
-  // creating a second active case. Existing restricted cases are untouched.
-  await env.DB.prepare(`UPDATE age_review_cases SET greenlight_requested_at = COALESCE(greenlight_requested_at, datetime('now'))
-    WHERE pubkey = ? AND state = 'open_reported' AND moderator_pubkey IS NULL AND moderation_started_at IS NULL
-      AND suspected_age_band = 'age_13_15' AND allowed_resolution = 'parent_video_or_email'`)
-    .bind(userPubkey).run();
-  const reviewCase = await getActiveAgeReviewCase(userPubkey, env);
-  if (!reviewCase || reviewCase.suspected_age_band !== 'age_13_15' || reviewCase.allowed_resolution !== 'parent_video_or_email'
-      || (reviewCase.state === 'open_reported' && !isVoluntaryGreenlightCase(reviewCase))) {
-    return json({ success: false, error: 'This account already has a different age-review process; contact support' }, 409, corsHeaders);
-  }
-  const status = await handleGetModerationStatus(userPubkey, env, corsHeaders);
-  return json(await status.json(), result.meta?.changes === 1 ? 201 : 200, corsHeaders);
-}
-
 function isVoluntaryGreenlightCase(reviewCase: AgeReviewCase): boolean {
   return (reviewCase.greenlight_requested_at != null || reviewCase.created_via === 'greenlight_application')
     && reviewCase.moderator_pubkey === null
@@ -1579,10 +1529,13 @@ export async function handleGetModerationStatus(
     'submitted_for_review',
     'needs_follow_up',
   ];
+  // A family's own Greenlight application that no moderator has looked at is
+  // no longer surfaced either. Greenlight intake is retired (2026-12-15), so
+  // showing it would invite a consent submission the app can no longer make;
+  // it waits in the moderator queue like any unreviewed report.
   const activeCase = await env.DB.prepare(`
     SELECT * FROM age_review_cases
-    WHERE pubkey = ? AND (state IN (${RESTRICTED_STATES.map(() => '?').join(',')})
-      OR ((greenlight_requested_at IS NOT NULL OR created_via = 'greenlight_application') AND state = 'open_reported'))
+    WHERE pubkey = ? AND state IN (${RESTRICTED_STATES.map(() => '?').join(',')})
     ORDER BY created_at DESC LIMIT 1
   `).bind(userPubkey, ...RESTRICTED_STATES).first<AgeReviewCase>();
 
@@ -1595,7 +1548,11 @@ export async function handleGetModerationStatus(
       id: activeCase.id,
       state: activeCase.state,
       suspectedAgeBand: activeCase.suspected_age_band,
-      allowedResolution: activeCase.allowed_resolution,
+      // The app uses this field to decide whether to offer the consent screen.
+      // Legacy cases keep their stored resolution and use the support appeal.
+      allowedResolution: activeCase.allowed_resolution === 'parent_video_or_email'
+        ? 'support_review_only'
+        : activeCase.allowed_resolution,
       instructions: null,
       supportEmail: 'contact@divine.video',
       moderationConversationPubkey: null,
@@ -1608,6 +1565,12 @@ export async function handleGetModerationStatus(
   return json(status, 200, corsHeaders);
 }
 
+// Since Divine Greenlight was retired (2026-12-15), index.ts routes here only
+// for a case marked as a claimed 16+ account (age_16_plus_claimed). This pauses
+// the clock and moves the case to restricted_pending_support_email, so a 16+
+// account holder can stop the automatic close. Every other case gets 410.
+// The route checks the band on a read of its own, and a moderator can change
+// the band after that, so this handler checks it again on every read it acts on.
 export async function handleParentContact(
   request: Request,
   caseId: string,
@@ -1621,16 +1584,14 @@ export async function handleParentContact(
     'SELECT * FROM age_review_cases WHERE id = ? AND pubkey = ?'
   ).bind(caseId, userPubkey).first<AgeReviewCase>();
 
-  if (!activeCase) {
-    return json({ success: false, error: 'Case not found' }, 404, corsHeaders);
+  // The same answer the route gives a missing case, or one that is not a
+  // claimed 16+ account.
+  if (!activeCase || activeCase.suspected_age_band !== 'age_16_plus_claimed') {
+    return greenlightRetiredResponse(corsHeaders);
   }
 
   if (TERMINAL_STATES.includes(activeCase.state as AgeReviewState)) {
     return json({ success: false, error: 'Case is already closed' }, 400, corsHeaders);
-  }
-
-  if (activeCase.suspected_age_band === 'under_13') {
-    return json({ success: false, error: 'Under-13 cases require support review only' }, 400, corsHeaders);
   }
 
   const body = await request.json() as { email?: string };
@@ -1641,12 +1602,15 @@ export async function handleParentContact(
     return json({ success: false, error: 'Invalid email format' }, 400, corsHeaders);
   }
 
-  // Validate state transition before modifying the case
-  const targetState: AgeReviewState = activeCase.suspected_age_band === 'age_13_15'
-    ? 'restricted_pending_parental_consent'
-    : 'restricted_pending_support_email';
-  const allowed = VALID_TRANSITIONS[activeCase.state as AgeReviewState];
-  if (!allowed?.includes(targetState)) {
+  // Contact submission may only advance a case that is already restricted.
+  // Entering the restricted workflow requires the moderator path to apply the
+  // account restriction. Recheck on retry using the newly read state.
+  const canTakeContact = (c: AgeReviewCase) => {
+    const state = c.state as AgeReviewState;
+    return isAccountRestrictedAgeReviewState(state)
+      && (VALID_TRANSITIONS[state]?.includes('restricted_pending_support_email') ?? false);
+  };
+  if (!canTakeContact(activeCase)) {
     return json({
       success: false,
       error: `Cannot submit parent contact from state '${activeCase.state}'`,
@@ -1657,61 +1621,87 @@ export async function handleParentContact(
   // This path stays within the restricted workflow, so it intentionally does not
   // resync Keycast. Account suspension is handled when the case first enters a
   // restricted state via handleUpdateAgeReviewCase.
-  if (activeCase.clock_paused) {
-    // Clock already paused — update email and state only, preserve existing remaining time
-    await env.DB.prepare(`
-      UPDATE age_review_cases
-      SET parent_contact_email = ?,
-          state = CASE
-            WHEN suspected_age_band = 'age_13_15' THEN 'restricted_pending_parental_consent'
-            WHEN suspected_age_band = 'age_16_plus_claimed' THEN 'restricted_pending_support_email'
-            ELSE state
-          END,
-          updated_at = datetime('now')
-      WHERE id = ?
-    `).bind(body.email, caseId).run();
-  } else {
-    const now = new Date();
-    const deadline = activeCase.deadline_at ? new Date(activeCase.deadline_at) : null;
-    const remainingDays = deadline
-      ? Math.max(0, (deadline.getTime() - now.getTime()) / (24 * 60 * 60 * 1000))
-      : DEADLINE_DAYS;
+  //
+  // Compare-and-swap on the version we read: without it, a moderator who
+  // cleared or denied the case after our read would see it put back under
+  // restriction. On a miss, re-read once and re-check, like the consent and
+  // parent-reply paths, so an unrelated bump does not fail the submission.
+  let current: AgeReviewCase | null = activeCase;
+  let written: AgeReviewCase | null = null;
+  for (let attempt = 0; attempt < 2 && current; attempt++) {
+    // Closed, or in a state that cannot take the contact: nothing to retry,
+    // as on the consent path. A closed case has no transitions.
+    if (attempt > 0 && !canTakeContact(current)) {
+      return json({ success: false, error: 'Case changed during submission' }, 409, corsHeaders);
+    }
 
-    await env.DB.prepare(`
-      UPDATE age_review_cases
-      SET parent_contact_email = ?,
-          clock_paused = 1,
-          clock_paused_at = ?,
-          remaining_days_when_paused = ?,
-          state = CASE
-            WHEN suspected_age_band = 'age_13_15' THEN 'restricted_pending_parental_consent'
-            WHEN suspected_age_band = 'age_16_plus_claimed' THEN 'restricted_pending_support_email'
-            ELSE state
-          END,
-          updated_at = datetime('now')
-      WHERE id = ?
-    `).bind(body.email, now.toISOString(), remainingDays, caseId).run();
+    let result: D1Result;
+    if (current.clock_paused) {
+      // Clock already paused -- update email and state only, preserve existing remaining time
+      result = await env.DB.prepare(`
+        UPDATE age_review_cases
+        SET parent_contact_email = ?,
+            state = 'restricted_pending_support_email',
+            updated_at = datetime('now'), version = version + 1
+        WHERE id = ? AND version = ?
+      `).bind(body.email, caseId, current.version).run();
+    } else {
+      const now = new Date();
+      const deadline = current.deadline_at ? new Date(current.deadline_at) : null;
+      const remainingDays = deadline
+        ? Math.max(0, (deadline.getTime() - now.getTime()) / (24 * 60 * 60 * 1000))
+        : DEADLINE_DAYS;
+
+      result = await env.DB.prepare(`
+        UPDATE age_review_cases
+        SET parent_contact_email = ?,
+            clock_paused = 1,
+            clock_paused_at = ?,
+            remaining_days_when_paused = ?,
+            state = 'restricted_pending_support_email',
+            updated_at = datetime('now'), version = version + 1
+        WHERE id = ? AND version = ?
+      `).bind(body.email, now.toISOString(), remainingDays, caseId, current.version).run();
+    }
+    if (result.meta?.changes === 1) {
+      written = current;
+      break;
+    }
+    // Only the first miss re-reads: after the second there is no attempt left.
+    if (attempt === 0) {
+      current = await env.DB.prepare('SELECT * FROM age_review_cases WHERE id = ? AND pubkey = ?')
+        .bind(caseId, userPubkey).first<AgeReviewCase>();
+      // Gone, or no longer a claimed 16+ account: the route's answer, as on
+      // the first read, since a fresh request would get it too.
+      if (!current || current.suspected_age_band !== 'age_16_plus_claimed') {
+        return greenlightRetiredResponse(corsHeaders);
+      }
+    }
+  }
+  // Nothing below may run for a case this request did not write.
+  if (!written) {
+    return json({ success: false, error: 'Case changed during submission; retry' }, 409, corsHeaders);
   }
 
   // Non-critical: Zendesk ticket handling
   // If an internal ticket already exists (from moderator restriction), update it
   // to add the parent as requester and send them the outreach email.
   // Otherwise create a new ticket from scratch.
-  if (activeCase.zendesk_ticket_id) {
+  if (written.zendesk_ticket_id) {
     try {
       await updateTicketWithParentContact(
-        activeCase.zendesk_ticket_id,
+        written.zendesk_ticket_id,
         body.email,
-        activeCase.suspected_age_band as AgeBand,
+        written.suspected_age_band as AgeBand,
         env,
-        activeCase,
+        written,
       );
     } catch (error) {
       console.error('[age-review] Failed to update Zendesk ticket with parent contact:', error);
     }
   } else {
     try {
-      await createAgeReviewTicket(caseId, body.email, activeCase.suspected_age_band as AgeBand, activeCase.deadline_at, env, activeCase);
+      await createAgeReviewTicket(caseId, body.email, written.suspected_age_band as AgeBand, written.deadline_at, env, written);
     } catch (error) {
       console.error('[age-review] Failed to create Zendesk ticket:', error);
     }
@@ -1720,6 +1710,11 @@ export async function handleParentContact(
   return json({ success: true }, 200, corsHeaders);
 }
 
+// Not routed since Divine Greenlight was retired (2026-12-15): index.ts answers
+// this path with 410 before reaching here. Kept, with its tests, until the
+// consent-upload code is removed as a unit; the retention and legal-hold tests
+// for clips already stored build their fixtures through it.
+//
 // The clip lives in a private R2 bucket (see consent-video.ts), so the old
 // 50 MB Zendesk attachment ceiling no longer applies. Leave 2 MB for
 // multipart overhead, count the stream while parsing, and never buffer the
@@ -2342,10 +2337,14 @@ function buildAccountIdentityHtml(
 }
 
 /**
- * The first message a parent or guardian receives. It leads with what we need
- * from them rather than asking them to confirm who they are: a reply that only
- * says "yes" tells us nothing, and anyone who is not the parent cannot produce
- * the video regardless.
+ * The first message a parent or guardian receives.
+ *
+ * Divine Greenlight is retired (2026-12-15): Divine accounts are for people 16
+ * and older. So this no longer asks for a consent video or describes a 13-15
+ * route. It states the policy, keeps the 16+ reply path, and tells the family
+ * a parent or guardian can hold their own account. Its only callers are the
+ * parent-contact handler, routed only for a claimed 16+ case, and the
+ * parent-consent handler, which is no longer routed.
  *
  * One template covers both bands this path can reach. It carries no age-band
  * label because the same message is sent to a 13-15 case and to someone
@@ -2372,34 +2371,22 @@ export function buildParentOutreachBody(
     '<p>Hello,</p>',
     '',
     '<p>An account on Divine was flagged as possibly belonging to someone under 16. ' +
-      'Where permitted by law, teens aged 13 to 15 can use Divine through Divine Greenlight, ' +
-      'with a parent or guardian who is aware and involved.</p>',
+      'Divine accounts are for people 16 and older.</p>',
     ...(identityHtml ? ['', identityHtml] : []),
     '',
-    '<p>To keep the account open, reply to this email with a short private video that shows:</p>',
+    '<p>If the account holder is 16 or older, reply to this email and tell us. ' +
+      'We will take another look.</p>',
     '',
-    '<ul>',
-    '  <li>the teen</li>',
-    '  <li>a parent or guardian speaking on camera</li>',
-    '  <li>that the teen is between 13 and 15</li>',
-    '  <li>that the teen has permission to use Divine</li>',
-    '  <li>that the parent or guardian knows about the account and will supervise its use</li>',
-    '  <li>the country or countries where you live</li>',
-    '</ul>',
+    '<p>If the account holder is under 16, the account will be deleted. ' +
+      'A parent or guardian can hold their own Divine account and use it with their family.</p>',
     '',
-    '<p>You can attach the video or include a private link to it.</p>',
+    '<p>Please reply within 15 days. If we do not hear back by then, Divine&#39;s team will review the account and decide what happens to it.</p>',
     '',
-    '<p><strong>Please do NOT send government IDs, payment details, school or medical records, ' +
-      'or passwords.</strong> We only need the short video.</p>',
+    '<p><strong>Please do not send government IDs, payment details, school or medical records, ' +
+      'or passwords.</strong></p>',
     '',
-    '<p>Please reply within 15 days. If we do not hear from you, your child&#39;s account will be deleted.</p>',
-    '',
-    '<p>If you are the account holder and you are 16 or older, reply and tell us that. ' +
-      'No video needed, and we will take another look.</p>',
-    '',
-    '<p>If you have questions about this request, or want tips on supporting your family&#39;s ' +
-      'healthy use of social media, visit our <a href="https://divine.video/family">For Families page</a>. ' +
-      'Read <a href="https://divine.video/kids">how accounts work for kids on Divine</a>.</p>',
+    '<p>If you have questions, or want tips on supporting your family&#39;s healthy use of social media, ' +
+      'visit our <a href="https://divine.video/family">For Families page</a>.</p>',
     '',
     '<p>You can also reply directly to this email with any questions.</p>',
     '',
@@ -2554,7 +2541,7 @@ async function createAgeReviewTicket(
   }
   if (!env.DB) return null;
 
-  const subject = `Age review: parental verification needed [${caseId}]`;
+  const subject = `Age review: account may belong to someone under 16 [${caseId}]`;
   const outreachBody = buildParentOutreachBody(identity, env.NIP05_DOMAIN);
   const customFields = buildAgeReviewCustomFields(env, deadlineAt);
 
@@ -2766,7 +2753,7 @@ async function createAgeReviewInternalTicket(
     }),
     '',
     'This ticket was created automatically when a moderator restricted the account.',
-    'It will be updated if a parent/guardian email is provided or the case is resolved.',
+    'It will be updated if the account holder gives a contact email for a 16+ claim, or when the case is resolved.',
   ].join('\n');
 
   const customFields = buildAgeReviewCustomFields(env, deadlineAt);
@@ -3104,13 +3091,15 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     }
   }
 
-  // Auto-close expired cases and ban via Keycast.
-  // only auto-close cases the moderator actually RESTRICTED and that are
+  // Expired restricted cases. Only an under-13 case is closed and banned here
+  // (see below); every other expired case goes to a moderator instead.
+  // Only cases the moderator actually RESTRICTED and that are
   // still awaiting a user/parent response. This deliberately excludes
   // open_reported / under_moderator_review (never restricted -- a single
   // unsolicited report must not auto-ban an account no human confirmed) and
-  // submitted_for_review / needs_follow_up (the user already responded -- a
-  // moderator must act, the clock must not auto-deny them).
+  // submitted_for_review (the user already responded) and needs_follow_up (a
+  // moderator must act, including on a case the pass below moved there at
+  // expiry); the clock must not auto-deny them.
   // compare via datetime() so the ISO-8601 (`...T...Z`) deadline_at is
   // parsed rather than lexically compared against datetime('now') (space form),
   // which otherwise delays expiry until the next UTC midnight.
@@ -3122,6 +3111,38 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
       AND datetime(deadline_at) < datetime('now')
   `).bind(...ACCOUNT_RESTRICTED_AGE_REVIEW_STATES).all<AgeReviewCase>();
 
+  // A deadline passing is not evidence of age: a 16+ account holder may have
+  // appealed through support, which does not pause the clock. So since
+  // 2026-12-16 an expired 13-15 or claimed 16+ case is not closed, banned or
+  // deleted. It moves to needs_follow_up, which keeps the account suspended
+  // (only a clear lifts it) and leaves its protection state alone, and the
+  // moderator decides through the usual deny or clear. Its deadline stays in
+  // the past, so the queue lists it first as Expired, and the needs-action
+  // alert below fires this tick. Under-13 cases keep the automatic close:
+  // Divine's published policy commits to closing an under-13 account and
+  // deleting its data within 15 days of learning the holder's age.
+  const autoClosing: AgeReviewCase[] = [];
+  for (const row of expired.results) {
+    if (row.suspected_age_band === 'under_13') {
+      autoClosing.push(row);
+      continue;
+    }
+    try {
+      const moved = await env.DB.prepare(`
+        UPDATE age_review_cases
+        SET state = 'needs_follow_up', last_alerted_at = NULL,
+            updated_at = datetime('now'), version = version + 1
+        WHERE id = ?1 AND version = ?2
+      `).bind(row.id, row.version).run();
+      console.log(moved.meta?.changes === 1
+        ? '[age-review] Expired case sent to a moderator for review'
+        : '[age-review] Skipped expired case modified concurrently');
+    } catch (error) {
+      // The case stays restricted, so the next tick tries again.
+      console.error('[age-review] Failed to send an expired case to a moderator; the next tick retries it:', error);
+    }
+  }
+
   // Two passes: every expired case is closed and banned first, and only then
   // auto-deleted (see the second pass for why).
   const closedRows: AgeReviewCase[] = [];
@@ -3129,14 +3150,14 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
   // (keepAutoDeletePending). Read once for the tick; if it cannot be read, no
   // line is kept, and the second pass reads the config again for each case.
   let keepPending = false;
-  if (expired.results.length > 0) {
+  if (autoClosing.length > 0) {
     try {
       keepPending = (await getAgeReviewConfig(env.DB)).auto_delete_on_deny;
     } catch (error) {
       console.error('[age-review] Could not read the age-review config; no pending auto-delete lines this tick:', error);
     }
   }
-  for (const row of expired.results) {
+  for (const row of autoClosing) {
     // CAS on the version we read so the cron doesn't auto-close (and then
     // ban/delete) a case a moderator is concurrently acting on. If the row
     // changed since the SELECT above, skip it -- the moderator's action wins and
@@ -3368,13 +3389,14 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     }
   }
 
-  if (expired.results.length > 0 && env.SLACK_WEBHOOK_URL) {
-    await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired', expired.results);
+  if (autoClosing.length > 0 && env.SLACK_WEBHOOK_URL) {
+    await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired', autoClosing);
   }
 
   // Expired but NOT auto-closable: non-terminal cases the cron deliberately does
   // not auto-close (never restricted, e.g. open_reported / under_moderator_review,
-  // or the user already responded, e.g. submitted_for_review / needs_follow_up).
+  // the user already responded, e.g. submitted_for_review, or an expired case
+  // the pass above just sent to a moderator as needs_follow_up).
   // Without this they would silently sit past deadline -- out of the approaching
   // window and out of the auto-close set -- so alert (throttled to 12h) to keep a
   // human in the loop.
@@ -3410,7 +3432,7 @@ async function sendSlackAlert(
   const header = alertType === 'approaching'
     ? `${emoji} ${cases.length} age review case(s) approaching deadline`
     : alertType === 'expired'
-      ? `${emoji} ${cases.length} age review case(s) expired`
+      ? `${emoji} ${cases.length} under-13 age review case(s) expired`
       : `${emoji} ${cases.length} age review case(s) past deadline awaiting moderator action`;
 
   const lines = cases.map(c => {

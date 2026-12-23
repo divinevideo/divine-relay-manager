@@ -2,9 +2,10 @@
 // ABOUTME: compares a report's arrival with when a person last handled its target.
 
 import { AUTO_HIDE_ACTION, type AutoHideStateRowLike } from '../../shared/autohide';
-import { reportTargetKey } from '../../shared/report-target';
+import { reportTargetKey, type ReportTarget } from '../../shared/report-target';
 import {
   handlingByTarget,
+  handlingKeyOf,
   isHumanHandling,
   REOPENED_ACTION,
   reportStatus,
@@ -16,7 +17,7 @@ import {
 } from '../../shared/handling';
 
 export interface ResolvableReport {
-  target: { type: 'event' | 'pubkey'; value: string };
+  target: ReportTarget;
   // The reported author (the report's `p` tag), when present. Optional because an
   // `e`-tagged report need not carry one: NIP-56's own blob-report example is
   // `x` + `e` + `server` with no `p` at all, and the caller also leaves this
@@ -51,7 +52,7 @@ export function bannedAuthor(
   report: ResolvableReport,
   bannedPubkeys: ReadonlySet<string>,
 ): string | undefined {
-  if (report.target.type !== 'event' || !report.authorPubkey) return undefined;
+  if (report.target.type === 'pubkey' || !report.authorPubkey) return undefined;
   const author = report.authorPubkey.toLowerCase();
   return bannedPubkeys.has(author) ? author : undefined;
 }
@@ -78,6 +79,10 @@ export interface HandlingContext {
 export interface DatedReport extends ResolvableReport {
   id: string;
   created_at: number;
+  // Where this report's own handling is stored, when that is not its target's
+  // key: a list report on one version reads the address's decisions and its own
+  // version's (handlingKeyOf). Absent: the target's key.
+  handlingKey?: string;
 }
 
 type AutoHideTimingRow = { target_type: string; target_id: string; action: string; at: number | null };
@@ -259,10 +264,11 @@ export function handledBeforeBanText(ban: HandledBeforeBan): string {
 // of the item the moderator opened whenever it has one that counts.
 export function reportHandling(report: DatedReport, ctx: HandlingContext): HandlingVerdict {
   const time = reportTime(report, ctx.arrivals);
-  const key = reportTargetKey(report.target);
+  const key = report.handlingKey ?? reportTargetKey(report.target);
+  // A relay bans an event or a pubkey, never a list address.
   const banned = report.target.type === 'pubkey'
     ? ctx.bannedPubkeys.has(report.target.value)
-    : ctx.bannedEvents.has(report.target.value);
+    : report.target.type === 'event' && ctx.bannedEvents.has(report.target.value);
   const entry = withConfirmedBan(ctx.handling.get(key), banned, key, ctx);
   const own: ReportStatus = entry
     ? reportStatus(time, entry)
@@ -301,13 +307,19 @@ export function reportHandlingStatus(report: DatedReport, ctx: HandlingContext):
 // one has answered yet), handled if all are, otherwise new. A handled-before
 // group carries the entry of its first report no one has answered.
 export function consolidatedHandling(
-  c: ResolvableReport & { reports: readonly { id: string; created_at: number }[] },
+  c: ResolvableReport & { reports: readonly { id: string; created_at: number; tags?: unknown }[] },
   ctx: HandlingContext,
 ): HandlingVerdict {
   let allHandled = c.reports.length > 0;
   for (const report of c.reports) {
     const v = reportHandling(
-      { target: c.target, authorPubkey: c.authorPubkey, id: report.id, created_at: report.created_at },
+      {
+        target: c.target,
+        authorPubkey: c.authorPubkey,
+        id: report.id,
+        created_at: report.created_at,
+        handlingKey: handlingKeyOf(report) ?? undefined,
+      },
       ctx,
     );
     if (v.status === 'handled_before') return v;
@@ -317,7 +329,7 @@ export function consolidatedHandling(
 }
 
 export function consolidatedStatus(
-  c: ResolvableReport & { reports: readonly { id: string; created_at: number }[] },
+  c: ResolvableReport & { reports: readonly { id: string; created_at: number; tags?: unknown }[] },
   ctx: HandlingContext,
 ): ReportStatus {
   return consolidatedHandling(c, ctx).status;
@@ -363,7 +375,7 @@ export function datedHandling(
   // reopen cancelled the label, and that reopen is logged.
   const logged = new Set<string>();
   for (const row of handlingRows) {
-    if (row.target_type !== 'event' && row.target_type !== 'pubkey') continue;
+    if (row.target_type !== 'event' && row.target_type !== 'pubkey' && row.target_type !== 'address') continue;
     if (row.action === REOPENED_ACTION || (row.at !== null && isHumanHandling(row))) {
       logged.add(`${row.target_type}:${row.target_id}`);
     }
@@ -375,14 +387,20 @@ export function datedHandling(
 // decision log and labels (`dated`) and the feed's arrivals and relay ban lists.
 export function queueResolution(args: {
   dated: DatedHandling;
+  // versionedHandling: a list report's own reading (the address plus its
+  // version), keyed by versionedHandlingKey. Merged into `handling`.
+  versioned?: ReadonlyMap<string, HandlingEntry>;
   arrivals: ReadonlyMap<string, number>;
   bannedPubkeys: ReadonlySet<string>;
   bannedEvents: ReadonlySet<string>;
   // confirmedAutoHideTargets.
   confirmedAutoHide?: ReadonlyMap<string, number | null>;
 }): HandlingContext {
+  const handling = args.versioned && args.versioned.size > 0
+    ? new Map([...args.dated.handling, ...args.versioned])
+    : args.dated.handling;
   return {
-    handling: args.dated.handling,
+    handling,
     logged: args.dated.logged,
     arrivals: args.arrivals,
     bannedPubkeys: args.bannedPubkeys,

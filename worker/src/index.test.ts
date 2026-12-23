@@ -23,21 +23,6 @@ const TEST_PUBKEY = getPublicKey(nip19.decode(TEST_NSEC).data as Uint8Array);
 
 const ctx = {} as ExecutionContext;
 
-describe('parent-consent payload auth wiring', () => {
-  afterEach(() => vi.restoreAllMocks());
-
-  it('passes only the signed body digest to the upload handler', async () => {
-    const handler = vi.spyOn(ageReview, 'handleParentConsent').mockResolvedValue(new Response('{}'));
-    const url = 'https://worker.test/v1/minor-review-cases/case-1/parent-consent';
-    const digest = 'a'.repeat(64);
-    const signed = finalizeEvent({ kind: 27235, content: '', created_at: Math.floor(Date.now() / 1000),
-      tags: [['u', url], ['method', 'POST'], ['payload', digest]],
-    }, generateSecretKey());
-    await worker.fetch(new Request(url, { method: 'POST', headers: { Authorization: 'Nostr ' + btoa(JSON.stringify(signed)) }, body: 'upload' }), env, ctx);
-    expect(handler).toHaveBeenCalledWith(expect.any(Request), 'case-1', signed.pubkey, env, expect.anything(), digest);
-  });
-});
-
 describe('account-status route', () => {
   afterEach(() => vi.restoreAllMocks());
 
@@ -4118,45 +4103,45 @@ describe('bulk relay-query integrity (/api/reports, /api/resolution-labels)', ()
     expect(body.error).toMatch(/no reason given/i);
   });
 
+  function recordingDb(opts?: { failInsert?: boolean }) {
+    const statements: Array<{ sql: string; binds: unknown[] }> = [];
+    const batches: number[] = [];
+    const db = {
+      prepare: (sql: string) => {
+        const entry = { sql, binds: [] as unknown[] };
+        statements.push(entry);
+        const stmt: Record<string, unknown> = {
+          bind: (...binds: unknown[]) => { entry.binds = binds; return stmt; },
+          run: async () => {
+            if (opts?.failInsert && /^\s*INSERT/i.test(sql)) throw new Error('D1 unavailable');
+            return { success: true, meta: { changes: 1 } };
+          },
+          first: async () => null,
+          all: async () => ({ results: [] }),
+        };
+        return stmt;
+      },
+      // The size of each batch, in order. D1 runs a batch as one transaction.
+      batch: async (stmts: Array<{ run: () => Promise<unknown> }>) => {
+        batches.push(stmts.length);
+        const results = [];
+        for (const stmt of stmts) results.push(await stmt.run());
+        return results;
+      },
+    };
+    // Writes to the decision log only: the schema bootstrap also names the
+    // table, in CREATE and ALTER statements that change no rows.
+    const decisionWrites = () => statements.filter((s) =>
+      /^\s*(INSERT|DELETE|UPDATE|REPLACE)\b/i.test(s.sql) && /moderation_decisions/.test(s.sql));
+    return { db, decisionWrites, batches, statements };
+  }
+
   // Reopen (#324) keeps the target's history. It records one dated `reopened`
   // row, and handlingByTarget (shared/handling.ts) counts only handling after
   // it, so every report filed before the reopen reads as new again. It used to
   // delete every decision row for the target and ban its resolution labels on
   // the relay, which erased the history the handled-before marker shows.
   describe('DELETE /api/decisions/:id records a reopen (#324)', () => {
-    function recordingDb(opts?: { failInsert?: boolean }) {
-      const statements: Array<{ sql: string; binds: unknown[] }> = [];
-      const batches: number[] = [];
-      const db = {
-        prepare: (sql: string) => {
-          const entry = { sql, binds: [] as unknown[] };
-          statements.push(entry);
-          const stmt: Record<string, unknown> = {
-            bind: (...binds: unknown[]) => { entry.binds = binds; return stmt; },
-            run: async () => {
-              if (opts?.failInsert && /^\s*INSERT/i.test(sql)) throw new Error('D1 unavailable');
-              return { success: true, meta: { changes: 1 } };
-            },
-            first: async () => null,
-            all: async () => ({ results: [] }),
-          };
-          return stmt;
-        },
-        // The size of each batch, in order. D1 runs a batch as one transaction.
-        batch: async (stmts: Array<{ run: () => Promise<unknown> }>) => {
-          batches.push(stmts.length);
-          const results = [];
-          for (const stmt of stmts) results.push(await stmt.run());
-          return results;
-        },
-      };
-      // Writes to the decision log only: the schema bootstrap also names the
-      // table, in CREATE and ALTER statements that change no rows.
-      const decisionWrites = () => statements.filter((s) =>
-        /^\s*(INSERT|DELETE|UPDATE|REPLACE)\b/i.test(s.sql) && /moderation_decisions/.test(s.sql));
-      return { db, decisionWrites, batches };
-    }
-
     const reopen = (id: string, query = '') => new Request(`https://api.example/api/decisions/${id}${query}`, {
       method: 'DELETE',
       headers: { 'X-Admin-Key': 'test-admin-key' },
@@ -4340,6 +4325,171 @@ describe('bulk relay-query integrity (/api/reports, /api/resolution-labels)', ()
     });
   });
 
+  // A list's address (`<kind>:<pubkey>:<d>`) is a decision target of its own
+  // (series reports). Its d tag is free text, so it can hold `/`, `?`, `#`, `%`
+  // or a space, and it travels through the path percent-encoded.
+  describe('decisions on a list address', () => {
+    const PK = 'ab'.repeat(32);
+    const D_TAG = 'a/b?c#d %e';
+    const address = `30005:${PK}:${D_TAG}`;
+    const asAdmin = { 'X-Admin-Key': 'test-admin-key' };
+    const env = (db: unknown) => ({ ...(reportsEnv as object), DB: db }) as never;
+
+    it('records a reopen on a list address whose d tag needs encoding', async () => {
+      const { db, decisionWrites } = recordingDb();
+
+      const res = await worker.fetch(
+        new Request(`https://api.example/api/decisions/${encodeURIComponent(address)}?targetType=address`, {
+          method: 'DELETE', headers: asAdmin,
+        }),
+        env(db),
+        ctx,
+      );
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ success: true, deleted: 1 });
+      expect(decisionWrites().map((w) => w.binds)).toEqual([['address', address, 'reopened', 'Reopened', null]]);
+    });
+
+    // The reopen must cancel the decision it follows, and that is stored
+    // canonical, so a reopen written as the report spelled the pubkey would miss it.
+    it('records the reopen under the canonical address, whichever case the pubkey is in', async () => {
+      const { db, decisionWrites } = recordingDb();
+
+      await worker.fetch(
+        new Request(`https://api.example/api/decisions/${encodeURIComponent(`30005:${PK.toUpperCase()}:show`)}?targetType=address`, {
+          method: 'DELETE', headers: asAdmin,
+        }),
+        env(db),
+        ctx,
+      );
+
+      expect(decisionWrites().map((w) => w.binds[1])).toEqual([`30005:${PK}:show`]);
+    });
+
+    it('refuses to reopen an address that is not a list coordinate', async () => {
+      const { db, decisionWrites } = recordingDb();
+
+      const res = await worker.fetch(
+        new Request(`https://api.example/api/decisions/${encodeURIComponent('1:abc:x')}?targetType=address`, {
+          method: 'DELETE', headers: asAdmin,
+        }),
+        env(db),
+        ctx,
+      );
+
+      expect(res.status).toBe(400);
+      expect(decisionWrites()).toEqual([]);
+    });
+
+    it('stores an address decision canonically', async () => {
+      const { db, decisionWrites } = recordingDb();
+
+      const res = await worker.fetch(
+        new Request('https://api.example/api/decisions', {
+          method: 'POST', headers: { ...asAdmin, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targetType: 'address', targetId: `30005:${PK.toUpperCase()}:show`, action: 'reviewed' }),
+        }),
+        env(db),
+        ctx,
+      );
+
+      expect(res.status).toBe(200);
+      const writes = decisionWrites().filter((w) => /^\s*INSERT INTO moderation_decisions/.test(w.sql));
+      expect(writes.map((w) => w.binds.slice(0, 3))).toEqual([['address', `30005:${PK}:show`, 'reviewed']]);
+    });
+
+    it('stores a d tag that needs encoding unchanged', async () => {
+      const { db, decisionWrites } = recordingDb();
+
+      await worker.fetch(
+        new Request('https://api.example/api/decisions', {
+          method: 'POST', headers: { ...asAdmin, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targetType: 'address', targetId: address, action: 'reviewed' }),
+        }),
+        env(db),
+        ctx,
+      );
+
+      const writes = decisionWrites().filter((w) => /^\s*INSERT INTO moderation_decisions/.test(w.sql));
+      expect(writes.map((w) => w.binds[1])).toEqual([address]);
+    });
+
+    it.each(['1:abc:x', 123])('refuses an invalid address value %s on write', async (targetId) => {
+      const { db, decisionWrites } = recordingDb();
+
+      const res = await worker.fetch(
+        new Request('https://api.example/api/decisions', {
+          method: 'POST', headers: { ...asAdmin, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targetType: 'address', targetId, action: 'reviewed' }),
+        }),
+        env(db),
+        ctx,
+      );
+
+      expect(res.status).toBe(400);
+      expect(decisionWrites()).toEqual([]);
+    });
+
+    it('reads the decision history of an encoded address', async () => {
+      const { db, statements } = recordingDb();
+
+      const res = await worker.fetch(
+        new Request(`https://api.example/api/decisions/${encodeURIComponent(address)}`, { headers: asAdmin }),
+        env(db),
+        ctx,
+      );
+
+      expect(res.status).toBe(200);
+      const read = statements.find((s) => /FROM moderation_decisions d/.test(s.sql));
+      expect(read?.binds).toEqual([address]);
+    });
+
+    // Reads normalize like writes: the decision was stored with a lowercase pubkey.
+    it('reads the history of an address asked for with an uppercase pubkey', async () => {
+      const { db, statements } = recordingDb();
+
+      const res = await worker.fetch(
+        new Request(`https://api.example/api/decisions/${encodeURIComponent(`30005:${PK.toUpperCase()}:show`)}?targetType=address`, { headers: asAdmin }),
+        env(db),
+        ctx,
+      );
+
+      expect(res.status).toBe(200);
+      const read = statements.find((s) => /FROM moderation_decisions d/.test(s.sql));
+      expect(read?.sql).toContain('AND d.target_type = ?');
+      expect(read?.binds).toEqual([`30005:${PK}:show`, 'address']);
+    });
+
+    it('refuses to read the history of an address that is not a list coordinate', async () => {
+      const { db, statements } = recordingDb();
+
+      const res = await worker.fetch(
+        new Request(`https://api.example/api/decisions/${encodeURIComponent('1:abc:x')}?targetType=address`, { headers: asAdmin }),
+        env(db),
+        ctx,
+      );
+
+      expect(res.status).toBe(400);
+      expect(statements.some((s) => /FROM moderation_decisions d/.test(s.sql))).toBe(false);
+    });
+
+    it('answers 400 for a malformed percent-encoding', async () => {
+      const { db, decisionWrites } = recordingDb();
+
+      for (const method of ['DELETE', 'GET']) {
+        const res = await worker.fetch(
+          new Request('https://api.example/api/decisions/%E0%A4%A?targetType=address', { method, headers: asAdmin }),
+          env(db),
+          ctx,
+        );
+        expect(res.status).toBe(400);
+        expect(await res.json()).toEqual({ success: false, error: 'Invalid target id' });
+      }
+      expect(decisionWrites()).toEqual([]);
+    });
+  });
+
   it('returns 502 when the relay closes before EOSE on resolution labels', async () => {
     const resPromise = worker.fetch(labelsRequest(), reportsEnv, ctx);
     await new Promise((r) => setTimeout(r, 0));
@@ -4352,22 +4502,5 @@ describe('bulk relay-query integrity (/api/reports, /api/resolution-labels)', ()
     const body = await res.json() as { success: boolean; error?: string };
     expect(body.success).toBe(false);
     expect(body.error).toMatch(/closed before/i);
-  });
-});
-
-describe('starting Greenlight requires the account’s NIP-98 identity', () => {
-  const url = 'https://api-relay-prod.divine.video/v1/minor-review-cases/greenlight';
-  it('rejects an unauthenticated start', async () => {
-    const response = await worker.fetch(new Request(url, { method: 'POST', body: '{}' }), {} as never, ctx);
-    expect(response.status).toBe(401);
-  });
-  it('authenticates a valid start before reporting unavailable storage', async () => {
-    const event = finalizeEvent({ kind: 27235, content: '',
-      tags: [['u', url], ['method', 'POST']], created_at: Math.floor(Date.now() / 1000),
-    }, generateSecretKey());
-    const response = await worker.fetch(new Request(url, { method: 'POST', body: '{}',
-      headers: { Authorization: 'Nostr ' + btoa(JSON.stringify(event)) },
-    }), {} as never, ctx);
-    expect(response.status).toBe(503);
   });
 });

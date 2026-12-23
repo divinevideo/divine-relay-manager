@@ -5,8 +5,7 @@ import { Miniflare } from 'miniflare';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index';
 import { ensureSchema } from '../src/db';
-import { handleStartGreenlight, type AgeReviewEnv } from '../src/age-review';
-import { partialEnv } from '../src/test-helpers/partial-env';
+import { seedGreenlightApplication } from '../src/test-helpers/greenlight-case';
 import { createSubjectWithBinding } from '../src/protected-minors';
 import { fetchAccountIdentity } from '../src/relay-profile';
 import { ReportWatcher, type ReportEvent } from '../src/ReportWatcher';
@@ -588,7 +587,7 @@ describe('POST /api/internal/private-reports: under-16 reports', () => {
     expect(row).toEqual({ state: 'cleared', created_via: 'private_report' });
   });
 
-  it('records the family case it joined when a Greenlight start wins the insert race', async () => {
+  it('records the family case it joined when a Greenlight case opens during the insert race', async () => {
     let releaseLookup!: () => void;
     let lookupStarted!: () => void;
     const lookupGate = new Promise<void>((resolve) => { releaseLookup = resolve; });
@@ -601,7 +600,7 @@ describe('POST /api/internal/private-reports: under-16 reports', () => {
     const body = report({ reportType: 'underage_user' });
     const pending = post(body);
     await lookupEntered;
-    await handleStartGreenlight(REPORTED, partialEnv<AgeReviewEnv>({ DB }), {});
+    await seedGreenlightApplication(DB, REPORTED);
     releaseLookup();
 
     expect(await (await pending).json()).toEqual({ success: true, outcome: 'age_review_exists', duplicate: false });
@@ -612,7 +611,7 @@ describe('POST /api/internal/private-reports: under-16 reports', () => {
   });
 
   it('fails the attempt, and records no case, when the case it joined cannot be found', async () => {
-    // A family start wins the insert race, and the case it opened is gone by
+    // A family case opens during the insert race, and is gone by
     // the time the route looks for its id.
     let releaseLookup!: () => void;
     let lookupStarted!: () => void;
@@ -634,7 +633,7 @@ describe('POST /api/internal/private-reports: under-16 reports', () => {
     const body = report({ reportType: 'underage_user' });
     const pending = post(body, testEnv({ DB: noActiveCase }));
     await lookupEntered;
-    await handleStartGreenlight(REPORTED, partialEnv<AgeReviewEnv>({ DB }), {});
+    await seedGreenlightApplication(DB, REPORTED);
     releaseLookup();
 
     const failed = await pending;
@@ -685,7 +684,7 @@ describe('POST /api/internal/private-reports: under-16 reports', () => {
 
   describe('on a family\'s Greenlight case', () => {
     async function familyCase() {
-      await handleStartGreenlight(REPORTED, partialEnv<AgeReviewEnv>({ DB }), {});
+      await seedGreenlightApplication(DB, REPORTED);
       return () => DB.prepare(`SELECT reporter_pubkey, report_id FROM age_review_cases
         WHERE pubkey = ? AND created_via = 'greenlight_application'`).bind(REPORTED).first();
     }

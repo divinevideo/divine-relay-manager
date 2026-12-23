@@ -47,9 +47,7 @@ import {
   handleUpdateAgeReviewCase,
   handleCreateMinorAccount,
   handleGetModerationStatus,
-  handleStartGreenlight,
   handleParentContact,
-  handleParentConsent,
   handleAgeReviewReplyWebhook,
   checkAgeReviewDeadlines,
   sendDbUnavailableAlert,
@@ -70,12 +68,14 @@ import { AUTO_HIDE_STATE_ACTIONS } from '../../shared/autohide';
 import { isAccountRestrictedAgeReviewState, type AgeReviewState } from '../../shared/age-review';
 import { canonicalHex64 } from '../../shared/hex-id';
 import { REOPENED_ACTION } from '../../shared/handling';
+import { listAddressValue, parseListAddress } from '../../shared/list-report';
 import { getAutoHideStates, getHandlingRows } from './resolution-state';
 import { isHex64, isLowerHex64 } from './hex';
 import { resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
 import { runRetentionDisposal } from './retention';
 import { errorNameOnly } from './error-name';
 import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
+import { greenlightRetiredResponse, isClaimed16PlusCase, isRetiredGreenlightIntakePath, parentContactCaseId } from './greenlight-retired';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
 import { secretsMatch } from './secret-compare';
@@ -777,32 +777,32 @@ export default {
         return handleGetModerationStatus(authResult.pubkey, env, corsHeaders);
       }
 
-      if (path === '/v1/minor-review-cases/greenlight' && request.method === 'POST') {
+      // Divine Greenlight is retired: accounts are for people 16 and older
+      // (2026-12-15). The app's start, parent-contact and parent-consent calls
+      // still check the NIP-98 signature first, so an unsigned probe gets the
+      // same 401 it always did, and a signed one gets 410. Nothing is read,
+      // stored or sent on these paths.
+      //
+      // One exception: on a case a moderator marked as a claimed 16+ account,
+      // parent-contact is how the account holder gives a contact email, which
+      // pauses the response clock until a person reviews the claim. That branch
+      // asks for no consent, so it stays open. The band is read before the body.
+      if (request.method === 'POST' && isRetiredGreenlightIntakePath(path)) {
         const authResult = await verifyNip98Auth(request, request.url, getNip98AllowedHosts(env));
         if (!authResult.valid || !authResult.pubkey) return jsonResponse({ success: false, error: authResult.error ?? 'Unauthorized' }, 401, corsHeaders);
-        if (env.DB) await ensureSchemaOnce(env.DB);
-        return handleStartGreenlight(authResult.pubkey, env, corsHeaders);
+        const contactCaseId = parentContactCaseId(path);
+        if (contactCaseId) {
+          if (!env.DB) return jsonResponse({ success: false, error: 'Database not configured' }, 503, corsHeaders);
+          await ensureSchemaOnce(env.DB);
+          if (await isClaimed16PlusCase(env.DB, contactCaseId, authResult.pubkey)) {
+            return handleParentContact(request, contactCaseId, authResult.pubkey, env, corsHeaders);
+          }
+        }
+        return greenlightRetiredResponse(corsHeaders);
       }
 
-      if (path.startsWith('/v1/minor-review-cases/') && path.endsWith('/parent-contact') && request.method === 'POST') {
-        const authResult = await verifyNip98Auth(request, request.url, getNip98AllowedHosts(env));
-        if (!authResult.valid || !authResult.pubkey) return jsonResponse({ success: false, error: authResult.error ?? 'Unauthorized' }, 401, corsHeaders);
-        if (env.DB) await ensureSchemaOnce(env.DB);
-        const caseId = path.replace('/v1/minor-review-cases/', '').replace('/parent-contact', '');
-        if (!caseId) return jsonResponse({ success: false, error: 'Invalid caseId' }, 400, corsHeaders);
-        return handleParentContact(request, caseId, authResult.pubkey, env, corsHeaders);
-      }
-
-      if (path.startsWith('/v1/minor-review-cases/') && path.endsWith('/parent-consent') && request.method === 'POST') {
-        const authResult = await verifyNip98Auth(request, request.url, getNip98AllowedHosts(env));
-        if (!authResult.valid || !authResult.pubkey) return jsonResponse({ success: false, error: authResult.error ?? 'Unauthorized' }, 401, corsHeaders);
-        const caseId = path.slice('/v1/minor-review-cases/'.length, -'/parent-consent'.length);
-        if (!caseId || caseId.includes('/')) return jsonResponse({ success: false, error: 'Invalid caseId' }, 400, corsHeaders);
-        if (env.DB) await ensureSchemaOnce(env.DB);
-        return handleParentConsent(request, caseId, authResult.pubkey, env, corsHeaders, authResult.payloadHash);
-      }
-
-      // Greenlight consent reviewer playback. NOT behind verifyAdminAccess:
+      // Reviewer playback of consent clips already submitted before Greenlight
+      // was retired. NOT behind verifyAdminAccess:
       // a dedicated Cloudflare Access application covers this exact path and
       // the handler verifies the Access JWT itself (signature, issuer,
       // audience). X-Admin-Key and mere header presence are never accepted.
@@ -1038,14 +1038,27 @@ export default {
       // A hex id in the path is canonicalized, the form decisions are now
       // written in: an older frontend can still ask with a report's uppercase
       // tag (#313, #315). The match itself stays exact.
-      if (path.startsWith('/api/decisions/') && request.method === 'GET') {
-        const rawId = path.replace('/api/decisions/', '');
-        return handleGetDecisions(canonicalHex64(rawId) ?? rawId, env, corsHeaders);
-      }
+      //
+      // The path is still percent-encoded here (url.pathname), and a list
+      // address's d tag is free text, so the id is decoded exactly once.
+      if (path.startsWith('/api/decisions/') && (request.method === 'GET' || request.method === 'DELETE')) {
+        const rawId = decodeDecisionPathId(path.replace('/api/decisions/', ''));
+        if (rawId === null) {
+          return jsonResponse({ success: false, error: 'Invalid target id' }, 400, corsHeaders);
+        }
 
-      if (path.startsWith('/api/decisions/') && request.method === 'DELETE') {
-        const rawId = path.replace('/api/decisions/', '');
-        const targetId = canonicalHex64(rawId) ?? rawId;
+        // An address is canonicalized as POST and DELETE do, so the read finds
+        // the rows a canonical write created. GET names a type only for an
+        // address; a hex id needs none.
+        if (request.method === 'GET') {
+          if (url.searchParams.get('targetType') === 'address') {
+            const address = canonicalListAddress(rawId);
+            if (address === null) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
+            return handleGetDecisions(address, env, corsHeaders, 'address');
+          }
+          return handleGetDecisions(canonicalHex64(rawId) ?? rawId, env, corsHeaders);
+        }
+
         // Reopen (#324): records a `reopened` row; the method and path are kept
         // for a Pages build that predates it. targetType is optional: an older
         // frontend omits it, and then both types are reopened. A
@@ -1053,9 +1066,18 @@ export default {
         // written as a type no reader matches, but that makes a client-side
         // typo invisible in production, so it is logged.
         const rawType = url.searchParams.get('targetType');
-        const targetType = rawType === 'event' || rawType === 'pubkey' ? rawType : undefined;
+        const targetType = rawType === 'event' || rawType === 'pubkey' || rawType === 'address' ? rawType : undefined;
         if (rawType !== null && targetType === undefined) {
           console.warn('[reopen] unrecognised targetType, reopening both types:', rawType);
+        }
+        // An address is validated and canonicalized exactly as POST does, so a
+        // reopen written with a differently-cased pubkey still matches the
+        // decision it cancels.
+        let targetId = canonicalHex64(rawId) ?? rawId;
+        if (targetType === 'address') {
+          const address = canonicalListAddress(rawId);
+          if (address === null) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
+          targetId = address;
         }
         return handleReopenTarget(targetId, env, corsHeaders, moderator, targetType);
       }
@@ -1369,7 +1391,8 @@ export default {
         console.error('[scheduled] Failed to clean up pre-auth nonces:', error);
       }
 
-      // Check age review deadlines and auto-close expired cases
+      // Check age review deadlines: send expired cases to a moderator, and
+      // close expired under-13 cases
       try {
         await ensureSchemaOnce(env.DB);
         await checkAgeReviewDeadlines(env);
@@ -2824,6 +2847,26 @@ Respond with JSON only:
   }
 }
 
+// The canonical `<kind>:<pubkey>:<d>` of a list address (lowercase pubkey), or
+// null when the id is not a list coordinate. Every decision route that takes an
+// address goes through this, so a write and the read or reopen that must match
+// it cannot disagree on the spelling.
+function canonicalListAddress(id: unknown): string | null {
+  const list = typeof id === 'string' ? parseListAddress(id) : null;
+  return list ? listAddressValue(list) : null;
+}
+
+// The id in a /api/decisions/<id> path, decoded once, or null when its
+// percent-encoding is malformed. A hex id has no `%`, so decoding leaves it as is.
+function decodeDecisionPathId(encoded: string): string | null {
+  try {
+    return decodeURIComponent(encoded);
+  } catch (error) {
+    if (error instanceof URIError) return null;
+    throw error;
+  }
+}
+
 async function handleLogDecision(
   request: Request,
   env: Env,
@@ -2836,7 +2879,7 @@ async function handleLogDecision(
     }
 
     const body = await request.json() as {
-      targetType: 'event' | 'pubkey' | 'media';
+      targetType: 'event' | 'pubkey' | 'media' | 'address';
       targetId: string;
       action: string;
       reason?: string;
@@ -2874,7 +2917,14 @@ async function handleLogDecision(
     // assumes the app sends the ids its tickets store, which are lowercase.)
     // An older frontend can post a report's tag as written (#313, #315). Any
     // other value is kept as written.
-    const targetId = canonicalHex64(body.targetId) ?? body.targetId;
+    // A list address is stored in its canonical form, the one the reopen and
+    // the report's group key use, or 400 when it is not a list coordinate.
+    let targetId = canonicalHex64(body.targetId) ?? body.targetId;
+    if (body.targetType === 'address') {
+      const address = canonicalListAddress(body.targetId);
+      if (address === null) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
+      targetId = address;
+    }
     await env.DB.prepare(`
       INSERT INTO moderation_decisions (target_type, target_id, action, reason, moderator_pubkey, report_id)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -3087,7 +3137,8 @@ async function handleGetResolutionLabelTargets(
 async function handleGetDecisions(
   targetId: string,
   env: Env,
-  corsHeaders: Record<string, string>
+  corsHeaders: Record<string, string>,
+  targetType?: 'address',
 ): Promise<Response> {
   try {
     if (!env.DB) {
@@ -3104,7 +3155,7 @@ async function handleGetDecisions(
     // lowercase (#313). Widening it would also fold in a machine auto-hide row
     // written in uppercase before #315, which never hid the lowercase target
     // (see pendingReviewTargetStates).
-    const decisions = await readDecisionsWithMessages(env.DB, targetId);
+    const decisions = await readDecisionsWithMessages(env.DB, targetId, targetType);
 
     return new Response(JSON.stringify({
       success: true,
@@ -3146,7 +3197,7 @@ async function handleReopenTarget(
   env: Env,
   corsHeaders: Record<string, string>,
   moderator: string | undefined,
-  targetType?: 'event' | 'pubkey'
+  targetType?: 'event' | 'pubkey' | 'address'
 ): Promise<Response> {
   try {
     if (!env.DB) {

@@ -127,7 +127,7 @@ async function attachReportToFamilyApplication(
   reportedPubkey: string,
 ): Promise<void> {
   // Keep the first report visible without overwriting provenance or opening a
-  // second case. The predicate also handles a family start winning the insert race.
+  // second case. The predicate also handles another report winning the insert race.
   // A private report attaches with no report_id, which only it can leave beside a
   // reporter. A public report still attaches over one, as it did before private
   // reports existed, and so takes the place of a private one, never the reverse.
@@ -263,8 +263,8 @@ export async function openReportedAgeReviewCase(
   // hides the profile and makes the loss permanent.
   const identityCapturedAt = lookup.completed ? new Date().toISOString() : null;
 
-  // A family can start Greenlight during the identity lookup above. Check
-  // inside the insert too, so the two entry points keep one active case.
+  // Another report can open a case during the identity lookup above. Check
+  // inside the insert too, so concurrent reports keep one active case.
   const inserted = await db.prepare(`
     INSERT INTO age_review_cases
     (id, pubkey, reporter_pubkey, report_id, suspected_age_band, state, allowed_resolution, deadline_at,

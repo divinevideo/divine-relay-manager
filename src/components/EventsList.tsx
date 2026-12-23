@@ -26,7 +26,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Textarea } from "@/components/ui/textarea";
 import { EventDetail } from "@/components/EventDetail";
 import { BulkDeleteByKind } from "@/components/BulkDeleteByKind";
-import { getProfileUrl, RECENT_CONTENT_KINDS } from "@/lib/constants";
+import { getProfileUrl, isHex64, RECENT_CONTENT_KINDS } from "@/lib/constants";
 import { getCommentTarget } from "@/lib/commentActivity";
 import { parseSearchInput } from "@/lib/searchInput";
 import { withAuditNote } from "@/lib/auditNote";
@@ -58,7 +58,7 @@ import {
 } from "lucide-react";
 import { NoRelayProfileIcon } from "@/components/NoRelayProfileIcon";
 import type { NostrEvent } from "@nostrify/nostrify";
-import { canonicalHex64 } from "../../shared/hex-id";
+import { getReportTagId } from "../../shared/report-target";
 
 interface EventsListProps {
   relayUrl: string;
@@ -662,12 +662,13 @@ export function EventsList({ relayUrl }: EventsListProps) {
     const pubkeys = new Set<string>();
     if (allReports) {
       for (const report of allReports) {
-        // A reporter's client can spell the id in uppercase (#315); relay
+        // The post and account the queue reads (#160), lowercased: a
+        // reporter's client can spell an id in uppercase (#315), and relay
         // events carry it lowercase.
-        const eTag = report.tags.find(t => t[0] === 'e');
-        if (eTag) eventIds.add(canonicalHex64(eTag[1]) ?? eTag[1]);
-        const pTag = report.tags.find(t => t[0] === 'p');
-        if (pTag) pubkeys.add(canonicalHex64(pTag[1]) ?? pTag[1]);
+        const eventId = getReportTagId(report, 'e');
+        if (typeof eventId === 'string') eventIds.add(eventId);
+        const pubkey = getReportTagId(report, 'p');
+        if (typeof pubkey === 'string') pubkeys.add(pubkey);
       }
     }
     return { reportedEventIds: eventIds, reportedPubkeys: pubkeys };
@@ -1220,7 +1221,7 @@ export function EventsList({ relayUrl }: EventsListProps) {
                           ? 'The event may have been deleted or banned. Banned events can only be retrieved by event id — an address lookup queries the live relay only.'
                           : 'The event may have been deleted.'}
                       </p>
-                      {/^[0-9a-f]{64}$/i.test(committedSearch) && (
+                      {isHex64(committedSearch) && (
                         <Button
                           variant="link"
                           size="sm"

@@ -10,11 +10,40 @@ import { historyCount } from "@/lib/historyCount";
 import { overflowLine } from "@/lib/overflowLine";
 import { getCategoryLabel, getReportCategory, isHex64 } from "@/lib/constants";
 import { Link2, User, FileText, Loader2 } from "lucide-react";
-import { getReportTarget, type ReportTarget } from "../../shared/report-target";
+import { nip19 } from "nostr-tools";
+import { getGroupTarget, type ReportTarget } from "../../shared/report-target";
+import { parseListAddress } from "../../shared/list-report";
 
 interface RelatedReportsCardProps {
   pubkey: string;
   currentTarget: ReportTarget | null;
+}
+
+// What a related report is about, as the moderator reads it: a list by its naddr
+// (whichever version or account tag the report carries), an event as a note id,
+// an account as an npub. A list address that does not encode is shown as written.
+function TargetIdOf({ target }: { target: ReportTarget }) {
+  if (target.type === 'address') {
+    const list = parseListAddress(target.value);
+    let shown = target.value;
+    try {
+      if (list) shown = nip19.naddrEncode({ kind: list.kind, pubkey: list.pubkey, identifier: list.d });
+    } catch {
+      // keep the address as written
+    }
+    return <CopyableId value={shown} type="hex" truncateStart={10} truncateEnd={4} size="xs" />;
+  }
+  // splitRelatedReports puts only event and list targets in this group, so the
+  // npub arm is defensive: a pubkey must never be encoded as a note id.
+  return (
+    <CopyableId
+      value={target.value}
+      type={target.type === 'pubkey' ? 'npub' : 'note'}
+      truncateStart={10}
+      truncateEnd={4}
+      size="xs"
+    />
+  );
 }
 
 const CARD_CLASS = "border-orange-200 bg-orange-50/50 dark:bg-orange-950/20";
@@ -124,19 +153,11 @@ export function RelatedReportsCard({ pubkey, currentTarget }: RelatedReportsCard
                 {eventReports.slice(0, 3).map((r) => {
                   const cat = getReportCategory(r);
                   const catLabel = getCategoryLabel(cat);
-                  const target = getReportTarget(r);
+                  const target = getGroupTarget(r);
                   return (
                     <div key={r.id} className="flex items-center gap-2 text-xs p-1.5 bg-background rounded">
                       <Badge variant="outline" className="text-xs">{catLabel}</Badge>
-                      {target?.value && (
-                        <CopyableId
-                          value={target.value}
-                          type="note"
-                          truncateStart={10}
-                          truncateEnd={4}
-                          size="xs"
-                        />
-                      )}
+                      {target?.value && <TargetIdOf target={target} />}
                     </div>
                   );
                 })}
