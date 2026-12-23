@@ -397,3 +397,18 @@ describe('suspension_messages schema', () => {
     expect(await DB.prepare('SELECT 1 FROM suspension_messages').first()).toBeNull();
   });
 });
+
+describe("reading a list address's history", () => {
+  it('returns only the rows recorded on the address, not another type stored under the same id', async () => {
+    setup();
+    const address = `30005:${PK}:show`;
+    for (const type of ['address', 'event']) {
+      await DB.prepare(
+        `INSERT INTO moderation_decisions (target_type, target_id, action, moderator_pubkey) VALUES (?, ?, 'dismissed', ?)`,
+      ).bind(type, address, MOD).run();
+    }
+    const { status, json } = await call(`/api/decisions/${encodeURIComponent(address)}?targetType=address`);
+    expect(status).toBe(200);
+    expect((json.decisions as Record<string, unknown>[]).map(r => r.target_type)).toEqual(['address']);
+  });
+});

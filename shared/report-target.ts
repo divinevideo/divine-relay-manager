@@ -1,9 +1,15 @@
 // ABOUTME: Which target a kind-1984 report is about, for the worker and the client.
 // ABOUTME: One definition, so the worker filters on the same key the queue groups by.
+// ABOUTME: getGroupTarget is what reports group by; getReportTarget names one version.
 
 import { canonicalHex64 } from './hex-id';
+import { getReportedList, listAddressValue } from './list-report';
 
-export interface ReportTarget {
+// What a report is grouped by: one event, one pubkey, or one list address.
+export type ReportTarget = VersionTarget | { type: 'address'; value: string };
+
+// What a report's own e or p tag names: one version of a thing, never an address.
+export interface VersionTarget {
   type: 'event' | 'pubkey';
   value: string;
 }
@@ -23,7 +29,7 @@ export interface ReportTarget {
 // bans are now written lowercase, so a report spelling its target in
 // uppercase would otherwise never read as handled. Any other value is kept as
 // written.
-export function getReportTarget(event: { tags?: unknown }): ReportTarget | null {
+export function getReportTarget(event: { tags?: unknown }): VersionTarget | null {
   const written = getWrittenReportTarget(event);
   if (!written) return null;
   return { type: written.type, value: canonicalHex64(written.value) ?? written.value };
@@ -33,7 +39,7 @@ export function getReportTarget(event: { tags?: unknown }): ReportTarget | null 
 // for asking what a relay read could have returned: relay tag filters match
 // exactly, so a read never fetches a spelling it did not ask for (see
 // hexTagFilterValues; a mixed-case tag is never asked for).
-export function getWrittenReportTarget(event: { tags?: unknown }): ReportTarget | null {
+export function getWrittenReportTarget(event: { tags?: unknown }): VersionTarget | null {
   for (const [name, type] of [['e', 'event'], ['p', 'pubkey']] as const) {
     const tag = getReportTag(event, name);
     if (tag) return { type, value: tag[1] };
@@ -95,4 +101,24 @@ export function getReportTargetIds(event: { tags: string[][] }): { eventId?: str
 // person rather than hiding it where Reopen can't reach.
 export function reportTargetKey(target: ReportTarget): string {
   return `${target.type}:${target.value}`;
+}
+
+// The target a report is grouped by. A report naming a Divine list by its `a`
+// tag groups by the list's stable address, whichever version `e` it names;
+// every other report groups by getReportTarget. Raw worker payloads may carry
+// non-array tags, so they are dropped before getReportedList reads tag[0]; a
+// malformed report falls back rather than throwing or vanishing.
+export function getGroupTarget(event: { tags?: unknown }): ReportTarget | null {
+  const tags: string[][] = Array.isArray(event.tags) ? event.tags.filter(isStringTag) : [];
+  const list = getReportedList({ tags });
+  if (list) return { type: 'address', value: listAddressValue(list) };
+  return getReportTarget(event);
+}
+
+// The version a list report names: its e tag, only when the report groups by
+// address. A p-only list report and a plain event report name no version.
+export function getVersionKey(event: { tags?: unknown }): string | undefined {
+  if (getGroupTarget(event)?.type !== 'address') return undefined;
+  const version = getReportTarget(event);
+  return version?.type === 'event' ? reportTargetKey(version) : undefined;
 }

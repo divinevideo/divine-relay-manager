@@ -434,15 +434,19 @@ export async function recordSuspensionWithMessage(
 
 // An account's decisions, newest first, each with the message its suspension was given. Relay
 // Manager's only read that returns the note.
-export async function readDecisionsWithMessages(db: D1Database, targetId: string): Promise<Record<string, unknown>[]> {
+export async function readDecisionsWithMessages(
+  db: D1Database,
+  targetId: string,
+  targetType?: 'address',
+): Promise<Record<string, unknown>[]> {
   type MessageColumns = { m_reason: string | null; m_qualifier: string | null; m_ban_warning: number | null; m_note: string | null };
   const { results } = await db.prepare(`
     SELECT d.*, m.reason AS m_reason, m.qualifier AS m_qualifier, m.ban_warning AS m_ban_warning,
       CASE WHEN ${SUSPENSION_NOTE_EXPIRED} THEN NULL ELSE m.note END AS m_note
     FROM moderation_decisions d LEFT JOIN suspension_messages m ON m.decision_id = d.id
-    WHERE d.target_id = ?
+    WHERE d.target_id = ? ${targetType ? 'AND d.target_type = ?' : ''}
     ORDER BY d.created_at DESC, d.id DESC
-  `).bind(targetId).all<Record<string, unknown> & MessageColumns>();
+  `).bind(...(targetType ? [targetId, targetType] : [targetId])).all<Record<string, unknown> & MessageColumns>();
   return results.map(({ m_reason, m_qualifier, m_ban_warning, m_note, ...decision }) => ({
     ...decision,
     ...(m_reason !== null && {

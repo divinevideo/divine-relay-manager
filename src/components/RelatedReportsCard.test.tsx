@@ -323,4 +323,20 @@ describe('RelatedReportsCard', () => {
     expect(await screen.findByText(/Related Reports \(1 more on this account and its posts\)/)).toBeInTheDocument();
     expect(fetchReportsByTarget).toHaveBeenCalledWith('https://api-b.example', { pubkey: USER });
   });
+
+  it("shows a list report on the account's events by its list address, never as a note id", async () => {
+    // Fails if the card names the report's own p or e target: a p-only list report
+    // would show the account's pubkey encoded as a note id.
+    const listReport: NostrEvent = {
+      ...userReport(7),
+      id: '7'.repeat(64),
+      tags: [['p', USER, 'spam'], ['a', `30005:${USER}:show`]],
+    };
+    fetchReportsByTarget.mockResolvedValue({ events: [listReport], truncated: false });
+    renderCard();
+
+    expect(await screen.findByText(/Reports on their Events \(1\)/)).toBeInTheDocument();
+    expect(screen.getByText(/^naddr1/)).toBeInTheDocument();
+    expect(screen.queryByText(/^note1/)).not.toBeInTheDocument();
+  });
 });

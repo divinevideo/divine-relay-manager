@@ -2,7 +2,8 @@
 // ABOUTME: Auto-hidden targets, plus targets with an unanswered CSAM-signal report that nothing has hidden.
 
 import { AUTO_HIDE_ACTION, type AutoHideStateRowLike } from '../../shared/autohide';
-import { reportTime } from '../../shared/handling';
+import { handlingKeyOf, reportTime } from '../../shared/handling';
+import type { ReportTarget } from '../../shared/report-target';
 import { hasCsamSignal } from './constants';
 import {
   latestAutoHideAtByTarget,
@@ -45,7 +46,7 @@ export function humanHandledAutoHideTargets(
 }
 
 interface SwitchCandidate {
-  target: { type: 'event' | 'pubkey'; value: string };
+  target: ReportTarget;
   authorPubkey?: string;
   reports: readonly { id: string; created_at: number; tags: string[][]; content?: string }[];
 }
@@ -100,6 +101,16 @@ export function buildSwitchMembership(args: {
 
   for (const c of args.consolidated) {
     const key = `${c.target.type}:${c.target.value}`;
+    // An auto-hide is keyed by what was hidden (`event:<id>`). A list's row is
+    // keyed by its address and is not moved by a hide on the event a report's
+    // e tag names: that tag is the reporter's word, and nothing we hold says the
+    // event is a version of the list, so any report could otherwise take any
+    // list out of the default view. The hidden event keeps its own entry above.
+    // Leaving that event's report in the default view under the list is safe
+    // only because a list item never renders an event it has not checked as a
+    // version of the list: no media, content, thread or repost original
+    // (ReportDetail's withholdReportedEvent, ruling F29). Widening the switch
+    // with the reporter's tags instead would let any report move any list.
     // Auto-hidden wins: a hidden target with a CSAM report is listed once.
     if (membership.has(key)) continue;
     if (!hasCsamSignal(unansweredReports(c, key, args.humanHandled, args.resolution))) continue;
@@ -122,7 +133,13 @@ function unansweredReports(
       if (autoHideAt > reportTime(report, resolution.arrivals)) return false;
     }
     return reportHandlingStatus(
-      { target: c.target, authorPubkey: c.authorPubkey, id: report.id, created_at: report.created_at },
+      {
+        target: c.target,
+        authorPubkey: c.authorPubkey,
+        id: report.id,
+        created_at: report.created_at,
+        handlingKey: handlingKeyOf(report) ?? undefined,
+      },
       resolution,
     ) !== 'handled';
   });
