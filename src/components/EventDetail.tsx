@@ -607,7 +607,11 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       queryClient.invalidateQueries({ queryKey: ['banned-users'] });
       // Re-reads the account lists itself, from after the action.
       moderationStatus.recheckAfterAction();
-      toast({ title: withAuditNote("User banned", auditRecorded), description: "Verifying..." });
+      // These results wait for the audit row: see showLateResult.
+      showLateResult(toast, null, {
+        title: withAuditNote("User banned", auditRecorded),
+        standaloneText: "Verifying...",
+      }, !auditRecorded);
       setConfirmBan(false);
 
       // Verify the ban worked
@@ -627,13 +631,14 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
         // A note means banPubkey already found this ban on the list, so it
         // outranks a second check that can wobble under the same slow relay.
         const note = banSuccessNote(outcome);
-        toast(note ? { title: withAuditNote("User banned", auditRecorded), description: note } : {
+        // A note says part of the ban could not be confirmed: a warning too.
+        showLateResult(toast, null, note ? { title: withAuditNote("User banned", auditRecorded), description: note } : {
           title: withAuditNote(verified ? "Ban Verified" : "Verification Warning", auditRecorded),
           description: verified
             ? "User is confirmed banned on relay"
             : "Could not confirm ban - check relay manually",
           variant: verified ? "default" : "destructive",
-        });
+        }, Boolean(note) || !(verified === true && auditRecorded));
       } catch {
         setVerificationResult({
           type: 'ban',
@@ -761,7 +766,11 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       queryClient.invalidateQueries({ queryKey: ['banned-users'] });
       // Re-reads the account lists itself, from after the action.
       moderationStatus.recheckAfterAction();
-      toast({ title: withAuditNote("User unbanned", auditRecorded), description: "Verifying..." });
+      // This result waits for the audit row: see showLateResult.
+      showLateResult(toast, null, {
+        title: withAuditNote("User unbanned", auditRecorded),
+        standaloneText: "Verifying...",
+      }, !auditRecorded);
 
       setIsVerifying(true);
       setVerificationResult(null);

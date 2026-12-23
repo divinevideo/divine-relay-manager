@@ -21,11 +21,12 @@ interface ResultToast {
  * `warning` is true when the action applied but something about it needs
  * the moderator's attention (not recorded, relay state uncertain, audit row
  * missing, or an earlier action's row missing). `eventId` is the result's
- * post: a warning added to another post's toast says so.
+ * post: a warning added to another post's toast says so. It is null for an
+ * account action, whose warning says it is about the account.
  */
 export function showLateResult(
   toast: (props: Omit<ResultToast, 'standaloneText'>) => unknown,
-  eventId: string,
+  eventId: string | null,
   result: ResultToast,
   warning: boolean,
 ): void {
@@ -39,7 +40,7 @@ export function showLateResult(
   // The report pane's Undo names its post (data-event-id). Only that delete
   // toast carries an action, and its description is text.
   const openPost = isValidElement<Record<string, unknown>>(open.action) ? open.action.props['data-event-id'] : undefined;
-  const about = openPost === eventId ? '' : 'Another post: ';
+  const about = eventId === null ? 'Account: ' : openPost === eventId ? '' : 'Another post: ';
   updateToast(open.id, {
     description: [open.description, `${about}${shown.title}.`, shown.description].filter(Boolean).join(' '),
   });

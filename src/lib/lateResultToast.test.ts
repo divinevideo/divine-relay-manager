@@ -90,6 +90,18 @@ describe('showLateResult', () => {
     expect(onUndo).toHaveBeenCalledTimes(1);
   });
 
+  it("says when the warning is about an account, not a post", () => {
+    openUndoToast();
+
+    act(() => { showLateResult(toast, null, { title: 'User banned; audit log not recorded' }, true); });
+
+    expect(openToasts()).toEqual([expect.objectContaining({
+      title: 'Event deleted',
+      description: 'The event has been removed from the relay. Account: User banned; audit log not recorded.',
+      action: undo,
+    })]);
+  });
+
   it('shows the standalone text when the result shows on its own', () => {
     act(() => { toast({ title: 'Earlier notice' }).dismiss(); });
 

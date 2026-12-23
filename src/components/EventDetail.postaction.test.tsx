@@ -3,7 +3,7 @@
 
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { EventDetail } from './EventDetail';
 import { BanNotConfirmedError } from '@/lib/adminApi';
@@ -355,6 +355,68 @@ describe('EventDetail post-unban verification', () => {
       expect(screen.getByText('Verification failed - could not check status')).toBeInTheDocument();
     });
     expect(screen.queryByText('Warning: User may still be banned')).not.toBeInTheDocument();
+  });
+});
+
+// The account actions now wait for their audit row, so a moderator may have
+// deleted a post in the report pane meanwhile. Their results must not replace
+// that toast and its Undo (#182).
+describe("EventDetail account results meet another action's open toast (#182)", () => {
+  const OPEN_UNDO = { id: 'other-delete', open: true, action: {}, title: 'Event deleted', description: 'Removed.' };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getToasts.mockReturnValue([OPEN_UNDO]);
+    modStatus.isEventGone = false;
+    api.banPubkey.mockResolvedValue({ unconfirmed: null });
+    api.unbanPubkey.mockResolvedValue(undefined);
+    api.verifyPubkeyBanned.mockResolvedValue(true);
+    api.verifyPubkeyUnbanned.mockResolvedValue(true);
+    api.logDecision.mockResolvedValue(undefined);
+  });
+  afterEach(() => { getToasts.mockReturnValue([]); });
+
+  async function actOnAccount(action: 'ban' | 'unban') {
+    modStatus.isUserBanned = action === 'unban';
+    renderDetail();
+    if (action === 'ban') await banTheUser();
+    else await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /^Unban User$/ })); });
+    await waitFor(() => expect(action === 'ban' ? api.verifyPubkeyBanned : api.verifyPubkeyUnbanned).toHaveBeenCalled());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  }
+
+  it.each(['ban', 'unban'] as const)("a plain %s result leaves the open toast alone", async (action) => {
+    await actOnAccount(action);
+
+    expect(toast).not.toHaveBeenCalled();
+    expect(updateToast).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['ban', 'User banned; audit log not recorded.'],
+    ['unban', 'User unbanned; audit log not recorded.'],
+  ] as const)("a %s whose audit row failed adds its warning to the open toast, as about the account", async (action, note) => {
+    api.logDecision.mockRejectedValue(new Error('D1 unavailable'));
+
+    await actOnAccount(action);
+
+    expect(toast).not.toHaveBeenCalled();
+    expect(updateToast).toHaveBeenCalledWith('other-delete', {
+      description: expect.stringContaining(`Removed. Account: ${note}`),
+    });
+    expect(JSON.stringify(updateToast.mock.calls)).not.toContain('Another post');
+    expect(JSON.stringify(updateToast.mock.calls)).not.toContain('Verifying');
+  });
+
+  it('a ban the relay could not confirm adds its warning to the open toast', async () => {
+    api.verifyPubkeyBanned.mockResolvedValue(false);
+
+    await actOnAccount('ban');
+
+    expect(toast).not.toHaveBeenCalled();
+    expect(updateToast).toHaveBeenCalledWith('other-delete', {
+      description: expect.stringContaining('Removed. Account: Verification Warning.'),
+    });
   });
 });
 
