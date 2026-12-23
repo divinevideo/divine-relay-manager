@@ -210,11 +210,16 @@ npm run typecheck             # src/ and shared/ (bare `tsc --noEmit` checks not
 # Worker
 cd worker
 npx wrangler dev --config wrangler.local.toml    # local dev
+# A push to main deploys both Workers and Pages (.github/workflows/deploy.yml),
+# and the next push overwrites a manual deploy. Manual steps: DEPLOYMENT.md.
 npx wrangler deploy --config wrangler.staging.toml
 npx wrangler deploy --config wrangler.prod.toml
 
-# Frontend deploy (Pages)
-npx vite build && npx wrangler pages deploy dist --project-name divine-relay-admin --branch main
+# Frontend deploy (Pages), from the repo root: blank the local overrides so the
+# bundle uses .env.production, and upload only after a successful build
+(cd worker && npm ci --legacy-peer-deps) && \
+  VITE_RELAY_URL= VITE_WORKER_URL= VITE_LOCAL_RELAY_URL= VITE_LOCAL_API_URL= VITE_ADMIN_API_KEY= npm run build && \
+  (cd worker && npx --no-install wrangler pages deploy ../dist --project-name divine-relay-admin --branch main)
 
 # Tests
 cd worker && npx vitest run     # excludes *.d1.test.ts and *.e2e.test.ts
