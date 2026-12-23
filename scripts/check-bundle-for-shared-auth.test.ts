@@ -28,6 +28,7 @@ describe('findBundleCredentials', () => {
   it.each([
     ['the Access secret header', 'h["CF-Access-Client-Secret"]=x'],
     ['the Access client id header', 'h["CF-Access-Client-Id"]=x'],
+    ['the admin key header', 'h["X-Admin-Key"]="secret"'],
     ['an Access client id', `const id="${'0123456789abcdef'.repeat(2)}.access"`],
     ['the Access env names', 'import.meta.env.VITE_CF_ACCESS_CLIENT_SECRET'],
     ['the admin key env name', 'import.meta.env.VITE_ADMIN_API_KEY'],

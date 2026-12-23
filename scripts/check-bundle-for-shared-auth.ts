@@ -25,6 +25,7 @@ const SCANNED = /\.(js|mjs|map|html)$/;
 const PATTERNS: { pattern: RegExp; reason: string }[] = [
   { pattern: /CF-Access-Client-Secret/i, reason: 'the CF-Access-Client-Secret header' },
   { pattern: /CF-Access-Client-Id/i, reason: 'the CF-Access-Client-Id header' },
+  { pattern: /X-Admin-Key/i, reason: 'the X-Admin-Key header' },
   { pattern: /\b[0-9a-f]{32}\.access\b/, reason: 'an Access service token client id' },
   { pattern: /VITE_CF_ACCESS_/, reason: 'a VITE_CF_ACCESS_* build value' },
   { pattern: /VITE_ADMIN_API_KEY/, reason: 'the VITE_ADMIN_API_KEY build value' },
