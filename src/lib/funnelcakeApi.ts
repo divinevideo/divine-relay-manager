@@ -2,7 +2,7 @@
 // ABOUTME: Used by useThread and useAuthor for fast ClickHouse-backed reads
 
 import type { NostrEvent } from '@nostrify/nostrify';
-import { getApiHeaders } from './adminApi';
+import { fetchAdminApi, getApiHeaders } from './adminApi';
 
 /**
  * Fetch a Nostr event by ID via the Funnelcake REST API proxy.
@@ -13,7 +13,7 @@ export async function fetchFunnelcakeEvent(
   eventId: string,
 ): Promise<NostrEvent | null> {
   try {
-    const response = await fetch(`${apiUrl}/api/funnelcake/event/${eventId}`, {
+    const response = await fetchAdminApi(`${apiUrl}/api/funnelcake/event/${eventId}`, {
       headers: getApiHeaders(apiUrl, ''),
     });
     if (!response.ok) return null;
@@ -33,7 +33,7 @@ export async function fetchFunnelcakeUser(
   pubkey: string,
 ): Promise<{ metadata: Record<string, string | undefined> } | null> {
   try {
-    const response = await fetch(`${apiUrl}/api/funnelcake/users/${pubkey}`, {
+    const response = await fetchAdminApi(`${apiUrl}/api/funnelcake/users/${pubkey}`, {
       headers: getApiHeaders(apiUrl, ''),
     });
     if (!response.ok) return null;

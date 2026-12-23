@@ -9,7 +9,7 @@ import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useAppContext } from "@/hooks/useAppContext";
 import { useToast } from "@/hooks/useToast";
-import { getApiHeaders, loginHeader } from "@/lib/adminApi";
+import { fetchAdminApi, getApiHeaders, loginHeader } from "@/lib/adminApi";
 import { handleLoginRefusal } from "@/lib/moderatorLoginRequired";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { Shield, X, Plus, Save, AlertTriangle, Clock } from "lucide-react";
@@ -141,7 +141,7 @@ export function AutoHideSettings() {
   const { data, isLoading, error } = useQuery({
     queryKey: ["autoHideConfig", appConfig.apiUrl],
     queryFn: async () => {
-      const res = await fetch(`${appConfig.apiUrl}/api/report-watcher/config`, {
+      const res = await fetchAdminApi(`${appConfig.apiUrl}/api/report-watcher/config`, {
         headers: getApiHeaders(appConfig.apiUrl, ''),
       });
       if (!res.ok) throw new Error(`Failed to fetch config: ${res.status}`);
@@ -161,7 +161,7 @@ export function AutoHideSettings() {
 
   const mutation = useMutation({
     mutationFn: async (config: AutoHideConfig) => {
-      const res = await fetch(`${appConfig.apiUrl}/api/report-watcher/config`, {
+      const res = await fetchAdminApi(`${appConfig.apiUrl}/api/report-watcher/config`, {
         method: "PUT",
         // A write: carries the login, taken at the click.
         headers: { ...getApiHeaders(appConfig.apiUrl), ...loginHeader(getModeratorToken()) },

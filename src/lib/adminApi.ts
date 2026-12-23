@@ -249,6 +249,31 @@ async function readJsonBounded<T>(response: Response, label: string, mutates: bo
 export const SESSION_EXPIRED_CODE = 'access_session_expired';
 const SESSION_EXPIRED_MESSAGE = 'Your sign-in has expired. Reload the page to sign in again.';
 
+// On the UI's own origin, an expired Access session answers with a redirect to
+// the Access login, which fetch cannot follow cross-origin. Admin API requests
+// there stop at the redirect, and sameOriginSessionCheck says what happened.
+// Access refused the request before the Worker saw it, so nothing it asked
+// for was applied.
+function withSameOriginRedirect(url: string, init: RequestInit): RequestInit {
+  return isSameOriginApi(url) ? { ...init, redirect: 'manual' } : init;
+}
+
+function sameOriginSessionCheck(url: string, response: Response): Response {
+  if (isSameOriginApi(url) && response.type === 'opaqueredirect') {
+    throw new ApiError(SESSION_EXPIRED_MESSAGE, 401, response.statusText, SESSION_EXPIRED_CODE);
+  }
+  return response;
+}
+
+/**
+ * fetch for an admin API request made outside apiRequest. On the admin UI's
+ * own origin it does not follow redirects, and throws an ApiError with
+ * SESSION_EXPIRED_CODE when Access redirects the request to sign in.
+ */
+export async function fetchAdminApi(url: string, init: RequestInit = {}): Promise<Response> {
+  return sameOriginSessionCheck(url, await fetch(url, withSameOriginRedirect(url, init)));
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
@@ -256,25 +281,13 @@ async function fetchWithTimeout(
   opts: { mutates: boolean; timeoutMs?: number },
 ): Promise<Response> {
   const timeoutMs = opts.timeoutMs ?? API_TIMEOUT_MS;
-  // On the UI's own origin, an expired Access session answers with a redirect
-  // to the Access login, which fetch cannot follow cross-origin. Stop at the
-  // redirect and say what happened. Access refused the request before the
-  // Worker saw it, so nothing it asked for was applied.
-  const sameOrigin = isSameOriginApi(url);
   let response: Response;
   try {
-    response = await fetch(url, {
-      ...init,
-      ...(sameOrigin ? { redirect: 'manual' as const } : {}),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    response = await fetch(url, withSameOriginRedirect(url, { ...init, signal: AbortSignal.timeout(timeoutMs) }));
   } catch (err) {
     throw asTimeoutApiError(err, label, opts.mutates, timeoutMs);
   }
-  if (sameOrigin && response.type === 'opaqueredirect') {
-    throw new ApiError(SESSION_EXPIRED_MESSAGE, 401, response.statusText, SESSION_EXPIRED_CODE);
-  }
-  return response;
+  return sameOriginSessionCheck(url, response);
 }
 
 async function apiRequest<T>(
