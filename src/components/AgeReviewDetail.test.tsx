@@ -133,17 +133,34 @@ describe('AgeReviewDetail', () => {
     expect(screen.getByText('Family requested Greenlight (before it was retired)')).toBeInTheDocument();
   });
 
-  const RETIRED_CONSENT_NOTE = 'Divine Greenlight is retired, so the app can no longer send parental consent for this case. '
-    + 'A reply on its Zendesk ticket still moves it to Submitted for Review; otherwise decide it here.';
+  const RETIRED_CONSENT_NOTE = /^Divine Greenlight is retired, so the app can no longer send parental consent for this case\./;
+  const LINKED_TICKET_NOTE = 'Divine Greenlight is retired, so the app can no longer send parental consent for this case. '
+    + 'A public reply from the family on its Zendesk ticket moves it to Submitted for Review. '
+    + 'Staff replies and internal notes do not. Otherwise, decide it here.';
+  const UNLINKED_TICKET_NOTE = 'Divine Greenlight is retired, so the app can no longer send parental consent for this case. '
+    + 'It has no linked Zendesk ticket, so no reply can move it. Decide it here.';
 
   it('labels a case still waiting on parental consent as a retired Greenlight state', () => {
-    renderDetail(makeCase({ state: 'restricted_pending_parental_consent', clock_paused: 1 }));
+    renderDetail(makeCase({ state: 'restricted_pending_parental_consent', clock_paused: 1, zendesk_ticket_id: 42 }));
     expect(screen.getByText('Restricted — Pending Parental Consent (Greenlight retired)')).toBeInTheDocument();
-    expect(screen.getByText(RETIRED_CONSENT_NOTE)).toBeInTheDocument();
+  });
+
+  // The reply webhook finds a case only by its linked ticket, and Zendesk
+  // calls it only for a public comment from an end user.
+  it('tells a moderator that only a public family reply on the linked ticket moves the case', () => {
+    renderDetail(makeCase({ state: 'restricted_pending_parental_consent', clock_paused: 1, zendesk_ticket_id: 42 }));
+    expect(screen.getByText(LINKED_TICKET_NOTE)).toBeInTheDocument();
+    expect(screen.queryByText(UNLINKED_TICKET_NOTE)).not.toBeInTheDocument();
+  });
+
+  it('does not promise a Zendesk reply path on a case with no linked ticket', () => {
+    renderDetail(makeCase({ state: 'restricted_pending_parental_consent', clock_paused: 1, zendesk_ticket_id: null }));
+    expect(screen.getByText(UNLINKED_TICKET_NOTE)).toBeInTheDocument();
+    expect(screen.queryByText(/Zendesk ticket moves it/)).not.toBeInTheDocument();
   });
 
   it('does not show the retired Greenlight note on other restricted cases', () => {
-    renderDetail(makeCase({ state: 'restricted_pending_user_response' }));
+    renderDetail(makeCase({ state: 'restricted_pending_user_response', zendesk_ticket_id: 42 }));
     expect(screen.queryByText(RETIRED_CONSENT_NOTE)).not.toBeInTheDocument();
   });
 

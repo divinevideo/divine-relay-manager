@@ -700,7 +700,11 @@ export function AgeReviewDetail({ caseData: c }: Props) {
           {c.state === 'restricted_pending_parental_consent' && (
             <p className="text-xs text-muted-foreground">
               Divine Greenlight is retired, so the app can no longer send parental consent for this case.
-              {' '}A reply on its Zendesk ticket still moves it to Submitted for Review; otherwise decide it here.
+              {/* The reply webhook finds a case only by its linked ticket, and
+                  Zendesk calls it only for a public comment from an end user. */}
+              {c.zendesk_ticket_id
+                ? ' A public reply from the family on its Zendesk ticket moves it to Submitted for Review. Staff replies and internal notes do not. Otherwise, decide it here.'
+                : ' It has no linked Zendesk ticket, so no reply can move it. Decide it here.'}
             </p>
           )}
           {/* A reporter with no report event is a private report: a case it
