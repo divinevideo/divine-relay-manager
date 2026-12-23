@@ -42,7 +42,7 @@ export function useUserSummary(
 
       const response = await fetch(`${apiUrl}/api/summarize-user`, {
         method: 'POST',
-        headers: getApiHeaders(),
+        headers: getApiHeaders(apiUrl),
         body: JSON.stringify({
           pubkey,
           recentPosts: recentPosts.slice(0, 10).map(e => {

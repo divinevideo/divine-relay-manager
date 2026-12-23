@@ -142,7 +142,7 @@ export function AutoHideSettings() {
     queryKey: ["autoHideConfig", appConfig.apiUrl],
     queryFn: async () => {
       const res = await fetch(`${appConfig.apiUrl}/api/report-watcher/config`, {
-        headers: getApiHeaders(''),
+        headers: getApiHeaders(appConfig.apiUrl, ''),
       });
       if (!res.ok) throw new Error(`Failed to fetch config: ${res.status}`);
       const body = await res.json() as { success: boolean; config: AutoHideConfig };
@@ -164,7 +164,7 @@ export function AutoHideSettings() {
       const res = await fetch(`${appConfig.apiUrl}/api/report-watcher/config`, {
         method: "PUT",
         // A write: carries the login, taken at the click.
-        headers: { ...getApiHeaders(), ...loginHeader(getModeratorToken()) },
+        headers: { ...getApiHeaders(appConfig.apiUrl), ...loginHeader(getModeratorToken()) },
         body: JSON.stringify(config),
       });
       const body = await res.json() as { success: boolean; config?: AutoHideConfig; error?: string; code?: string };

@@ -6,6 +6,7 @@ interface ImportMetaEnv {
   readonly VITE_PROD_API_URL?: string;
   readonly VITE_STAGING_RELAY_URL?: string;
   readonly VITE_STAGING_API_URL?: string;
+  readonly VITE_ADMIN_UI_HOST?: string;
   readonly VITE_LEGACY_RELAY_URL?: string;
   readonly VITE_LEGACY_API_URL?: string;
   readonly VITE_CF_ACCESS_CLIENT_ID?: string;

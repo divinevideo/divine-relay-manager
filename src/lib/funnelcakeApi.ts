@@ -14,7 +14,7 @@ export async function fetchFunnelcakeEvent(
 ): Promise<NostrEvent | null> {
   try {
     const response = await fetch(`${apiUrl}/api/funnelcake/event/${eventId}`, {
-      headers: getApiHeaders(''),
+      headers: getApiHeaders(apiUrl, ''),
     });
     if (!response.ok) return null;
     return await response.json() as NostrEvent;
@@ -34,7 +34,7 @@ export async function fetchFunnelcakeUser(
 ): Promise<{ metadata: Record<string, string | undefined> } | null> {
   try {
     const response = await fetch(`${apiUrl}/api/funnelcake/users/${pubkey}`, {
-      headers: getApiHeaders(''),
+      headers: getApiHeaders(apiUrl, ''),
     });
     if (!response.ok) return null;
     const data = await response.json() as {

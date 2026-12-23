@@ -249,7 +249,7 @@ export function MediaPreview({
     if (sha256 && !proxyUrls.has(url) && !failedUrls.has(url)) {
       try {
         const proxyUrl = `${apiUrl}/api/media-proxy/${sha256}`;
-        const resp = await fetch(proxyUrl, { headers: getApiHeaders('') });
+        const resp = await fetch(proxyUrl, { headers: getApiHeaders(proxyUrl, '') });
         if (resp.status === 404) { markFailed(url, 'unavailable'); return; }
         if (!resp.ok) { markFailed(url, 'error'); return; }
         const ct = resp.headers.get('content-type') || '';
@@ -428,7 +428,7 @@ export function InlineMediaPreview({
     if (sha256 && !proxyUrls.has(url) && !failedUrls.has(url)) {
       try {
         const proxyUrl = `${apiUrl}/api/media-proxy/${sha256}`;
-        const resp = await fetch(proxyUrl, { headers: getApiHeaders('') });
+        const resp = await fetch(proxyUrl, { headers: getApiHeaders(proxyUrl, '') });
         if (resp.status === 404) { markFailed(url, 'unavailable'); return; }
         if (!resp.ok) { markFailed(url, 'error'); return; }
         const ct = resp.headers.get('content-type') || '';
