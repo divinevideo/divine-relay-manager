@@ -18,6 +18,9 @@ export type FetchFn = (url: string, init?: { signal?: AbortSignal }) => Promise<
 export interface AccessClaims {
   iss: string;
   aud: string[];
+  // The accepted audience the token matched: the first of the configured
+  // audiences, in the order given, that the token carries.
+  matchedAudience: string;
   exp: number;
   sub?: string;
   // Set for a person who logged in through Access.
@@ -210,7 +213,8 @@ export async function verifyAccessJwt(
 
     if (payload.iss !== `https://${teamDomain}`) return reject('issuer');
     const audiences = (Array.isArray(payload.aud) ? payload.aud : [payload.aud]).filter((a): a is string => typeof a === 'string');
-    if (!audiences.some((a) => accepted.includes(a))) return reject('audience');
+    const matchedAudience = accepted.find((a) => audiences.includes(a));
+    if (!matchedAudience) return reject('audience');
     const nowS = Math.floor(now() / 1000);
     if (typeof payload.exp !== 'number' || payload.exp <= nowS) return reject('expired');
     // RFC 7519 permits small clock-skew leeway for an optional NumericDate nbf.
@@ -219,6 +223,7 @@ export async function verifyAccessJwt(
     return {
       iss: payload.iss,
       aud: audiences,
+      matchedAudience,
       exp: payload.exp,
       ...(typeof payload.sub === 'string' ? { sub: payload.sub } : {}),
       ...(typeof payload.email === 'string' ? { email: payload.email } : {}),

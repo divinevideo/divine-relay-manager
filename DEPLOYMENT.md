@@ -55,6 +55,7 @@ The admin UI is moving off the shared Access service token compiled into its bun
 | `relay.admin.divine.video/staging-api/*` | staging (`wrangler.staging.toml` routes), which drops the `/staging-api` prefix on that hostname only (`UI_API_PATH_PREFIX`) |
 
 - **Worker.** Both Workers accept a token for the admin UI's Access application (`UI_ACCESS_AUD`) alongside the API application's (`API_ACCESS_AUD`). The tag comes from the login redirect for `relay.admin.divine.video` and identifies the application, not a person.
+- **Writes authenticated by the UI session must come from the UI origin.** That session is a browser cookie, so a request admitted by the UI audience with any method other than GET, HEAD or OPTIONS must carry `Origin: https://` + `UI_HOSTNAME` exactly, and, when the browser sends `Sec-Fetch-Site`, `same-origin`. Otherwise it gets 403. Without `UI_HOSTNAME`, no such write is accepted. Requests admitted by the API audience (the service token), `X-Admin-Key`, the moderation-service binding, NIP-98 routes and server callers are unaffected; they send no `Origin`.
 - **Frontend.** With `VITE_ADMIN_UI_HOST=relay.admin.divine.video` (`.env.production`), the app maps the configured production and staging addresses to its own origin (`src/lib/sameOriginApi.ts`). Same-origin calls send no service token and no admin key. If the Access session has expired, a request fails with "Your sign-in has expired. Reload the page to sign in again." instead of a network error.
 - **Other hosts.** pages.dev previews and local dev still call the API hostnames cross-origin, with the service token or the local admin key. A Worker route cannot be added on `*.pages.dev`, which is not our zone.
 
@@ -64,7 +65,9 @@ The admin UI is moving off the shared Access service token compiled into its bun
 
 Steps marked **(human)** need someone with Cloudflare dashboard access.
 
-1. **(human)** In Zero Trust → Access → Applications, confirm the `relay.admin.divine.video` application's policy admits exactly the people who should use the admin API. It becomes the gate for `/api/*` on that hostname. Compare it with the "Relay Admin API (Production)" application's policy.
+1. **(human)** In Zero Trust → Access → Applications, on the `relay.admin.divine.video` application:
+   - Confirm its policy admits exactly the people who should use the admin API, and is no broader than the "Relay Admin API (Production)" application's. It becomes the gate for `/api/*` on that hostname. Both Workers also accept its tokens on the `api-relay-*` hostnames, so it grants admin API access there too.
+   - Confirm the `SameSite` setting of its `CF_Authorization` cookie. The Worker's Origin check does not depend on it, but it decides when browsers send the session at all.
 2. Deploy the staging Worker (`cd worker && npx wrangler deploy --config wrangler.staging.toml`). It adds the `relay.admin.divine.video/staging-api/*` route. **(human)** If the deploy token cannot add routes on that hostname, add the route in the dashboard instead.
 3. **(human)** Do a staging click-through on `relay.admin.divine.video` with Staging selected: load reports, take an action, then sign out of Access in another tab and confirm the next action shows the sign-in-expired message.
 4. Deploy the production Worker, which adds the `/api/*` and `/media/*` routes, then deploy Pages with this frontend.

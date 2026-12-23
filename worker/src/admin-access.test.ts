@@ -160,6 +160,74 @@ describe('verifyAdminAccess: the admin UI Access application', () => {
   });
 });
 
+// Writes authenticated by the UI session must come from the UI origin. That
+// session rides on a browser cookie, so a write admitted by the UI audience
+// also has to name the UI's origin and must not be marked cross-origin.
+describe('writes authenticated by the UI session', () => {
+  const UI_AUDIENCE = 'aud-admin-ui';
+  const UI_ORIGIN = 'https://relay.admin.test';
+  const uiEnv = { ...baseEnv, UI_ACCESS_AUD: UI_AUDIENCE, UI_HOSTNAME: 'relay.admin.test' };
+  // An authorized empty RPC payload reaches /api/relay-rpc's validation (400).
+  const post = async (token: string, headers: Record<string, string>, env: Record<string, unknown> = uiEnv) =>
+    worker.fetch(new Request(`${UI_ORIGIN}/api/relay-rpc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain', 'Cf-Access-Jwt-Assertion': token, ...headers },
+      body: '{}',
+    }), env as never, ctx);
+  const uiToken = async () => {
+    const signer = await makeAccessJwtSigner();
+    vi.stubGlobal('fetch', signer.fetchFn);
+    return { signer, token: await signer.sign({ payload: { aud: [UI_AUDIENCE] } }) };
+  };
+
+  it('accepts a write from the UI origin', async () => {
+    const { token } = await uiToken();
+    expect((await post(token, { Origin: UI_ORIGIN, 'Sec-Fetch-Site': 'same-origin' })).status).toBe(400);
+    expect((await post(token, { Origin: UI_ORIGIN })).status).toBe(400);
+  });
+
+  it.each([
+    ['another site', { Origin: 'https://elsewhere.example' }],
+    ['a sibling Divine site', { Origin: 'https://app.divine.video' }],
+    ['no origin at all', {}],
+    ['the UI origin over plain http', { Origin: 'http://relay.admin.test' }],
+    ['the UI origin, marked same-site', { Origin: UI_ORIGIN, 'Sec-Fetch-Site': 'same-site' }],
+    ['the UI origin, marked cross-site', { Origin: UI_ORIGIN, 'Sec-Fetch-Site': 'cross-site' }],
+  ])('refuses a write from %s with 403', async (_from, headers: Record<string, string>) => {
+    const { token } = await uiToken();
+    const res = await post(token, headers);
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ success: false, error: expect.stringMatching(/admin UI/) });
+  });
+
+  it('refuses every UI-session write when UI_HOSTNAME is unset', async () => {
+    const { token } = await uiToken();
+    const { UI_HOSTNAME: _unset, ...env } = uiEnv;
+    expect((await post(token, { Origin: UI_ORIGIN }, env)).status).toBe(403);
+  });
+
+  it('leaves reads alone', async () => {
+    const { token } = await uiToken();
+    const res = await worker.fetch(new Request(`${UI_ORIGIN}/api/no-such-route`, {
+      headers: { 'Cf-Access-Jwt-Assertion': token },
+    }), uiEnv as never, ctx);
+    expect(res.status).toBe(404);
+  });
+
+  it('leaves a write admitted by the API audience alone, with no origin', async () => {
+    const signer = await makeAccessJwtSigner();
+    vi.stubGlobal('fetch', signer.fetchFn);
+    expect((await post(await signer.sign(), {})).status).toBe(400);
+  });
+
+  it('leaves a write admitted by X-Admin-Key alone, with no origin', async () => {
+    const res = await worker.fetch(new Request(`${UI_ORIGIN}/api/relay-rpc`, {
+      method: 'POST', headers: { 'X-Admin-Key': 'admin-key' }, body: '{}',
+    }), uiEnv as never, ctx);
+    expect(res.status).toBe(400);
+  });
+});
+
 // The staging Worker serves the admin UI under /staging-api on the UI hostname,
 // so it drops that prefix there before routing. Nowhere else.
 describe('UI-hostname path prefix', () => {

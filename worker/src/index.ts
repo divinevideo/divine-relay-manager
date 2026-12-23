@@ -691,13 +691,15 @@ const ACCESS_UNAVAILABLE = {
 //      passing through Access, and so would workers.dev or preview URLs.
 // The keys are checked first so server-to-server calls never fetch Access certs.
 // Returns which credential let the request in ('admin-key' for a matching key,
-// 'access' for a verified Access token), or the status and error to answer with.
-// The login gate keys off `via`: only 'access' requests are the admin UI.
+// 'access' for a verified Access token, with the application it was issued for),
+// or the status and error to answer with. The login gate keys off `via`: only
+// 'access' requests are the admin UI. The UI-session write guard keys off
+// `audience`: 'ui' is a moderator's own Access session on the UI hostname.
 async function verifyAdminAccess(
   request: Request,
   env: Env,
   options: { allowModRelayAdminKey?: boolean } = {}
-): Promise<{ status: 401 | 503; error: string; code?: string } | { via: 'admin-key' | 'access' }> {
+): Promise<{ status: 401 | 503; error: string; code?: string } | { via: 'admin-key' } | { via: 'access'; audience: 'ui' | 'api' }> {
   // Server-to-server callers use a shared API key, compared in constant time.
   const adminKey = request.headers.get('X-Admin-Key');
   if (adminKey) {
@@ -721,7 +723,8 @@ async function verifyAdminAccess(
 
   const accessJwt = request.headers.get('Cf-Access-Jwt-Assertion');
   if (!accessJwt) return UNAUTHORIZED_ADMIN;
-  const audience = [env.API_ACCESS_AUD, env.UI_ACCESS_AUD].filter((a): a is string => !!a);
+  // The UI audience first, so a token carrying both is held to the UI's rules.
+  const audience = [env.UI_ACCESS_AUD, env.API_ACCESS_AUD].filter((a): a is string => !!a);
   if (!env.ACCESS_TEAM_DOMAIN || audience.length === 0) {
     // Fails closed: without both settings no Access token is accepted, so a
     // deploy missing them locks moderators out. Name every missing one in the
@@ -743,8 +746,26 @@ async function verifyAdminAccess(
   // The claims aren't kept. On the API hostname the admin UI still sends a
   // shared Access service token, so they name that token, not a moderator; the
   // moderator is identified by the Divine login instead.
-  if (claims) return { via: 'access' };
+  if (claims) {
+    return { via: 'access', audience: claims.matchedAudience === env.UI_ACCESS_AUD ? 'ui' : 'api' };
+  }
   return unavailable ? ACCESS_UNAVAILABLE : UNAUTHORIZED_ADMIN;
+}
+
+// Writes authenticated by the UI session must come from the UI origin. The
+// moderator's UI session is a browser cookie, sent with any request to the UI
+// hostname, so a write it admits must also carry the UI's exact Origin and, when
+// the browser reports it, Sec-Fetch-Site: same-origin. Reads, and requests
+// admitted by any other credential, are not affected. Without UI_HOSTNAME no
+// UI-session write is accepted.
+const UI_SESSION_WRITE_REFUSED = 'This change must be made from the admin UI. Reload the page and try again.';
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+function uiSessionWriteFromUiOrigin(request: Request, env: Env): boolean {
+  if (SAFE_METHODS.has(request.method)) return true;
+  if (!env.UI_HOSTNAME || request.headers.get('Origin') !== `https://${env.UI_HOSTNAME}`) return false;
+  const site = request.headers.get('Sec-Fetch-Site');
+  return site === null || site === 'same-origin';
 }
 
 // On the admin UI's hostname the staging Worker is routed under a path prefix
@@ -861,6 +882,9 @@ export default {
       if (!('via' in adminAuth)) {
         const { status, error, code } = adminAuth;
         return jsonResponse({ success: false, error, ...(code ? { code } : {}) }, status, corsHeaders);
+      }
+      if (adminAuth.via === 'access' && adminAuth.audience === 'ui' && !uiSessionWriteFromUiOrigin(request, env)) {
+        return jsonResponse({ success: false, error: UI_SESSION_WRITE_REFUSED }, 403, corsHeaders);
       }
 
       // The moderator's verified pubkey, from their Divine login. Checked once
