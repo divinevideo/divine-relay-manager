@@ -37,7 +37,9 @@ export function renderMediaPage(sha256: string, extHint?: string): { status: num
     return { status: 400, html: ERROR_PAGE };
   }
 
-  const proxy = `/api/media-proxy/${id}`;
+  // Relative to /media/<sha> so the proxy request stays under any path prefix
+  // the Worker is routed at (e.g. /staging-api/media/<sha> -> /staging-api/api/media-proxy/<sha>).
+  const proxy = `../api/media-proxy/${id}`;
   // Optional extension from the /media/<sha>.<ext> URL, used only when the
   // proxy's Content-Type is not an image/* or video/* (e.g. octet-stream).
   // Lists mirror the SPA's MediaPreview URL-hint lists. Strictly validated

@@ -267,6 +267,21 @@ describe('UI-hostname path prefix', () => {
     expect(await rpc('https://relay.admin.test/staging-api/api/relay-rpc', env)).toBe(404);
     expect(await rpc('https://relay.admin.test/api/relay-rpc', env)).toBe(400);
   });
+
+  it('keeps the standalone media viewer proxy URL under the staging prefix', async () => {
+    const sha = 'a'.repeat(64);
+    const prefixedUrl = `https://relay.admin.test/staging-api/media/${sha}`;
+    const res = await worker.fetch(new Request(prefixedUrl, {
+      headers: { 'X-Admin-Key': 'admin-key' },
+    }), prefixEnv as never, ctx);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    const match = html.match(/var url = ("[^"]+");/);
+    expect(match).not.toBeNull();
+    const embeddedUrl = JSON.parse(match![1]) as string;
+    expect(new URL(embeddedUrl, prefixedUrl).pathname).toBe(`/staging-api/api/media-proxy/${sha}`);
+    expect(new URL(embeddedUrl, `https://relay.admin.test/media/${sha}`).pathname).toBe(`/api/media-proxy/${sha}`);
+  });
 });
 
 describe('consent-video route sits before the admin gate', () => {
