@@ -3,11 +3,7 @@
 
 import type { NostrEvent } from '@nostrify/nostrify';
 import { verifyEvent } from 'nostr-tools';
-
-// Local, not exported: PR #161 adds a shared isHex64 to lib/constants and
-// #160 tracks consolidating hex-id validation — this stays private until
-// that lands to avoid two exported definitions colliding at merge time.
-const HEX_64 = /^[0-9a-f]{64}$/i;
+import { isHex64 } from '@/lib/constants';
 
 export function isRepostKind(kind: number): boolean {
   return kind === 6 || kind === 16;
@@ -34,7 +30,7 @@ export function getRepostTargetCoordinate(tags: string[][]): string | undefined 
   const value = tags.find(t => t[0] === 'a')?.[1];
   if (typeof value !== 'string') return undefined;
   const parts = value.split(':');
-  return parts.length >= 3 && /^\d+$/.test(parts[0]) && HEX_64.test(parts[1])
+  return parts.length >= 3 && /^\d+$/.test(parts[0]) && isHex64(parts[1])
     ? value
     : undefined;
 }
@@ -47,7 +43,7 @@ export function getRepostTargetCoordinate(tags: string[][]): string | undefined 
  */
 export function describeRepostTarget(tags: string[][]): string | undefined {
   const id = getRepostTargetId(tags);
-  if (id !== undefined && HEX_64.test(id)) return `event ${id}`;
+  if (id !== undefined && isHex64(id)) return `event ${id}`;
   return getRepostTargetCoordinate(tags);
 }
 
@@ -99,7 +95,7 @@ export function checkedEventWithId(candidate: unknown, id: string): NostrEvent |
  */
 export function verifiedRepostedEvent(repost: { content: string; tags: string[][] }): NostrEvent | null {
   const target = getRepostTargetId(repost.tags);
-  if (!target || !HEX_64.test(target)) return null;
+  if (!target || !isHex64(target)) return null;
   let copy: unknown;
   try {
     copy = JSON.parse(repost.content);

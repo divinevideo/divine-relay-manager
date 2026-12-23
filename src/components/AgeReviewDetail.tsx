@@ -49,6 +49,7 @@ import {
 } from "lucide-react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { CopyableId } from "@/components/CopyableId";
+import { isLowerHex64 } from "@/lib/constants";
 import { UserIdentifier } from "@/components/UserIdentifier";
 import {
   AGE_BANDS,
@@ -118,7 +119,7 @@ interface Props {
 // worker/src/keycast-client.ts). A case opened before #313 stored the report's p
 // tag verbatim, so a mixed-case pubkey is possible there and could never be
 // approved; cases are opened in lowercase now.
-const APPROVABLE_PUBKEY = /^[0-9a-f]{64}$/;
+const isApprovablePubkey = isLowerHex64;
 
 // After a step that left results (#299): where to find them.
 function resultsPointer(problems: number, files: number): string | null {
@@ -856,13 +857,13 @@ export function AgeReviewDetail({ caseData: c }: Props) {
               </div>
 
               {/* Terminal actions */}
-              {c.suspected_age_band === 'age_13_15' && !APPROVABLE_PUBKEY.test(c.pubkey) && (
+              {c.suspected_age_band === 'age_13_15' && !isApprovablePubkey(c.pubkey) && (
                 <p className="text-xs text-muted-foreground">
                   This case's pubkey is not lowercase 64-character hex, so it cannot be approved as a protected minor. "Clear without approval" is still available.
                 </p>
               )}
               <div className="flex gap-2 pt-1">
-                {c.suspected_age_band === 'age_13_15' && APPROVABLE_PUBKEY.test(c.pubkey) && (
+                {c.suspected_age_band === 'age_13_15' && isApprovablePubkey(c.pubkey) && (
                   <ConfirmDialog
                     trigger={
                       <Button

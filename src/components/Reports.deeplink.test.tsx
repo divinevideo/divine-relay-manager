@@ -169,8 +169,8 @@ describe('Reports deep-link resolution', () => {
     expect(screen.queryByText(/no prior moderation actions/i)).not.toBeInTheDocument();
   });
 
-  // A value that is not a hex id is stored as written (TODO(#160)), so its
-  // history is asked for as written; a hex id is asked for lowercase.
+  // A target with no valid hex id is kept as written, so its history is asked
+  // for as written; a hex id is asked for lowercase.
   it.each([
     ['a non-hex value as written', 'NOT-HEX', 'NOT-HEX'],
     ['an uppercase hex id lowercased', 'AB'.repeat(32), 'ab'.repeat(32)],

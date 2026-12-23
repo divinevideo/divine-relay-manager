@@ -25,9 +25,11 @@ export function splitRelatedReports(
     // The open report's own target is not "related" to itself.
     if (reportTargetKey(target) === currentTargetKey) continue;
     if (target.type === 'pubkey') {
-      // getReportTarget is presence-based so a malformed report stays visible: a
-      // bare ["p"] tag gives a pubkey target with no value. Guard it here, or one
-      // hostile report would crash the pane for its whole account.
+      // getReportTarget takes the first p tag holding a valid 64-hex id. Only
+      // when none holds one does it fall back to the first p tag as written, so
+      // a report whose p tags are all bare ["p"] gives a pubkey target with no
+      // value. Guard it here, or one hostile report would crash the pane for
+      // its whole account.
       if (typeof target.value === 'string' && target.value.toLowerCase() === userPubkey) userReports.push(r);
     } else if (target.type === 'event' || target.type === 'address') {
       // The read is by `p` tag, so an event report here names this account in

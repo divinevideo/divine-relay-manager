@@ -6,10 +6,7 @@ import { canonicalHex64 } from './hex-id';
 import { getReportedList, listAddressValue } from './list-report';
 
 // What a report is grouped by: one event, one pubkey, or one list address.
-export interface ReportTarget {
-  type: 'event' | 'pubkey' | 'address';
-  value: string;
-}
+export type ReportTarget = VersionTarget | { type: 'address'; value: string };
 
 // What a report's own e or p tag names: one version of a thing, never an address.
 export interface VersionTarget {
@@ -17,17 +14,12 @@ export interface VersionTarget {
   value: string;
 }
 
-// Grouping uses getGroupTarget. This names the one version (event or pubkey) a
-// report's own tags point at.
-//
-// The first `e` tag wins, else the first `p` tag, else null. Which tag wins is
-// preserved exactly from the three client copies it replaced (Reports.tsx, ReportDetail.tsx,
-// useReportContext.ts), which now import it, as the worker does. Includes
-// that a valueless ["e"] still yields an event target: those copies are
-// presence-based so a malformed report stays visible rather than vanishing
-// from the queue. TODO(#160) decides whether that should change; this module
-// must not change it on its own, or the worker would filter on a different
-// target than the client groups by.
+// An `e` tag makes it a post report, else a `p` tag an account report, else
+// null. Within that type the first tag holding a valid 64-hex id wins, else
+// the first tag of the type as written (#160): a malformed report stays
+// visible rather than vanishing from the queue, and never changes type.
+// The queue (Reports.tsx), the report pane (useReportContext.ts) and the
+// worker's index and filter all read it here, so they name the same target.
 //
 // The tags guard is new and behaviour-neutral for the client, whose relay
 // payloads are sanitized to always carry a tags array. The worker reads raw
@@ -48,12 +40,57 @@ export function getReportTarget(event: { tags?: unknown }): VersionTarget | null
 // exactly, so a read never fetches a spelling it did not ask for (see
 // hexTagFilterValues; a mixed-case tag is never asked for).
 export function getWrittenReportTarget(event: { tags?: unknown }): VersionTarget | null {
-  const tags = Array.isArray(event.tags) ? (event.tags as string[][]) : [];
-  const eTag = tags.find(t => Array.isArray(t) && t[0] === 'e');
-  if (eTag) return { type: 'event', value: eTag[1] };
-  const pTag = tags.find(t => Array.isArray(t) && t[0] === 'p');
-  if (pTag) return { type: 'pubkey', value: pTag[1] };
+  for (const [name, type] of [['e', 'event'], ['p', 'pubkey']] as const) {
+    const tag = getReportTag(event, name);
+    if (tag) return { type, value: tag[1] };
+  }
   return null;
+}
+
+// A tag the browser keeps: an array of strings only. adminApi's sanitizer drops
+// every other tag before the client reads a report, so the worker, which reads
+// the raw report, must skip the same tags or the two key it differently.
+export function isStringTag(tag: unknown): tag is string[] {
+  return Array.isArray(tag) && tag.every(x => typeof x === 'string');
+}
+
+// The tag of that name a report is read by: the first holding a valid 64-hex
+// id, else the first of that name. Read a tag's other fields (a relay hint)
+// from this one, so they describe the same post or account as the target.
+export function getReportTag(event: { tags?: unknown }, name: 'e' | 'p'): string[] | undefined {
+  const tags: unknown[] = Array.isArray(event.tags) ? event.tags : [];
+  const named = tags.filter((t): t is string[] => isStringTag(t) && t[0] === name);
+  return named.find(t => canonicalHex64(t[1]) !== null) ?? named[0];
+}
+
+// The post (`e`) or account (`p`) a report names, by the same rule as its
+// target: for the pane's reported account, its tag fallback and the Events
+// list's reported sets, so none of them reads a different tag than the queue.
+// Lowercased when a 64-hex id, else as written; undefined when that tag has no
+// value; null with no tag of that name.
+export function getReportTagId(event: { tags?: unknown }, name: 'e' | 'p'): string | null | undefined {
+  const tag = getReportTag(event, name);
+  if (!tag) return null;
+  return canonicalHex64(tag[1]) ?? tag[1];
+}
+
+// A kind-1984 report's target ids: the first e/p tag values that are
+// well-formed 64-hex ids (NIP-56). Unlike getReportTarget, which names one
+// target and falls back to a malformed value, this returns each valid id: it
+// feeds the crash fallback's identifier rows and each queue group's author.
+// Tags are reporter-authored, so valueless or junk-valued tags (["e"],
+// ["e", ""]) are skipped rather than allowed to mask a later valid tag of the
+// same name. Returned ids are validated but not case-normalized: lowercase at
+// display sites. A non-null canonicalHex64 is the same check as isHex64.
+export function getReportTargetIds(event: { tags: string[][] }): { eventId?: string; pubkey?: string } {
+  // Runtime guards despite the type, on the list and on each tag: this feeds
+  // the crash fallback, which must never crash itself, and raw payload shapes
+  // are normalized elsewhere.
+  const tags = Array.isArray(event.tags) ? event.tags : [];
+  return {
+    eventId: tags.find(t => Array.isArray(t) && t[0] === 'e' && canonicalHex64(t[1]) !== null)?.[1],
+    pubkey: tags.find(t => Array.isArray(t) && t[0] === 'p' && canonicalHex64(t[1]) !== null)?.[1],
+  };
 }
 
 // No case normalization: the client's keys are built the same way, and the two
@@ -72,7 +109,7 @@ export function reportTargetKey(target: ReportTarget): string {
 // non-array tags, so they are dropped before getReportedList reads tag[0]; a
 // malformed report falls back rather than throwing or vanishing.
 export function getGroupTarget(event: { tags?: unknown }): ReportTarget | null {
-  const tags = Array.isArray(event.tags) ? (event.tags as unknown[]).filter(Array.isArray) as string[][] : [];
+  const tags: string[][] = Array.isArray(event.tags) ? event.tags.filter(isStringTag) : [];
   const list = getReportedList({ tags });
   if (list) return { type: 'address', value: listAddressValue(list) };
   return getReportTarget(event);

@@ -2,6 +2,7 @@
 // ABOUTME: NIP-19 identifiers (note/nevent/npub/nprofile/naddr), hex ids, or text
 
 import { nip19 } from "nostr-tools";
+import { isHex64 } from "@/lib/constants";
 
 /** Relay account lists may store an npub. Profiles use the decoded pubkey. */
 export function accountProfilePubkey(pubkey: string): string {
@@ -71,7 +72,7 @@ export function parseSearchInput(input: string): SearchMode {
   }
 
   // 64-char hex defaults to event ID lookup
-  if (/^[0-9a-f]{64}$/i.test(trimmed)) {
+  if (isHex64(trimmed)) {
     return { type: 'event_id', hex: trimmed.toLowerCase() };
   }
 
