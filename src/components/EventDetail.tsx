@@ -712,7 +712,7 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
             ? "Event is confirmed deleted from relay"
             : "Event may still be accessible - check relay manually",
           variant: verified ? "default" : "destructive",
-        }, verified !== true);
+        }, !(verified === true && auditRecorded && earlierRecorded));
       } catch {
         setVerificationResult({
           type: 'delete',

@@ -160,9 +160,12 @@ describe('the report pane and the event viewer share one audit queue per post (#
     await waitFor(() => expect(api.verifyEventDeleted).toHaveBeenCalled());
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
+    // The confirmed check repeats the note, since the first may have been
+    // replaced before it was seen: a repeat, never a loss.
     expect(getToasts().filter((t) => t.open)).toEqual([expect.objectContaining({
       title: 'Event deleted',
-      description: 'The event has been removed from the relay. Event deleted; audit log not recorded.',
+      description: 'The event has been removed from the relay. Event deleted; audit log not recorded. '
+        + 'Deletion Verified; audit log not recorded. Event is confirmed deleted from relay',
     })]);
   });
 

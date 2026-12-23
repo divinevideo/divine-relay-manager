@@ -789,7 +789,7 @@ export function EventsList({ relayUrl }: EventsListProps) {
             title: withAuditNote(recorded ? checked : `${checked}; human-review mark not recorded`, auditRecorded, earlierRecorded),
             description: recorded ? found : `${found}. ReportWatcher may still reverse this decision.`,
             variant: isDeleted && recorded ? "default" : "destructive",
-          }, !isDeleted);
+          }, !(isDeleted && recorded && auditRecorded && earlierRecorded));
         } catch {
           setVerificationResult({
             eventId,

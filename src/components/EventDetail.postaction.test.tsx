@@ -689,6 +689,39 @@ describe('EventDetail late results (#182)', () => {
     }
   });
 
+  // A check that confirms the delete still repeats the audit note: the
+  // first warning may already have been replaced.
+  it("a confirmed check keeps the delete's audit note when its first warning was replaced", async () => {
+    const store = await vi.importActual<typeof import('@/hooks/useToast')>('@/hooks/useToast');
+    getToasts.mockImplementation(store.getToasts);
+    updateToast.mockImplementation(store.updateToast);
+    toast.mockImplementation(store.toast);
+    // The store outlives each test: clear the one slot an earlier test filled.
+    act(() => { store.toast({ title: 'cleared' }).dismiss(); });
+    try {
+      api.logDecision.mockRejectedValue(new Error('D1 unavailable'));
+      let answerCheck!: (found: boolean) => void;
+      api.verifyEventDeleted.mockReturnValue(new Promise<boolean>((resolve) => { answerCheck = resolve; }));
+      modStatus.isEventGone = false;
+      renderDetail();
+      await banTheEvent();
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event deleted; audit log not recorded' })));
+
+      act(() => { store.toast({ title: 'Event deleted', description: 'Removed.', action: <button data-event-id={'6'.repeat(64)} /> }); });
+      await act(async () => { answerCheck(true); });
+
+      expect(store.getToasts().filter((t) => t.open)).toEqual([expect.objectContaining({
+        title: 'Event deleted',
+        description: 'Removed. Another post: Deletion Verified; audit log not recorded. '
+          + 'Event is confirmed deleted from relay',
+      })]);
+    } finally {
+      toast.mockReset();
+      getToasts.mockReset().mockReturnValue([]);
+      updateToast.mockReset();
+    }
+  });
+
   it.each(['delete', 'restore'] as const)("a %s's carried earlier failure joins another action's open toast", async (action) => {
     getToasts.mockReturnValue([OPEN_UNDO]);
     const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });

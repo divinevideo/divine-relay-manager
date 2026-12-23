@@ -582,6 +582,40 @@ describe('EventsList late results (#182)', () => {
     }
   });
 
+  // A check that confirms the ban still repeats the ban's notes: the first
+  // warning may already have been replaced.
+  it("a confirmed check keeps the ban's notes when its first warning was replaced", async () => {
+    const store = await vi.importActual<typeof import('@/hooks/useToast')>('@/hooks/useToast');
+    getToasts.mockImplementation(store.getToasts);
+    updateToast.mockImplementation(store.updateToast);
+    toast.mockImplementation(store.toast);
+    // The store outlives each test: clear the one slot an earlier test filled.
+    act(() => { store.toast({ title: 'cleared' }).dismiss(); });
+    try {
+      eventModeration.hide.mockResolvedValue({ success: true, recorded: false });
+      eventModeration.log.mockRejectedValue(new Error('D1 unavailable'));
+      let answerCheck!: (found: boolean) => void;
+      eventModeration.verifyDeleted.mockReturnValue(new Promise<boolean>((resolve) => { answerCheck = resolve; }));
+      await moderate('Ban Event');
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+        title: 'Action applied; human-review mark not recorded; audit log not recorded',
+      })));
+
+      act(() => { store.toast({ title: 'Event deleted', description: 'Removed.', action: <button data-event-id={'6'.repeat(64)} /> }); });
+      await act(async () => { answerCheck(true); });
+
+      expect(store.getToasts().filter((t) => t.open)).toEqual([expect.objectContaining({
+        title: 'Event deleted',
+        description: 'Removed. Another post: Ban Verified; human-review mark not recorded; audit log not recorded. '
+          + 'Event confirmed removed from relay. ReportWatcher may still reverse this decision.',
+      })]);
+    } finally {
+      toast.mockReset();
+      getToasts.mockReset().mockReturnValue([]);
+      updateToast.mockReset();
+    }
+  });
+
   it.each(['Allow Event', 'Ban Event'] as const)("%s's carried earlier failure joins another action's open toast", async (option) => {
     getToasts.mockReturnValue([OPEN_UNDO]);
     const client = createQueryClient();
