@@ -1,9 +1,11 @@
 // ABOUTME: Tests the built-bundle credential check: each way a shared admin credential
 // ABOUTME: can reach the browser bundle is found, and a clean bundle passes.
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { findBundleCredentials } from './check-bundle-for-shared-auth';
 
 let dist: string;
@@ -49,5 +51,52 @@ describe('findBundleCredentials', () => {
 
   it('refuses a folder that is not there, rather than passing it', () => {
     expect(() => findBundleCredentials(join(dist, 'missing'))).toThrow(/missing/);
+  });
+
+  it('refuses a folder with nothing it can scan, rather than passing it', () => {
+    const empty = join(dist, 'empty');
+    mkdirSync(empty);
+    writeFileSync(join(empty, 'notes.txt'), 'not a bundle');
+    expect(() => findBundleCredentials(empty)).toThrow(/no \.js, \.map or \.html/);
+  });
+});
+
+describe('the command line', () => {
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'check-bundle-for-shared-auth.ts');
+  const run = (entry: string, dir: string) =>
+    spawnSync(process.execPath, [entry, dir], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+
+  it('exits 1 on a bundle carrying a credential', () => {
+    add('chunk.js', 'h["CF-Access-Client-Secret"]=x');
+    const result = run(script, dist);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('CF-Access-Client-Secret header');
+  });
+
+  it('still checks when run through a symlink', () => {
+    add('chunk.js', 'h["CF-Access-Client-Secret"]=x');
+    const link = join(dist, 'linked-check.ts');
+    symlinkSync(script, link);
+    expect(run(link, dist).status).toBe(1);
+  });
+
+  it('exits 0 on a clean bundle', () => {
+    const result = run(script, dist);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('No shared credential found');
+  });
+
+  it.each([
+    ['a missing folder', () => join(dist, 'missing')],
+    ['a folder with nothing to scan', () => {
+      const empty = join(dist, 'empty');
+      mkdirSync(empty);
+      writeFileSync(join(empty, 'notes.txt'), 'not a bundle');
+      return empty;
+    }],
+  ])('exits 2 on %s, saying why', (_what, folder) => {
+    const result = run(script, folder());
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/Bundle folder .* (does not exist|holds no)/);
   });
 });

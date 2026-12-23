@@ -8,8 +8,9 @@
 //
 // Not yet wired into the build: the bundle still carries the Access service
 // token until the admin UI stops sending it cross-origin.
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 export interface BundleFinding {
   file: string;
@@ -38,14 +39,16 @@ function filesUnder(dir: string): string[] {
 
 /**
  * Lists every built file under `dir` that carries a credential, one finding per
- * file (the first reason found). Throws if `dir` does not exist, so a wrong
- * path cannot pass as a clean bundle.
+ * file (the first reason found). Throws if `dir` does not exist or holds no
+ * file it can scan, so a wrong path cannot pass as a clean bundle.
  */
 export function findBundleCredentials(dir: string, opts: { secretValues?: string[] } = {}): BundleFinding[] {
   if (!existsSync(dir)) throw new Error(`Bundle folder ${dir} does not exist`);
   const secrets = (opts.secretValues ?? []).filter((value) => value.length > 0);
+  const scanned = filesUnder(dir).filter((p) => SCANNED.test(p));
+  if (scanned.length === 0) throw new Error(`Bundle folder ${dir} holds no .js, .map or .html files`);
   const findings: BundleFinding[] = [];
-  for (const path of filesUnder(dir).filter((p) => SCANNED.test(p))) {
+  for (const path of scanned) {
     const text = readFileSync(path, 'utf8');
     const reason = secrets.some((value) => text.includes(value))
       ? 'a known secret value'
@@ -55,13 +58,25 @@ export function findBundleCredentials(dir: string, opts: { secretValues?: string
   return findings;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Run as a script, including through a symlink: Node loads the main module
+// from its real path, so compare against that.
+const runAsScript = process.argv[1] !== undefined
+  && existsSync(process.argv[1])
+  && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+
+if (runAsScript) {
   const dir = process.argv[2] ?? 'dist';
   const secretValues = [
     process.env.RELAY_ADMIN_UI_ACCESS_CLIENT_ID ?? '',
     process.env.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET ?? '',
   ];
-  const findings = findBundleCredentials(dir, { secretValues });
+  let findings: BundleFinding[];
+  try {
+    findings = findBundleCredentials(dir, { secretValues });
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(2);
+  }
   for (const { file, reason } of findings) console.error(`${file}: ${reason}`);
   if (findings.length > 0) {
     console.error(`Built bundle carries a shared credential (${findings.length} file(s)). Remove it before deploying.`);
