@@ -45,6 +45,33 @@ SPA fallback routing. Cloudflare Pages deploys `dist/` per the root
 `wrangler.toml`; the API Worker serves no static assets and has no asset
 binding.
 
+### Same-origin API on the admin UI hostname
+
+The admin UI is moving off the shared Access service token compiled into its bundle. On `relay.admin.divine.video`, the app calls the API at its own origin, where each moderator's own Access session authenticates the call:
+
+| Page path | Worker |
+|-----------|--------|
+| `relay.admin.divine.video/api/*`, `/media/*` | production (`wrangler.prod.toml` routes) |
+| `relay.admin.divine.video/staging-api/*` | staging (`wrangler.staging.toml` routes), which drops the `/staging-api` prefix on that hostname only (`UI_API_PATH_PREFIX`) |
+
+- **Worker.** Both Workers accept a token for the admin UI's Access application (`UI_ACCESS_AUD`) alongside the API application's (`API_ACCESS_AUD`). The tag comes from the login redirect for `relay.admin.divine.video` and identifies the application, not a person.
+- **Frontend.** With `VITE_ADMIN_UI_HOST=relay.admin.divine.video` (`.env.production`), the app maps the configured production and staging addresses to its own origin (`src/lib/sameOriginApi.ts`). Same-origin calls send no service token and no admin key. If the Access session has expired, a request fails with "Your sign-in has expired. Reload the page to sign in again." instead of a network error.
+- **Other hosts.** pages.dev previews and local dev still call the API hostnames cross-origin, with the service token or the local admin key. A Worker route cannot be added on `*.pages.dev`, which is not our zone.
+
+**Unverified until the first staging deploy:** that a Worker route on `relay.admin.divine.video/...` takes precedence over the Pages custom domain on the same hostname. Check it before relying on it. After the staging Worker deploy, open the admin UI, switch to Staging, and confirm that requests to `/staging-api/api/...` answer from the Worker rather than the Pages site's `404.html`.
+
+#### Order of operations
+
+Steps marked **(human)** need someone with Cloudflare dashboard access.
+
+1. **(human)** In Zero Trust → Access → Applications, confirm the `relay.admin.divine.video` application's policy admits exactly the people who should use the admin API. It becomes the gate for `/api/*` on that hostname. Compare it with the "Relay Admin API (Production)" application's policy.
+2. Deploy the staging Worker (`cd worker && npx wrangler deploy --config wrangler.staging.toml`). It adds the `relay.admin.divine.video/staging-api/*` route. **(human)** If the deploy token cannot add routes on that hostname, add the route in the dashboard instead.
+3. **(human)** Do a staging click-through on `relay.admin.divine.video` with Staging selected: load reports, take an action, then sign out of Access in another tab and confirm the next action shows the sign-in-expired message.
+4. Deploy the production Worker, which adds the `/api/*` and `/media/*` routes, then deploy Pages with this frontend.
+5. **(human)** Once Access logs show no service-token requests from the admin UI for about a week, revoke and rotate the admin UI's service token on the API applications and delete its GitHub secrets (`RELAY_ADMIN_UI_ACCESS_CLIENT_ID`, `RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET`). Then remove `scripts/require-access-token.ts` and the `VITE_CF_ACCESS_*` build values, and run `node scripts/check-bundle-for-shared-auth.ts dist` after every build.
+
+Rollback: the API hostnames and the service-token path are unchanged, so redeploying the previous Pages bundle restores the cross-origin calls.
+
 ---
 
 ## Worker Deployment (Cloudflare Workers)
@@ -206,7 +233,7 @@ curl -X POST https://api-relay-prod.divine.video/api/relay-rpc \
 ### Every admin UI request returns 401 (or 503) after a deploy
 - The worker logs `[auth] Cf-Access-Jwt-Assertion refused: <reason>`. Every reason answers 401 except `certs-unavailable`, which answers 503
 - `API_ACCESS_AUD is not set`, `ACCESS_TEAM_DOMAIN is not set`, or both named together: set what it names in `[vars]`
-- `audience`: `API_ACCESS_AUD` doesn't match the Access application in front of this host or path
+- `audience`: neither `API_ACCESS_AUD` nor `UI_ACCESS_AUD` matches the Access application in front of this host or path
 - `issuer`: the token verified against this team's keys but its `iss` isn't `https://` plus `ACCESS_TEAM_DOMAIN` exactly. Check the setting's spelling and capitalisation against the team hostname Access uses
 - `certs-unavailable` (503): the worker can't fetch `https://<team>/cdn-cgi/access/certs`, or the document has no usable key. A preceding `[auth] Access certs fetch failed: <detail>` line gives the HTTP status, `no keys`, `no usable keys` or an error name. If it never clears, check that `ACCESS_TEAM_DOMAIN` is a bare hostname: an `https://` prefix lands here. After a failed fetch the worker refuses without fetching for 10 seconds, then lets one request retry, so this reason can outlast a brief outage by about that long. A failed refetch for a new key ID also reports this
 - `unknown-key`: the certs were fetched, but the token's key ID isn't among them. Right after a signing-key rotation this clears within a minute: each isolate refetches for an unknown key ID at most once a minute, and requests that arrive while that refetch is in flight are refused rather than waiting on it. If your own requests keep getting it, `ACCESS_TEAM_DOMAIN` most likely names the wrong team: the worker fetched that team's keys, which never signed this token
