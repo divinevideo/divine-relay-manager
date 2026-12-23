@@ -5,8 +5,9 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { getToasts, useToast } from '@/hooks/useToast';
 import type { toast as showToast } from '@/hooks/useToast';
 import { useAdminApi, type ModeratorApi } from '@/hooks/useAdminApi';
-import { AUDIT_NOT_RECORDED, withAuditNote } from '@/lib/auditToast';
-import { listNotMarkedAloneToast, listNotMarkedToast, recordOnSeries } from '@/lib/seriesDecision';
+import { listNotMarkedAloneToast, recordOnSeries } from '@/lib/seriesDecision';
+import { gapsAloneToast, withGaps } from '@/lib/auditGaps';
+import { showLateResult } from '@/lib/lateResultToast';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import type { ExpectedMediaState, ModerationAction } from '@/lib/adminApi';
 import { describeStateRefusal, expectedStateOf } from '@/lib/mediaState';
@@ -51,6 +52,14 @@ interface ShownToast {
   toast?: DoneToast;
   handle?: ReturnType<typeof showToast>;
   auditFailed?: boolean;
+  /** An earlier action's row on this post was not written (eventAuditQueue passes it on). */
+  earlierFailed?: boolean;
+  /**
+   * The posts this action has queued a row for. Only its first row on a post
+   * hears about earlier actions: its later rows queue behind its own, whose
+   * failure it reports as its own.
+   */
+  queuedFor?: Set<string>;
   /** The list's report item was not marked handled (the address write failed). */
   listNotMarked?: boolean;
   /**
@@ -412,27 +421,21 @@ export function EventActions({
     const inList = !!seriesAddress && !listVersion;
     const listAddress = inList && recordOnList ? seriesAddress : undefined;
     let eventLogged = false;
+    const firstOnPost = !shown?.queuedFor?.has(params.targetId);
+    if (shown) (shown.queuedFor ??= new Set()).add(params.targetId);
     // Started from a resolved promise so that even a synchronous throw lands in
     // the handler below rather than failing the action.
     const writes = queueEventAudit(queryClient, api.apiUrl, params.targetId, (earlierRecorded) =>
       Promise.resolve().then(() => act.logDecision(params))
         .then(() => true, (e) => {
           console.warn('[EventActions] audit log failed', e);
-          if (shown && !shown.handle && (!shown.auditSeparate || inList)) {
-            shown.auditFailed = true;
-            return false;
-          }
-          const warning = shown?.toast?.variant === 'destructive' ? shown.toast : undefined;
-          const handle = shown?.handle;
-          if (warning && handle && getToasts().some((t) => t.id === handle.id && t.open)) {
-            handle.update({ ...withAuditNote(warning), id: handle.id });
-          } else {
-            toast({ title: AUDIT_NOT_RECORDED });
-          }
           return false;
         })
         .then((logged) => {
           eventLogged = logged;
+          reportAuditGaps(shown, inList, params.targetId, !logged, firstOnPost && !earlierRecorded);
+          // Passed on even when said here: the next action repeats it rather
+          // than risk this toast being replaced before it was seen.
           return earlierRecorded && logged;
         }))
       .then(async () => {
@@ -461,6 +464,43 @@ export function EventActions({
     if (inList && shown) (shown.writes ??= []).push(writes);
   };
 
+  // The action's own row, or an earlier action's on the post, was not written.
+  // Said together, so one never replaces the other. Before the action's toast
+  // shows they go on it, except the action's own failure on an action that
+  // shows its toast itself, outside a list item (auditSeparate). While a red
+  // warning is open they are added to it in place; otherwise they give way to
+  // an open toast's Undo or show on their own (showLateResult).
+  const reportAuditGaps = (
+    shown: ShownToast | undefined,
+    inList: boolean,
+    eventId: string,
+    auditFailed: boolean,
+    earlierFailed: boolean,
+  ) => {
+    if (!auditFailed && !earlierFailed) return;
+    if (earlierFailed && shown) shown.earlierFailed = true;
+    if (shown && !shown.handle) {
+      if (!auditFailed) return;
+      if (!shown.auditSeparate || inList) {
+        shown.auditFailed = true;
+        return;
+      }
+    }
+    const warning = shown?.toast?.variant === 'destructive' ? shown.toast : undefined;
+    const handle = shown?.handle;
+    if (warning && handle && getToasts().some((t) => t.id === handle.id && t.open)) {
+      if (auditFailed) shown.auditFailed = true;
+      handle.update({ ...doneWithNotes(warning, shown), id: handle.id });
+    } else {
+      showLateResult(toast, eventId, gapsAloneToast({
+        auditFailed,
+        // Already on the coming toast when it has not shown yet.
+        earlierFailed: earlierFailed && !(shown && !shown.handle),
+        listNotMarked: false,
+      }), true);
+    }
+  };
+
   // The address write failed. The app shows one toast at a time, so this joins
   // what the action showed rather than replacing it: before the action's toast
   // shows it goes on that toast; while it is open the toast is changed in place;
@@ -473,7 +513,7 @@ export function EventActions({
     }
     const handle = shown?.handle;
     if (shown?.toast && handle && getToasts().some((t) => t.id === handle.id && t.open)) {
-      handle.update({ ...listNotMarkedToast(auditFailed ? withAuditNote(shown.toast) : shown.toast), id: handle.id });
+      handle.update({ ...withGaps(shown.toast, { auditFailed, earlierFailed: !!shown.earlierFailed, listNotMarked: true }), id: handle.id });
     } else {
       toast(listNotMarkedAloneToast(auditFailed));
     }
@@ -481,18 +521,21 @@ export function EventActions({
 
   // What an action's toast says, with whatever failed to be recorded before it
   // showed. A list item that was not marked handled leads, and carries the rest.
-  const doneWithNotes = (done: DoneToast, shown: ShownToast): DoneToast => {
-    const audited = shown.auditFailed ? withAuditNote(done) : done;
-    return shown.listNotMarked ? listNotMarkedToast(audited) : audited;
-  };
+  const doneWithNotes = (done: DoneToast, shown: ShownToast): DoneToast => withGaps(done, {
+    auditFailed: !!shown.auditFailed,
+    earlierFailed: !!shown.earlierFailed,
+    listNotMarked: !!shown.listNotMarked,
+  });
 
   const showToastFor = (shown: ShownToast) => {
     if (shown.toast) {
       shown.handle = toast(doneWithNotes(shown.toast, shown));
-    } else if (shown.listNotMarked) {
-      toast(listNotMarkedAloneToast(!!shown.auditFailed));
-    } else if (shown.auditFailed) {
-      toast({ title: AUDIT_NOT_RECORDED });
+    } else if (shown.listNotMarked || shown.auditFailed || shown.earlierFailed) {
+      toast(gapsAloneToast({
+        auditFailed: !!shown.auditFailed,
+        earlierFailed: !!shown.earlierFailed,
+        listNotMarked: !!shown.listNotMarked,
+      }));
     }
   };
 

@@ -1,0 +1,195 @@
+// ABOUTME: Drives the report pane's own delete and Undo with its real action bar on one post.
+// ABOUTME: A warning about an earlier action's missing row or a late failure must not be lost.
+
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { NostrEvent } from '@nostrify/nostrify';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { withAsModerator } from '@/test/adminApiMock';
+import { getToasts } from '@/hooks/useToast';
+import { ReportDetail } from './ReportDetail';
+
+// The report pane keys the queue on the app config's apiUrl and its action bar
+// (EventActions) on useAdminApi's. The real useAdminApi takes its apiUrl from
+// that same config, so both mocks below hand back one value, as the app does.
+
+const POST: NostrEvent = {
+  id: 'c'.repeat(64),
+  pubkey: 'd'.repeat(64),
+  created_at: 1751000100,
+  kind: 1,
+  tags: [],
+  content: 'reported content',
+  sig: 'c'.repeat(128),
+};
+const REPORT: NostrEvent = {
+  id: 'f'.repeat(64),
+  pubkey: 'a'.repeat(64),
+  created_at: 1751000000,
+  kind: 1984,
+  tags: [['e', POST.id], ['p', POST.pubkey]],
+  content: 'spam',
+  sig: 'b'.repeat(128),
+};
+
+const api = vi.hoisted(() => ({
+  deleteEvent: vi.fn(),
+  hideEvent: vi.fn(),
+  restoreEvent: vi.fn(),
+  logDecision: vi.fn(),
+  apiUrl: 'https://api.example.test',
+}));
+const moderatorApi = withAsModerator(api);
+
+vi.mock('@/hooks/useAdminApi', () => ({ useAdminApi: () => moderatorApi }));
+vi.mock('@/hooks/useAppContext', () => ({
+  useAppContext: () => ({ config: { relayUrl: 'wss://relay.example', apiUrl: 'https://api.example.test' } }),
+}));
+// The real toast store: one screen's late result meets the other's open toast.
+vi.mock('@/hooks/useCurrentUser', () => ({
+  useCurrentUser: () => ({ user: { pubkey: 'e'.repeat(64) }, getModeratorToken: () => 'moderator-login-token' }),
+}));
+vi.mock('react-router-dom', async (orig) => ({
+  ...(await orig<typeof import('react-router-dom')>()),
+  useNavigate: () => vi.fn(),
+}));
+vi.mock('@/hooks/useModerationStatus', async () => {
+  const { moderationStatusMock } = await import('@/test/moderationStatusMock');
+  return { useModerationStatus: () => moderationStatusMock() };
+});
+
+// Report pane reads.
+vi.mock('@/hooks/useDecisionLog', () => ({
+  useDecisionLog: () => ({
+    hasDecisions: false,
+    hasHandlingDecisions: false,
+    isPendingReview: false,
+    isDeleted: false,
+    isAutoHidden: false,
+    isAutoHideRestored: false,
+    isAutoHideRestoreFailed: false,
+    decisions: [],
+    refetch: vi.fn(),
+  }),
+}));
+vi.mock('@/hooks/useBannedEvent', () => ({ useBannedEvent: () => ({ data: null, isLoading: false }) }));
+vi.mock('@/hooks/useUserSummary', () => ({ useUserSummary: () => ({ data: null, isLoading: false }) }));
+vi.mock('@/hooks/useMediaStatus', () => ({ useMediaStatus: () => ({ results: [] }) }));
+vi.mock('@/hooks/useReportContext', () => ({
+  useReportContext: () => ({
+    target: { type: 'event', value: 'c'.repeat(64) },
+    thread: { event: undefined, ancestors: [], replies: [] },
+    threadLoading: false,
+    accountCheck: 'confirmed',
+    reportedUser: { profile: undefined, pubkey: 'd'.repeat(64), isFunnelcakeUser: false },
+    userStats: undefined,
+    isLoading: false,
+    error: null,
+    relayHint: undefined,
+    reportTags: [],
+  }),
+}));
+// The report pane's writer: deleting the post from the reported user's card.
+vi.mock('@/components/UserProfileCard', () => ({
+  UserProfileCard: ({ onDeleteEvent }: { onDeleteEvent?: (eventId: string) => void }) => (
+    onDeleteEvent ? <button onClick={() => onDeleteEvent('c'.repeat(64))}>Delete recent post</button> : null
+  ),
+}));
+
+// Event viewer reads.
+vi.mock('@/hooks/useNostr', () => ({ useNostr: () => ({ nostr: { query: vi.fn().mockResolvedValue([]) } }) }));
+vi.mock('@/hooks/useAuthor', () => ({ useAuthor: () => ({ data: undefined, isLoading: false }) }));
+vi.mock('@/hooks/useUserStats', () => ({ useUserStats: () => ({ data: undefined, isLoading: false }) }));
+vi.mock('@/hooks/useAgeReviewGuardRedirect', () => ({
+  useAgeReviewGuardRedirect: () => ({ redirectIfGuarded: () => false }),
+}));
+
+// Heavy children of either screen, irrelevant to the queue.
+vi.mock('@/components/AccountTypeBadge', () => ({ AccountTypeLabel: () => null }));
+vi.mock('@/components/ThreadContext', () => ({ ThreadContext: () => null }));
+vi.mock('@/components/AISummary', () => ({ AISummary: () => null }));
+vi.mock('@/components/HiveAIReport', () => ({ HiveAIReport: () => null }));
+vi.mock('@/components/AIDetectionReport', () => ({ AIDetectionReport: () => null }));
+vi.mock('@/components/SceneClassification', () => ({ SceneClassification: () => null }));
+vi.mock('@/components/TranscriptAnalysis', () => ({ TranscriptAnalysis: () => null }));
+vi.mock('@/components/MediaPreview', () => ({ MediaPreview: () => null }));
+vi.mock('@/components/ThreadModal', () => ({ ThreadModal: () => null }));
+vi.mock('@/components/UserActions', () => ({ UserActions: () => null }));
+vi.mock('@/components/BulkDeleteByKind', () => ({ BulkDeleteByKind: () => null }));
+vi.mock('@/components/ReporterCard', () => ({ ReporterInline: () => null, ReporterList: () => null }));
+vi.mock('@/components/UserIdentifier', () => ({ UserIdentifier: () => null }));
+
+function renderPane() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <TooltipProvider>
+        <ReportDetail report={REPORT} authorBanned={false} />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+}
+
+const openToasts = () => getToasts().filter((t) => t.open);
+const shownText = () => openToasts().map((t) => `${String(t.title)} ${String(t.description ?? '')}`).join(' | ');
+const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+async function banFromActionBar() {
+  await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /^Ban Event$/ })); });
+  await waitFor(() => expect(api.hideEvent).toHaveBeenCalled());
+}
+
+describe("the report pane's delete and Undo meet its action bar on one post (#182)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    api.logDecision.mockReset();
+    api.deleteEvent.mockResolvedValue(undefined);
+    api.hideEvent.mockResolvedValue({ success: true, recorded: true });
+  });
+
+  it("reports the pane delete's missing row once the action bar's row, queued behind it, lands", async () => {
+    let failDeleteRow!: () => void;
+    api.logDecision
+      .mockReturnValueOnce(new Promise<void>((_resolve, reject) => { failDeleteRow = () => reject(new Error('D1 unavailable')); }))
+      .mockResolvedValue(undefined);
+    renderPane();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    await banFromActionBar();
+    await settle();
+    // The ban's row waits for the delete's.
+    expect(api.logDecision).toHaveBeenCalledTimes(1);
+
+    await act(async () => { failDeleteRow(); });
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await settle();
+
+    expect(shownText()).toMatch(/earlier action not recorded in the audit log/i);
+  });
+
+  it("adds the action bar's late audit failure to the pane's open Undo toast rather than replacing it", async () => {
+    let failBanRow!: () => void;
+    api.logDecision
+      .mockReturnValueOnce(new Promise<void>((_resolve, reject) => { failBanRow = () => reject(new Error('D1 unavailable')); }))
+      .mockResolvedValue(undefined);
+    renderPane();
+
+    await banFromActionBar();
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
+    await waitFor(() => expect(api.deleteEvent).toHaveBeenCalled());
+    await settle();
+
+    await act(async () => { failBanRow(); });
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await settle();
+
+    const open = openToasts();
+    expect(open).toHaveLength(1);
+    expect(open[0]).toMatchObject({ title: 'Event deleted' });
+    expect(open[0].action).toBeTruthy();
+    expect(String(open[0].description)).toMatch(/Action applied; audit log not recorded/);
+  });
+});
