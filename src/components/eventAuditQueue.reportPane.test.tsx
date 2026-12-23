@@ -33,6 +33,30 @@ const REPORT: NostrEvent = {
   sig: 'b'.repeat(128),
 };
 
+// Inside a list's report item: the version the panel shows names the post, so
+// the post's delete and its Undo are also recorded on the list's address.
+const LIST_ADDR = `30005:${'d'.repeat(64)}:faves`;
+const list = vi.hoisted(() => ({
+  version: {
+    id: '9'.repeat(64),
+    pubkey: 'd'.repeat(64),
+    created_at: 1751000200,
+    kind: 30005,
+    tags: [['d', 'faves'], ['e', 'c'.repeat(64)]],
+    content: '',
+    sig: '9'.repeat(128),
+  },
+}));
+vi.mock('@/components/SeriesPanel', async () => {
+  const { useEffect } = await import('react');
+  return {
+    SeriesPanel: ({ onShownVersion }: { onShownVersion?: (version: NostrEvent | null) => void }) => {
+      useEffect(() => { onShownVersion?.(list.version as NostrEvent); }, [onShownVersion]);
+      return null;
+    },
+  };
+});
+
 const api = vi.hoisted(() => ({
   deleteEvent: vi.fn(),
   hideEvent: vi.fn(),
@@ -120,12 +144,12 @@ vi.mock('@/components/BulkDeleteByKind', () => ({ BulkDeleteByKind: () => null }
 vi.mock('@/components/ReporterCard', () => ({ ReporterInline: () => null, ReporterList: () => null }));
 vi.mock('@/components/UserIdentifier', () => ({ UserIdentifier: () => null }));
 
-function renderPane() {
+function renderPane(props: Partial<React.ComponentProps<typeof ReportDetail>> = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
       <TooltipProvider>
-        <ReportDetail report={REPORT} authorBanned={false} />
+        <ReportDetail report={REPORT} authorBanned={false} {...props} />
       </TooltipProvider>
     </QueryClientProvider>,
   );
@@ -206,7 +230,9 @@ describe("the report pane's delete and Undo meet its action bar on one post (#18
     await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
     await settle();
     const undo = openToasts().find((t) => t.title === 'Event deleted')!.action as unknown as React.ReactElement<{ onClick: () => Promise<void> }>;
-    const undone = act(undo.props.onClick);
+    // Started inside an act() that returns at once; awaited in a later one.
+    let undone!: Promise<void>;
+    await act(async () => { undone = undo.props.onClick(); });
     await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
     await banFromActionBar();
 
@@ -215,5 +241,37 @@ describe("the report pane's delete and Undo meet its action bar on one post (#18
     await settle();
 
     expect(shownText()).toMatch(/Restore recorded; final relay state uncertain/);
+  });
+
+  it("keeps a superseded Undo's unmarked list item when its address write fails", async () => {
+    api.restoreEvent.mockResolvedValue({ success: true, recorded: true, reconciled: true });
+    let finishUndoRow!: () => void;
+    api.logDecision.mockImplementation((row: { targetType: string; action: string }) => {
+      if (row.action !== 'restore_event') return Promise.resolve();
+      if (row.targetType === 'address') return Promise.reject(new Error('address down'));
+      return new Promise<void>((resolve) => { finishUndoRow = resolve; });
+    });
+    renderPane({ groupTarget: { type: 'address', value: LIST_ADDR } });
+    // The panel reports the version it shows after the first render.
+    await settle();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
+    // The delete's event row, then its address row.
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(2));
+    await settle();
+    const undo = openToasts().find((t) => t.title === 'Event deleted')!.action as unknown as React.ReactElement<{ onClick: () => Promise<void> }>;
+    // Started inside an act() that returns at once; awaited in a later one.
+    let undone!: Promise<void>;
+    await act(async () => { undone = undo.props.onClick(); });
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ targetType: 'event', action: 'restore_event' })));
+    // A newer action on the post queues behind the Undo's row.
+    fireEvent.click(screen.getByRole('button', { name: 'Delete recent post' }));
+    await waitFor(() => expect(api.deleteEvent).toHaveBeenCalledTimes(2));
+
+    await act(async () => { finishUndoRow(); await undone; });
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ targetType: 'address', action: 'restore_event' })));
+    await settle();
+
+    expect(shownText()).toMatch(/the list's report item was not marked handled/);
   });
 });
