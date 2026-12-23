@@ -200,6 +200,14 @@ describe('writes authenticated by the UI session', () => {
     expect(await res.json()).toEqual({ success: false, error: expect.stringMatching(/admin UI/) });
   });
 
+  // A token naming both applications is held to the stricter UI rule.
+  it('refuses a cross-site write on a token carrying both audiences', async () => {
+    const signer = await makeAccessJwtSigner();
+    vi.stubGlobal('fetch', signer.fetchFn);
+    const token = await signer.sign({ payload: { aud: [AUDIENCE, UI_AUDIENCE] } });
+    expect((await post(token, { Origin: 'https://elsewhere.example' })).status).toBe(403);
+  });
+
   it('refuses every UI-session write when UI_HOSTNAME is unset', async () => {
     const { token } = await uiToken();
     const { UI_HOSTNAME: _unset, ...env } = uiEnv;
