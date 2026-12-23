@@ -89,6 +89,26 @@ describe('a 16+ claim through parent-contact on a claimed 16+ case', () => {
     expect((await row(control))?.state).toBe('needs_follow_up');
     expect((await row(claimed))?.state).toBe('restricted_pending_support_email');
   });
+
+  // Restricting an account is the moderator's step: it suspends the account
+  // on the relay and in Keycast and age-restricts its content. A contact on a
+  // case still in review would mark it restricted with none of that done.
+  it('is refused while the case is still in review, leaving the case and the ticket untouched', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+    await DB.prepare("UPDATE age_review_cases SET state = 'under_moderator_review' WHERE id = ?").bind(id).run();
+    const before = await row(id);
+
+    const res = await contact(id);
+
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({
+      success: false,
+      error: "Cannot submit parent contact from state 'under_moderator_review'",
+    });
+    expect(await row(id)).toEqual(before);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe('a parent or guardian email through parent-contact', () => {
@@ -277,6 +297,32 @@ describe('a 16+ contact whose case changes between the read and the write', () =
       });
     }
   }
+
+  // The transition table lets a case in review move to waiting on a support
+  // email, so only the restricted-state check refuses it. The retry must
+  // apply that check to the state it re-read, not only the first read.
+  it('refuses a case a moderator just moved back into review and skips the ticket', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+    const backInReview = () => DB.prepare(
+      "UPDATE age_review_cases SET state = 'under_moderator_review', updated_at = datetime('now'), version = version + 1 WHERE id = ?",
+    ).bind(id).run();
+    const before = await row(id);
+    const race = racing(backInReview);
+
+    const res = await contactWith(id, race);
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ success: false, error: 'Case changed during submission' });
+    expect(race.writes).toEqual([{ version: before?.version, changes: 0 }]);
+    expect(await row(id)).toMatchObject({
+      state: 'under_moderator_review',
+      parent_contact_email: null,
+      clock_paused: 0,
+      version: (before?.version ?? 0) + 1,
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 
   it('gives a case a moderator just moved to under-13 the route\'s 410', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('fetch must not be called'));

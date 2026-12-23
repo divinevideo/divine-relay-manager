@@ -1602,10 +1602,14 @@ export async function handleParentContact(
     return json({ success: false, error: 'Invalid email format' }, 400, corsHeaders);
   }
 
-  // Validate the state transition before modifying the case. The band is
-  // checked on each read, before this runs.
-  const canTakeContact = (c: AgeReviewCase) =>
-    VALID_TRANSITIONS[c.state as AgeReviewState]?.includes('restricted_pending_support_email') ?? false;
+  // Contact submission may only advance a case that is already restricted.
+  // Entering the restricted workflow requires the moderator path to apply the
+  // account restriction. Recheck on retry using the newly read state.
+  const canTakeContact = (c: AgeReviewCase) => {
+    const state = c.state as AgeReviewState;
+    return isAccountRestrictedAgeReviewState(state)
+      && (VALID_TRANSITIONS[state]?.includes('restricted_pending_support_email') ?? false);
+  };
   if (!canTakeContact(activeCase)) {
     return json({
       success: false,
