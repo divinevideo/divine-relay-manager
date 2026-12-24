@@ -297,7 +297,7 @@ export class ReportWatcher implements DurableObject {
 
         if (this.running) {
           console.log('[ReportWatcher] Restoring connection after restart');
-          this.connect();
+          this.connectToRelay();
         }
       }
 
@@ -428,7 +428,7 @@ export class ReportWatcher implements DurableObject {
     if (!this.running) return this.stoppedWhileStarting();
 
     // Start WebSocket connection
-    this.connect();
+    this.connectToRelay();
 
     // Schedule health check alarm
     await this.scheduleHealthCheck();
@@ -919,7 +919,7 @@ export class ReportWatcher implements DurableObject {
   /**
    * Connect to relay WebSocket
    */
-  private connect(): void {
+  private connectToRelay(): void {
     if (this.ws) {
       this.disconnect();
     }
@@ -2391,7 +2391,7 @@ export class ReportWatcher implements DurableObject {
     if (this.running) {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
         console.log('[ReportWatcher] Connection lost, reconnecting...');
-        this.connect();
+        this.connectToRelay();
       } else {
         console.log('[ReportWatcher] Connection healthy');
       }
