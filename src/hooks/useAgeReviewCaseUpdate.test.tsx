@@ -65,6 +65,8 @@ describe('useAgeReviewCaseUpdate', () => {
       title: 'Account restricted',
       description: expect.stringContaining('Message sent'),
     }));
+    // A paused clock sends the message with no date, so the toast promises none.
+    expect(toast.mock.calls[0][0].description).not.toMatch(/deadline/);
   });
 
   it('says when the message to the person was not confirmed', async () => {

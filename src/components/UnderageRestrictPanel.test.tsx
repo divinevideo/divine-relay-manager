@@ -87,20 +87,53 @@ describe('UnderageRestrictPanel', () => {
     expect(dialog).toHaveTextContent('15 days');
     expect(within(dialog).getByRole('radio', { name: '13–15' })).toBeChecked();
     expect(within(dialog).getByRole('radio', { name: 'Under 13' })).not.toBeChecked();
+    // Accounts are 16+ only (#498): there is no parent approval to promise.
+    expect(dialog).not.toHaveTextContent(/parent|guardian/i);
   });
 
-  it('restricts a 13-15 account with the case version', async () => {
+  it("starts from the case's own band, so confirming does not overwrite an under-13 call", async () => {
+    api.getActiveAgeReviewCase.mockResolvedValue({ success: true, case: makeCase({ suspected_age_band: 'under_13' }) });
+    renderPanel();
+    fireEvent.click(await screen.findByRole('button', { name: 'Restrict: under 16' }));
+    const dialog = screen.getByRole('alertdialog');
+    expect(within(dialog).getByRole('radio', { name: 'Under 13' })).toBeChecked();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Restrict' }));
+    await waitFor(() => expect(api.updateAgeReviewCase).toHaveBeenCalledWith('case-1', {
+      state: 'restricted_pending_support_email',
+      expected_version: 3,
+    }));
+  });
+
+  it('keeps a claimed 16+ band and restricts it to the support route', async () => {
+    api.getActiveAgeReviewCase.mockResolvedValue({ success: true, case: makeCase({ suspected_age_band: 'age_16_plus_claimed' }) });
+    renderPanel();
+    fireEvent.click(await screen.findByRole('button', { name: 'Restrict: under 16' }));
+    const dialog = screen.getByRole('alertdialog');
+    expect(within(dialog).getByRole('radio', { name: 'Claimed 16+' })).toBeChecked();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Restrict' }));
+    await waitFor(() => expect(api.updateAgeReviewCase).toHaveBeenCalledWith('case-1', {
+      state: 'restricted_pending_support_email',
+      expected_version: 3,
+    }));
+  });
+
+  it('offers Claimed 16+ only when that is the case band', async () => {
+    renderPanel();
+    fireEvent.click(await screen.findByRole('button', { name: 'Restrict: under 16' }));
+    expect(within(screen.getByRole('alertdialog')).queryByRole('radio', { name: 'Claimed 16+' })).not.toBeInTheDocument();
+  });
+
+  it('restricts a 13-15 account with the case version, leaving the band as it was', async () => {
     renderPanel();
     fireEvent.click(await screen.findByRole('button', { name: 'Restrict: under 16' }));
     fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restrict' }));
     await waitFor(() => expect(api.updateAgeReviewCase).toHaveBeenCalledWith('case-1', {
       state: 'restricted_pending_user_response',
-      suspected_age_band: 'age_13_15',
       expected_version: 3,
     }));
   });
 
-  it('restricts an under-13 account to the support route', async () => {
+  it('changes the band to under 13 when the moderator picks it, and restricts to the support route', async () => {
     renderPanel();
     fireEvent.click(await screen.findByRole('button', { name: 'Restrict: under 16' }));
     const dialog = screen.getByRole('alertdialog');

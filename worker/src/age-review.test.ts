@@ -4963,6 +4963,24 @@ describe('restricting a case', () => {
     expect(body.enforcement.notice).toBe('failed');
   });
 
+  it('names no date in the DM while the clock is paused, since nothing enforces the stored deadline', async () => {
+    // A consent or parent reply pauses the clock on submitted_for_review, and Re-review does not
+    // resume it, so restricting again from review can land here.
+    const { db } = recordingDb(makeCase({
+      state: 'under_moderator_review',
+      deadline_at: new Date(Date.now() - 5 * DAY_MS).toISOString(),
+      clock_paused: 1,
+      clock_paused_at: new Date(Date.now() - 10 * DAY_MS).toISOString(),
+      remaining_days_when_paused: 10,
+    }));
+    const send = vi.fn().mockResolvedValue(true);
+    await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    expect(send).toHaveBeenCalledOnce();
+    const [, suspension] = send.mock.calls[0] as [string, { note: string }];
+    expect(suspension.note).not.toMatch(/ by \d/);
+    expect(suspension.note).toContain('to confirm your age.');
+  });
+
   it('sends no DM on clear, deny or a move between restricted states', async () => {
     const cases: [AgeReviewCase['state'], Record<string, unknown>][] = [
       ['under_moderator_review', { state: 'cleared', resolution: 'not_minor' }],

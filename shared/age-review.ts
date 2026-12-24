@@ -236,6 +236,9 @@ export const AGE_REVIEW_ACTION = {
 
 export const DEADLINE_DAYS = 15;
 
+/** Where a person under age review contacts Divine: the app's moderation status and the restriction message. */
+export const AGE_REVIEW_SUPPORT_EMAIL = 'contact@divine.video';
+
 export function defaultResolutionForBand(band: AgeBand): ResolutionType {
   switch (band) {
     case 'under_13': return 'support_email_only';

@@ -11,6 +11,7 @@ import {
   isAccountRestrictedAgeReviewState,
   deriveResponseClock,
   type ModerationStatusResponse,
+  AGE_REVIEW_SUPPORT_EMAIL,
   DEADLINE_DAYS,
   defaultResolutionForBand,
   CLEAR_RESOLUTIONS,
@@ -1060,8 +1061,11 @@ export async function handleUpdateAgeReviewCase(
   if (enteredRestrictedState && sendRestrictionNotice) {
     const subject = updated ?? existing;
     try {
+      // While the clock is paused the stored deadline is enforced by nothing (the
+      // deadline job skips paused cases), so the message names no date.
+      const deadline = subject.clock_paused ? null : subject.deadline_at;
       const sent = await sendRestrictionNotice(existing.pubkey,
-        ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, subject.deadline_at));
+        ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline));
       notice = sent ? 'ok' : 'failed';
       if (!sent) console.error('[age-review] Restriction message was not confirmed as sent');
     } catch (error) {
@@ -1585,7 +1589,7 @@ export async function handleGetModerationStatus(
         ? 'support_review_only'
         : activeCase.allowed_resolution,
       instructions: null,
-      supportEmail: 'contact@divine.video',
+      supportEmail: AGE_REVIEW_SUPPORT_EMAIL,
       moderationConversationPubkey: null,
       moderationConversationId: null,
       responseDeadline: deriveResponseClock(activeCase, now),

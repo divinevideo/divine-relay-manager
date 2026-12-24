@@ -235,7 +235,6 @@ describe('UserActions', () => {
     fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restrict' }));
     await waitFor(() => expect(api.updateAgeReviewCase).toHaveBeenCalledWith(OPEN_AGE_CASE.id, {
       state: 'restricted_pending_user_response',
-      suspected_age_band: 'age_13_15',
       expected_version: OPEN_AGE_CASE.version,
     }));
     await waitFor(() => expect(onActionComplete).toHaveBeenCalledWith(expect.objectContaining({ pubkey: PUBKEY, accountStatusChanged: true })));

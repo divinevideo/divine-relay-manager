@@ -81,15 +81,18 @@ design conversation.
   does not count towards `enforcementComplete`. The relay, bulk and Keycast legs
   are unchanged.
 - The message is `ACCOUNT_SUSPENDED` with `suspension: { reason: 'other', note }`
-  and no end date, because the deadline isn't an end to the suspension. The
-  note depends on the band and names the deadline date:
-  - 13-15: "We got a report that you may be under 16. To keep using Divine,
-    open the Divine app and follow the steps there to confirm you're 16 or
-    older, or to have a parent or guardian approve your account. Please do this
-    by {date}."
-  - Under 13: "We got a report that you may be under 13. Divine isn't available
-    to children under 13. If you're 13 or older, contact Divine support by
-    {date}. If we don't hear from you by then, the account will be closed."
+  and no end date, because the deadline isn't an end to the suspension. Divine
+  accounts are 16+ only (Greenlight intake retired, #498), so every band's route
+  back is the same: confirm 16+ with support at `AGE_REVIEW_SUPPORT_EMAIL`. The
+  note names the deadline date, or no date while the clock is paused (nothing
+  enforces a paused deadline):
+  - 13-15 and claimed 16+: "We got a report that you may be under 16. Divine
+    accounts are for people 16 and older. If you're 16 or older, contact Divine
+    support at contact@divine.video by {date} to confirm your age."
+  - Under 13: "We got a report that you may be under 13. Divine accounts are for
+    people 16 and older. If you're 16 or older, contact Divine support at
+    contact@divine.video by {date}. If we don't hear from you by then, the
+    account will be closed."
   - The wording is a draft for Trust & Safety review in the PR.
 
 **Report page (`src/components/UserActions.tsx`)**
@@ -100,9 +103,10 @@ based on the account's open case:
 - An open case that hasn't been restricted yet: a red **Restrict: under 16**
   button and a **View case** link. The button opens one confirmation that names
   the account and what will happen (suspend, age-restrict every post, DM with a
-  15-day deadline) and offers a band choice: **13-15** (the default) or
-  **Under 13**. Confirming sends one PATCH with the state for that band, the
-  band and `expected_version`.
+  15-day deadline) and offers a band choice that starts from the case's own
+  band: **13-15** or **Under 13**, plus **Claimed 16+** when that is the case's
+  band. Confirming sends one PATCH with the state for that band and
+  `expected_version`, and sends the band only if the moderator changed it.
 - The case is already restricted or further along: a status line with the
   state and the deadline, plus **View case**.
 - No open case: "No open age-review case" plus **Open Age Review**.

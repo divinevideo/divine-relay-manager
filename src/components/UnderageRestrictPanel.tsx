@@ -26,6 +26,7 @@ import {
   getDaysRemaining,
   isAccountRestrictedAgeReviewState,
   restrictionStateForBand,
+  type AgeBand,
   type AgeReviewCase,
 } from "../../shared/age-review";
 
@@ -38,10 +39,6 @@ interface UnderageRestrictPanelProps {
   /** The restriction landed: the page re-reads the account's status. */
   onRestricted?: () => void;
 }
-
-// The bands a moderator picks between here. A claimed 16+ band is the account's own
-// claim, which comes from the case, not from a report.
-type RestrictBand = 'age_13_15' | 'under_13';
 
 // A case still waiting on a moderator's decision, so Restrict applies.
 const RESTRICTABLE_STATES: readonly AgeReviewCase['state'][] = ['open_reported', 'under_moderator_review'];
@@ -109,7 +106,10 @@ export function UnderageRestrictPanel({ pubkey, displayName, disabled = false, o
 
   return (
     <>
+      {/* Keyed by case, so a band picked or an error shown for one account's
+          case never carries over to the next report's. */}
       <RestrictButton
+        key={c.id}
         reviewCase={c}
         accountName={displayName}
         disabled={disabled}
@@ -146,12 +146,18 @@ interface RestrictButtonProps {
 function RestrictButton({ reviewCase, accountName, disabled, onSettled, onRestricted }: RestrictButtonProps) {
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
-  const [band, setBand] = useState<RestrictBand>('age_13_15');
+  // Starts from the case's own band, so confirming without touching it keeps a
+  // band a moderator already set on the case. A claimed 16+ band is the
+  // account's own claim, offered only when the case already has it.
+  const [band, setBand] = useState<AgeBand>(reviewCase.suspected_age_band);
   const updateCase = useAgeReviewCaseUpdate(reviewCase, { resultsWhere: 'on the case (View case)' });
 
   const restrict = async () => {
     try {
-      await updateCase.mutateAsync({ state: restrictionStateForBand(band), suspected_age_band: band });
+      await updateCase.mutateAsync({
+        state: restrictionStateForBand(band),
+        ...(band !== reviewCase.suspected_age_band && { suspected_age_band: band }),
+      });
       setOpen(false);
       onRestricted?.();
     } catch (error) {
@@ -177,24 +183,34 @@ function RestrictButton({ reviewCase, accountName, disabled, onSettled, onRestri
           <AlertDialogTitle>Restrict {name} as under 16?</AlertDialogTitle>
           <AlertDialogDescription>
             This suspends the account, age-restricts every post, and sends them a message asking them to
-            confirm their age within {DEADLINE_DAYS} days. If they do, you can clear it from the case.
+            confirm with support within {DEADLINE_DAYS} days that they're 16 or older. If they do, you can
+            clear it from the case.
           </AlertDialogDescription>
         </AlertDialogHeader>
-        <RadioGroup value={band} onValueChange={(v) => setBand(v as RestrictBand)} aria-label="Reported age" className="gap-3">
+        <RadioGroup value={band} onValueChange={(v) => setBand(v as AgeBand)} aria-label="Reported age" className="gap-3">
           <div className="flex items-start gap-2">
             <RadioGroupItem value="age_13_15" id="restrict-band-13-15" aria-label="13–15" className="mt-0.5" />
             <Label htmlFor="restrict-band-13-15" className="font-normal leading-snug">
               <span className="font-medium">13–15</span>
-              <span className="block text-xs text-muted-foreground">They can confirm they're 16+ or get a parent to approve, in the app.</span>
+              <span className="block text-xs text-muted-foreground">If the deadline passes without them confirming 16+, a moderator decides.</span>
             </Label>
           </div>
           <div className="flex items-start gap-2">
             <RadioGroupItem value="under_13" id="restrict-band-under-13" aria-label="Under 13" className="mt-0.5" />
             <Label htmlFor="restrict-band-under-13" className="font-normal leading-snug">
               <span className="font-medium">Under 13</span>
-              <span className="block text-xs text-muted-foreground">Only support can clear it. The account is closed if nobody answers by the deadline.</span>
+              <span className="block text-xs text-muted-foreground">The account is closed automatically if nobody confirms 16+ by the deadline.</span>
             </Label>
           </div>
+          {reviewCase.suspected_age_band === 'age_16_plus_claimed' && (
+            <div className="flex items-start gap-2">
+              <RadioGroupItem value="age_16_plus_claimed" id="restrict-band-16-plus" aria-label="Claimed 16+" className="mt-0.5" />
+              <Label htmlFor="restrict-band-16-plus" className="font-normal leading-snug">
+                <span className="font-medium">Claimed 16+</span>
+                <span className="block text-xs text-muted-foreground">The account says it is 16 or older; support confirms it.</span>
+              </Label>
+            </div>
+          )}
         </RadioGroup>
         {updateCase.isError && !(updateCase.error instanceof ApiError && updateCase.error.code === 'version_conflict') && (
           <p className="text-sm text-red-600">Restrict failed: {updateCase.error.message}</p>
