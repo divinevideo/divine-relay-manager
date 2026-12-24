@@ -739,7 +739,9 @@ describe('ReportDetail auto-hide and undo inside a list item', () => {
     {
       name: 'Undo delete',
       action: 'restore_event',
-      run: async () => async () => {
+      // The Undo writes its own event row (#182) before the address row.
+      eventRow: true,
+      run: async () => async (beforeUndo?: () => void) => {
         fireEvent.click(await screen.findByRole('button', { name: 'Delete recent post' }));
         await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event deleted' })));
         const { action } = toast.mock.calls.find(([arg]) => arg.title === 'Event deleted')![0] as {
@@ -749,6 +751,7 @@ describe('ReportDetail auto-hide and undo inside a list item', () => {
         await new Promise((r) => setTimeout(r, 30));
         api.logDecision.mockClear();
         toast.mockClear(); // what the delete said is not what the undo says
+        beforeUndo?.();
         await act(action.props.onClick);
       },
       called: () => api.restoreEvent,
@@ -767,24 +770,32 @@ describe('ReportDetail auto-hide and undo inside a list item', () => {
     expect(isHumanHandling({ action: written.action, moderator_pubkey: MOD_PUBKEY })).toBe(true);
   });
 
-  describe.each(sites)('$name', ({ name, action, run, called }) => {
-    it('records on the address once, after the action, and not on the event', async () => {
+  describe.each(sites)('$name', (site) => {
+    const { name, action, run, called } = site;
+    const eventRow = 'eventRow' in site && site.eventRow;
+    it('records on the address once, after the action and its own event row, if any', async () => {
       const click = await run();
       renderDetail();
 
       await click();
 
-      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(1));
+      const writes = eventRow ? ['event', 'address'] : ['address'];
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledTimes(writes.length));
       await new Promise((r) => setTimeout(r, 20));
       expect(called()).toHaveBeenCalledTimes(1);
-      expect(api.logDecision).toHaveBeenCalledTimes(1);
-      expect(lastCalls(api.logDecision)[0]).toMatchObject({ targetType: 'address', targetId: ADDR, action });
+      expect(lastCalls(api.logDecision).map((p) => p.targetType)).toEqual(writes);
+      expect(lastCalls(api.logDecision).at(-1)).toMatchObject({ targetType: 'address', targetId: ADDR, action });
     });
 
     it('refreshes the queue only after the address write has landed', async () => {
       const click = await run();
       let settle!: () => void;
-      api.logDecision.mockImplementation(() => new Promise<void>((resolve) => { settle = resolve; }));
+      // Only the address write is held: the Undo's event row must land first,
+      // and its delete's writes must settle before the Undo is clicked.
+      const hold = () => api.logDecision.mockImplementation((p: { targetType: string }) => (
+        p.targetType === 'address' ? new Promise<void>((resolve) => { settle = resolve; }) : Promise.resolve()
+      ));
+      if (name !== 'Undo delete') hold();
       const { invalidate } = renderDetail();
       // Look at the refreshes after the action has finished and its address write is out.
       // A button's click starts the mutation, whose first state update (the
@@ -792,7 +803,7 @@ describe('ReportDetail auto-hide and undo inside a list item', () => {
       // is made inside act(). The Undo is a toast action that waits on the held
       // write, so it is not awaited here.
       const pending = name === 'Undo delete'
-        ? click()
+        ? click(hold)
         : (async () => {
           const button = await screen.findByRole('button', { name });
           await act(async () => { fireEvent.click(button); });

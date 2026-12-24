@@ -63,7 +63,11 @@ vi.mock('@/hooks/useAdminApi', () => ({
   useAdminApi: () => ({ ...api, asModerator: () => api }),
   useApiUrl: () => relay.apiUrl ?? API_URL,
 }));
-vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ toast: (t: { action?: ReactElement }) => { toasts.calls.push(t); } }) }));
+// No toast is open in these tests, so a late result shows as usual.
+vi.mock('@/hooks/useToast', () => ({
+  getToasts: () => [],
+  useToast: () => ({ toast: (t: { action?: ReactElement }) => { toasts.calls.push(t); } }),
+}));
 vi.mock('@/hooks/useCurrentUser', () => ({
   useCurrentUser: () => ({ user: { pubkey: MOD_PUBKEY }, getModeratorToken: () => 'moderator-login-token' }),
 }));

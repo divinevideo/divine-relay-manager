@@ -35,6 +35,8 @@ export function useAdminApi(): PlainAdminApi {
 
   // Memoize bound functions to prevent unnecessary re-renders
   return useMemo(() => ({
+    // Which environment these calls go to; keys the shared event audit queue.
+    apiUrl,
     ...buildReadApi(apiUrl, relayUrl),
     // Sends no login header. Kept for reads; see the hook doc.
     callRelayRpc: buildAttributionApi(apiUrl).callRelayRpc,
@@ -57,6 +59,7 @@ export type ModeratorApi = ReadApi & AttributionApi;
 
 /** What `useAdminApi()` returns: the reads, callRelayRpc, and asModerator. */
 export type PlainAdminApi = ReadApi & Pick<AttributionApi, 'callRelayRpc'> & {
+  apiUrl: string;
   asModerator: (loginToken: string | undefined) => ModeratorApi;
 };
 

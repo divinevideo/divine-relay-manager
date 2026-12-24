@@ -8,7 +8,9 @@ import { nip19 } from "nostr-tools";
 import { getKindInfo, getKindCategory, VIDEO_KINDS } from "@/lib/kindNames";
 import { useAdminApi } from "@/hooks/useAdminApi";
 import { useBannedEvents } from "@/hooks/useRelayBanLists";
-import { invalidateBannedEvents } from "@/lib/queueInvalidation";
+import { invalidateBannedEvents, invalidateDecisionReads } from "@/lib/queueInvalidation";
+import { queueEventAudit } from "@/lib/eventAuditQueue";
+import { showLateResult } from "@/lib/lateResultToast";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -27,6 +29,7 @@ import { BulkDeleteByKind } from "@/components/BulkDeleteByKind";
 import { getProfileUrl, isHex64, RECENT_CONTENT_KINDS } from "@/lib/constants";
 import { getCommentTarget } from "@/lib/commentActivity";
 import { parseSearchInput } from "@/lib/searchInput";
+import { withAuditNote } from "@/lib/auditNote";
 import { useEventTitles, type ResolvedTarget } from "@/hooks/useEventTitles";
 import { CommentParentLink } from "@/components/CommentParentLink";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -703,35 +706,64 @@ export function EventsList({ relayUrl }: EventsListProps) {
   const moderateEventMutation = useMutation({
     mutationFn: async ({ eventId, action, reason }: { eventId: string; action: 'allow' | 'ban'; reason?: string }) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
+      let applied: { reason?: string; recorded: boolean; reconciled: boolean };
       if (action === 'allow') {
-        const result = await act.restoreEvent(eventId, reason || 'Allowed from event list');
-        return {
-          eventId,
-          action,
-          recorded: result.recorded === true,
-          reconciled: result.reconciled !== false,
-        };
+        const allowReason = reason || 'Allowed from event list';
+        const result = await act.restoreEvent(eventId, allowReason);
+        applied = { reason: allowReason, recorded: result.recorded === true, reconciled: result.reconciled !== false };
       } else {
         const result = await act.hideEvent(eventId, reason);
-        return { eventId, action, recorded: result.recorded === true, reconciled: true };
+        applied = { reason: reason || 'Banned from event list', recorded: result.recorded === true, reconciled: true };
       }
+      // The action has landed, so a failed audit write must not fail the
+      // mutation: that would read as a failed action and invite a retry. Same
+      // action names as EventActions' Restore Event and Ban Event (#182).
+      // After the event's earlier rows (eventAuditQueue): the report pane may
+      // still be writing one.
+      let auditRecorded = true;
+      // Whether the event's earlier rows were written (eventAuditQueue carries a failure).
+      let earlierRowsRecorded = true;
+      await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+        earlierRowsRecorded = earlierRecorded;
+        try {
+          await act.logDecision({
+            targetType: 'event',
+            targetId: eventId,
+            action: action === 'allow' ? 'restore_event' : 'ban_event',
+            reason: applied.reason,
+          });
+        } catch (error) {
+          auditRecorded = false;
+          console.warn('[EventsList] audit log failed', error);
+        }
+        // Passed on even though this screen reports it: its toast can be
+        // replaced before it is seen, so a repeat beats a lost warning.
+        return earlierRecorded && auditRecorded;
+      });
+      return { eventId, action, recorded: applied.recorded, reconciled: applied.reconciled, auditRecorded, earlierRecorded: earlierRowsRecorded };
     },
-    onSuccess: async ({ eventId, action, recorded, reconciled }) => {
+    onSuccess: async ({ eventId, action, recorded, reconciled, auditRecorded, earlierRecorded }) => {
+      void invalidateDecisionReads(queryClient);
       void invalidateBannedEvents(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events', relayUrl] });
-      toast({
-        title: recorded && reconciled
+      // These results can wait on the queue: see showLateResult.
+      const verifying = recorded && reconciled && action === 'ban';
+      showLateResult(toast, eventId, {
+        title: withAuditNote(recorded && reconciled
           ? `Event ${action === 'allow' ? 'approved' : 'banned'}`
           : recorded
             ? 'Restore recorded; final relay state uncertain'
-            : 'Action applied; human-review mark not recorded',
-        description: recorded && reconciled
-          ? (action === 'ban' ? "Verifying..." : `Event ${eventId.slice(0, 8)}... has been approved.`)
-          : recorded
-            ? 'The final restore reconciliation failed. Verify the event state before retrying.'
-            : 'ReportWatcher may still reverse this decision.',
+            : 'Action applied; human-review mark not recorded', auditRecorded, earlierRecorded),
+        standaloneText: verifying ? "Verifying..." : undefined,
+        description: verifying
+          ? undefined
+          : recorded && reconciled
+            ? `Event ${eventId.slice(0, 8)}... has been approved.`
+            : recorded
+              ? 'The final restore reconciliation failed. Verify the event state before retrying.'
+              : 'ReportWatcher may still reverse this decision.',
         variant: recorded && reconciled ? 'default' : 'destructive',
-      });
+      }, !(recorded && reconciled && auditRecorded && earlierRecorded));
 
       // Only verify for ban actions
       if (action === 'ban') {
@@ -746,13 +778,19 @@ export function EventsList({ relayUrl }: EventsListProps) {
               ? 'Event ban verified - event removed from relay'
               : 'Warning: Event may still exist on relay',
           });
-          toast({
-            title: isDeleted ? "Ban Verified" : "Verification Warning",
-            description: isDeleted
-              ? "Event confirmed removed from relay"
-              : "Could not confirm event removal - check manually",
-            variant: isDeleted ? "default" : "destructive",
-          });
+          // The app shows one toast at a time, so a failed human-review mark
+          // rides on this one, as the audit note does.
+          const checked = isDeleted ? "Ban Verified" : "Verification Warning";
+          const found = isDeleted
+            ? "Event confirmed removed from relay"
+            : "Could not confirm event removal - check manually";
+          // The marks it carries were reported with the first toast too, but
+          // that toast can be replaced before it is seen: repeat, don't lose.
+          showLateResult(toast, eventId, {
+            title: withAuditNote(recorded ? checked : `${checked}; human-review mark not recorded`, auditRecorded, earlierRecorded),
+            description: recorded ? found : `${found}. ReportWatcher may still reverse this decision.`,
+            variant: isDeleted && recorded ? "default" : "destructive",
+          }, !(isDeleted && recorded && auditRecorded && earlierRecorded));
         } catch {
           setVerificationResult({
             eventId,

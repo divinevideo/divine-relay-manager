@@ -185,6 +185,11 @@ function getToasts() {
   return memoryState.toasts
 }
 
+// Changes a toast already in the store, such as another action's open toast.
+function updateToast(id: string, props: Partial<ToasterToast>) {
+  dispatch({ type: "UPDATE_TOAST", toast: { ...props, id } })
+}
+
 // Runs `run` once no toast is open: at once if none is, else when the open one
 // closes. One toast shows at a time, so a warning that arrives late (an audit
 // write that settles after the action's own toast has gone) waits for whatever
@@ -204,4 +209,4 @@ function whenNoToastOpen(run: () => void) {
   listeners.push(listener)
 }
 
-export { useToast, toast, getToasts, whenNoToastOpen }
+export { useToast, toast, getToasts, updateToast, whenNoToastOpen }

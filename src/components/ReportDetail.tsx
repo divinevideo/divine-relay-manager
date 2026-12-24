@@ -21,7 +21,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useToast, getToasts, whenNoToastOpen } from "@/hooks/useToast";
+import { getToasts, useToast, whenNoToastOpen } from "@/hooks/useToast";
 import { ToastAction } from "@/components/ui/toast";
 import { useReportContext } from "@/hooks/useReportContext";
 import { isRepostKind, looksLikeEventCopy, verifiedRepostedEvent } from "@/lib/nip18";
@@ -57,7 +57,9 @@ import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useAppContext } from "@/hooks/useAppContext";
 import { historyCount } from "@/lib/historyCount";
 import { overflowLine } from "@/lib/overflowLine";
-import { invalidateResolutionState } from "@/lib/queueInvalidation";
+import { invalidateDecisionReads, invalidateResolutionState } from "@/lib/queueInvalidation";
+import { pendingEventAudit, queueEventAudit } from "@/lib/eventAuditQueue";
+import { showLateResult } from "@/lib/lateResultToast";
 import { extractMediaFiles, type ResolutionStatus } from "@/lib/adminApi";
 import { useMediaStatus } from "@/hooks/useMediaStatus";
 import { useDecisionLog } from "@/hooks/useDecisionLog";
@@ -89,6 +91,8 @@ import { canonicalHex64 } from "../../shared/hex-id";
 import type { ReportTarget } from "../../shared/report-target";
 import { toUtcIso } from "../../shared/age-review";
 import { handledBeforeBanText, type HandledBeforeView } from "@/lib/reportResolution";
+import { withAuditNote as withAuditTitle } from "@/lib/auditNote";
+import { EARLIER_NOT_RECORDED, gapsAloneToast, withGaps, type AuditGaps } from "@/lib/auditGaps";
 import type { NostrEvent } from "@nostrify/nostrify";
 
 function getKindLabel(kind: number): string {
@@ -239,26 +243,19 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   // never reject, resolving to what failed (AuditNotes). The caller says it on
   // one toast (withNotes) and reports the action done only after they settle.
   // Outside one it returns undefined and a failure has its toast here, as before.
-  const logAudit = (
+  // The writes themselves, which show nothing: resolve to what failed, never reject.
+  const writeAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
     address: string | undefined,
-    // What the action itself told the moderator, where it has a toast the audit
-    // warning must not replace: a failure is then added to it.
-    done?: ReviewToast,
-    // That toast's handle, where it is already on screen and carries something
-    // a new toast would lose (the delete's Undo): while it is open, a failure
-    // changes it in place.
-    shownHandle?: ReturnType<typeof toast>,
-  ): Promise<AuditNotes> | undefined => {
+  ): Promise<AuditNotes> => {
     const notes: AuditNotes = { auditFailed: false, listNotMarked: false };
     // Started from a resolved promise so that even a synchronous throw lands in
     // the handler below rather than failing the action.
-    const writes = Promise.resolve().then(() => act.logDecision(params))
+    return Promise.resolve().then(() => act.logDecision(params))
       .then(() => true, (e) => {
         console.warn('[ReportDetail] audit log failed', e);
         notes.auditFailed = true;
-        if (!address) showOn(shownHandle, done ? withAuditNote(done) : { title: AUDIT_NOT_RECORDED }, { title: AUDIT_NOT_RECORDED });
         return false;
       })
       .then(async (versionLogged) => {
@@ -288,7 +285,25 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
       })
       .catch((e) => console.warn('[ReportDetail] audit refresh failed', e))
       .then(() => notes);
-    return address ? writes : undefined;
+  };
+  const logAudit = (
+    act: ModeratorApi,
+    params: Parameters<ModeratorApi['logDecision']>[0],
+    address: string | undefined,
+    // What the action itself told the moderator, where it has a toast the audit
+    // warning must not replace: a failure is then added to it.
+    done?: ReviewToast,
+    // That toast's handle, where it is already on screen and carries something
+    // a new toast would lose (the delete's Undo): while it is open, a failure
+    // changes it in place.
+    shownHandle?: ReturnType<typeof toast>,
+  ): Promise<AuditNotes> | undefined => {
+    const writes = writeAudit(act, params, address);
+    if (address) return writes;
+    void writes.then((notes) => {
+      if (notes.auditFailed) showOn(shownHandle, done ? withAuditNote(done) : { title: AUDIT_NOT_RECORDED }, { title: AUDIT_NOT_RECORDED });
+    });
+    return undefined;
   };
   // An action's toast with what its writes failed to record: one toast, saying
   // both where both failed. A list item that was not marked handled leads.
@@ -1049,8 +1064,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
 
   const handleActionComplete = (change?: UserActionChange) => {
     queryClient.invalidateQueries({ queryKey: ['banned-users'] });
-    queryClient.invalidateQueries({ queryKey: ['decisions'] });
-    invalidateResolutionState(queryClient);
+    void invalidateDecisionReads(queryClient);
     queryClient.invalidateQueries({ queryKey: ['media-status'] });
     // Reflect any ticket the action auto-closed so the panel flips to "Closed ✓".
     queryClient.invalidateQueries({ queryKey: ['linked-tickets'] });
@@ -1845,10 +1859,13 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                 const deletedToast = toast({
                   ...deleted,
                   action: (
-                    <ToastAction altText="Undo delete" onClick={async () => {
+                    // data-event-id: a late warning about another post says so (showLateResult).
+                    <ToastAction altText="Undo delete" data-event-id={eventId} onClick={async () => {
                       // The undo is its own action, by whoever clicks it.
                       // Only the restore call is guarded: a throw from the success
                       // handling below must not be reported as a failed restore.
+                      // Taken at the click: once it settles, its entry is dropped.
+                      const deleteWrites = pendingEventAudit(queryClient, config.apiUrl, eventId);
                       const undo = api.asModerator(getModeratorToken()); // take the login at the click
                       let result: Awaited<ReturnType<ModeratorApi['restoreEvent']>>;
                       try {
@@ -1864,54 +1881,136 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
                         });
                         return;
                       }
-                      // The worker recorded the restore; inside a list's item it is
-                      // now recorded on the address too, before the queue is
-                      // refreshed. `listAddress` is the list the delete was made in.
-                      const listNotMarked = await recordOnList(undo, listAddress, {
-                        action: 'restore_event',
-                        reason: 'Deletion undone by moderator',
-                      });
                       rereadRestoredPost(eventId);
-                      handleActionComplete();
-                      toast(withListNote(result.recorded === true && result.reconciled !== false
-                        ? { title: "Event restored" }
-                        : {
-                            title: result.recorded === true
-                              ? "Restore recorded; final relay state uncertain"
-                              : "Restore applied but not recorded",
-                            variant: "destructive" as const,
-                          }, listNotMarked));
+                      // Reserve the restore row before waiting for earlier
+                      // deletes, so a later delete cannot overtake it.
+                      await queueEventAudit(queryClient, config.apiUrl, eventId, async (earlierRecorded, isLatest) => {
+                        const priorRecorded = earlierRecorded && (await deleteWrites) !== false;
+                        let auditRecorded = true;
+                        try {
+                          await undo.logDecision({
+                            targetType: 'event',
+                            targetId: eventId,
+                            action: 'restore_event',
+                            reason: 'Deletion undone by moderator',
+                            reportId: report?.id,
+                          });
+                        } catch (error) {
+                          auditRecorded = false;
+                          console.warn('[ReportDetail] undo audit log failed', error);
+                        }
+                        // Inside a list's item the restore is recorded on the
+                        // address too, before the queue is refreshed.
+                        // `listAddress` is the list the delete was made in.
+                        const listNotMarked = await recordOnList(undo, listAddress, {
+                          action: 'restore_event',
+                          reason: 'Deletion undone by moderator',
+                        });
+                        // Re-read the decision log and resolution state after
+                        // the rows land, even if there is a newer action.
+                        handleActionComplete();
+                        // The result waited for its row, so another action's
+                        // toast may be open by now (showLateResult). Only the
+                        // post's newest action reports a missing row, and then
+                        // nothing is queued behind it to pass it on to. The
+                        // restore's relay state and an unmarked list item are its
+                        // own to say, since no later action carries them.
+                        const restored = result.recorded === true && result.reconciled !== false;
+                        const relayCopy = result.recorded === true
+                          ? "Restore recorded; final relay state uncertain"
+                          : "Restore applied but not recorded";
+                        if (isLatest()) {
+                          const priorNote = priorRecorded
+                            ? {}
+                            : { description: EARLIER_NOT_RECORDED };
+                          showLateResult(toast, eventId, withListNote(restored
+                            ? { title: withAuditTitle("Event restored", auditRecorded), ...priorNote }
+                            : {
+                                title: withAuditTitle(relayCopy, auditRecorded),
+                                ...priorNote,
+                                variant: "destructive" as const,
+                              }, listNotMarked), !(restored && auditRecorded && priorRecorded && !listNotMarked));
+                          return true;
+                        }
+                        if (!restored || listNotMarked) {
+                          showLateResult(toast, eventId, withListNote(restored
+                            ? { title: "Event restored" }
+                            : { title: relayCopy, variant: "destructive" as const }, listNotMarked), true);
+                        }
+                        return priorRecorded && auditRecorded;
+                      });
                     }}>
                       Undo
                     </ToastAction>
                   ),
                 });
-                const audited = logAudit(act, {
-                  targetType: 'event',
+                // The delete's event row is enqueued as soon as the delete applies
+                // (eventAuditQueue). Only the post's newest action reports a
+                // missing row; a failed write is carried forward until the latest
+                // action can show it. Inside a list item the delete is then
+                // recorded on the address, after the event row settles whether or
+                // not it succeeded: a list item left unmarked is said here either
+                // way, since no later action carries it.
+                const params = {
+                  targetType: 'event' as const,
                   targetId: eventId,
                   action: 'delete_event',
                   reason: 'Deleted from report review',
                   reportId: report?.id,
-                }, listAddress, deleted, deletedToast);
-                // Inside a list item the delete's toast (with its Undo) is up
-                // already; once the writes settle, what they failed to record
-                // joins it, and only then is the delete done (handleActionComplete
-                // refreshes the queue, which must not read the item before its
-                // address row exists).
-                // Known residual, left as is: Undo is offered before these writes
-                // settle, so the delete's late audit warning and Undo's own toast
-                // can race on the same post, and the later one replaces the other.
-                // The post's relay state is right either way; only the newest log
-                // entry or toast can disagree with it. The real fix is the worker
-                // writing the log entry with the action itself, server side.
-                if (audited) {
-                  const notes = await audited;
-                  if (notes.auditFailed || notes.listNotMarked) {
-                    showOn(deletedToast, withNotes(deleted, notes), notes.listNotMarked
-                      ? listNotMarkedAloneToast(notes.auditFailed)
-                      : { title: AUDIT_NOT_RECORDED });
+                };
+                // Changes the delete's toast in place while it is open, built on
+                // the toast as it is now: it may carry another post's warning
+                // (showLateResult), which stays.
+                const onDeleteToast = (gaps: AuditGaps): boolean => {
+                  const own = getToasts().find((t) => t.id === deletedToast.id && t.open);
+                  if (!own) return false;
+                  deletedToast.update({
+                    ...withGaps({
+                      title: own.title === undefined ? deleted.title : String(own.title),
+                      description: own.description === undefined ? deleted.description : String(own.description),
+                    }, gaps),
+                    id: deletedToast.id,
+                  });
+                  return true;
+                };
+                let eventLogged = false;
+                const eventRow = queueEventAudit(queryClient, config.apiUrl, eventId, async (earlierRecorded, isLatest) => {
+                  try {
+                    await act.logDecision(params);
+                    eventLogged = true;
+                  } catch (error) {
+                    console.warn('[ReportDetail] audit log failed', error);
                   }
-                }
+                  if (isLatest() && !(earlierRecorded && eventLogged)) {
+                    const gaps: AuditGaps = { auditFailed: !eventLogged, earlierFailed: !earlierRecorded, listNotMarked: false };
+                    if (!onDeleteToast(gaps)) {
+                      const alone = gapsAloneToast(gaps);
+                      if (getToasts().some((t) => t.open && t.action)) {
+                        showLateResult(toast, eventId, alone, true);
+                      } else {
+                        whenNoToastOpen(() => toast(alone));
+                      }
+                    }
+                  }
+                  return earlierRecorded && eventLogged;
+                });
+                const audited = eventRow.then(async () => {
+                  const listNotMarked = await recordOnList(act, listAddress, { action: params.action, reason: params.reason });
+                  if (eventLogged || (listAddress && !listNotMarked)) {
+                    queryClient.invalidateQueries({ queryKey: ['decisions'] });
+                    invalidateResolutionState(queryClient);
+                  }
+                  // Once the delete's toast has closed, its copy may be out of
+                  // date (an Undo may have run), so this waits for whatever is on
+                  // screen rather than replacing it.
+                  if (listNotMarked && !onDeleteToast({ auditFailed: false, earlierFailed: false, listNotMarked: true })) {
+                    whenNoToastOpen(() => toast(listNotMarkedAloneToast(false)));
+                  }
+                }).catch((e) => console.warn('[ReportDetail] audit refresh failed', e));
+                // Inside a list item the delete is done only once its writes
+                // settle: handleActionComplete refreshes the queue, which must
+                // not read the item before its address row exists.
+                if (listAddress) await audited;
                 handleActionComplete();
               } catch (error) {
                 toast({ title: "Failed to delete event", description: String(error), variant: "destructive" });

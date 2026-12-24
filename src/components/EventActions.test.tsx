@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventActions } from './EventActions';
 import { ApiError } from '@/lib/adminApi';
 import { tokensFor, withAsModerator } from '@/test/adminApiMock';
+import { queueEventAudit } from '@/lib/eventAuditQueue';
 
 // Stable mocks so failure-path tests can control the audit log and assert on toasts.
 const api = vi.hoisted(() => ({
@@ -15,6 +16,8 @@ const api = vi.hoisted(() => ({
   deleteMedia: vi.fn(),
   callRelayRpc: vi.fn(),
   logDecision: vi.fn(),
+  // The environment the shared event audit queue is keyed by.
+  apiUrl: 'https://api.example.test',
 }));
 const toast = vi.hoisted(() => vi.fn());
 // What useToast reports on screen; empty unless a test puts a toast there.
@@ -59,6 +62,7 @@ function renderWithProvider(ui: React.ReactElement) {
       </QueryClientProvider>
     ),
     invalidate,
+    qc,
   };
 }
 
@@ -331,6 +335,49 @@ describe('EventActions', () => {
       expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Event banned from relay' })),
     );
     expect(api.hideEvent).toHaveBeenCalledTimes(1);
+  });
+});
+
+// #182: the decision log reads a post's newest row, so the report pane's
+// action bar takes its turn in the post's shared audit queue, behind a row
+// another screen is still writing.
+describe("EventActions: a post's rows wait for its earlier rows", () => {
+  for (const [label, banned, action] of [
+    ['Restore Event', true, 'restore_event'],
+    ['Ban Event', false, 'ban_event'],
+  ] as const) {
+    it(`${label} writes its row only after the post's earlier row settles`, async () => {
+      const { qc } = renderWithProvider(
+        <EventActions eventId="event-1" pubkey={'a'.repeat(64)} isEventBanned={banned} />
+      );
+      let finishEarlier!: (recorded: boolean) => void;
+      void queueEventAudit(qc, moderatorApi.apiUrl, 'event-1', () => new Promise<boolean>((resolve) => { finishEarlier = resolve; }));
+
+      fireEvent.click(screen.getByRole('button', { name: new RegExp(label) }));
+      await waitFor(() => expect(api.restoreEvent.mock.calls.length + api.hideEvent.mock.calls.length).toBe(1));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(api.logDecision).not.toHaveBeenCalled();
+
+      finishEarlier(true);
+      await waitFor(() => expect(api.logDecision).toHaveBeenCalledWith(expect.objectContaining({ action, targetId: 'event-1' })));
+    });
+  }
+
+  it("passes an earlier row's failure on to the post's next row", async () => {
+    const { qc } = renderWithProvider(
+      <EventActions eventId="event-1" pubkey={'a'.repeat(64)} isEventBanned={true} />
+    );
+    let finishRestoreRow!: () => void;
+    api.logDecision.mockReturnValueOnce(new Promise<void>((resolve) => { finishRestoreRow = resolve; }));
+    void queueEventAudit(qc, moderatorApi.apiUrl, 'event-1', async () => false);
+
+    fireEvent.click(screen.getByRole('button', { name: /Restore Event/ }));
+    await waitFor(() => expect(api.logDecision).toHaveBeenCalled());
+
+    // The post's next action queues while the restore's row is in flight.
+    const next = queueEventAudit(qc, moderatorApi.apiUrl, 'event-1', async (earlierRecorded) => earlierRecorded);
+    finishRestoreRow();
+    expect(await next).toBe(false);
   });
 });
 
