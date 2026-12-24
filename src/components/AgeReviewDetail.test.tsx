@@ -210,6 +210,17 @@ describe('AgeReviewDetail', () => {
     expect(tokensFor(moderatorApi, 'updateAgeReviewCase')).toEqual([MOD_TOKEN]);
   });
 
+  it('offers Restrict Account on a reported case, beside Begin Review, so restricting is one click', async () => {
+    renderDetail(makeCase({ state: 'open_reported' }));
+
+    expect(screen.getByRole('button', { name: 'Begin Review' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Restrict Account' }));
+
+    await waitFor(() => {
+      expect(updateAgeReviewCase).toHaveBeenCalledWith('case-1', { state: 'restricted_pending_user_response', expected_version: 0 });
+    });
+  });
+
   it('toasts when relay or bulk enforcement fails even if Keycast succeeds', async () => {
     updateAgeReviewCase.mockResolvedValue({
       success: false,

@@ -500,7 +500,9 @@ export function AgeReviewDetail({ caseData: c }: Props) {
                     Begin Review
                   </Button>
                 )}
-                {c.state === 'under_moderator_review' && (
+                {/* A reported case can be restricted straight away; Begin
+                    Review is for a case that needs a look first. */}
+                {(c.state === 'open_reported' || c.state === 'under_moderator_review') && (
                   <Button
                     size="sm"
                     variant="outline"

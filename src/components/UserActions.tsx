@@ -5,6 +5,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useToast } from '@/hooks/useToast';
 import { useAdminApi, type ModeratorApi } from '@/hooks/useAdminApi';
 import { useAgeReviewGuardRedirect } from '@/hooks/useAgeReviewGuardRedirect';
+import { UnderageRestrictPanel } from '@/components/UnderageRestrictPanel';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { UNDERAGE_REPORT_CATEGORY } from '@/lib/constants';
 import { suspendBannedEventReads, useBannedEventApiUrl } from '@/lib/bannedEventKey';
@@ -27,8 +28,7 @@ import { SuspensionDurationDialog } from './SuspensionDurationDialog';
 import { SuspensionEndLine } from './SuspensionEndLine';
 import { UnbanSuspensionDialog } from './UnbanSuspensionDialog';
 import { unbanAuditFailedToast, unbanOutcomeToast } from '@/lib/unbanOutcomeToast';
-import { useNavigate } from 'react-router-dom';
-import { UserX, UserCheck, ShieldAlert, Trash2, Pause, Play, ArrowRight, CalendarClock } from 'lucide-react';
+import { UserX, UserCheck, ShieldAlert, Trash2, Pause, Play, CalendarClock } from 'lucide-react';
 
 // Approved wording; BulkDeleteByKind keeps its own dialog-specific variant on purpose.
 const LOST_TRACK_TITLE = 'Lost track of the bulk action';
@@ -194,7 +194,6 @@ export function UserActions({
   // enqueue, bounded by the bulk jobs started in one pane session, so pruning
   // is not worth the extra state.
   const listJobIds = useRef(new Set<string>());
-  const navigate = useNavigate();
 
   // An under-16 report must be worked through the Age Review flow, not the
   // generic Suspend/Unsuspend (which would enforce without advancing the case).
@@ -749,20 +748,17 @@ export function UserActions({
         </>
       ) : (
         <>
-          {/* The underage hand-off comes first (F18): Age Review owns that
+          {/* The underage case controls come first (F18): Age Review owns that
               account's suspension, so it gets no end line or Change end date
-              here even when it is suspended. */}
+              here even when it is suspended. Restrict runs through the case,
+              so the case, content age-restriction, deadline and message to the
+              person stay in sync. */}
           {isUnderageReport ? !undoOnly && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button variant="outline" className="border-blue-500 text-blue-600 hover:bg-blue-50"
-                  onClick={() => navigate(`/age-review?pubkey=${encodeURIComponent(pubkey)}`)} disabled={anyPending}>
-                  <ArrowRight className="h-4 w-4 mr-1" />
-                  Handle in Age Review
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent><p>This account was reported as under 16. Account and content enforcement run through the Age Review flow so the case, content age-restriction, and deadline stay in sync.</p></TooltipContent>
-            </Tooltip>
+            <UnderageRestrictPanel
+              pubkey={pubkey}
+              disabled={anyPending}
+              onRestricted={() => onActionComplete?.({ ...accountTarget, accountStatusChanged: true, action: 'suspend' })}
+            />
           ) : isSuspended === true ? (
             <>
               <SuspensionEndLine pubkey={pubkey} />
