@@ -316,7 +316,7 @@ describe('sexual quarantine watcher integration', () => {
     const actualReplay = replay.replayAdultReports;
     vi.spyOn(replay, 'replayAdultReports').mockImplementation((storage, url, ingest) => actualReplay(storage, url, ingest, 10));
     vi.spyOn(relayProfile, 'queryRelay').mockResolvedValue({ success: true, events: [event] });
-    vi.spyOn(f.watcher as unknown as { connect(): void }, 'connect').mockImplementation(() => {});
+    vi.spyOn(f.watcher as unknown as { connectToRelay(): void }, 'connectToRelay').mockImplementation(() => {});
     (f.watcher as unknown as { running: boolean }).running = true;
     await f.watcher.alarm();
     expect(await f.durable.get('sexual-replay-window')).toBeDefined();
@@ -522,7 +522,7 @@ describe('sexual quarantine watcher integration', () => {
     await f.durable.put('sexual-jobs-exist', true);
     await f.durable.put(`sexual-job:${ID}`, true);
     vi.spyOn(SexualQuarantine.prototype, 'tick').mockRejectedValue(new Error('storage unavailable'));
-    const connect = vi.spyOn(f.watcher as unknown as { connect(): void }, 'connect').mockImplementation(() => {});
+    const connect = vi.spyOn(f.watcher as unknown as { connectToRelay(): void }, 'connectToRelay').mockImplementation(() => {});
     (f.watcher as unknown as { running: boolean }).running = true;
     await expect(f.watcher.alarm()).resolves.toBeUndefined();
     expect(connect).toHaveBeenCalled();
@@ -536,7 +536,7 @@ describe('sexual quarantine watcher integration', () => {
     const order: string[] = [];
     vi.spyOn(SexualQuarantine.prototype, 'tick').mockImplementation(async () => { order.push('tick'); });
     vi.spyOn(replay, 'replayAdultReports').mockImplementation(async () => { order.push('replay'); });
-    vi.spyOn(f.watcher as unknown as { connect(): void }, 'connect').mockImplementation(() => { order.push('connect'); });
+    vi.spyOn(f.watcher as unknown as { connectToRelay(): void }, 'connectToRelay').mockImplementation(() => { order.push('connect'); });
     (f.watcher as unknown as { running: boolean }).running = true;
     await f.watcher.alarm();
     expect(order).toEqual(['connect', 'tick', 'replay']);
@@ -559,7 +559,7 @@ describe('sexual quarantine watcher integration', () => {
       const actualReplay = replay.replayAdultReports;
       vi.spyOn(replay, 'replayAdultReports').mockImplementation((storage, url, ingest) => actualReplay(storage, url, ingest, 300));
       vi.spyOn(relayProfile, 'queryRelay').mockResolvedValue({ success: true, events: [normal, stopped] });
-      vi.spyOn(f.watcher as unknown as { connect(): void }, 'connect').mockImplementation(() => {});
+      vi.spyOn(f.watcher as unknown as { connectToRelay(): void }, 'connectToRelay').mockImplementation(() => {});
       const processed = vi.spyOn(f.watcher as unknown as { processAutoHide(e: ReportEvent): Promise<void> }, 'processAutoHide').mockResolvedValue();
       (f.watcher as unknown as { running: boolean }).running = true;
       await f.watcher.alarm();
@@ -579,7 +579,7 @@ describe('sexual quarantine watcher integration', () => {
     const actualReplay = replay.replayAdultReports;
     vi.spyOn(replay, 'replayAdultReports').mockImplementation((storage, url, ingest) => actualReplay(storage, url, ingest, 300));
     vi.spyOn(relayProfile, 'queryRelay').mockResolvedValue({ success: true, events: [first, second] });
-    vi.spyOn(f.watcher as unknown as { connect(): void }, 'connect').mockImplementation(() => {});
+    vi.spyOn(f.watcher as unknown as { connectToRelay(): void }, 'connectToRelay').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const watcher = f.watcher as unknown as { running: boolean };
     const processed = vi.spyOn(f.watcher as unknown as { processAutoHide(e: ReportEvent): Promise<void> }, 'processAutoHide')
@@ -601,7 +601,7 @@ describe('sexual quarantine watcher integration', () => {
     const actualReplay = replay.replayAdultReports;
     vi.spyOn(replay, 'replayAdultReports').mockImplementation((storage, url, ingest) => actualReplay(storage, url, ingest, 300));
     vi.spyOn(relayProfile, 'queryRelay').mockResolvedValue({ success: true, events: [first, second] });
-    vi.spyOn(f.watcher as unknown as { connect(): void }, 'connect').mockImplementation(() => {});
+    vi.spyOn(f.watcher as unknown as { connectToRelay(): void }, 'connectToRelay').mockImplementation(() => {});
     // While the first report is processed, a stop at 180 and a start at 195
     // land; no connect has consumed that stop yet.
     const processed = vi.spyOn(f.watcher as unknown as { processAutoHide(e: ReportEvent): Promise<void> }, 'processAutoHide')

@@ -1036,7 +1036,7 @@ describe('catch-up when the listener connects', () => {
     relay.sockets[0].open();
     // A reconnect replaces the socket before the first plan runs. The new
     // socket is live but has not opened through the watcher, so it has no plan.
-    (w.watcher as unknown as { connect(): void }).connect();
+    (w.watcher as unknown as { connectToRelay(): void }).connectToRelay();
     const replacement = relay.sockets[1];
     replacement.readyState = FakeSocket.OPEN;
     release();
@@ -1249,7 +1249,7 @@ describe('catch-up when the listener connects', () => {
     const old = relay.live!;
     // The new socket's REQ is never acknowledged.
     relay.liveReply = 'none';
-    (w.watcher as unknown as { connect(): void }).connect();
+    (w.watcher as unknown as { connectToRelay(): void }).connectToRelay();
     await settle(w.pending);
     expect(relay.live!.socket).not.toBe(old.socket);
     const stale = nowSec() - 500;
@@ -1565,7 +1565,7 @@ describe('catch-up when the listener connects', () => {
     await w.post('/start');
     await settle(w.pending);
     const stale = relay.live!.socket;
-    (w.watcher as unknown as { connect(): void }).connect();
+    (w.watcher as unknown as { connectToRelay(): void }).connectToRelay();
     await settle(w.pending);
     const tracked = relay.live!.socket;
     expect(tracked).not.toBe(stale);
@@ -1598,7 +1598,7 @@ describe('catch-up when the listener connects', () => {
     await w.post('/start');
     await settle(w.pending);
     const stale = relay.live!;
-    (w.watcher as unknown as { connect(): void }).connect();
+    (w.watcher as unknown as { connectToRelay(): void }).connectToRelay();
     await settle(w.pending);
     const target = hex(0x7302);
     const report = minorsReport(target, nowSec());
@@ -1615,7 +1615,7 @@ describe('catch-up when the listener connects', () => {
     await w.post('/start');
     await settle(w.pending);
     const stale = relay.live!;
-    (w.watcher as unknown as { connect(): void }).connect();
+    (w.watcher as unknown as { connectToRelay(): void }).connectToRelay();
     await settle(w.pending);
     const tracked = relay.live!.socket;
     stale.socket.emit('message', { data: JSON.stringify(['CLOSED', stale.subId, 'error: late']) });

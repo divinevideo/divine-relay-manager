@@ -83,7 +83,7 @@ vi.mock('@/hooks/useUserStats', () => ({
 }));
 
 vi.mock('@/hooks/useAgeReviewGuardRedirect', () => ({
-  useAgeReviewGuardRedirect: () => ({ redirectIfGuarded: () => false }),
+  useAgeReviewGuardRedirect: () => () => false,
 }));
 
 const status = vi.hoisted(() => ({ value: {} as ModerationStatus }));

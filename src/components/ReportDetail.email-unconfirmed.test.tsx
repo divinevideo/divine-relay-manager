@@ -165,7 +165,7 @@ describe('ReportDetail email-not-confirmed chip', () => {
     renderDetail([REPORT, OTHER_REPORT]);
     await waitFor(() => expect(getAccountStatus).toHaveBeenCalledWith(REPORTED_PUBKEY));
     // Reported user plus two reporters: all three lookups have settled.
-    expect((await screen.findAllByText('Keycast active')).length).toBe(3);
+    await waitFor(() => expect(screen.getAllByText('Keycast active')).toHaveLength(3));
     expect(screen.queryByText(CHIP)).not.toBeInTheDocument();
   });
 });

@@ -2079,12 +2079,13 @@ describe('UserActions unban prompt', () => {
     renderWithProvider(<UserActions pubkey={PUBKEY} isBanned isSuspended />, client());
     clickUnban();
     const dialog = screen.getByRole('dialog');
-    expect(await within(dialog).findByLabelText('Keep suspended with no end date')).toBeChecked();
+    // The options render before the first timer read settles; wait for its default.
+    await waitFor(() => expect(within(dialog).getByLabelText('Keep suspended with no end date')).toBeChecked());
     await confirmUnban();
     await waitFor(() => expect(api.unbanPubkey).toHaveBeenCalledWith(PUBKEY, 'open_ended', null));
 
     expect(await within(dialog).findByText('The suspension changed after this was opened. Check the options below and confirm again.')).toBeInTheDocument();
-    expect(await within(dialog).findByLabelText(`Resume until ${formatSuspensionEnd(endsAt)}`)).toBeChecked();
+    await waitFor(() => expect(within(dialog).getByLabelText(`Resume until ${formatSuspensionEnd(endsAt)}`)).toBeChecked());
     expect(api.listTimedSuspensions).toHaveBeenCalledTimes(2);
     expect(toast).not.toHaveBeenCalled();
 

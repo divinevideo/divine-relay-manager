@@ -1554,7 +1554,7 @@ describe('ReportWatcher', () => {
       await watcher.fetch(new Request('https://do/start', { method: 'POST' }));
       await vi.advanceTimersByTimeAsync(0);
       const old = getLastMockWebSocket()!;
-      (watcher as unknown as { connect(): void }).connect();
+      (watcher as unknown as { connectToRelay(): void }).connectToRelay();
       await vi.advanceTimersByTimeAsync(0);
       const tracked = getLastMockWebSocket()!;
       const reqs = (ws: MockWebSocket) => ws.send.mock.calls.filter(([data]) => String(data).startsWith('["REQ"')).length;
@@ -1591,7 +1591,7 @@ describe('ReportWatcher', () => {
       await vi.advanceTimersByTimeAsync(0);
       const old = getLastMockWebSocket()!;
       await vi.advanceTimersByTimeAsync(30_000);
-      (watcher as unknown as { connect(): void }).connect();
+      (watcher as unknown as { connectToRelay(): void }).connectToRelay();
       await vi.advanceTimersByTimeAsync(0);
       const tracked = getLastMockWebSocket()!;
       expect(tracked).not.toBe(old);
@@ -1608,7 +1608,7 @@ describe('ReportWatcher', () => {
       await watcher.fetch(new Request('https://do/start', { method: 'POST' }));
       await vi.advanceTimersByTimeAsync(0);
       const old = getLastMockWebSocket()!;
-      (watcher as unknown as { connect(): void }).connect();
+      (watcher as unknown as { connectToRelay(): void }).connectToRelay();
       await vi.advanceTimersByTimeAsync(0);
       const tracked = getLastMockWebSocket()!;
       await vi.advanceTimersByTimeAsync(10_000);
@@ -3798,7 +3798,7 @@ describe('ReportWatcher', () => {
       // A closed socket is not a live listener; the alarm reconnects but must not stamp.
       metaBinds.length = 0;
       internals.ws = { readyState: WebSocket.CLOSED };
-      vi.spyOn(w as unknown as { connect(): void }, 'connect').mockImplementation(() => {});
+      vi.spyOn(w as unknown as { connectToRelay(): void }, 'connectToRelay').mockImplementation(() => {});
       await w.alarm();
       expect(metaBinds).toHaveLength(0);
     });

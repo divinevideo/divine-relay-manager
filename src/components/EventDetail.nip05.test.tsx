@@ -21,7 +21,7 @@ vi.mock('@/hooks/useAuthor', () => ({
 }));
 vi.mock('@/hooks/useUserStats', () => ({ useUserStats: () => ({ data: undefined, isLoading: false }) }));
 vi.mock('@/hooks/useAgeReviewGuardRedirect', () => ({
-  useAgeReviewGuardRedirect: () => ({ redirectIfGuarded: () => false }),
+  useAgeReviewGuardRedirect: () => () => false,
 }));
 vi.mock('@/hooks/useModerationStatus', async () => {
   const { moderationStatusMock } = await import('@/test/moderationStatusMock');
