@@ -1343,6 +1343,28 @@ export async function getDecisions(
   return data.decisions || [];
 }
 
+// A message sent to an account, as the worker's account-notices route returns it.
+// Redeclared here: the frontend does not import worker code. `state` may gain values
+// the UI has not seen, so the list renders an unknown one raw.
+export type AccountNotice = {
+  id: number;
+  kind: 'ACCOUNT_SUSPENDED' | 'ACCOUNT_SUSPENSION_CHANGED' | 'ACCOUNT_RESTORED' | 'ACCOUNT_BANNED';
+  source: 'moderator' | 'timer';
+  state: 'sent' | 'failed' | 'unconfirmed';
+  createdAt: string;
+  stateAt: string;
+};
+
+// Get the messages sent to an account, newest first
+export async function getAccountNotices(apiUrl: string, pubkey: string): Promise<AccountNotice[]> {
+  const data = await apiRequest<{ success: boolean; notices: AccountNotice[] }>(
+    apiUrl,
+    `/api/account-notices/${pubkey}`,
+    'GET'
+  );
+  return data.notices || [];
+}
+
 // Get all decisions (for building resolved targets list)
 export async function getAllDecisions(
   apiUrl: string,
