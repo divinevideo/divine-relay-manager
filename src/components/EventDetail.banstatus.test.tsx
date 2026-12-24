@@ -38,7 +38,7 @@ vi.mock('@/hooks/useNostr', () => ({ useNostr: () => ({ nostr: { query: vi.fn().
 vi.mock('@/hooks/useAuthor', () => ({ useAuthor: () => ({ data: undefined, isLoading: false }) }));
 vi.mock('@/hooks/useUserStats', () => ({ useUserStats: () => ({ data: undefined, isLoading: false }) }));
 vi.mock('@/hooks/useAgeReviewGuardRedirect', () => ({
-  useAgeReviewGuardRedirect: () => ({ redirectIfGuarded: () => false }),
+  useAgeReviewGuardRedirect: () => () => false,
 }));
 
 const modStatus = vi.hoisted(() => ({
