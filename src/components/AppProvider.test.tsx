@@ -8,6 +8,7 @@ import { AppProvider } from '@/components/AppProvider';
 import { useAppContext } from '@/hooks/useAppContext';
 import type { AppConfig } from '@/contexts/AppContext';
 import * as environments from '@/lib/environments';
+import * as sameOriginApi from '@/lib/sameOriginApi';
 
 // A deployed build: the defaults point at real, remote infrastructure.
 const deployedDefaults: AppConfig = {
@@ -228,5 +229,28 @@ describe('AppProvider stale local address reset', () => {
       expect(screen.getByTestId('api')).toHaveTextContent('https://api-staging.example.com');
       expect(localStorage.setItem).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('AppProvider on the admin UI hostname', () => {
+  beforeEach(() => {
+    renders = 0;
+    vi.mocked(localStorage.getItem).mockClear();
+    vi.mocked(localStorage.setItem).mockClear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('hands every caller the same-origin API address, and leaves the saved one alone', () => {
+    vi.spyOn(sameOriginApi, 'resolveApiUrl').mockImplementation((url) =>
+      url === deployedDefaults.apiUrl ? 'https://ui.example.com' : url);
+    storeConfig(deployedDefaults);
+
+    renderProvider(deployedDefaults);
+
+    expect(screen.getByTestId('api')).toHaveTextContent('https://ui.example.com');
+    expect(storedWrites()).toEqual([]);
   });
 });

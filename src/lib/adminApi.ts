@@ -30,6 +30,7 @@ import type {
 import type { SuspensionMessage } from "../../shared/suspension-message";
 import { readPreviewFailure, type PreviewFailure, type SuspensionPreviewAnswer } from '../../shared/suspension-preview';
 import { handleLoginRefusal, isModeratorLoginRequired } from "./moderatorLoginRequired";
+import { isSameOriginApi } from "./sameOriginApi";
 import type {
   SuspendedAccountRequest,
   SuspendedAccountResponse,
@@ -83,13 +84,17 @@ export const viewSuspendedPost = (apiUrl: string, body: SuspendedEventRequest, o
 export const viewSuspendedAccount = (apiUrl: string, body: SuspendedAccountRequest, opts?: LoginOpts) =>
   apiRequest<SuspendedAccountResponse>(apiUrl, '/api/suspended-content/account', 'POST', body, { ...opts, prompt: false });
 
-// Build headers with CF Access service token for cross-origin API requests.
-// The service token authenticates the frontend to CF Access policies on api-relay-* domains.
-export function getApiHeaders(contentType = 'application/json'): Record<string, string> {
+// Headers for an admin API request to `apiUrl`. A cross-origin call carries the
+// CF Access service token, which authenticates the frontend to the Access
+// policies on the api-relay-* hostnames. A same-origin call, on the admin UI's
+// own hostname, is authenticated by the moderator's own Access session, so it
+// carries no shared credential at all.
+export function getApiHeaders(apiUrl: string, contentType = 'application/json'): Record<string, string> {
   const headers: Record<string, string> = {};
   if (contentType) {
     headers['Content-Type'] = contentType;
   }
+  if (isSameOriginApi(apiUrl)) return headers;
   if (import.meta.env.VITE_CF_ACCESS_CLIENT_ID) {
     headers['CF-Access-Client-Id'] = import.meta.env.VITE_CF_ACCESS_CLIENT_ID;
   }
@@ -240,6 +245,35 @@ async function readJsonBounded<T>(response: Response, label: string, mutates: bo
   }
 }
 
+/** ApiError code for a same-origin request whose Access session has expired. */
+export const SESSION_EXPIRED_CODE = 'access_session_expired';
+const SESSION_EXPIRED_MESSAGE = 'Your sign-in has expired. Reload the page to sign in again.';
+
+// On the UI's own origin, an expired Access session answers with a redirect to
+// the Access login, which fetch cannot follow cross-origin. Admin API requests
+// there stop at the redirect, and sameOriginSessionCheck says what happened.
+// Access refused the request before the Worker saw it, so nothing it asked
+// for was applied.
+function withSameOriginRedirect(url: string, init: RequestInit): RequestInit {
+  return isSameOriginApi(url) ? { ...init, redirect: 'manual' } : init;
+}
+
+function sameOriginSessionCheck(url: string, response: Response): Response {
+  if (isSameOriginApi(url) && response.type === 'opaqueredirect') {
+    throw new ApiError(SESSION_EXPIRED_MESSAGE, 401, response.statusText, SESSION_EXPIRED_CODE);
+  }
+  return response;
+}
+
+/**
+ * fetch for an admin API request made outside apiRequest. On the admin UI's
+ * own origin it does not follow redirects, and throws an ApiError with
+ * SESSION_EXPIRED_CODE when Access redirects the request to sign in.
+ */
+export async function fetchAdminApi(url: string, init: RequestInit = {}): Promise<Response> {
+  return sameOriginSessionCheck(url, await fetch(url, withSameOriginRedirect(url, init)));
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
@@ -247,11 +281,13 @@ async function fetchWithTimeout(
   opts: { mutates: boolean; timeoutMs?: number },
 ): Promise<Response> {
   const timeoutMs = opts.timeoutMs ?? API_TIMEOUT_MS;
+  let response: Response;
   try {
-    return await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    response = await fetch(url, withSameOriginRedirect(url, { ...init, signal: AbortSignal.timeout(timeoutMs) }));
   } catch (err) {
     throw asTimeoutApiError(err, label, opts.mutates, timeoutMs);
   }
+  return sameOriginSessionCheck(url, response);
 }
 
 async function apiRequest<T>(
@@ -273,7 +309,7 @@ async function apiRequest<T>(
   const timeoutMs = opts?.timeoutMs ?? API_TIMEOUT_MS;
   const response = await fetchWithTimeout(`${apiUrl}${endpoint}`, {
     method,
-    headers: { ...getApiHeaders(), ...loginHeader(opts?.loginToken) },
+    headers: { ...getApiHeaders(apiUrl), ...loginHeader(opts?.loginToken) },
     body: body ? JSON.stringify(body) : undefined,
   }, label, { mutates, timeoutMs });
 
@@ -382,7 +418,7 @@ async function postRelayRpc<T = unknown>(
   const timeoutMs = opts?.timeoutMs ?? API_TIMEOUT_MS;
   const response = await fetchWithTimeout(`${apiUrl}/api/relay-rpc`, {
     method: 'POST',
-    headers: { ...getApiHeaders(), ...loginHeader(opts?.loginToken) },
+    headers: { ...getApiHeaders(apiUrl), ...loginHeader(opts?.loginToken) },
     body: JSON.stringify(body),
   }, label, { mutates, timeoutMs });
 
@@ -1239,7 +1275,7 @@ export async function moderateMedia(
 export async function readMediaStatus(apiUrl: string, sha256: string): Promise<MediaStatus | null> {
   const response = await fetchWithTimeout(`${apiUrl}/api/check-result/${sha256}`, {
     method: 'GET',
-    headers: getApiHeaders(),
+    headers: getApiHeaders(apiUrl),
   }, 'Media status check', { mutates: false });
 
   if (!response.ok) {
@@ -1619,7 +1655,7 @@ export async function getClassifierData(apiUrl: string, sha256: string): Promise
   try {
     const response = await fetchWithTimeout(`${apiUrl}/api/check-classifier/${sha256}`, {
       method: 'GET',
-      headers: getApiHeaders(),
+      headers: getApiHeaders(apiUrl),
     }, 'Classifier data', { mutates: false });
 
     if (!response.ok) {
@@ -1706,7 +1742,7 @@ export async function getAIDetectionResult(apiUrl: string, eventId: string): Pro
   try {
     const response = await fetchWithTimeout(`${apiUrl}/api/realness/jobs/${eventId}`, {
       method: 'GET',
-      headers: { ...getApiHeaders(''), 'Accept': 'application/json' },
+      headers: { ...getApiHeaders(apiUrl, ''), 'Accept': 'application/json' },
     }, 'AI detection result', { mutates: false });
 
     if (!response.ok) {
@@ -1735,7 +1771,7 @@ export async function submitAIDetection(
   try {
     const response = await fetchWithTimeout(`${apiUrl}/api/realness/analyze`, {
       method: 'POST',
-      headers: { ...getApiHeaders(), ...loginHeader(opts?.loginToken) },
+      headers: { ...getApiHeaders(apiUrl), ...loginHeader(opts?.loginToken) },
       body: JSON.stringify({
         videoUrl,
         mediaHash: sha256,

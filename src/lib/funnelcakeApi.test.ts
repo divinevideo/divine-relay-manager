@@ -83,3 +83,23 @@ describe('fetchFunnelcakeUser', () => {
     expect(result).toBeNull();
   });
 });
+
+// On the admin UI's own origin an expired Access session answers with a
+// redirect to the Access login. These reads fall back to the relay, so they
+// stop at the redirect and answer null rather than chasing it cross-origin.
+describe('on the admin UI origin with an expired Access session', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['fetchFunnelcakeEvent', () => fetchFunnelcakeEvent(window.location.origin, 'a'.repeat(64))],
+    ['fetchFunnelcakeUser', () => fetchFunnelcakeUser(window.location.origin, 'b'.repeat(64))],
+  ])('%s answers null without following the redirect', async (_name, call) => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      { type: 'opaqueredirect', ok: false, status: 0, statusText: '', headers: new Headers() } as Response,
+    );
+    expect(await call()).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ redirect: 'manual' }));
+  });
+});

@@ -39,6 +39,43 @@ function varOf(tomlPath: string, name: string): string | undefined {
   return undefined;
 }
 
+// The top-level `routes` patterns.
+function routesOf(tomlPath: string): string[] {
+  const text = readFileSync(join(HERE, '..', tomlPath), 'utf8');
+  const block = /^routes\s*=\s*\[([\s\S]*?)^\]/m.exec(text);
+  if (!block) return [];
+  return [...block[1].matchAll(/pattern\s*=\s*"([^"]+)"/g)].map((m) => m[1]);
+}
+
+// The admin UI's Access application, read from the login redirect for
+// relay.admin.divine.video. It identifies the application, not a person.
+const UI_AUD = '2d9f10ee33db581d94ddeb903bb588c4484414f90632c7c7469e4ac30e8c09ce';
+
+// The admin UI calls this Worker on its own hostname, so each moderator's own
+// Access session authenticates the call. The Worker must be routed there and
+// accept that application's tokens, or the UI can't reach the API.
+describe.each([
+  ['wrangler.prod.toml', ['relay.admin.divine.video/api/*', 'relay.admin.divine.video/media/*'], undefined],
+  ['wrangler.staging.toml', ['relay.admin.divine.video/staging-api/*'], '/staging-api'],
+])('%s on the admin UI hostname', (tomlPath, uiRoutes, prefix) => {
+  it('is routed on the UI hostname', () => {
+    expect(routesOf(tomlPath)).toEqual(expect.arrayContaining(uiRoutes));
+  });
+
+  it('keeps its API hostname route', () => {
+    expect(routesOf(tomlPath).some((r) => r.startsWith('api-relay-'))).toBe(true);
+  });
+
+  it('accepts the admin UI Access application', () => {
+    expect(varOf(tomlPath, 'UI_ACCESS_AUD')).toBe(UI_AUD);
+  });
+
+  it('names the UI hostname and the prefix it is routed under', () => {
+    expect(varOf(tomlPath, 'UI_HOSTNAME')).toBe('relay.admin.divine.video');
+    expect(varOf(tomlPath, 'UI_API_PATH_PREFIX')).toBe(prefix);
+  });
+});
+
 describe.each(['wrangler.staging.toml', 'wrangler.prod.toml'])('%s', (tomlPath) => {
   it('sets the Access team domain as a bare hostname', () => {
     expect(varOf(tomlPath, 'ACCESS_TEAM_DOMAIN')).toBe('divinevideo.cloudflareaccess.com');

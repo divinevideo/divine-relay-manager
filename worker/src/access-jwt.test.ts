@@ -13,6 +13,20 @@ afterEach(() => {
 });
 
 describe('verifyAccessJwt', () => {
+  it('reports which of the accepted audiences the token matched', async () => {
+    const signer = await makeAccessJwtSigner();
+    const token = await signer.sign({ payload: { aud: ['aud-ui'] } });
+    const claims = await verifyAccessJwt(token, { ...config, audience: [AUDIENCE, 'aud-ui'] }, signer.fetchFn);
+    expect(claims?.matchedAudience).toBe('aud-ui');
+  });
+
+  it('prefers the earliest accepted audience when the token carries several', async () => {
+    const signer = await makeAccessJwtSigner();
+    const token = await signer.sign({ payload: { aud: [AUDIENCE, 'aud-ui'] } });
+    const claims = await verifyAccessJwt(token, { ...config, audience: ['aud-ui', AUDIENCE] }, signer.fetchFn);
+    expect(claims?.matchedAudience).toBe('aud-ui');
+  });
+
   it('returns the verified claims for a valid token', async () => {
     const signer = await makeAccessJwtSigner();
     const timeout = vi.spyOn(AbortSignal, 'timeout');

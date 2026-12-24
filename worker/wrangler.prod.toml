@@ -7,7 +7,11 @@ compatibility_date = "2024-12-01"
 
 # Production API route
 routes = [
-  { pattern = "api-relay-prod.divine.video/*", zone_name = "divine.video" }
+  { pattern = "api-relay-prod.divine.video/*", zone_name = "divine.video" },
+  # The admin UI reaches the API from its own origin, so each moderator's
+  # Access session authenticates the call (UI_ACCESS_AUD below).
+  { pattern = "relay.admin.divine.video/api/*", zone_name = "divine.video" },
+  { pattern = "relay.admin.divine.video/media/*", zone_name = "divine.video" },
 ]
 
 # NOSTR_NSEC is bound via secrets store (shared across workers)
@@ -175,6 +179,11 @@ CONSENT_ACCESS_TEAM_DOMAIN = "divinevideo.cloudflareaccess.com"
 ACCESS_TEAM_DOMAIN = "divinevideo.cloudflareaccess.com"
 # The "Relay Admin API (Production)" Access application.
 API_ACCESS_AUD = "cf3c51bfe55ececec3d55129fad9a66b4e00b9fccb31834c241ffbdfbe082fc4"
+# The admin UI's own Access application (relay.admin.divine.video). The UI calls
+# this Worker on that hostname, where Access issues each moderator a token
+# for this application; verifyAdminAccess accepts it alongside API_ACCESS_AUD.
+UI_ACCESS_AUD = "2d9f10ee33db581d94ddeb903bb588c4484414f90632c7c7469e4ac30e8c09ce"
+UI_HOSTNAME = "relay.admin.divine.video"
 
 # D1 Database for moderation decision log (production)
 [[d1_databases]]

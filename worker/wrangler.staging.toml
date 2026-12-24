@@ -7,7 +7,11 @@ compatibility_date = "2024-12-01"
 
 # Staging API route
 routes = [
-  { pattern = "api-relay-staging.divine.video/*", zone_name = "divine.video" }
+  { pattern = "api-relay-staging.divine.video/*", zone_name = "divine.video" },
+  # The admin UI reaches the API from its own origin, so each moderator's
+  # Access session authenticates the call (UI_ACCESS_AUD below).
+  # Staging is served under /staging-api there, so one UI origin can reach both.
+  { pattern = "relay.admin.divine.video/staging-api/*", zone_name = "divine.video" },
 ]
 
 # NOSTR_NSEC is bound via secrets store (shared across workers)
@@ -172,6 +176,13 @@ CONSENT_ACCESS_TEAM_DOMAIN = "divinevideo.cloudflareaccess.com"
 ACCESS_TEAM_DOMAIN = "divinevideo.cloudflareaccess.com"
 # The "Relay Admin API (Staging)" Access application.
 API_ACCESS_AUD = "6c95c40fc09819dfda2435b5dc4b096500bdd3da497b67ea06bb344c9d265c0a"
+# The admin UI's own Access application (relay.admin.divine.video). The UI calls
+# this Worker on that hostname, where Access issues each moderator a token
+# for this application; verifyAdminAccess accepts it alongside API_ACCESS_AUD.
+UI_ACCESS_AUD = "2d9f10ee33db581d94ddeb903bb588c4484414f90632c7c7469e4ac30e8c09ce"
+UI_HOSTNAME = "relay.admin.divine.video"
+# Dropped from the path on UI_HOSTNAME before routing.
+UI_API_PATH_PREFIX = "/staging-api"
 
 # D1 Database for moderation decision log (staging)
 [[d1_databases]]
