@@ -209,7 +209,7 @@ export interface VersionPair {
 // address grouping, or version actions taken in between would still handle
 // items. Earlier is safe: a version decision written in the gap stops counting
 // and its report shows as new again. Set it to the deploy day when this ships.
-export const VERSION_DECISIONS_COUNT_BEFORE = 1_798_070_400; // 2026-12-24T00:00:00Z
+export const VERSION_DECISIONS_COUNT_BEFORE = 1_797_984_000; // 2026-12-23T00:00:00Z
 
 export function countsForList(at: number | null): boolean {
   return at === null || at < VERSION_DECISIONS_COUNT_BEFORE;

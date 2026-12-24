@@ -187,6 +187,13 @@ const vrow = (id: string, action: string, at: number | null) => row(action, at, 
 const pair = (v: string) => ({ groupKey: AKEY, versionKey: `event:${v}` });
 
 describe('address handling', () => {
+  // The cutoff must not be later than the deploy that ships it, and no
+  // deploy can come before the commit that sets it. A cutoff in the future
+  // would let version actions taken after the deploy still handle items.
+  it('keeps the version-decision cutoff from being in the future', () => {
+    expect(VERSION_DECISIONS_COUNT_BEFORE).toBeLessThanOrEqual(Math.floor(Date.now() / 1000));
+  });
+
   it('handlingByTarget keys a decision on a list address', () => {
     expect(handlingByTarget([arow('reviewed', 100)], []).get(AKEY)?.handledAt).toBe(100);
   });
