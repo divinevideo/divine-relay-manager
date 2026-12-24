@@ -1,0 +1,84 @@
+// ABOUTME: Tests what the shared age-review case update tells the moderator about the person's message.
+// ABOUTME: The rest of the update's behaviour is pinned through AgeReviewDetail's suites, which use this hook.
+
+import { act, renderHook, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import type { ReactNode } from 'react';
+import { withAsModerator } from '@/test/adminApiMock';
+import type { AgeReviewCase, AgeReviewEnforcement } from '../../shared/age-review';
+import { useAgeReviewCaseUpdate } from './useAgeReviewCaseUpdate';
+
+const updateAgeReviewCase = vi.fn();
+const toast = vi.fn();
+const moderatorApi = withAsModerator({ updateAgeReviewCase });
+
+vi.mock('@/hooks/useAdminApi', () => ({
+  useApiUrl: () => 'https://api.test.divine.video',
+  useAdminApi: () => moderatorApi,
+}));
+vi.mock('@/hooks/useCurrentUser', () => ({
+  useCurrentUser: () => ({ user: undefined, users: [], getModeratorToken: () => 'token' }),
+}));
+vi.mock('@/hooks/useToast', () => ({ useToast: () => ({ toast }) }));
+
+const reviewCase = {
+  id: 'case-1',
+  pubkey: 'a'.repeat(64),
+  state: 'open_reported',
+  suspected_age_band: 'age_13_15',
+  version: 2,
+} as AgeReviewCase;
+
+function wrapper({ children }: { children: ReactNode }) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+}
+
+const allOk: AgeReviewEnforcement = { relay: 'ok', bulk: 'ok', keycast: 'ok' };
+
+async function restrictWith(enforcement: AgeReviewEnforcement) {
+  updateAgeReviewCase.mockResolvedValue({
+    success: true,
+    enforcementComplete: true,
+    case: { ...reviewCase, state: 'restricted_pending_user_response', version: 3 },
+    enforcement,
+  });
+  const { result } = renderHook(() => useAgeReviewCaseUpdate(reviewCase), { wrapper });
+  act(() => { result.current.mutate({ state: 'restricted_pending_user_response' }); });
+  await waitFor(() => expect(result.current.isSuccess).toBe(true));
+}
+
+describe('useAgeReviewCaseUpdate', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('sends the case version with the update', async () => {
+    await restrictWith({ ...allOk, notice: 'ok' });
+    expect(updateAgeReviewCase).toHaveBeenCalledWith('case-1', { state: 'restricted_pending_user_response', expected_version: 2 });
+  });
+
+  it('says the account is restricted and the message was sent', async () => {
+    await restrictWith({ ...allOk, notice: 'ok' });
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Account restricted',
+      description: expect.stringContaining('Message sent'),
+    }));
+  });
+
+  it('says when the message to the person was not confirmed', async () => {
+    await restrictWith({ ...allOk, notice: 'failed' });
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      description: expect.stringContaining('The message to the person was not confirmed'),
+    }));
+  });
+
+  it('adds the message line to the Keycast-not-applicable toast rather than replacing it', async () => {
+    await restrictWith({ ...allOk, keycast: 'not_applicable', notice: 'failed' });
+    expect(toast).toHaveBeenCalledTimes(1);
+    const [{ description }] = toast.mock.calls[0];
+    expect(description).toContain('no Divine login');
+    expect(description).toContain('The message to the person was not confirmed');
+  });
+});
