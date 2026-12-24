@@ -22,7 +22,7 @@ import {
   type AgeReviewEnv,
 } from './age-review';
 import type { AgeReviewCase, MinorReviewResponseDeadline } from '../../shared/age-review';
-import { deriveResponseClock, FUNNEL_ZENDESK_QUERIES, toUtcIso } from '../../shared/age-review';
+import { DEADLINE_DAYS, deriveResponseClock, FUNNEL_ZENDESK_QUERIES, toUtcIso } from '../../shared/age-review';
 import { suspendUser, unsuspendUser, banUser, clearVerifiedMinor, createMinorAccount } from './keycast-client';
 import { suspendPubkey, unsuspendPubkey, banPubkey } from './nip86';
 import { runBulkModeration } from './bulk-moderate';
@@ -4823,5 +4823,159 @@ describe('ageReviewActiveGuard — non-canonical pubkey', () => {
   it('proceeds when not failing closed', async () => {
     const response = await ageReviewActiveGuard('NOT_CANONICAL_HEX', envWithDb, CORS, 'err');
     expect(response).toBeNull();
+  });
+});
+
+describe('restricting a case', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  // A database holding one case that records each statement's SQL and binds,
+  // so a test can read what the transition's compare-and-swap wrote.
+  function recordingDb(reviewCase: AgeReviewCase) {
+    const statements: { sql: string; binds: unknown[] }[] = [];
+    const db = {
+      prepare: vi.fn().mockImplementation((sql: string) => ({
+        bind: vi.fn().mockImplementation((...binds: unknown[]) => {
+          statements.push({ sql, binds });
+          return {
+            all: vi.fn().mockResolvedValue({ results: [reviewCase] }),
+            first: vi.fn().mockResolvedValue(sql.includes('WHERE id = ?') ? reviewCase : null),
+            run: vi.fn().mockResolvedValue({ meta: { changes: 1 } }),
+          };
+        }),
+      })),
+    };
+    const casUpdate = () => {
+      const update = statements.find((s) => s.sql.startsWith('UPDATE age_review_cases SET') && s.sql.includes('version = version + 1'));
+      if (!update) throw new Error('no compare-and-swap update was run');
+      return update;
+    };
+    // The value bound to `deadline_at = ?`, or undefined when the update leaves it alone.
+    const boundDeadline = (): string | undefined => {
+      const { sql, binds } = casUpdate();
+      const setClause = sql.slice('UPDATE age_review_cases SET '.length, sql.indexOf(' WHERE id = ?'));
+      const columns = setClause.split(', ');
+      let bindIndex = 0;
+      for (const column of columns) {
+        if (!column.includes('?')) continue;
+        if (column === 'deadline_at = ?') return binds[bindIndex] as string;
+        bindIndex += 1;
+      }
+      return undefined;
+    };
+    return { db, boundDeadline };
+  }
+
+  const patch = (body: Record<string, unknown>) => new Request('https://api.test/api/age-review/cases/case-1', {
+    method: 'PATCH',
+    body: JSON.stringify(body),
+  });
+
+  beforeEach(() => {
+    vi.mocked(suspendPubkey).mockClear();
+    vi.mocked(suspendUser).mockClear();
+    vi.mocked(runBulkModeration).mockClear();
+  });
+
+  it('restricts straight from open_reported and runs every enforcement leg', async () => {
+    const reviewCase = makeCase({ state: 'open_reported' });
+    const { db } = recordingDb(reviewCase);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined);
+    expect(res.status).toBe(200);
+    expect(suspendPubkey).toHaveBeenCalledOnce();
+    expect(suspendUser).toHaveBeenCalledOnce();
+    expect(runBulkModeration).toHaveBeenCalledWith(expect.anything(), reviewCase.pubkey, 'age-restrict-all', expect.any(String));
+  });
+
+  it('restarts the deadline at DEADLINE_DAYS when a case enters a restricted state', async () => {
+    const { db, boundDeadline } = recordingDb(makeCase({
+      state: 'open_reported',
+      deadline_at: new Date(Date.now() + 2 * DAY_MS).toISOString(),
+    }));
+    await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined);
+    const deadline = boundDeadline();
+    expect(deadline).toBeDefined();
+    expect(Math.abs(Date.parse(deadline!) - (Date.now() + DEADLINE_DAYS * DAY_MS))).toBeLessThan(5000);
+  });
+
+  it('restarts the deadline when a reviewed case is restricted again', async () => {
+    const { db, boundDeadline } = recordingDb(makeCase({
+      state: 'under_moderator_review',
+      deadline_at: new Date(Date.now() - DAY_MS).toISOString(),
+    }));
+    await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_support_email' }), 'case-1', makeEnv(db), corsHeaders, undefined);
+    const deadline = boundDeadline();
+    expect(deadline).toBeDefined();
+    expect(Math.abs(Date.parse(deadline!) - (Date.now() + DEADLINE_DAYS * DAY_MS))).toBeLessThan(5000);
+  });
+
+  it('keeps the deadline when moving between restricted states', async () => {
+    const { db, boundDeadline } = recordingDb(makeCase({
+      state: 'restricted_pending_user_response',
+      deadline_at: new Date(Date.now() + 3 * DAY_MS).toISOString(),
+    }));
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_support_email' }), 'case-1', makeEnv(db), corsHeaders, undefined);
+    expect(res.status).toBe(200);
+    expect(boundDeadline()).toBeUndefined();
+  });
+
+  it('keeps a paused clock paused when restricting', async () => {
+    const { db, boundDeadline } = recordingDb(makeCase({
+      state: 'under_moderator_review',
+      clock_paused: 1,
+      clock_paused_at: new Date(Date.now() - DAY_MS).toISOString(),
+      remaining_days_when_paused: 4,
+    }));
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined);
+    expect(res.status).toBe(200);
+    expect(boundDeadline()).toBeUndefined();
+  });
+
+  it('DMs the person once when the case enters a restricted state', async () => {
+    const reviewCase = makeCase({ state: 'open_reported' });
+    const { db } = recordingDb(reviewCase);
+    const send = vi.fn().mockResolvedValue(true);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    const body = await res.json() as { success: boolean; enforcement: { notice?: string } };
+    expect(res.status).toBe(200);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledWith(reviewCase.pubkey, { reason: 'other', note: expect.stringContaining('under 16') });
+    expect(body.enforcement.notice).toBe('ok');
+  });
+
+  it('reports a notice that throws as failed without failing the restriction', async () => {
+    const { db } = recordingDb(makeCase({ state: 'open_reported' }));
+    const send = vi.fn().mockRejectedValue(new Error('moderation-service down'));
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    const body = await res.json() as { success: boolean; enforcementComplete: boolean; enforcement: { notice?: string } };
+    expect(res.status).toBe(200);
+    expect(body.success).toBe(true);
+    expect(body.enforcementComplete).toBe(true);
+    expect(body.enforcement.notice).toBe('failed');
+  });
+
+  it('reports an unconfirmed notice as failed without failing the restriction', async () => {
+    const { db } = recordingDb(makeCase({ state: 'open_reported' }));
+    const send = vi.fn().mockResolvedValue(false);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    const body = await res.json() as { success: boolean; enforcement: { notice?: string } };
+    expect(res.status).toBe(200);
+    expect(body.enforcement.notice).toBe('failed');
+  });
+
+  it('sends no DM on clear, deny or a move between restricted states', async () => {
+    const cases: [AgeReviewCase['state'], Record<string, unknown>][] = [
+      ['under_moderator_review', { state: 'cleared', resolution: 'not_minor' }],
+      ['under_moderator_review', { state: 'denied_closed' }],
+      ['restricted_pending_user_response', { state: 'restricted_pending_support_email' }],
+    ];
+    for (const [state, body] of cases) {
+      const { db } = recordingDb(makeCase({ state }));
+      const send = vi.fn().mockResolvedValue(true);
+      const res = await handleUpdateAgeReviewCase(patch(body), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+      const json = await res.json() as { enforcement?: { notice?: string } };
+      expect(send).not.toHaveBeenCalled();
+      expect(json.enforcement?.notice).toBe('not_attempted');
+    }
   });
 });

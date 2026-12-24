@@ -56,6 +56,7 @@ import {
   TERMINAL_STATES,
   getDaysRemaining,
   isAccountRestrictedAgeReviewState,
+  restrictionStateForBand,
   type AgeReviewCase,
   type AgeReviewState,
   type AgeBand,
@@ -86,16 +87,6 @@ const BAND_LABELS: Record<AgeBand, string> = {
   age_13_15: "Age 13–15",
   age_16_plus_claimed: "16+ (Claimed)",
 };
-
-function getRestrictionStateForBand(band: AgeBand): AgeReviewState {
-  switch (band) {
-    case 'under_13':
-    case 'age_16_plus_claimed':
-      return 'restricted_pending_support_email';
-    case 'age_13_15':
-      return 'restricted_pending_user_response';
-  }
-}
 
 function stateColor(state: AgeReviewState): string {
   if (state === 'cleared') return 'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-400';
@@ -779,7 +770,7 @@ export function AgeReviewDetail({ caseData: c }: Props) {
                     className="h-7 text-xs"
                     disabled={updateCase.isPending}
                     onClick={() => updateCase.mutate({
-                      state: getRestrictionStateForBand(c.suspected_age_band),
+                      state: restrictionStateForBand(c.suspected_age_band),
                     })}
                   >
                     <AlertTriangle className="h-3 w-3 mr-1" />

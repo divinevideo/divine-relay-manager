@@ -194,7 +194,7 @@ export function deriveResponseClock(
 }
 
 export const VALID_TRANSITIONS: Record<AgeReviewState, readonly AgeReviewState[]> = {
-  open_reported: ['under_moderator_review', 'cleared', 'denied_closed'],
+  open_reported: ['under_moderator_review', 'restricted_pending_user_response', 'restricted_pending_support_email', 'cleared', 'denied_closed'],
   under_moderator_review: ['restricted_pending_user_response', 'restricted_pending_support_email', 'needs_follow_up', 'cleared', 'denied_closed'],
   restricted_pending_user_response: ['restricted_pending_parental_consent', 'restricted_pending_support_email', 'submitted_for_review', 'needs_follow_up', 'cleared', 'denied_closed'],
   restricted_pending_parental_consent: ['submitted_for_review', 'needs_follow_up', 'cleared', 'denied_closed'],
@@ -204,6 +204,20 @@ export const VALID_TRANSITIONS: Record<AgeReviewState, readonly AgeReviewState[]
   cleared: [],
   denied_closed: [],
 };
+
+/** The restricted state a moderator's Restrict enters for a band: a 13-15 account is
+ * asked to respond in the app; an under-13 or claimed 16+ account goes to support. */
+export function restrictionStateForBand(
+  band: AgeBand,
+): 'restricted_pending_user_response' | 'restricted_pending_support_email' {
+  switch (band) {
+    case 'under_13':
+    case 'age_16_plus_claimed':
+      return 'restricted_pending_support_email';
+    case 'age_13_15':
+      return 'restricted_pending_user_response';
+  }
+}
 
 export const RESOLUTION_TYPES = [
   'support_email_only',
@@ -317,6 +331,10 @@ export interface AgeReviewEnforcement {
   bulkFailures?: string[];
   keycast: EnforcementLegStatus;
   keycastError?: string;
+  /** The message telling the person their account is restricted and what to do. 'ok' only when
+   * moderation-service confirmed it was sent. Not an enforcement leg: it never makes
+   * enforcementComplete false. Optional so payloads from an older worker still type-check. */
+  notice?: EnforcementLegStatus;
   /** Keycast verified_minor clear on revoke/deny (issue #147). Optional so
    * payloads from an older worker still type-check. */
   keycastMinorClear?: EnforcementLegStatus;
