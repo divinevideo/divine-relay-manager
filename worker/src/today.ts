@@ -3,7 +3,7 @@
 import { publicBrief, readSnapshot, todayKeys, type Snapshot, type Brief, type Today } from '../../shared/today';
 import { readObligations } from './today-obligations';
 import { readTodayReports } from './today-reports';
-import { tickTodayAlerts, listTodayAlerts } from './today-alerts';
+import { tickTodayAlerts, alertsForSnapshot } from './today-alerts';
 
 type TodayEnv = {
   DB?: D1Database;
@@ -24,7 +24,7 @@ function destinations(env: TodayEnv) {
     : {};
 }
 
-export async function collectToday(env: TodayEnv, check: WatcherCheck | null, checkedAt: number): Promise<void> {
+export async function collectToday(env: TodayEnv, check: WatcherCheck | null, checkedAt: number, readAt = Date.now()): Promise<void> {
   const db = env.DB;
   if (!db) return;
   const status = check?.status;
@@ -32,9 +32,11 @@ export async function collectToday(env: TodayEnv, check: WatcherCheck | null, ch
     : status.running && status.connected ? 'connected' : 'disconnected';
   // A recent heartbeat can precede a completed restart catch-up. An
   // incomplete inventory must never clear an existing report incident.
+  // Keep the earliest observation for ordering and freshness. The
+  // heartbeat and deadlines need the actual read clock after catch-up.
   const [obligations, reports] = await Promise.all([
-    readObligations(db, checkedAt),
-    watcher === 'connected' && check?.caughtUp === true ? readTodayReports(env, checkedAt) : null,
+    readObligations(db, readAt),
+    watcher === 'connected' && check?.caughtUp === true ? readTodayReports(env, readAt) : null,
   ]);
   const snapshot = readSnapshot({ checkedAt, watcher, metrics: { ...obligations, ...reports, quarantine: check?.quarantine } });
   if (!snapshot) return;
@@ -77,14 +79,9 @@ export async function readToday(env: TodayEnv, now: number): Promise<Today> {
   const config = destinations(env);
   const brief = await readBrief(env.DB, now);
   let alerts: Today['alerts'] = null;
-  if (env.DB && !brief.stale) {
+  if (env.DB && !brief.stale && brief.checkedAt !== null) {
     try {
-      const items = await listTodayAlerts(env.DB);
-      // The counts can survive an interrupted alert pass. Only use alert
-      // records if that exact pass finished and is still the current one.
-      const ready = await env.DB.prepare('SELECT 1 FROM today_snapshot WHERE checked_at=? AND alerts_ready=1')
-        .bind(brief.checkedAt).first();
-      if (ready) alerts = items;
+      alerts = await alertsForSnapshot(env.DB, brief.checkedAt);
     } catch {
       // Alert storage unavailable. The inventory is still useful.
     }

@@ -32,14 +32,27 @@ async function hasStore(db: D1Database): Promise<boolean> {
   return Boolean(await db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='today_alerts'").first());
 }
 
-export async function listTodayAlerts(db: D1Database): Promise<TodayAlert[]> {
-  // Only the scheduler initializes the store. A read must never create state.
-  if (!await hasStore(db)) return [];
-  return (await db.prepare(`
+function openAlerts(db: D1Database): D1PreparedStatement {
+  return db.prepare(`
     SELECT id, signal, item_count AS count, opened_at AS openedAt, acknowledged_at AS acknowledgedAt,
            primary_state AS "primary", backup_state AS backup
     FROM today_alerts WHERE item_count > 0 ORDER BY opened_at, signal
-  `).all<TodayAlert>()).results;
+  `);
+}
+
+export async function listTodayAlerts(db: D1Database): Promise<TodayAlert[]> {
+  if (!await hasStore(db)) return [];
+  return (await openAlerts(db).all<TodayAlert>()).results;
+}
+
+// Both statements must see the same D1 snapshot. A pass that completes
+// while the page is loading cannot lend its ready flag to older incidents.
+export async function alertsForSnapshot(db: D1Database, checkedAt: number): Promise<TodayAlert[] | null> {
+  const [ready, incidents] = await db.batch([
+    db.prepare('SELECT 1 FROM today_snapshot WHERE singleton=1 AND checked_at=? AND alerts_ready=1').bind(checkedAt),
+    openAlerts(db),
+  ]);
+  return ready.results.length ? incidents.results as TodayAlert[] : null;
 }
 
 /** The caller supplies the verified moderator identity, never an actor from the request body. */

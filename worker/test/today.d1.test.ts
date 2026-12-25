@@ -5,7 +5,7 @@ import { ensureSchema } from '../src/db';
 import { ensureBulkJobsTable } from '../src/bulk-moderate';
 import { ensureZendeskTable } from '../src/zendesk-sync';
 import { metaStatement } from '../src/report-index';
-import { acknowledgeTodayAlert, listTodayAlerts, tickTodayAlerts } from '../src/today-alerts';
+import { acknowledgeTodayAlert, alertsForSnapshot, listTodayAlerts, tickTodayAlerts } from '../src/today-alerts';
 import worker from '../src/index';
 import { partialEnv } from '../src/test-helpers/partial-env';
 
@@ -72,8 +72,18 @@ describe('scheduled briefing', () => {
     await collectToday({ DB }, { status, quarantine, caughtUp: false }, now + 1);
     expect((await readBrief(DB, now + 2)).metrics.reports).toBeNull();
     expect(await listTodayAlerts(DB)).toContainEqual(expect.objectContaining({ signal: 'urgent' }));
-    await collectToday({ DB }, { status, quarantine, caughtUp: true }, now + 3);
-    expect((await readBrief(DB, now + 4)).metrics.reports?.count).toBe(0);
+    const previous = await readBrief(DB, now + 2);
+    // A slow catch-up can span several healthy heartbeats. It must not
+    // invalidate the next read or make earlier observations look newer.
+    const readAt = now + 90_000;
+    await metaStatement(DB, 'watcher_last_alive_at', Math.floor(readAt / 1000)).run();
+    await collectToday({ DB }, { status, quarantine, caughtUp: true }, now + 3, readAt);
+    const fresh = await readBrief(DB, readAt);
+    expect(fresh.checkedAt).toBe(now + 3);
+    expect(fresh.metrics.reports?.count).toBe(0);
+    // A scheduler pass finished between the two steps of an admin read.
+    expect(await alertsForSnapshot(DB, previous.checkedAt!)).toBeNull();
+    expect(await alertsForSnapshot(DB, fresh.checkedAt!)).toEqual([]);
     expect(await listTodayAlerts(DB)).toEqual([]);
     const stopped = { running: false, connected: false, deliberatelyStoppedAt: now };
     const env = { DB, TODAY_ALERTS_ENABLED: 'true', SLACK_WEBHOOK_URL: 'https://example.invalid/' };
