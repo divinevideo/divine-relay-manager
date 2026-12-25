@@ -162,13 +162,13 @@ async function deliver(env: AlertEnv, channel: Channel, now: number): Promise<vo
 
   // Claim before I/O. If the Worker dies before recording the result, the next
   // tick can retry after the lease. Webhook delivery is at least once.
-  const backupDue = channel === 'backup'
+  const backupDue = channel === 'backup' && env.SLACK_WEBHOOK_URL
     ? "AND (primary_state IN ('failed','unconfigured') OR backup_attempt IS NOT NULL OR opened_at <= ?)"
     : '';
   // A successful post only pauses reminders for this channel. Keep
   // the same incident id and the original escalation deadline.
   const args = [now, now, now - ACK_WINDOW_MS, now - RETRY_MS];
-  if (channel === 'backup') args.push(now - ESCALATE_MS);
+  if (backupDue) args.push(now - ESCALATE_MS);
   const { results } = await env.DB.prepare(`
     UPDATE today_alerts SET ${attempt} = ?, ${state} = 'pending'
     WHERE ${active} AND (${state} != 'sent' OR ${attempt} <= ?)

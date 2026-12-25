@@ -58,6 +58,13 @@ describe('Today escalation', () => {
     expect(send).toHaveBeenCalledTimes(2);
   });
 
+  it('escalates on removing the primary without losing the original delivery', async () => {
+    await tickTodayAlerts(env(), { urgent: 1 }, now);
+    await tickTodayAlerts({ ...env(), SLACK_WEBHOOK_URL: undefined }, { urgent: 1 }, now + 5 * minute);
+    expect(send.mock.calls.map(([url]) => url)).toEqual([primary, backup]);
+    expect(await listTodayAlerts(db)).toContainEqual(expect.objectContaining({ primary: 'sent', backup: 'sent' }));
+  });
+
   it('reminds each channel after four hours of silence and stops on acknowledgment', async () => {
     await tickTodayAlerts(env(), { urgent: 1 }, now);
     await tickTodayAlerts(env(), { urgent: 1 }, now + 15 * minute);

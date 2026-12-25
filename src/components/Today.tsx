@@ -191,6 +191,7 @@ export function TodayPage({ apiUrl }: { apiUrl: string }) {
       {!brief.stale && unavailable > 0 && <p role="alert">{unavailable} counts unavailable. Check those sources manually.</p>}
       {(!data?.delivery?.primary || !data?.delivery?.backup) && <p className="font-semibold">Alert coverage incomplete · Primary {data?.delivery?.primary ? 'configured' : 'unconfirmed'} · Backup {data?.delivery?.backup ? 'configured' : 'unconfirmed'}</p>}
       {!data?.alerts && <p>Alert history unavailable.</p>}
+      {!brief.metrics.reports && <p role="alert">Report coverage incomplete. New priority alerts may be missing. Check Reports and Pending review directly.</p>}
       <p>Review signals without a target manually. They count here but do not page. Check Coop for private reviews and Zendesk for appeals. Live queue totals for those services are unknown.</p>
     </div>}
     {!brief.stale && Array.isArray(data?.alerts) && <IncidentList apiUrl={apiUrl} alerts={data.alerts} />}

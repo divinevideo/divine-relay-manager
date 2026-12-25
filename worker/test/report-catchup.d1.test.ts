@@ -188,7 +188,8 @@ function makeState() {
   const ops = {
     // Copies, as Durable Object storage does: a caller mutating what it read
     // must not change what is stored.
-    get: async (key: string) => {
+    get: async (key: string | string[]) => {
+      if (Array.isArray(key)) return new Map(key.filter(k => data.has(k)).map(k => [k, structuredClone(data.get(k))]));
       const value = structuredClone(data.get(key));
       await onGet?.(key);
       return value;
@@ -728,7 +729,17 @@ describe('catch-up when the listener connects', () => {
     await w.post('/internal/report-catchup');
     expect(await coverage()).toMatchObject({ generation: null });
     relay.corpus = [a];
+    await DB.prepare(`CREATE TRIGGER fail_refs BEFORE INSERT ON report_index_refs
+      BEGIN SELECT RAISE(ABORT, 'interrupted refs'); END`).run();
+    try {
+      await w.post('/internal/report-catchup');
+      expect(await coverage()).toMatchObject({ generation: null });
+    } finally {
+      await DB.prepare('DROP TRIGGER fail_refs').run();
+    }
     await w.post('/internal/report-catchup');
+    expect(await DB.prepare('SELECT count(*) AS n FROM report_index_refs WHERE report_id=?')
+      .bind(a.id).first()).toEqual({ n: 1 });
     expect(await DB.prepare('SELECT first_seen_at, processed_at FROM report_arrivals WHERE report_id=?')
       .bind(a.id).first()).toEqual({ first_seen_at: marker.firstSeenAt, processed_at: marker.processedAt });
     expect(await coverage()).toMatchObject({ generation: expect.any(String) });
@@ -740,6 +751,46 @@ describe('catch-up when the listener connects', () => {
     await restarted.fetch(new Request('https://do/internal/report-catchup', { method: 'POST' }));
     await settle(w.pending);
     expect(bansFor(target)).toHaveLength(1);
+  });
+
+  it('honors incomplete and completed markers in individual, batch and retry paths', async () => {
+    const now = nowSec();
+    const firstSeenAt = now - REPORT_PROCESSING_GRACE_SECONDS - 20;
+    const uncertain = minorsReport(hex(0xbf1), now - 70);
+    const plain = signed([['e', hex(0xbf2)], ['report', 'spam']], now - 60);
+    const lostResponse = minorsReport(hex(0xbf3), now - 50);
+    const w = await newWatcher();
+    const pending = { firstSeenAt, processedAt: null };
+    const done = { firstSeenAt, processedAt: firstSeenAt + 1 };
+    w.data.set('today-index-gap:' + uncertain.id, pending);
+    w.data.set('today-index-gap:' + plain.id, done);
+    w.data.set('today-index-gap:' + lostResponse.id, done);
+    await DB.batch([
+      DB.prepare('INSERT INTO report_arrivals (report_id, first_seen_at) VALUES (?, ?)').bind(lostResponse.id, firstSeenAt),
+      ...reportIndexRowStatements(DB, [lostResponse as SignedReport], 'live', firstSeenAt),
+    ]);
+    relay.corpus = [uncertain, plain, lostResponse];
+    w.data.set('report-catchup-windows', [{ since: now - 120, until: now - 30 }]);
+    const realQuery = relayProfile.queryRelay;
+    vi.spyOn(relayProfile, 'queryRelay').mockImplementation(async (filter, ...args) =>
+      'ids' in filter ? { success: false, byteBudgetReached: true, events: [lostResponse] }
+      : realQuery(filter, ...args));
+    await w.post('/start');
+    await settle(w.pending);
+    await w.post('/internal/report-catchup');
+    expect(bansFor(hex(0xbf1))).toHaveLength(0);
+    expect(bansFor(hex(0xbf3))).toHaveLength(0);
+    for (const report of [plain, lostResponse]) {
+      expect(await DB.prepare('SELECT first_seen_at, processed_at FROM report_arrivals WHERE report_id=?')
+        .bind(report.id).first()).toEqual({ first_seen_at: firstSeenAt, processed_at: firstSeenAt + 1 });
+      expect(w.data.has('today-index-gap:' + report.id)).toBe(false);
+    }
+    expect(w.data.has('today-index-gap:' + uncertain.id)).toBe(true);
+    await DB.prepare('INSERT INTO report_arrivals (report_id, first_seen_at) VALUES (?, ?)').bind(uncertain.id, firstSeenAt).run();
+    await w.post('/internal/report-catchup');
+    expect(await DB.prepare('SELECT retry_last_at, retry_attempts FROM report_arrivals WHERE report_id=?')
+      .bind(uncertain.id).first()).toMatchObject({ retry_last_at: expect.any(Number), retry_attempts: 0 });
+    expect(bansFor(hex(0xbf1))).toHaveLength(0);
   });
 
   it('alerts once when one pass auto-hides more than ten reports', async () => {
@@ -922,6 +973,11 @@ describe('catch-up when the listener connects', () => {
     expect(today.metrics.urgent).toBeNull();
     expect(today.alerts).toContainEqual(expect.objectContaining({ signal: 'urgent', count: 1 }));
     expect(w.data.has('today-incomplete-second:' + second)).toBe(true);
+    // Simulate a separately reviewed DO migration after independent
+    // reconciliation. Neither a tick nor an acknowledgment clears this.
+    expect(await (await w.post('/internal/report-catchup')).json()).toMatchObject({ intakeReady: false });
+    await w.storage.delete('today-incomplete-second:' + second);
+    expect(await (await w.post('/internal/report-catchup')).json()).toMatchObject({ intakeReady: true });
   }, 60_000);
 
   it('two flooded seconds in one window cost one pass and one alert', async () => {
