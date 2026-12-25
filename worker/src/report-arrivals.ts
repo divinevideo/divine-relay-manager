@@ -91,9 +91,8 @@ export async function markReportProcessed(db: D1Database, reportId: string, proc
 /**
  * Reports to retry: recorded at or before `seenBy`, never stamped processed,
  * tried fewer than REPORT_RETRY_MAX_ATTEMPTS times, and not tried since
- * `triedBy`. Untouched reports first, then the oldest attempt or deferral.
- * Otherwise a full page of deferred receipts can keep first place forever
- * without consuming a retry. Only read IDs here. The same
+ * `triedBy`. Ones tried least come first, then the oldest, so a report that
+ * keeps failing goes behind one not yet tried. Only read IDs here. The same
  * batch may still be running when one of these reports is erased.
  */
 export async function findUnprocessedReportIds(
@@ -105,7 +104,7 @@ export async function findUnprocessedReportIds(
   const { results } = await db.prepare(`SELECT report_id FROM report_arrivals
     WHERE processed_at IS NULL AND first_seen_at <= ?
       AND retry_attempts < ? AND (retry_last_at IS NULL OR retry_last_at <= ?)
-    ORDER BY retry_last_at IS NOT NULL, retry_last_at, retry_attempts, first_seen_at, report_id LIMIT ?`)
+    ORDER BY retry_attempts, first_seen_at LIMIT ?`)
     .bind(seenBy, REPORT_RETRY_MAX_ATTEMPTS, triedBy, limit)
     .all<{ report_id: string }>();
   return (results ?? []).map(row => row.report_id);

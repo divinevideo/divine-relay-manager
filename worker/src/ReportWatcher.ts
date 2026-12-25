@@ -36,7 +36,6 @@ import {
   type CatchUpSummary,
   type CatchUpWindow,
 } from './report-catchup';
-import { queryRelay } from './relay-profile';
 import { sendReportIndexAlert } from './report-index-alerts';
 import { type EventVisibilityOperation, type EventVisibilityResult } from './event-visibility';
 import { markHumanAction, markHumanReviewed } from './human-decision';
@@ -177,14 +176,6 @@ const DEFAULT_THRESHOLD_CATEGORIES = ['NS-sexualContent', 'NS-sexual-content', '
 // Reconnection settings
 const INITIAL_RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_DELAY_MS = 60000;
-type LiveReceipt = {
-  firstSeenAt: number;
-  processedAt: number | null;
-  ageDeferred?: boolean;
-  unstarted?: boolean;
-  alerted?: boolean;
-};
-const GAP_PREFIX = 'today-index-gap:';
 const RECONNECT_BACKOFF_MULTIPLIER = 2;
 
 // Alarm interval for connection health checks
@@ -236,7 +227,7 @@ export class ReportWatcher implements DurableObject {
   private ws: WebSocket | null = null;
   // Ephemeral generation for the two ends of a scheduled inventory read.
   private intakeGeneration: string | null = null;
-  private readonly unpersistedIndexGaps = new Map<string, LiveReceipt>();
+  private pendingCoverageGap = false;
   // True once the catch-up window for this connection is saved. Until then the
   // health alarm must not stamp watcher_last_alive_at: a stamp taken before the
   // window is saved would hide the gap from the next restart.
@@ -373,16 +364,16 @@ export class ReportWatcher implements DurableObject {
         // on both sides of the pass before Today can rely on its result.
         const socket = this.readyIntakeSocket();
         const summary = await this.runCatchUp();
-        const covered = summary.complete && await this.indexGapsReconciled().catch(() => false);
-        const intakeReady = !!socket && socket === this.readyIntakeSocket() && covered;
-        return Response.json({ ...summary, intakeReady, status: this.getStatus(),
-          generation: intakeReady ? this.intakeGeneration : null });
+        const partial = await this.hasCoverageGap().catch(() => true);
+        const stable = !!socket && socket === this.readyIntakeSocket() && summary.complete;
+        return Response.json({ ...summary, intakeReady: stable && !partial, partial, status: this.getStatus(),
+          generation: stable ? this.intakeGeneration : null });
       }
 
       if (path === '/internal/report-coverage' && request.method === 'GET') {
-        const covered = await this.indexGapsReconciled().catch(() => false);
-        return Response.json({ status: this.getStatus(),
-          generation: covered && this.readyIntakeSocket() ? this.intakeGeneration : null });
+        const partial = await this.hasCoverageGap().catch(() => true);
+        return Response.json({ status: this.getStatus(), partial,
+          generation: this.readyIntakeSocket() ? this.intakeGeneration : null });
       }
 
       if (path === '/config' && request.method === 'GET') {
@@ -914,6 +905,28 @@ export class ReportWatcher implements DurableObject {
     };
   }
 
+  // These markers affect inventory confidence only. A live write failure
+  // marks the whole UTC day so a prolonged outage needs one key per day.
+  private async noteCoverageGap(key: string): Promise<void> {
+    try {
+      await this.state.storage.put('today-incomplete-' + key, true);
+    } catch {
+      this.pendingCoverageGap = true;
+      console.error('[ReportWatcher] Could not persist Today coverage warning');
+    }
+  }
+
+  private async hasCoverageGap(): Promise<boolean> {
+    if (this.pendingCoverageGap) {
+      // Lost details require a wider reconciliation. Never replay reports.
+      this.pendingCoverageGap = false;
+      await this.noteCoverageGap('unknown');
+      return true;
+    }
+    const gaps = await this.state.storage.list({ prefix: 'today-incomplete-', limit: 1 });
+    return gaps.size !== 0 || this.pendingCoverageGap;
+  }
+
   // Both the heartbeat and the inventory depend on this connection.
   private readyIntakeSocket(): WebSocket | null {
     return this.running && this.catchUpPlannedForConnection && this.liveSubscriptionAcked
@@ -1177,15 +1190,11 @@ export class ReportWatcher implements DurableObject {
     this.autoActionedReportIds = autoActioned;
     const pass = (async (): Promise<CatchUpSummary> => {
       try {
-        // Recover completed live handlers before the restart walk checks
-        // which reports are new. A failed repair must not block intake.
-        await this.repairCompletedReceipts(db).catch(() => {
-          console.error('[ReportWatcher] Record-only receipt repair unavailable');
-        });
         const summary = await runPendingCatchUp({
           db,
           relayUrl: this.env.RELAY_URL,
           storage: this.state.storage,
+          noteCoverageGap: second => this.noteCoverageGap('second:' + second),
           claim: (id) => this.claimReport(id),
           unclaim: (id) => this.unclaimReport(id),
           canBatch: (report, handlerEnabled) => this.canBatchCatchUpReport(report, handlerEnabled),
@@ -1193,14 +1202,6 @@ export class ReportWatcher implements DurableObject {
             await this.handleReportBatch(reports, passDb);
           },
           handle: async (report, handlerEnabled, passDb) => {
-            // A restart can encounter the original before its repair batch,
-            // even if the separate exact-id query failed. A completed live
-            // handler needs its records only, never another moderation call.
-            const receipt = await this.indexGap(report.id);
-            if (receipt) {
-              await this.recoverOriginal(passDb, report, receipt);
-              return false;
-            }
             this.catchUpDb = passDb;
             try {
               await this.handleReportEvent(report, {
@@ -1466,23 +1467,6 @@ export class ReportWatcher implements DurableObject {
       console.log('[ReportWatcher] Report already claimed in this instance, skipping');
       return;
     }
-    const liveId = source === 'live' && this.env.DB && canonicalHex64(event.id);
-    if (liveId && this.env.DB) {
-      let receipt: LiveReceipt | undefined;
-      try {
-        receipt = await this.indexGap(liveId).catch(() => this.indexGap(liveId));
-      } catch {
-        // Do not let a failed preflight consume the live claim or assume
-        // that no earlier handler ran. Recheck in a storage transaction.
-        if (verifyEvent(event as NostrEvent)) await this.deferUnstarted(liveId, Math.floor(Date.now() / 1000));
-        this.unclaimReport(liveId);
-        return;
-      }
-      if (receipt) {
-        await this.recoverOriginal(this.env.DB, event as SignedReport, receipt);
-        return;
-      }
-    }
     this.lastEventAt = Date.now();
     this.eventsProcessed++;
 
@@ -1519,19 +1503,18 @@ export class ReportWatcher implements DurableObject {
     // compares this clock. Live by default; catch-up passes its own source, and
     // sideEffects:false makes this write the only thing done. replayAdultReports
     // does not record. A report no path has seen has no row, and a missing row
-    // falls back to created_at. A live write failure is non-critical when
-    // the fallback receipt is durable. Catch-up rethrows arrival/index
+    // falls back to created_at. Live writes are non-critical (logged, never
+    // allowed to stop auto-hide or age review); catch-up rethrows arrival/index
     // write errors so unrecorded reports remain pending for retry. Only a
     // verified event is recorded, since the relay does not vouch for the id.
     const db = this.activeDb;
     // Whether this report has an arrival row to stamp processed at the end. A
     // retry records again; INSERT OR IGNORE keeps the original rows.
     let recorded = false;
-    let liveGap: LiveReceipt | undefined;
     if (db) {
-      const now = Math.floor(Date.now() / 1000);
       try {
         if (verifyEvent(event as unknown as NostrEvent)) {
+          const now = Math.floor(Date.now() / 1000);
           // verifyEvent above only passes a signed event, so sig is present.
           const signed = { ...event, sig: event.sig as string };
           await this.recordVerifiedReports([signed], source, now, db);
@@ -1543,16 +1526,7 @@ export class ReportWatcher implements DurableObject {
           this.eventsProcessed -= 1;
           throw error;
         }
-        // A live receipt can fail independently of the socket heartbeat.
-        // Preserve timing for record-only repair. A null completion is
-        // deliberately ambiguous until the normal handler finishes.
-        liveGap = { firstSeenAt: now, processedAt: null };
-        if (!await this.saveIndexGap(event.id, liveGap)) {
-          // No action until at least one durable store has a receipt.
-          await this.deferUnstarted(event.id, now);
-          this.unclaimReport(event.id);
-          return;
-        }
+        await this.noteCoverageGap('live-' + new Date().toISOString().slice(0, 10));
       }
     }
 
@@ -1573,9 +1547,6 @@ export class ReportWatcher implements DurableObject {
       // A claim evicted meanwhile is not put back: that would grow the list
       // past its cap, and the retry already runs an unclaimed report.
       if (ageReviewDeferred) {
-        // The hide step has returned. This is a known, retryable intake
-        // deferral, distinct from an interruption at an unknown step.
-        if (liveGap) await this.saveIndexGap(event.id, { ...liveGap, ageDeferred: true });
         const reportId = canonicalHex64(event.id) ?? event.id;
         if (this.claimedReportIds.has(reportId)) this.claimedReportIds.set(reportId, 'retry');
         return;
@@ -1592,46 +1563,6 @@ export class ReportWatcher implements DurableObject {
     // whose age-review intake another report for the account was running.
     if (db && recorded) {
       await this.stampReportProcessed(db, canonicalHex64(event.id) ?? event.id);
-    } else if (liveGap) {
-      await this.saveIndexGap(event.id, { ...liveGap, processedAt: Math.floor(Date.now() / 1000) });
-    }
-  }
-
-  private async indexGap(id: string) {
-    const pending = this.unpersistedIndexGaps.get(id);
-    if (pending?.unstarted) {
-      await this.deferUnstarted(id, pending.firstSeenAt);
-      if (this.unpersistedIndexGaps.has(id)) throw new Error('Receipt check pending');
-    } else if (pending) return pending;
-    return this.state.storage.get<LiveReceipt>(GAP_PREFIX + id);
-  }
-
-  private async deferUnstarted(id: string, firstSeenAt: number) {
-    const pending = { firstSeenAt, processedAt: null, unstarted: true };
-    this.unpersistedIndexGaps.set(id, pending);
-    try {
-      // A previous write may have committed before its response was lost.
-      // Never replace a pre-existing or uncertain outcome with a retry.
-      await this.state.storage.transaction(async tx => {
-        const key = GAP_PREFIX + id;
-        if (!await tx.get(key)) await tx.put(key, pending);
-      });
-      if (this.unpersistedIndexGaps.get(id) === pending) this.unpersistedIndexGaps.delete(id);
-    } catch {
-      // The health alarm preserves the old heartbeat and retries persistence.
-      await sendReportIndexAlert(this.env, 'Live intake storage unavailable. Check the relay directly and reconcile the outage before relying on report counts.');
-    }
-  }
-
-  private async saveIndexGap(id: string, receipt: LiveReceipt): Promise<boolean> {
-    this.unpersistedIndexGaps.set(id, receipt);
-    try {
-      await this.state.storage.put(GAP_PREFIX + id, receipt);
-      if (this.unpersistedIndexGaps.get(id) === receipt) this.unpersistedIndexGaps.delete(id);
-      return true;
-    } catch {
-      console.error('[ReportWatcher] Failed to persist an index gap');
-      return false;
     }
   }
 
@@ -1684,7 +1615,7 @@ export class ReportWatcher implements DurableObject {
         await this.createAgeReviewCase(event, reportedPubkey, retry);
       } catch (error) {
         // A retry whose Keycast lookup timed out stays unprocessed for its next try.
-        if (retry || error instanceof KeycastLookupTimeoutError) throw error;
+        if (error instanceof KeycastLookupTimeoutError) throw error;
         console.error('[ReportWatcher] Age review case creation failed:', error);
       } finally {
         this.pendingAgeReviewPubkeys.delete(reportedPubkey);
@@ -1711,12 +1642,10 @@ export class ReportWatcher implements DurableObject {
 
   private async handleReportBatch(reports: readonly SignedReport[], db: D1Database): Promise<void> {
     const verified: SignedReport[] = [];
-    const markers = await this.state.storage.get<LiveReceipt>(reports.map(r => GAP_PREFIX + r.id));
     for (const report of reports) {
-      if (!verifyEvent(report as unknown as NostrEvent)) continue;
-      const receipt = this.unpersistedIndexGaps.get(report.id) ?? markers.get(GAP_PREFIX + report.id);
-      if (!receipt) verified.push({ ...report, sig: report.sig as string });
-      else await this.recoverOriginal(db, report, receipt);
+      if (verifyEvent(report as unknown as NostrEvent)) {
+        verified.push({ ...report, sig: report.sig as string });
+      }
     }
     // These need no auto-hide or age review (canBatchCatchUpReport), so they
     // are stamped processed as they are recorded.
@@ -1731,11 +1660,10 @@ export class ReportWatcher implements DurableObject {
    * and finishing its handler, or the stamp failed. A batch per call. Never
    * throws.
    *
-   * An ambiguous receipt is parked for human review and alerted separately.
-   * It goes to the back of the queue. A report whose handler is still
+   * Nothing can hold the batch back for good. A report whose handler is still
    * running is skipped, and the read fetches that many extra rows so the
    * batch stays full. Each try is counted before the handler runs, reports
-   * never tried or deferred go first, a report is tried again only after
+   * tried least go first, a report is tried again only after
    * REPORT_RETRY_BACKOFF_SECONDS, and after REPORT_RETRY_MAX_ATTEMPTS tries it
    * is given up and a person is alerted once (alertAbandonedReports).
    *
@@ -1775,21 +1703,6 @@ export class ReportWatcher implements DurableObject {
         // Count the attempt and read the current copy together. A parse failure
         // counts toward the cap. A report already stamped by a live handler
         // does not count or run.
-        // The normal retry cannot tell a lost D1 response from an
-        // interrupted handler. Only the separate receipt repair can.
-        const receipt = await this.indexGap(reportId);
-        const retryDeferred = receipt?.ageDeferred && await db.prepare(`
-          SELECT 1 FROM report_arrivals a JOIN report_index i ON i.report_id=a.report_id
-          WHERE a.report_id=? AND a.first_seen_at=? AND a.processed_at IS NULL
-            AND i.erased_at IS NULL AND i.hidden_reason IS NULL AND i.event_json IS NOT NULL
-        `).bind(reportId, receipt.firstSeenAt).first();
-        if (receipt && !retryDeferred) {
-          // Back off without consuming an attempt, otherwise a full page
-          // of ambiguous receipts could starve unrelated retries forever.
-          await db.prepare('UPDATE report_arrivals SET retry_last_at=? WHERE report_id=? AND processed_at IS NULL')
-            .bind(triedAt, reportId).run();
-          continue;
-        }
         const row = await markRetryAttempt(db, reportId, triedAt);
         if (!row) continue;
         tried += 1;
@@ -1801,10 +1714,7 @@ export class ReportWatcher implements DurableObject {
           return;
         }
         // A live copy may have started while the attempt was counted.
-        if (this.inFlightReportIds.has(reportId)) {
-          await refundRetryAttempt(db, reportId);
-          continue;
-        }
+        if (this.inFlightReportIds.has(reportId)) continue;
         const claim = this.claimedReportIds.get(reportId);
         if (claim === 'needs-stamp') {
           await this.stampReportProcessed(db, reportId);
@@ -1812,7 +1722,7 @@ export class ReportWatcher implements DurableObject {
         }
         // A normal handler already ran here. Only incomplete retry handlers
         // and reports this listener has never claimed can run again.
-        if (claim === 'handler' && !receipt?.ageDeferred) continue;
+        if (claim === 'handler') continue;
         const report = row.event_json === null ? null : JSON.parse(row.event_json) as SignedReport;
         if (!report || report.kind !== 1984 || canonicalHex64(report.id) !== reportId || !verifyEvent(report)) {
           // A missing, erased or invalid copy cannot authorize moderation.
@@ -1822,16 +1732,6 @@ export class ReportWatcher implements DurableObject {
         }
         this.claimReport(reportId, 'retry');
         const handlerEnabled = reportHandlerEnabled(report.created_at, stoppedPeriods);
-        if (receipt?.ageDeferred) {
-          // Keep the normal retry budget and timeout, but never run a
-          // completed hide again. Preserve the original arrival on repair.
-          if (handlerEnabled && await this.runReportSideEffects(report, reportCategory(report.tags),
-            null, report.tags.find(t => t[0] === 'p'), true)) continue;
-          const done = { firstSeenAt: receipt.firstSeenAt, processedAt: Math.floor(Date.now() / 1000) };
-          await this.saveIndexGap(reportId, done);
-          await this.restoreReceipt(db, report, done.firstSeenAt, done.processedAt);
-          continue;
-        }
         console.log('[ReportWatcher] Processing a report that was recorded but never processed');
         await this.handleReportEvent(report, { source: 'catchup', preClaimed: true, sideEffects: handlerEnabled, retry: true });
       } catch (error) {
@@ -1857,115 +1757,6 @@ export class ReportWatcher implements DurableObject {
     } catch (error) {
       console.error('[ReportWatcher] Could not alert about given-up reports:', error);
     }
-  }
-
-  // Live redelivery, restart walks and scheduled repairs must agree. Never
-  // replay a completed action or infer completion from an interrupted receipt.
-  private async recoverOriginal(db: D1Database, report: SignedReport, receipt: LiveReceipt) {
-    if (report.kind !== 1984 || !verifyEvent(report as NostrEvent)) return;
-    if (receipt.processedAt != null) {
-      await this.restoreReceipt(db, report, receipt.firstSeenAt, receipt.processedAt);
-    } else if (receipt.ageDeferred || receipt.unstarted) {
-      if (this.claimedReportIds.has(report.id)) this.claimedReportIds.set(report.id, 'retry');
-      await this.recordVerifiedReports([report], 'live', receipt.firstSeenAt, db);
-      // The normal retry queue now owns this untouched report. An age
-      // deferral instead keeps its marker to suppress the completed hide.
-      if (receipt.unstarted) await this.state.storage.delete(GAP_PREFIX + report.id);
-    }
-  }
-
-  // Re-fetch a small batch by exact id. No report body is copied to DO
-  // storage and no moderation handler is called by this repair.
-  private async repairCompletedReceipts(db: D1Database): Promise<void> {
-    const prefix = GAP_PREFIX;
-    // Rotate past unavailable originals so they cannot starve later repairs.
-    const cursor = 'today-repair-cursor';
-    const startAfter = await this.state.storage.get<string>(cursor);
-    const gaps = await this.state.storage.list<LiveReceipt>(
-      { prefix, limit: 10, ...(startAfter ? { startAfter } : {}) });
-    if (gaps.size === 10) await this.state.storage.put(cursor, [...gaps.keys()][9]);
-    else if (startAfter) await this.state.storage.delete(cursor);
-    // The existing report-index alarm is independent of optional Today
-    // delivery. Alert once for uncertain outcomes, retrying failed delivery.
-    const overdue = [...gaps].filter(([key, r]) => !r.alerted && r.processedAt == null
-      && !this.inFlightReportIds.has(key.slice(prefix.length))
-      && r.firstSeenAt <= Math.floor(Date.now() / 1000) - REPORT_PROCESSING_GRACE_SECONDS);
-    if (overdue.length && await sendReportIndexAlert(this.env,
-      `${overdue.length} live report receipts remain incomplete. Check intake and existing actions before any intervention.`)) {
-      await this.state.storage.transaction(async tx => {
-        for (const [key, old] of overdue) {
-          const current = await tx.get<LiveReceipt>(key);
-          if (current && current.firstSeenAt === old.firstSeenAt && current.processedAt == null) {
-            await tx.put(key, { ...current, alerted: true });
-          }
-        }
-      });
-    }
-    const ids: string[] = [];
-    const repair = async (id: string, event: NostrEvent) => {
-      const receipt = gaps.get(prefix + id);
-      if (!receipt || event?.id !== id) return;
-      await this.recoverOriginal(db, event as SignedReport, receipt);
-    };
-    // The original batch may have committed even though the live caller
-    // lost the response. Prefer a verified local copy in that case. Never
-    // fetch around an erasure, hidden copy or timing conflict.
-    for (const [key, receipt] of gaps) {
-      if (receipt.processedAt == null && !receipt.ageDeferred && !receipt.unstarted) continue;
-      const id = key.slice(prefix.length);
-      try {
-        const local = await db.prepare(`SELECT i.report_id, i.erased_at, i.hidden_reason, i.event_json,
-          a.first_seen_at, a.processed_at FROM (SELECT ? AS id) k
-          LEFT JOIN report_index i ON i.report_id=k.id LEFT JOIN report_arrivals a ON a.report_id=k.id`)
-          .bind(id).first<{report_id: string | null; erased_at: number | null; hidden_reason: string | null;
-            event_json: string | null; first_seen_at: number | null; processed_at: number | null}>();
-        if (!local || local.erased_at != null || local.hidden_reason != null
-            || (local.first_seen_at != null && local.first_seen_at !== receipt.firstSeenAt)
-            || (local.processed_at != null && local.processed_at !== receipt.processedAt)) continue;
-        if (!local.report_id) ids.push(id);
-        else if (local.event_json && !(receipt.ageDeferred && local.first_seen_at != null)) {
-          await repair(id, JSON.parse(local.event_json));
-        }
-      } catch {
-        console.error('[ReportWatcher] Local receipt repair incomplete');
-      }
-    }
-    if (!ids.length) return;
-    const result = await queryRelay({ kinds: [1984], ids, limit: ids.length }, this.env.RELAY_URL,
-      { timeoutMs: 3000, byteBudget: 1024 * 1024 });
-    // A budget stop can still supply verified originals. Each receipt is
-    // independently verifiable, so retire complete matches and retry the rest.
-    for (const candidate of (result.events ?? []).slice(0, ids.length)) {
-      try {
-        const event = candidate as NostrEvent;
-        if (ids.includes(event?.id)) await repair(event.id, event);
-      } catch {
-        console.error('[ReportWatcher] Receipt repair incomplete');
-      }
-    }
-  }
-
-  private async restoreReceipt(db: D1Database, report: SignedReport, firstSeenAt: number, processedAt: number) {
-    const results = await db.batch([
-      ...reportArrivalStatements(db, [report.id], firstSeenAt, processedAt),
-      db.prepare(`UPDATE report_arrivals SET processed_at=?
-        WHERE report_id=? AND first_seen_at=? AND processed_at IS NULL`).bind(processedAt, report.id, firstSeenAt),
-      ...reportIndexRowStatements(db, [report], 'live', firstSeenAt),
-      db.prepare(`SELECT 1 FROM report_arrivals WHERE report_id=? AND first_seen_at=? AND processed_at=?`)
-        .bind(report.id, firstSeenAt, processedAt),
-    ]);
-    // A conflicting record needs investigation. Failed reference writes
-    // also leave the marker in place so the next pass can finish them.
-    if (!results[results.length - 1].results.length) return;
-    await runStatements(db, reportIndexRefStatements(db, [report]));
-    await this.state.storage.delete(GAP_PREFIX + report.id);
-  }
-
-  private async indexGapsReconciled(): Promise<boolean> {
-    if (!this.env.DB || this.unpersistedIndexGaps.size) return false;
-    if ((await this.state.storage.list({ prefix: 'today-incomplete-second:', limit: 1 })).size) return false;
-    return (await this.state.storage.list({ prefix: GAP_PREFIX, limit: 1 })).size === 0
-      && this.unpersistedIndexGaps.size === 0;
   }
 
   private async recordVerifiedReports(
@@ -2620,7 +2411,6 @@ export class ReportWatcher implements DurableObject {
         this.schemaReady = true;
       } catch (error) {
         console.error('[ReportWatcher] Failed to ensure schema:', error);
-        if (retry) throw error;
         return;
       }
     }
@@ -2665,13 +2455,7 @@ export class ReportWatcher implements DurableObject {
     // advance it. Without EOSE the relay may be delivering nothing, and a stamp
     // would move the next catch-up window past reports filed meanwhile.
     // Non-critical, so its own try/catch.
-    // Preserve restart overlap until a failed live receipt is durable.
-    for (const [id, receipt] of [...this.unpersistedIndexGaps].slice(0, 10)) {
-      if (this.unpersistedIndexGaps.get(id) !== receipt) continue;
-      if (receipt.unstarted) await this.deferUnstarted(id, receipt.firstSeenAt);
-      else await this.saveIndexGap(id, receipt);
-    }
-    if (this.env.DB && this.readyIntakeSocket() && !this.unpersistedIndexGaps.size) {
+    if (this.env.DB && this.readyIntakeSocket()) {
       try {
         await metaStatement(this.env.DB, 'watcher_last_alive_at', Math.floor(Date.now() / 1000)).run();
       } catch (error) {

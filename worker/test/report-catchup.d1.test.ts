@@ -26,7 +26,6 @@ import { collectToday, readToday } from '../src/today';
 import { tickTodayAlerts } from '../src/today-alerts';
 import { metaStatement, reportIndexRowStatements, type SignedReport } from '../src/report-index';
 import {
-  findUnprocessedReportIds,
   REPORT_PROCESSING_GRACE_SECONDS,
   REPORT_RETRY_BACKOFF_SECONDS,
   REPORT_RETRY_BATCH_SIZE,
@@ -188,8 +187,7 @@ function makeState() {
   const ops = {
     // Copies, as Durable Object storage does: a caller mutating what it read
     // must not change what is stored.
-    get: async (key: string | string[]) => {
-      if (Array.isArray(key)) return new Map(key.filter(k => data.has(k)).map(k => [k, structuredClone(data.get(k))]));
+    get: async (key: string) => {
       const value = structuredClone(data.get(key));
       await onGet?.(key);
       return value;
@@ -716,197 +714,16 @@ describe('catch-up when the listener connects', () => {
 
     expect(await allRows(`SELECT report_id FROM report_arrivals WHERE report_id = '${a.id}'`)).toEqual([]);
     expect(bansFor(target)).toHaveLength(1);
-    // A live write failure must survive even a healthy connection. The
-    // inventory may trust this socket again only after reconciliation.
-    const coverage = async () => (await w.watcher.fetch(new Request('https://do/internal/report-coverage'))).json();
-    expect(await coverage()).toMatchObject({ generation: null });
-    const marker = w.data.get('today-index-gap:' + a.id) as { firstSeenAt: number; processedAt: number };
-    expect(marker.firstSeenAt).toBeGreaterThanOrEqual(now);
-    expect(marker.processedAt).toBeGreaterThanOrEqual(marker.firstSeenAt);
-    // An unavailable original cannot retire the marker. Retry the scheduled
-    // pass with the verified original, never replaying the handler.
-    relay.corpus = [];
-    await w.post('/internal/report-catchup');
-    expect(await coverage()).toMatchObject({ generation: null });
-    relay.corpus = [a];
-    await DB.prepare(`CREATE TRIGGER fail_refs BEFORE INSERT ON report_index_refs
-      BEGIN SELECT RAISE(ABORT, 'interrupted refs'); END`).run();
-    try {
-      await w.post('/internal/report-catchup');
-      expect(await coverage()).toMatchObject({ generation: null });
-    } finally {
-      await DB.prepare('DROP TRIGGER fail_refs').run();
-    }
-    await w.post('/internal/report-catchup');
-    expect(await DB.prepare('SELECT count(*) AS n FROM report_index_refs WHERE report_id=?')
-      .bind(a.id).first()).toEqual({ n: 1 });
-    expect(await DB.prepare('SELECT first_seen_at, processed_at FROM report_arrivals WHERE report_id=?')
-      .bind(a.id).first()).toEqual({ first_seen_at: marker.firstSeenAt, processed_at: marker.processedAt });
-    expect(await coverage()).toMatchObject({ generation: expect.any(String) });
-    const later = marker.processedAt + REPORT_PROCESSING_GRACE_SECONDS + 1;
-    expect(await findUnprocessedReportIds(DB, later, later, 10)).toEqual([]);
-    const restarted = new ReportWatcher(w.state, watcherEnv());
-    await w.state.blockConcurrencyWhile(async () => {});
-    await settle(w.pending);
-    await restarted.fetch(new Request('https://do/internal/report-catchup', { method: 'POST' }));
-    await settle(w.pending);
-    expect(bansFor(target)).toHaveLength(1);
-  });
-
-  it('honors incomplete and completed markers in individual, batch and retry paths', async () => {
-    const now = nowSec();
-    const firstSeenAt = now - REPORT_PROCESSING_GRACE_SECONDS - 20;
-    const uncertain = minorsReport(hex(0xbf1), now - 70);
-    const plain = signed([['e', hex(0xbf2)], ['report', 'spam']], now - 60);
-    const lostResponse = minorsReport(hex(0xbf3), now - 50);
-    const w = await newWatcher();
-    const pending = { firstSeenAt, processedAt: null };
-    const done = { firstSeenAt, processedAt: firstSeenAt + 1 };
-    w.data.set('today-index-gap:' + uncertain.id, pending);
-    w.data.set('today-index-gap:' + plain.id, done);
-    w.data.set('today-index-gap:' + lostResponse.id, done);
-    await DB.batch([
-      DB.prepare('INSERT INTO report_arrivals (report_id, first_seen_at) VALUES (?, ?)').bind(lostResponse.id, firstSeenAt),
-      ...reportIndexRowStatements(DB, [lostResponse as SignedReport], 'live', firstSeenAt),
-    ]);
-    relay.corpus = [uncertain, plain, lostResponse];
-    w.data.set('report-catchup-windows', [{ since: now - 120, until: now - 30 }]);
-    const realQuery = relayProfile.queryRelay;
-    vi.spyOn(relayProfile, 'queryRelay').mockImplementation(async (filter, ...args) =>
-      'ids' in filter ? { success: false, byteBudgetReached: true, events: [lostResponse] }
-      : realQuery(filter, ...args));
-    await w.post('/start');
-    await settle(w.pending);
-    await w.post('/internal/report-catchup');
-    expect(bansFor(hex(0xbf1))).toHaveLength(0);
-    expect(bansFor(hex(0xbf3))).toHaveLength(0);
-    for (const report of [plain, lostResponse]) {
-      expect(await DB.prepare('SELECT first_seen_at, processed_at FROM report_arrivals WHERE report_id=?')
-        .bind(report.id).first()).toEqual({ first_seen_at: firstSeenAt, processed_at: firstSeenAt + 1 });
-      expect(w.data.has('today-index-gap:' + report.id)).toBe(false);
-    }
-    expect(w.data.has('today-index-gap:' + uncertain.id)).toBe(true);
-    await DB.prepare('INSERT INTO report_arrivals (report_id, first_seen_at) VALUES (?, ?)').bind(uncertain.id, firstSeenAt).run();
-    await w.post('/internal/report-catchup');
-    expect(await DB.prepare('SELECT retry_last_at, retry_attempts FROM report_arrivals WHERE report_id=?')
-      .bind(uncertain.id).first()).toMatchObject({ retry_last_at: expect.any(Number), retry_attempts: 0 });
-    expect(bansFor(hex(0xbf1))).toHaveLength(0);
-  });
-
-  it('uses a matching signed local copy after a lost response and alerts on unresolved intake', async () => {
-    const now = nowSec();
-    const report = minorsReport(hex(0xbc3), now - 1200);
-    const w = await newWatcher({ SLACK_WEBHOOK_URL: WEBHOOK_URL });
-    await w.post('/start');
-    await settle(w.pending);
-    const firstSeenAt = now - 1000;
-    w.data.set('today-index-gap:' + report.id, { firstSeenAt, processedAt: now - 999 });
-    w.data.set('today-index-gap:' + hex(0xbc4), { firstSeenAt, processedAt: null });
-    await DB.batch([
-      DB.prepare('INSERT INTO report_arrivals (report_id, first_seen_at) VALUES (?, ?)').bind(report.id, firstSeenAt),
-      ...reportIndexRowStatements(DB, [report as SignedReport], 'live', firstSeenAt),
-    ]);
-    await w.post('/internal/report-catchup');
-    await w.post('/internal/report-catchup');
-    expect(w.data.has('today-index-gap:' + report.id)).toBe(false);
-    expect(w.data.has('today-index-gap:' + hex(0xbc4))).toBe(true);
-    expect(webhookPosts).toHaveLength(1);
-    expect(bansFor(hex(0xbc3))).toHaveLength(0);
-    expect(await DB.prepare('SELECT processed_at FROM report_arrivals WHERE report_id=?')
-      .bind(report.id).first()).toEqual({ processed_at: now - 999 });
-  });
-
-  it('rechecks a transient receipt lookup failure before processing a live report', async () => {
-    const w = await newWatcher();
-    await w.post('/start');
-    await settle(w.pending);
-    const report = minorsReport(hex(0xdf1), nowSec() - 10);
-    let reads = 0;
-    w.setOnGet(async key => {
-      if (key === 'today-index-gap:' + report.id && ++reads === 1) throw new Error('receipt read failed');
-    });
-    relay.pushLive(report);
-    await settle(w.pending);
-    expect(reads).toBeGreaterThanOrEqual(2);
-    expect(bansFor(hex(0xdf1))).toHaveLength(1);
-  });
-
-  it('defers live effects until an arrival or marker is durable', async () => {
-    const w = await newWatcher();
-    await w.post('/start');
-    await settle(w.pending);
-    const report = minorsReport(hex(0xdf2), nowSec() - 10);
-    relay.corpus = [report];
-    const original = w.storage.put.bind(w.storage);
-    const spy = vi.spyOn(w.storage, 'put').mockImplementation(((key: string, value: unknown) => {
-      if (key === 'today-index-gap:' + report.id) throw new Error('gap write failed');
-      return original(key, value);
-    }) as typeof w.storage.put);
-    await DB.prepare(`CREATE TRIGGER fail_arrival BEFORE INSERT ON report_arrivals
-      BEGIN SELECT RAISE(ABORT, 'storage failed'); END`).run();
-    try {
-      relay.pushLive(report);
-      await settle(w.pending);
-      expect(bansFor(hex(0xdf2))).toHaveLength(0);
-      expect(await (await w.post('/internal/report-catchup')).json()).toMatchObject({ intakeReady: false });
-    } finally {
-      spy.mockRestore();
-      await DB.prepare('DROP TRIGGER fail_arrival').run();
-    }
+    // Dashboard coverage is independent from handling. A fresh heartbeat
+    // and a drained window list cannot certify a missed write. Simulate
+    // the end of the relay's visibility delay without rerunning intake.
+    w.data.set('report-catchup-windows', []);
     await w.watcher.alarm();
-    await w.post('/internal/report-catchup');
-    const clock = shiftClock((REPORT_PROCESSING_GRACE_SECONDS + 60) * 1000);
-    try { await w.post('/internal/report-catchup'); } finally { clock.mockRestore(); }
-    expect(bansFor(hex(0xdf2))).toHaveLength(1);
-  });
-
-  it('consults receipts on live redelivery after losing in-memory claims', async () => {
-    const w = await newWatcher();
-    await w.post('/start');
-    await settle(w.pending);
-    const firstSeenAt = nowSec() - 120;
-    const done = minorsReport(hex(0xbcc), nowSec() - 40);
-    const parked = minorsReport(hex(0xbcd), nowSec() - 35);
-    w.data.set('today-index-gap:' + done.id, { firstSeenAt, processedAt: firstSeenAt + 1 });
-    w.data.set('today-index-gap:' + parked.id, { firstSeenAt, processedAt: null });
-    relay.pushLive(done);
-    relay.pushLive(parked);
-    await settle(w.pending);
-    expect(bansFor(hex(0xbcc))).toHaveLength(0);
-    expect(bansFor(hex(0xbcd))).toHaveLength(0);
-    expect(await DB.prepare('SELECT first_seen_at, processed_at FROM report_arrivals WHERE report_id=?')
-      .bind(done.id).first()).toEqual({ first_seen_at: firstSeenAt, processed_at: firstSeenAt + 1 });
-    expect(w.data.has('today-index-gap:' + parked.id)).toBe(true);
-  });
-
-  it('gives an untouched retry priority over eligible backed-off gaps', async () => {
-    const now = nowSec();
-    const backedOff = now - REPORT_RETRY_BACKOFF_SECONDS - 1;
-    const insert = (id: string, arrived: number, last: number | null) => DB.prepare(
-      'INSERT INTO report_arrivals (report_id, first_seen_at, retry_last_at) VALUES (?,?,?)'
-    ).bind(id, arrived, last);
-    await DB.batch([insert(hex(1), now - 5000, backedOff), insert(hex(2), now - 4000, null)]);
-    expect(await findUnprocessedReportIds(DB, now, now - REPORT_RETRY_BACKOFF_SECONDS, 1)).toEqual([hex(2)]);
-  });
-
-  it('continues repairing other receipts after one reference write fails', async () => {
-    const now = nowSec();
-    const first = minorsReport(hex(0xbfa), now - 20);
-    const second = minorsReport(hex(0xbfb), now - 30);
-    const w = await newWatcher();
-    await w.post('/start');
-    await settle(w.pending);
-    relay.corpus = [first, second];
-    for (const r of relay.corpus) w.data.set('today-index-gap:' + r.id, { firstSeenAt: now, processedAt: now });
-    await DB.prepare(`CREATE TRIGGER fail_first BEFORE INSERT ON report_index_refs
-      WHEN NEW.report_id = '${first.id}' BEGIN SELECT RAISE(ABORT, 'failed refs'); END`).run();
-    try {
-      await w.post('/internal/report-catchup');
-      expect(w.data.has('today-index-gap:' + first.id)).toBe(true);
-      expect(w.data.has('today-index-gap:' + second.id)).toBe(false);
-    } finally {
-      await DB.prepare('DROP TRIGGER fail_first').run();
-    }
+    expect(await (await w.post('/internal/report-catchup')).json()).toMatchObject({
+      intakeReady: false, partial: true, generation: expect.any(String),
+    });
+    expect(bansFor(target)).toHaveLength(1);
+    expect(await allRows('SELECT report_id FROM report_arrivals')).toEqual([]);
   });
 
   it('alerts once when one pass auto-hides more than ten reports', async () => {
@@ -1081,10 +898,10 @@ describe('catch-up when the listener connects', () => {
     expect((await DB.prepare('SELECT COUNT(*) AS n FROM report_index').first<{ n: number }>())?.n).toBe(501);
     const now = Date.now();
     await tickTodayAlerts({ DB }, { urgent: 1 }, now - 1);
-    const check = await (await w.post('/internal/report-catchup')).json() as { intakeReady: boolean };
-    expect(check.intakeReady).toBe(false);
-    await collectToday({ DB }, { status: { running: true, connected: true }, caughtUp: check.intakeReady,
-      confirm: async () => ({ status: { running: true, connected: true }, same: true }) }, now);
+    const check = await (await w.post('/internal/report-catchup')).json() as { partial: boolean };
+    expect(check.partial).toBe(true);
+    await collectToday({ DB }, { status: { running: true, connected: true }, caughtUp: true,
+      confirm: async () => ({ status: { running: true, connected: true }, same: true, partial: check.partial }) }, now);
     const today = await readToday({ DB }, Date.now());
     expect(today.metrics.urgent).toBeNull();
     expect(today.alerts).toContainEqual(expect.objectContaining({ signal: 'urgent', count: 1 }));
@@ -3434,66 +3251,8 @@ describe('a report recorded but never processed', () => {
     expect(await caseFor(pubkey)).toBe(report.id);
   });
 
-  it('retains deferred intake after a failed case write and retries only that step', async () => {
+  it('leaves a live report for a retry when a timing-out retry was opening its account\'s case', async () => {
     const w = await startedWatcher(keycastEnv);
-    stubKeycast('ok');
-    const pubkey = getPublicKey(generateSecretKey());
-    const report = underageReport(pubkey, nowSec() - 900);
-    const firstSeenAt = pastGrace();
-    await seedUnprocessed(report, firstSeenAt);
-    w.data.set('today-index-gap:' + report.id, { firstSeenAt, processedAt: null, ageDeferred: true });
-    await DB.prepare(`CREATE TRIGGER fail_case BEFORE INSERT ON age_review_cases
-      BEGIN SELECT RAISE(ABORT, 'case insert failed'); END`).run();
-    try {
-      await cron(w);
-      expect(await processedAt(report.id)).toBeNull();
-      expect(w.data.has('today-index-gap:' + report.id)).toBe(true);
-    } finally { await DB.prepare('DROP TRIGGER fail_case').run(); }
-    const clock = shiftClock((REPORT_RETRY_BACKOFF_SECONDS + 60) * 1000);
-    try { await cron(w); } finally { clock.mockRestore(); }
-    expect(await caseFor(pubkey)).toBe(report.id);
-    expect(w.data.has('today-index-gap:' + report.id)).toBe(false);
-  });
-
-  it('keeps a deferred report retryable when the restart walk finds it first', async () => {
-    const now = nowSec();
-    const pubkey = getPublicKey(generateSecretKey());
-    const target = hex(0xb71);
-    stubKeycast('ok');
-    const live = signed([['e', target, 'sexual_minors'], ['p', pubkey], ['report', 'NS-underageUser'],
-      ['client', 'diVine']], now - 900);
-    const w = await newWatcher(keycastEnv);
-    w.data.set('today-index-gap:' + live.id, { firstSeenAt: now - 800, processedAt: null, ageDeferred: true });
-    w.data.set('report-catchup-windows', [{ since: now - 1000, until: now - 600 }]);
-    relay.corpus = [live];
-    const realQuery = relayProfile.queryRelay;
-    vi.spyOn(relayProfile, 'queryRelay').mockImplementation(async (filter, ...args) =>
-      'ids' in filter ? { success: false } : realQuery(filter, ...args));
-    await w.post('/start');
-    await settle(w.pending);
-    await cron(w);
-    expect(await caseFor(pubkey)).toBe(live.id);
-    expect(await processedAt(live.id)).toEqual(expect.any(Number));
-    expect(bansFor(target)).toHaveLength(0);
-    expect(w.data.has('today-index-gap:' + live.id)).toBe(false);
-  });
-
-  it.each([false, true])('leaves a live report for retry during concurrent age intake (lost response=%s)', async lost => {
-    let loseNext = false;
-    const flaky = new Proxy(DB, {
-      get(target, prop) {
-        if (prop === 'batch' && loseNext) {
-          loseNext = false;
-          return async (statements: D1PreparedStatement[]) => {
-            await target.batch(statements);
-            throw new Error('lost committed response');
-          };
-        }
-        const value = Reflect.get(target, prop);
-        return typeof value === 'function' ? value.bind(target) : value;
-      },
-    });
-    const w = await startedWatcher({ ...keycastEnv, DB: flaky });
     const pubkey = getPublicKey(generateSecretKey());
     const retried = underageReport(pubkey, nowSec() - 900);
     await seedUnprocessed(retried, pastGrace());
@@ -3528,12 +3287,9 @@ describe('a report recorded but never processed', () => {
       [['e', target, 'sexual_minors'], ['p', pubkey], ['report', 'NS-underageUser'], ['client', 'diVine']],
       nowSec(),
     );
-    loseNext = lost;
     relay.pushLive(live);
     await waitFor(() => bansFor(target).length === 1);
     await untilHandlerLeft(w, live.id);
-    expect(loseNext).toBe(false);
-    if (lost) expect(w.data.has('today-index-gap:' + live.id)).toBe(true);
     limits.at(-1)?.abort(new DOMException('timed out', 'TimeoutError'));
     await pass;
 
@@ -3553,7 +3309,6 @@ describe('a report recorded but never processed', () => {
     expect(await processedAt(retried.id)).toEqual(expect.any(Number));
     // Its hide already ran live and is not sent again.
     expect(bansFor(target)).toHaveLength(1);
-    expect(w.data.has('today-index-gap:' + live.id)).toBe(false);
   });
 
   it('a live report left for a retry after its claim was evicted keeps the claim list within its cap', async () => {

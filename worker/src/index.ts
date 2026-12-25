@@ -1672,19 +1672,21 @@ export default {
         const response = await stub.fetch(new Request('https://do/internal/report-catchup', { method: 'POST' }));
         if (!response.ok) throw new Error(`ReportWatcher catch-up failed (${response.status})`);
         const summary = await response.json() as {
-          ran?: boolean; found?: number; handled?: number; complete?: boolean; intakeReady?: boolean;
+          ran?: boolean; found?: number; handled?: number; complete?: boolean; intakeReady?: boolean; partial?: boolean;
           status?: WatcherCheck['status']; generation?: string | null;
         };
         // A stop or restart may have happened during maintenance. Use the
         // status sampled with the readiness verdict for this connection.
         watcherCheck = {
           ...watcherCheck, status: summary.status ?? watcherCheck?.status,
-          caughtUp: summary.intakeReady === true && summary.complete === true && !!summary.generation,
+          caughtUp: (summary.intakeReady === true || summary.partial === true)
+            && summary.complete === true && !!summary.generation,
           confirm: async () => {
             const response = await stub.fetch(new Request('https://do/internal/report-coverage'));
             if (!response.ok) throw new Error('Report coverage unavailable');
-            const end = await response.json() as { status: NonNullable<WatcherCheck['status']>; generation: string | null };
-            return { status: end.status, same: !!end.generation && end.generation === summary.generation };
+            const end = await response.json() as { status: NonNullable<WatcherCheck['status']>; generation: string | null; partial?: boolean };
+            return { status: end.status, same: !!end.generation && end.generation === summary.generation,
+              partial: summary.partial !== false || end.partial !== false };
           },
         };
         if (summary.ran) {

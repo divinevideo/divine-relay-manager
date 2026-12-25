@@ -16,7 +16,7 @@ export type WatcherCheck = {
   status?: { running: boolean; connected: boolean; deliberatelyStoppedAt?: number | null };
   quarantine?: unknown;
   caughtUp?: boolean;
-  confirm?: () => Promise<{ status: NonNullable<WatcherCheck['status']>; same: boolean }>;
+  confirm?: () => Promise<{ status: NonNullable<WatcherCheck['status']>; same: boolean; partial?: boolean }>;
 };
 
 function destinations(env: TodayEnv) {
@@ -43,12 +43,16 @@ export async function collectToday(env: TodayEnv, check: WatcherCheck | null, ch
   // A stop or reconnect between catch-up and the D1 read invalidates
   // report coverage. Never let those counts close an existing incident.
   let reports = null;
+  let partial = false;
   if (candidates) {
     const end = await check?.confirm?.().catch(() => null);
     watcher = state(end?.status);
-    if (end?.same && watcher === 'connected') reports = candidates;
+    if (end?.same && watcher === 'connected') {
+      reports = candidates;
+      partial = end.partial === true;
+    }
   }
-  const snapshot = readSnapshot({ checkedAt, watcher, metrics: { ...obligations, ...reports?.metrics, quarantine: check?.quarantine } });
+  const snapshot = readSnapshot({ checkedAt, watcher, metrics: { ...obligations, ...(partial ? {} : reports?.metrics), quarantine: check?.quarantine } });
   if (!snapshot) return;
   await db.prepare('CREATE TABLE IF NOT EXISTS today_snapshot (singleton INTEGER PRIMARY KEY CHECK(singleton=1), checked_at INTEGER NOT NULL, payload TEXT NOT NULL, alerts_ready INTEGER NOT NULL DEFAULT 0)').run();
   const save = db.prepare(`INSERT INTO today_snapshot (singleton, checked_at, payload) VALUES (1, ?, ?)
@@ -59,6 +63,9 @@ export async function collectToday(env: TodayEnv, check: WatcherCheck | null, ch
   if (readAt < checkedAt || Math.max(Date.now(), readAt) - checkedAt > MAX_SNAPSHOT_AGE) return;
 
   const m = snapshot.metrics;
+  // Known positives still need attention. A partial zero cannot resolve
+  // an existing incident, and partial totals are never shown as complete.
+  const observed = (n?: number | null) => partial && !n ? null : n ?? null;
   const signals: Record<string, number | null> = {
     watcher: watcher === 'connected' || watcher === 'stopped' ? 0 : 1,
     // A planned stop has its own reminder policy. Keep missing report
@@ -69,8 +76,8 @@ export async function collectToday(env: TodayEnv, check: WatcherCheck | null, ch
     timers: m.timers?.count ?? null,
     quarantine: m.quarantine?.count ?? null,
     privateHandoffs: m.privateHandoffs?.count ?? null,
-    sensitive: reports?.page?.sensitive ?? null,
-    urgent: reports?.page?.urgent ?? null,
+    sensitive: observed(reports?.page?.sensitive),
+    urgent: observed(reports?.page?.urgent),
   };
   await tickTodayAlerts({ DB: db, ENVIRONMENT: env.ENVIRONMENT, ...destinations(env) }, signals, checkedAt, save);
   await db.prepare('UPDATE today_snapshot SET alerts_ready=1 WHERE checked_at=?').bind(checkedAt).run();

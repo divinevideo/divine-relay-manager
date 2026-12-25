@@ -3,7 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { ensureSchema } from '../src/db';
 import { indexReports, metaStatement, type SignedReport } from '../src/report-index';
 import { readFollowUps } from '../src/today-obligations';
-import { collectToday } from '../src/today';
+import { collectToday, readBrief } from '../src/today';
 import { listTodayAlerts } from '../src/today-alerts';
 import { readTodayReports } from '../src/today-reports';
 
@@ -139,6 +139,22 @@ describe('Today indexed report candidates', () => {
   it('uses only the category tags eligible in the linked reports queue', async () => {
     await indexReports(DB, [report(1, [['e', A, 'spam'], ['e', B, 'credible_threats']], 20)], 'live', NOW);
     expect((await read()).urgent).toEqual(empty);
+  });
+
+  it('alerts for known priority work during a gap but never treats a partial zero as clearance', async () => {
+    const status = { running: true, connected: true };
+    const check = { status, caughtUp: true, confirm: async () => ({ status, same: true, partial: true }) };
+    await indexReports(DB, [report(1, [['e', A], ['report','csam']], 50)], 'live', NOW);
+    const now = NOW * 1000 + 1000;
+    await collectToday({ DB }, check, now, now);
+    expect((await readBrief(DB, now)).metrics.sensitive).toBeNull();
+    expect(await listTodayAlerts(DB)).toContainEqual(expect.objectContaining({ signal: 'sensitive', count: 1 }));
+    await action(A, 'event', 'dismissed', 1);
+    await collectToday({ DB }, check, now + 1, now + 1);
+    expect(await listTodayAlerts(DB)).toContainEqual(expect.objectContaining({ signal: 'sensitive', count: 1 }));
+    await collectToday({ DB }, { ...check, confirm: async () => ({ status, same: true }) }, now + 2, now + 2);
+    expect((await readBrief(DB, now + 2)).metrics.sensitive?.count).toBe(0);
+    expect((await listTodayAlerts(DB)).some(a => a.signal === 'sensitive')).toBe(false);
   });
 
   it('treats each series as one target and skips erased and hidden copies', async () => {
