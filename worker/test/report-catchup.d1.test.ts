@@ -22,8 +22,11 @@ import {
   stopPeriodFor,
   type CatchUpWindow,
 } from '../src/report-catchup';
+import { collectToday, readToday } from '../src/today';
+import { tickTodayAlerts } from '../src/today-alerts';
 import { metaStatement, reportIndexRowStatements, type SignedReport } from '../src/report-index';
 import {
+  findUnprocessedReportIds,
   REPORT_PROCESSING_GRACE_SECONDS,
   REPORT_RETRY_BACKOFF_SECONDS,
   REPORT_RETRY_BATCH_SIZE,
@@ -716,11 +719,27 @@ describe('catch-up when the listener connects', () => {
     // inventory may trust this socket again only after reconciliation.
     const coverage = async () => (await w.watcher.fetch(new Request('https://do/internal/report-coverage'))).json();
     expect(await coverage()).toMatchObject({ generation: null });
-    await DB.batch([
-      DB.prepare('INSERT INTO report_arrivals (report_id, first_seen_at) VALUES (?, ?)').bind(a.id, now),
-      ...reportIndexRowStatements(DB, [a as SignedReport], 'live', now),
-    ]);
+    const marker = w.data.get('today-index-gap:' + a.id) as { firstSeenAt: number; processedAt: number };
+    expect(marker.firstSeenAt).toBeGreaterThanOrEqual(now);
+    expect(marker.processedAt).toBeGreaterThanOrEqual(marker.firstSeenAt);
+    // An unavailable original cannot retire the marker. Retry the scheduled
+    // pass with the verified original, never replaying the handler.
+    relay.corpus = [];
+    await w.post('/internal/report-catchup');
+    expect(await coverage()).toMatchObject({ generation: null });
+    relay.corpus = [a];
+    await w.post('/internal/report-catchup');
+    expect(await DB.prepare('SELECT first_seen_at, processed_at FROM report_arrivals WHERE report_id=?')
+      .bind(a.id).first()).toEqual({ first_seen_at: marker.firstSeenAt, processed_at: marker.processedAt });
     expect(await coverage()).toMatchObject({ generation: expect.any(String) });
+    const later = marker.processedAt + REPORT_PROCESSING_GRACE_SECONDS + 1;
+    expect(await findUnprocessedReportIds(DB, later, later, 10)).toEqual([]);
+    const restarted = new ReportWatcher(w.state, watcherEnv());
+    await w.state.blockConcurrencyWhile(async () => {});
+    await settle(w.pending);
+    await restarted.fetch(new Request('https://do/internal/report-catchup', { method: 'POST' }));
+    await settle(w.pending);
+    expect(bansFor(target)).toHaveLength(1);
   });
 
   it('alerts once when one pass auto-hides more than ten reports', async () => {
@@ -893,6 +912,16 @@ describe('catch-up when the listener connects', () => {
     expect(String(alerts()[0][0])).toContain('a full page of 500 reports');
     expect(webhookPosts).toHaveLength(1);
     expect((await DB.prepare('SELECT COUNT(*) AS n FROM report_index').first<{ n: number }>())?.n).toBe(501);
+    const now = Date.now();
+    await tickTodayAlerts({ DB }, { urgent: 1 }, now - 1);
+    const check = await (await w.post('/internal/report-catchup')).json() as { intakeReady: boolean };
+    expect(check.intakeReady).toBe(false);
+    await collectToday({ DB }, { status: { running: true, connected: true }, caughtUp: check.intakeReady,
+      confirm: async () => ({ status: { running: true, connected: true }, same: true }) }, now);
+    const today = await readToday({ DB }, Date.now());
+    expect(today.metrics.urgent).toBeNull();
+    expect(today.alerts).toContainEqual(expect.objectContaining({ signal: 'urgent', count: 1 }));
+    expect(w.data.has('today-incomplete-second:' + second)).toBe(true);
   }, 60_000);
 
   it('two flooded seconds in one window cost one pass and one alert', async () => {

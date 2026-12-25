@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowUpRight, Bell, RefreshCw } from 'lucide-react';
 import { Link } from 'react-router-dom';
@@ -125,7 +125,10 @@ function FollowUps({ lane, apiUrl }: { lane: FollowUpLane; apiUrl: string }) {
 
 function Lane({ name, data, apiUrl }: { name: TodayKey; data: Today['metrics']; apiUrl: string }) {
   const followUp = followUpLanes.find(lane => lane === name);
-  const { pubkey } = useDivineSession();
+  const { credentials, pubkey } = useDivineSession();
+  // An authenticated session may have no resolved pubkey. Remount the
+  // private panel on credential replacement without putting a token in a key.
+  const sessionKey = useMemo(() => credentials ? crypto.randomUUID() : 'signed-out', [credentials]);
   const [title, description, href] = lanes[name];
   const metric = data[name];
   const time = metric?.oldestAt;
@@ -137,7 +140,7 @@ function Lane({ name, data, apiUrl }: { name: TodayKey; data: Today['metrics']; 
       </Link> : <span className="font-medium">{title}</span>}
       <p className="text-sm text-muted-foreground">{description}</p>
       {time != null && <p className="text-xs mt-1">{due ? 'Earliest deadline' : 'Oldest'} · {new Date(time).toLocaleString()}</p>}
-      {followUp && metric?.count !== 0 && <FollowUps key={pubkey ?? 'anonymous'} lane={followUp} apiUrl={apiUrl} />}
+      {followUp && metric?.count !== 0 && <FollowUps key={[apiUrl, sessionKey, pubkey].join(':')} lane={followUp} apiUrl={apiUrl} />}
     </div>
     <span className="tabular-nums font-semibold">{metric?.count ?? 'Unknown'}</span>
   </li>;
@@ -188,7 +191,7 @@ export function TodayPage({ apiUrl }: { apiUrl: string }) {
       {!brief.stale && unavailable > 0 && <p role="alert">{unavailable} counts unavailable. Check those sources manually.</p>}
       {(!data?.delivery?.primary || !data?.delivery?.backup) && <p className="font-semibold">Alert coverage incomplete · Primary {data?.delivery?.primary ? 'configured' : 'unconfirmed'} · Backup {data?.delivery?.backup ? 'configured' : 'unconfirmed'}</p>}
       {!data?.alerts && <p>Alert history unavailable.</p>}
-      <p>Check Coop for private reviews and Zendesk for appeals. Live queue totals for those services are unknown.</p>
+      <p>Review signals without a target manually. They count here but do not page. Check Coop for private reviews and Zendesk for appeals. Live queue totals for those services are unknown.</p>
     </div>}
     {!brief.stale && Array.isArray(data?.alerts) && <IncidentList apiUrl={apiUrl} alerts={data.alerts} />}
     <p className="text-sm text-muted-foreground">Counts overlap. Indexed reports are candidates before resolution labels and relay bans. Confirm in Reports, including Pending review.</p>

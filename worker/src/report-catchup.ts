@@ -642,6 +642,9 @@ export async function runPendingCatchUp(deps: CatchUpDeps): Promise<CatchUpSumma
           // tail, which a later pass walks again: that pass, once the second
           // is visible, raises the alert, so it is raised once.
           if (second <= horizon) {
+            // Save the uncertainty before advancing. An empty walk backlog
+            // cannot certify a second the relay did not fully enumerate.
+            await deps.storage.put('today-incomplete-second:' + second, true);
             steps.push(`second ${second} in window ${window.since}..${window.until} (${STEP_REASON_TEXT[result.stopReason]})`);
           }
           // The step leaves nothing of the window: drop it rather than store an

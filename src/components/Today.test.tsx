@@ -6,7 +6,8 @@ import { TodayPage, TodayStatus } from './Today';
 import { ReviewBrief } from './ReviewBrief';
 import { todayKeys } from '../../shared/today';
 
-vi.mock('@/hooks/useDivineSession', () => ({ useDivineSession: () => ({ getModeratorToken: () => 'verified-login' }) }));
+const session = vi.hoisted(() => ({ credentials: {} as object | null, getModeratorToken: () => 'verified-login' }));
+vi.mock('@/hooks/useDivineSession', () => ({ useDivineSession: () => session }));
 const apiUrl = 'https://api.example.test';
 const snapshot = () => ({
   checkedAt: Date.now(), stale: false, watcher: 'connected',
@@ -17,11 +18,14 @@ const snapshot = () => ({
   delivery: { primary: true, backup: true },
 });
 function mount() {
-  render(<QueryClientProvider client={new QueryClient({defaultOptions:{ queries:{retry:false} }})}>
+  const client = new QueryClient({defaultOptions:{ queries:{retry:false} }});
+  const app = () => <QueryClientProvider client={client}>
     <MemoryRouter><TodayStatus apiUrl={apiUrl} /><TodayPage apiUrl={apiUrl} /></MemoryRouter>
-  </QueryClientProvider>);
+  </QueryClientProvider>;
+  const root = render(app());
+  return () => root.rerender(app());
 }
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { session.credentials = {}; vi.unstubAllGlobals(); });
 
 describe('Today', () => {
   it('keeps missing data distinct, shows the hold and acknowledges only an alert with the login', async () => {
@@ -74,6 +78,24 @@ describe('Today', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Inspect open holds' }));
     expect(await screen.findByText(/event:ffff/)).toHaveTextContent(id);
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it.each([true, false])('clears details on sign-out before identity resolves (pending=%s)', async pending => {
+    let resolve!: (response: Response) => void;
+    const reply = new Promise<Response>(done => { resolve = done; });
+    vi.stubGlobal('fetch', vi.fn((url: string) => url.includes('follow-ups') ? reply : Promise.resolve(Response.json(snapshot()))));
+    const refresh = mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Inspect open holds' }));
+    const finish = () => resolve(Response.json({ rows: [{ ref: 'held-reference', state: 'held' }], more: false }));
+    if (!pending) {
+      finish();
+      await screen.findByText(/held-reference/);
+    }
+    session.credentials = null;
+    refresh();
+    if (pending) finish();
+    await waitFor(() => expect(screen.queryByText(/Checking…/)).toBeNull());
+    expect(screen.queryByText(/held-reference/)).toBeNull();
+    expect(screen.queryByText('Close details')).toBeNull();
   });
   it('fails visibly on stale data and does not offer an old alert for acknowledgment', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...snapshot(), stale: true })));

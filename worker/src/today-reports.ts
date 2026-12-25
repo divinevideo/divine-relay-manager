@@ -11,6 +11,7 @@ import { classifyReport, CSAM_CATEGORIES, HIGH_PRIORITY_CATEGORIES } from '../..
 
 type Metric = { count: number; oldestAt: number | null };
 type ReportMetrics = Record<'reports' | 'sensitive' | 'urgent' | 'later', Metric | null>;
+type Inventory = { metrics: ReportMetrics; page: { urgent: number; sensitive: number } | null };
 type Indexed = { report_id: string; event_json: string | null; arrived: number };
 type Decision = HandlingRow & { id: number };
 type Times = Map<string, number | null>;
@@ -18,7 +19,7 @@ type Times = Map<string, number | null>;
 const MAX_REPORTS = 10_000;
 const MAX_DECISIONS = 25_000;
 const MAX_BYTES = 8 * 1024 * 1024;
-const UNKNOWN = { reports: null, sensitive: null, urgent: null, later: null };
+const UNKNOWN: Inventory = { metrics: { reports: null, sensitive: null, urgent: null, later: null }, page: null };
 
 function include(group: Times, key: string, at: number | null) {
   if (!group.has(key) || (at !== null && at < (group.get(key) ?? Infinity))) group.set(key, at);
@@ -42,7 +43,7 @@ function parseReport(row: Indexed) {
 
 type Parsed = ReturnType<typeof parseReport>;
 
-function summarize(events: Parsed[], decisions: Decision[]): ReportMetrics {
+function summarize(events: Parsed[], decisions: Decision[]): Inventory {
   const handling = handlingByTarget(decisions, []);
   for (const [key, entry] of versionedHandling(decisions, [], versionPairsOf(events))) handling.set(key, entry);
 
@@ -86,7 +87,13 @@ function summarize(events: Parsed[], decisions: Decision[]): ReportMetrics {
     const priority = HIGH_PRIORITY_CATEGORIES.includes(category) && !(csamSignal && CSAM_CATEGORIES.includes(category));
     if (unanswered || priority) include(urgent, key, event.at);
   }
-  return { reports: metric(reports), sensitive: metric(sensitive), urgent: metric(urgent), later: metric(later) };
+  // A report without a target has no handling path. Keep it in the
+  // visible inventory without permanently pinning a recurring incident.
+  const actionable = (items: Times) => [...items.keys()].filter(key => !key.startsWith('report:')).length;
+  return {
+    metrics: { reports: metric(reports), sensitive: metric(sensitive), urgent: metric(urgent), later: metric(later) },
+    page: { sensitive: actionable(sensitive), urgent: actionable(urgent) },
+  };
 }
 
 // Only read history for the targets in this snapshot. A list may also
@@ -145,7 +152,7 @@ export function openHoldQuery(db: D1Database, limit: number, offset: number): D1
  * not a complete historical backfill. Resolution labels and current relay bans
  * may remove more items in Reports. Never turn a failed or partial read into zero.
  */
-export async function readTodayReports(env: { DB?: D1Database }, nowMs: number): Promise<ReportMetrics> {
+export async function readTodayReports(env: { DB?: D1Database }, nowMs: number): Promise<Inventory> {
   const db = env.DB;
   if (!db) return UNKNOWN;
   try {

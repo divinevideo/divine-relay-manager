@@ -42,13 +42,13 @@ async function action(target: string, type: string, action: string, age: number)
     VALUES (?, ?, ?, datetime(?, 'unixepoch'))`).bind(target, type, action, NOW - age).run();
 }
 
-const read = () => readTodayReports({ DB }, NOW * 1000);
+const read = async () => (await readTodayReports({ DB }, NOW * 1000)).metrics;
 const metric = (count: number, age: number) => ({ count, oldestAt: (NOW - age) * 1000 });
 
 describe('Today indexed report candidates', () => {
   it('distinguishes an empty snapshot from missing or stale coverage', async () => {
     expect(await read()).toEqual({ reports: empty, urgent: empty, sensitive: empty, later: empty });
-    expect(await readTodayReports({}, NOW * 1000)).toEqual(unknown);
+    expect((await readTodayReports({}, NOW * 1000)).metrics).toEqual(unknown);
     await metaStatement(DB, 'watcher_last_alive_at', NOW - 301).run();
     expect(await read()).toEqual(unknown);
     await DB.exec('DELETE FROM report_index_meta');
@@ -104,6 +104,23 @@ describe('Today indexed report candidates', () => {
     await DB.prepare(`INSERT INTO moderation_decisions(target_id, target_type, action, moderator_pubkey, created_at)
       VALUES (?, 'event', 'age_review_opened', 'auto', datetime(?, 'unixepoch'))`).bind(A, NOW).run();
     expect(await read()).toEqual({ reports: metric(2, 100), sensitive: empty, urgent: metric(1, 100), later: empty });
+  });
+
+  it('keeps unlinked signals in the manual queue without a permanent page', async () => {
+    await indexReports(DB, [report(1, [['report','csam']], 32)], 'live', NOW);
+    const status = { running: true, connected: true };
+    const check = { status, caughtUp: true, confirm: async () => ({ status, same: true }) };
+    const now = NOW * 1000 + 300;
+    await collectToday({ DB }, check, now, now);
+    expect(await read()).toMatchObject({ sensitive: metric(1, 32), urgent: metric(1, 32) });
+    const pages = async () => (await listTodayAlerts(DB)).filter(a => ['urgent','sensitive'].includes(a.signal));
+    expect(await pages()).toEqual([]);
+    await indexReports(DB, [report(2, [['e', A], ['report', 'csam']], 28)], 'live', NOW);
+    await collectToday({ DB }, check, now + 1, now + 1);
+    expect((await pages()).map(a => a.count)).toEqual([1, 1]);
+    await action(A, 'event', 'dismissed', 3);
+    await collectToday({ DB }, check, now + 2, now + 2);
+    expect(await pages()).toEqual([]);
   });
 
   it('treats each series as one target and skips erased and hidden copies', async () => {

@@ -48,7 +48,7 @@ export async function collectToday(env: TodayEnv, check: WatcherCheck | null, ch
     watcher = state(end?.status);
     if (end?.same && watcher === 'connected') reports = candidates;
   }
-  const snapshot = readSnapshot({ checkedAt, watcher, metrics: { ...obligations, ...reports, quarantine: check?.quarantine } });
+  const snapshot = readSnapshot({ checkedAt, watcher, metrics: { ...obligations, ...reports?.metrics, quarantine: check?.quarantine } });
   if (!snapshot) return;
   await db.prepare('CREATE TABLE IF NOT EXISTS today_snapshot (singleton INTEGER PRIMARY KEY CHECK(singleton=1), checked_at INTEGER NOT NULL, payload TEXT NOT NULL, alerts_ready INTEGER NOT NULL DEFAULT 0)').run();
   const save = db.prepare(`INSERT INTO today_snapshot (singleton, checked_at, payload) VALUES (1, ?, ?)
@@ -69,8 +69,8 @@ export async function collectToday(env: TodayEnv, check: WatcherCheck | null, ch
     timers: m.timers?.count ?? null,
     quarantine: m.quarantine?.count ?? null,
     privateHandoffs: m.privateHandoffs?.count ?? null,
-    sensitive: m.sensitive?.count ?? null,
-    urgent: m.urgent?.count ?? null,
+    sensitive: reports?.page?.sensitive ?? null,
+    urgent: reports?.page?.urgent ?? null,
   };
   await tickTodayAlerts({ DB: db, ENVIRONMENT: env.ENVIRONMENT, ...destinations(env) }, signals, checkedAt, save);
   await db.prepare('UPDATE today_snapshot SET alerts_ready=1 WHERE checked_at=?').bind(checkedAt).run();

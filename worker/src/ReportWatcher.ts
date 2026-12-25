@@ -36,6 +36,7 @@ import {
   type CatchUpSummary,
   type CatchUpWindow,
 } from './report-catchup';
+import { queryRelay } from './relay-profile';
 import { sendReportIndexAlert } from './report-index-alerts';
 import { type EventVisibilityOperation, type EventVisibilityResult } from './event-visibility';
 import { markHumanAction, markHumanReviewed } from './human-decision';
@@ -1168,6 +1169,11 @@ export class ReportWatcher implements DurableObject {
     this.autoActionedReportIds = autoActioned;
     const pass = (async (): Promise<CatchUpSummary> => {
       try {
+        // Recover completed live handlers before the restart walk checks
+        // which reports are new. A failed repair must not block intake.
+        await this.repairCompletedReceipts(db).catch(() => {
+          console.error('[ReportWatcher] Record-only receipt repair unavailable');
+        });
         const summary = await runPendingCatchUp({
           db,
           relayUrl: this.env.RELAY_URL,
@@ -1179,6 +1185,15 @@ export class ReportWatcher implements DurableObject {
             await this.handleReportBatch(reports, passDb);
           },
           handle: async (report, handlerEnabled, passDb) => {
+            // A restart can encounter the original before its repair batch,
+            // even if the separate exact-id query failed. A completed live
+            // handler needs its records only, never another moderation call.
+            const receipt = await this.state.storage.get<{ firstSeenAt: number; processedAt: number | null }>(
+              'today-index-gap:' + report.id);
+            if (receipt?.processedAt != null && verifyEvent(report as NostrEvent)) {
+              await this.restoreReceipt(passDb, report, receipt.firstSeenAt, receipt.processedAt);
+              return false;
+            }
             this.catchUpDb = passDb;
             try {
               await this.handleReportEvent(report, {
@@ -1488,10 +1503,11 @@ export class ReportWatcher implements DurableObject {
     // Whether this report has an arrival row to stamp processed at the end. A
     // retry records again; INSERT OR IGNORE keeps the original rows.
     let recorded = false;
+    let liveGap: { firstSeenAt: number; processedAt: number | null } | undefined;
     if (db) {
+      const now = Math.floor(Date.now() / 1000);
       try {
         if (verifyEvent(event as unknown as NostrEvent)) {
-          const now = Math.floor(Date.now() / 1000);
           // verifyEvent above only passes a signed event, so sig is present.
           const signed = { ...event, sig: event.sig as string };
           await this.recordVerifiedReports([signed], source, now, db);
@@ -1504,14 +1520,10 @@ export class ReportWatcher implements DurableObject {
           throw error;
         }
         // A live receipt can fail independently of the socket heartbeat.
-        // Remember only the verified id. Never retry the moderation action.
-        this.unpersistedIndexGaps.add(event.id);
-        try {
-          await this.state.storage.put('today-index-gap:' + event.id, true);
-          this.unpersistedIndexGaps.delete(event.id);
-        } catch {
-          console.error('[ReportWatcher] Failed to persist an index gap');
-        }
+        // Preserve timing for record-only repair. A null completion is
+        // deliberately ambiguous until the normal handler finishes.
+        liveGap = { firstSeenAt: now, processedAt: null };
+        await this.saveIndexGap(event.id, liveGap);
       }
     }
 
@@ -1548,6 +1560,18 @@ export class ReportWatcher implements DurableObject {
     // whose age-review intake another report for the account was running.
     if (db && recorded) {
       await this.stampReportProcessed(db, canonicalHex64(event.id) ?? event.id);
+    } else if (liveGap) {
+      await this.saveIndexGap(event.id, { ...liveGap, processedAt: Math.floor(Date.now() / 1000) });
+    }
+  }
+
+  private async saveIndexGap(id: string, receipt: { firstSeenAt: number; processedAt: number | null }): Promise<void> {
+    this.unpersistedIndexGaps.add(id);
+    try {
+      await this.state.storage.put('today-index-gap:' + id, receipt);
+      this.unpersistedIndexGaps.delete(id);
+    } catch {
+      console.error('[ReportWatcher] Failed to persist an index gap');
     }
   }
 
@@ -1744,11 +1768,46 @@ export class ReportWatcher implements DurableObject {
     }
   }
 
+  // Re-fetch a small batch by exact id. No report body is copied to DO
+  // storage and no moderation handler is called by this repair.
+  private async repairCompletedReceipts(db: D1Database): Promise<void> {
+    const prefix = 'today-index-gap:';
+    // Rotate past unavailable originals so they cannot starve later repairs.
+    const cursor = 'today-repair-cursor';
+    const startAfter = await this.state.storage.get<string>(cursor);
+    const gaps = await this.state.storage.list<{ firstSeenAt: number; processedAt: number | null }>(
+      { prefix, limit: 10, ...(startAfter ? { startAfter } : {}) });
+    if (gaps.size === 10) await this.state.storage.put(cursor, [...gaps.keys()][9]);
+    else if (startAfter) await this.state.storage.delete(cursor);
+    const ids = [...gaps].filter(([, receipt]) => Number.isSafeInteger(receipt.processedAt))
+      .map(([key]) => key.slice(prefix.length));
+    if (!ids.length) return;
+    const result = await queryRelay({ kinds: [1984], ids, limit: ids.length }, this.env.RELAY_URL,
+      { timeoutMs: 3000, byteBudget: 1024 * 1024 });
+    if (!result.success) return;
+    for (const candidate of (result.events ?? []).slice(0, ids.length)) {
+      const event = candidate as NostrEvent;
+      if (event?.kind !== 1984 || !ids.includes(event.id) || !verifyEvent(event)) continue;
+      const receipt = gaps.get(prefix + event.id);
+      if (receipt?.processedAt == null) continue;
+      await this.restoreReceipt(db, event as SignedReport, receipt.firstSeenAt, receipt.processedAt);
+    }
+  }
+
+  private async restoreReceipt(db: D1Database, report: SignedReport, firstSeenAt: number, processedAt: number) {
+    await db.batch([
+      ...reportArrivalStatements(db, [report.id], firstSeenAt, processedAt),
+      ...reportIndexRowStatements(db, [report], 'live', firstSeenAt),
+    ]);
+    await runStatements(db, reportIndexRefStatements(db, [report]));
+  }
+
   // A successful heartbeat does not repair a missed live write. Check
   // both halves of the normal atomic write before trusting counts again.
   private async indexGapsReconciled(): Promise<boolean> {
     const db = this.env.DB;
     if (!db) return false;
+    if ((await this.state.storage.list({ prefix: 'today-incomplete-second:', limit: 1 })).size) return false;
     const prefix = 'today-index-gap:';
     const gaps = await this.state.storage.list({ prefix, limit: 100 });
     const ids = new Set([...gaps.keys()].map(key => key.slice(prefix.length)));
@@ -1759,7 +1818,7 @@ export class ReportWatcher implements DurableObject {
     if (ids.size === 0) return true;
     const { results } = await db.prepare(`SELECT r.report_id FROM report_index r
       INNER JOIN report_arrivals a ON a.report_id=r.report_id
-      WHERE r.report_id IN (SELECT value FROM json_each(?))`)
+      WHERE a.processed_at IS NOT NULL AND r.report_id IN (SELECT value FROM json_each(?))`)
       .bind(JSON.stringify([...ids])).all<{ report_id: string }>();
     for (const { report_id } of results) {
       await this.state.storage.delete(prefix + report_id);
