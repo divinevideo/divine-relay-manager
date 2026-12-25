@@ -1,0 +1,124 @@
+// ABOUTME: A read-only snapshot of indexed report candidates for the five-minute Today check.
+// ABOUTME: No relay, label, ban or media requests. Only counts and oldest timestamps leave this module.
+
+import { AUTO_HIDE_ACTION, AUTO_HIDE_STATE_ACTIONS, pendingReviewTargetKeys } from '../../shared/autohide';
+import {
+  handlingByTarget, handlingKeyOf, reportStatus, REOPENED_ACTION,
+  versionedHandling, versionPairsOf, type HandlingRow,
+} from '../../shared/handling';
+import { getGroupTarget, isStringTag, reportTargetKey } from '../../shared/report-target';
+import { classifyReport, HIGH_PRIORITY_CATEGORIES } from '../../shared/report-classification';
+
+type Metric = { count: number; oldestAt: number | null };
+type ReportMetrics = Record<'reports' | 'sensitive' | 'urgent' | 'later', Metric | null>;
+type Indexed = { report_id: string; event_json: string | null; arrived: number };
+type Decision = HandlingRow & { id: number };
+type Times = Map<string, number | null>;
+
+const MAX_REPORTS = 10_000;
+const MAX_DECISIONS = 25_000;
+const MAX_BYTES = 8 * 1024 * 1024;
+const UNKNOWN = { reports: null, sensitive: null, urgent: null, later: null };
+
+function include(group: Times, key: string, at: number | null) {
+  if (!group.has(key) || (at !== null && at < (group.get(key) ?? Infinity))) group.set(key, at);
+}
+
+function metric(group: Times): Metric {
+  let oldestAt: number | null = null;
+  for (const at of group.values()) {
+    if (at !== null && (oldestAt === null || at * 1000 < oldestAt)) oldestAt = at * 1000;
+  }
+  return { count: group.size, oldestAt };
+}
+
+function parseReport(row: Indexed) {
+  if (!row.event_json || !Number.isSafeInteger(row.arrived)) throw new Error('Missing indexed report');
+  const event = JSON.parse(row.event_json);
+  if (event?.kind !== 1984 || typeof event.content !== 'string' || !Array.isArray(event.tags)
+      || !event.tags.every(isStringTag) || typeof event.id !== 'string' || event.id.toLowerCase() !== row.report_id) throw new Error('Invalid indexed report');
+  return { tags: event.tags as string[][], content: event.content as string, id: row.report_id, at: row.arrived };
+}
+
+function summarize(rows: Indexed[], decisions: Decision[]): ReportMetrics {
+  const events = rows.map(parseReport);
+  const handling = handlingByTarget(decisions, []);
+  for (const [key, entry] of versionedHandling(decisions, [], versionPairsOf(events))) handling.set(key, entry);
+
+  // A person's answer to a hold clears that sensitive signal only up to the
+  // answer. Reuse the dated handling rule for same-second reports and reopens.
+  const answers = handlingByTarget(decisions.flatMap(row => {
+    if (row.action === REOPENED_ACTION) return [row];
+    if (row.action === AUTO_HIDE_ACTION.confirmed || row.action === AUTO_HIDE_ACTION.restored
+        || row.action === AUTO_HIDE_ACTION.reversed) {
+      return [{ ...row, action: 'reviewed', moderator_pubkey: null }];
+    }
+    return [];
+  }), []);
+  const states = decisions.filter(row => (AUTO_HIDE_STATE_ACTIONS as readonly string[]).includes(row.action))
+    .sort((a, b) => (b.at ?? -Infinity) - (a.at ?? -Infinity) || b.id - a.id);
+  const pending = pendingReviewTargetKeys(states);
+  const sensitive: Times = new Map();
+  const reports: Times = new Map();
+  const urgent: Times = new Map();
+  const later: Times = new Map();
+
+  // A current hold still needs review if the original report has since gone.
+  for (const row of states) {
+    const key = row.target_type + ':' + row.target_id;
+    if (pending.has(key) && !sensitive.has(key)) sensitive.set(key, row.at);
+  }
+  for (const event of events) {
+    const target = getGroupTarget(event);
+    // Keep an unkeyed report visible as its own item, as the Reports feed does.
+    const key = target ? reportTargetKey(target) : 'report:' + event.id;
+    const standing = reportStatus(event.at, handling.get(handlingKeyOf(event) ?? ''));
+    if (standing === 'handled' && !pending.has(key)) continue;
+    include(reports, key, event.at);
+    if (standing === 'handled_before') include(later, key, event.at);
+    if (standing === 'handled' || reportStatus(event.at, answers.get(key)) === 'handled') continue;
+    const { category, csamSignal } = classifyReport(event);
+    if (csamSignal) include(sensitive, key, event.at);
+    if (csamSignal || HIGH_PRIORITY_CATEGORIES.includes(category)) include(urgent, key, event.at);
+  }
+  return { reports: metric(reports), sensitive: metric(sensitive), urgent: metric(urgent), later: metric(later) };
+}
+
+/**
+ * Local candidates only. The watcher heartbeat confirms a recent subscription,
+ * not a complete historical backfill. Resolution labels and current relay bans
+ * may remove more items in Reports. Never turn a failed or partial read into zero.
+ */
+export async function readTodayReports(env: { DB?: D1Database }, nowMs: number): Promise<ReportMetrics> {
+  const db = env.DB;
+  if (!db) return UNKNOWN;
+  try {
+    // Keep all three reads in one snapshot. Bound both result sets and check
+    // event bytes inside SQLite before returning any report bodies to JS.
+    const [heartbeat, reports, decisions] = await db.batch([
+      db.prepare("SELECT value FROM report_index_meta WHERE key = 'watcher_last_alive_at'"),
+      db.prepare(`WITH sizes AS (
+          SELECT length(CAST(event_json AS BLOB)) AS bytes FROM report_index
+          WHERE erased_at IS NULL AND hidden_reason IS NULL LIMIT ?1
+        )
+        SELECT r.report_id, COALESCE(a.first_seen_at, r.created_at) AS arrived,
+               CASE WHEN (SELECT total(bytes) FROM sizes) <= ?2 THEN r.event_json END AS event_json
+          FROM report_index r LEFT JOIN report_arrivals a ON a.report_id = r.report_id
+         WHERE r.erased_at IS NULL AND r.hidden_reason IS NULL LIMIT ?1`)
+        .bind(MAX_REPORTS + 1, MAX_BYTES),
+      db.prepare(`SELECT id, target_type, target_id, action,
+                         CASE WHEN moderator_pubkey = 'auto' THEN 'auto' END AS moderator_pubkey,
+                         unixepoch(created_at) AS at
+                    FROM moderation_decisions
+                   WHERE target_type IN ('event','pubkey','address')
+                   ORDER BY id LIMIT ?`).bind(MAX_DECISIONS + 1),
+    ]);
+    const alive = (heartbeat.results[0] as { value: unknown } | undefined)?.value;
+    if (typeof alive !== 'number' || !Number.isSafeInteger(alive) || !Number.isFinite(nowMs)
+        || nowMs - alive * 1000 > 300_000 || alive * 1000 > nowMs + 60_000
+        || reports.results.length > MAX_REPORTS || decisions.results.length > MAX_DECISIONS) return UNKNOWN;
+    return summarize(reports.results as Indexed[], decisions.results as Decision[]);
+  } catch {
+    return UNKNOWN;
+  }
+}
