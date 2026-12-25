@@ -1,10 +1,10 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { TodayPage, TodayStatus } from './Today';
 import { ReviewBrief } from './ReviewBrief';
-import { todayKeys } from '../../shared/today';
+import { MAX_SNAPSHOT_AGE, todayKeys } from '../../shared/today';
 
 const session = vi.hoisted(() => ({ credentials: {} as object | null, getModeratorToken: () => 'verified-login' }));
 vi.mock('@/hooks/useDivineSession', () => ({ useDivineSession: () => session }));
@@ -104,6 +104,28 @@ describe('Today', () => {
     expect(screen.queryByRole('button', { name: /Acknowledge/ })).toBeNull();
     expect(screen.queryByText(/2 sensitive/)).toBeNull();
   });
+  it('expires the dashboard and badge while offline with warm cached results', async () => {
+    vi.useFakeTimers();
+    const client = new QueryClient();
+    try {
+      const data = snapshot();
+      client.setQueryData(['today', apiUrl], data);
+      render(<QueryClientProvider client={client}>
+        <MemoryRouter><TodayStatus apiUrl={apiUrl} /><TodayPage apiUrl={apiUrl} /></MemoryRouter>
+      </QueryClientProvider>);
+      expect(screen.getByText(/2 sensitive/)).toBeInTheDocument();
+      onlineManager.setOnline(false);
+      await act(async () => { await vi.advanceTimersByTimeAsync(MAX_SNAPSHOT_AGE + 100); });
+      expect(screen.getByText(/Snapshot unavailable/)).toBeInTheDocument();
+      expect(screen.getByText(/Today · Check coverage/)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Acknowledge/ })).toBeNull();
+    } finally {
+      client.clear();
+      onlineManager.setOnline(true);
+      vi.useRealTimers();
+    }
+  });
+
   it('shows the native queues on an outage', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 503 })));
     mount();

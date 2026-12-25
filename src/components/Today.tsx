@@ -1,8 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowUpRight, Bell, RefreshCw } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { followUpLanes, FOLLOW_UP_PAGE_SIZE, type FollowUpLane, type FollowUpPage, publicBrief, readSnapshot, todayKeys, type TodayKey, type Incident, type Today } from '../../shared/today';
+import { MAX_SNAPSHOT_AGE, followUpLanes, FOLLOW_UP_PAGE_SIZE, type FollowUpLane, type FollowUpPage, publicBrief, readSnapshot, todayKeys, type TodayKey, type Incident, type Today } from '../../shared/today';
 import { getTodayFollowUps, getToday, acknowledgeToday } from '@/lib/adminApi';
 import { useDivineSession } from '@/hooks/useDivineSession';
 import { Button } from './ui/button';
@@ -29,7 +29,18 @@ function useToday(apiUrl: string) {
     queryKey: ['today', apiUrl], queryFn: () => getToday(apiUrl), enabled: !!apiUrl,
     staleTime: 30_000, refetchInterval: 60_000, retry: false,
   });
-  const data = query.isError ? undefined : query.data;
+  const data = query.isError || query.isPaused ? undefined : query.data;
+  const checkedAt = data?.checkedAt;
+  const [, repaint] = useState(0);
+  // Polling can stall with warm data offline. Expire both the page and
+  // status link independently of the next network response.
+  useEffect(() => {
+    if (checkedAt == null) return;
+    const remaining = checkedAt + MAX_SNAPSHOT_AGE + 1 - Date.now();
+    if (remaining <= 0 || remaining > MAX_SNAPSHOT_AGE + 1) return;
+    const timer = setTimeout(() => repaint(n => n + 1), remaining);
+    return () => clearTimeout(timer);
+  }, [checkedAt]);
   const brief = publicBrief(!data || data.stale ? null : readSnapshot(data), Date.now());
   return { query, data, brief };
 }

@@ -1197,11 +1197,7 @@ export class ReportWatcher implements DurableObject {
             // handler needs its records only, never another moderation call.
             const receipt = await this.indexGap(report.id);
             if (receipt) {
-              if (receipt.processedAt != null && verifyEvent(report as NostrEvent)) {
-                await this.restoreReceipt(passDb, report, receipt.firstSeenAt, receipt.processedAt);
-              }
-              // No completion stamp means an interrupted handler. Leave the
-              // marker for human reconciliation instead of repeating effects.
+              await this.recoverOriginal(passDb, report, receipt);
               return false;
             }
             this.catchUpDb = passDb;
@@ -1469,6 +1465,14 @@ export class ReportWatcher implements DurableObject {
       console.log('[ReportWatcher] Report already claimed in this instance, skipping');
       return;
     }
+    const liveId = source === 'live' && this.env.DB && canonicalHex64(event.id);
+    if (liveId && this.env.DB) {
+      const receipt = await this.indexGap(liveId);
+      if (receipt) {
+        await this.recoverOriginal(this.env.DB, event as SignedReport, receipt);
+        return;
+      }
+    }
     this.lastEventAt = Date.now();
     this.eventsProcessed++;
 
@@ -1673,9 +1677,7 @@ export class ReportWatcher implements DurableObject {
       if (!verifyEvent(report as unknown as NostrEvent)) continue;
       const receipt = this.unpersistedIndexGaps.get(report.id) ?? markers.get(GAP_PREFIX + report.id);
       if (!receipt) verified.push({ ...report, sig: report.sig as string });
-      else if (receipt.processedAt != null) {
-        await this.restoreReceipt(db, report, receipt.firstSeenAt, receipt.processedAt);
-      }
+      else await this.recoverOriginal(db, report, receipt);
     }
     // These need no auto-hide or age review (canBatchCatchUpReport), so they
     // are stamped processed as they are recorded.
@@ -1760,7 +1762,10 @@ export class ReportWatcher implements DurableObject {
           return;
         }
         // A live copy may have started while the attempt was counted.
-        if (this.inFlightReportIds.has(reportId)) continue;
+        if (this.inFlightReportIds.has(reportId)) {
+          await refundRetryAttempt(db, reportId);
+          continue;
+        }
         const claim = this.claimedReportIds.get(reportId);
         if (claim === 'needs-stamp') {
           await this.stampReportProcessed(db, reportId);
@@ -1768,7 +1773,7 @@ export class ReportWatcher implements DurableObject {
         }
         // A normal handler already ran here. Only incomplete retry handlers
         // and reports this listener has never claimed can run again.
-        if (claim === 'handler') continue;
+        if (claim === 'handler' && !receipt?.ageDeferred) continue;
         const report = row.event_json === null ? null : JSON.parse(row.event_json) as SignedReport;
         if (!report || report.kind !== 1984 || canonicalHex64(report.id) !== reportId || !verifyEvent(report)) {
           // A missing, erased or invalid copy cannot authorize moderation.
@@ -1815,6 +1820,18 @@ export class ReportWatcher implements DurableObject {
     }
   }
 
+  // Live redelivery, restart walks and scheduled repairs must agree. Never
+  // replay a completed action or infer completion from an interrupted receipt.
+  private async recoverOriginal(db: D1Database, report: SignedReport, receipt: LiveReceipt) {
+    if (report.kind !== 1984 || !verifyEvent(report as NostrEvent)) return;
+    if (receipt.processedAt != null) {
+      await this.restoreReceipt(db, report, receipt.firstSeenAt, receipt.processedAt);
+    } else if (receipt.ageDeferred) {
+      if (this.claimedReportIds.has(report.id)) this.claimedReportIds.set(report.id, 'retry');
+      await this.recordVerifiedReports([report], 'live', receipt.firstSeenAt, db);
+    }
+  }
+
   // Re-fetch a small batch by exact id. No report body is copied to DO
   // storage and no moderation handler is called by this repair.
   private async repairCompletedReceipts(db: D1Database): Promise<void> {
@@ -1845,13 +1862,8 @@ export class ReportWatcher implements DurableObject {
     const ids: string[] = [];
     const repair = async (id: string, event: NostrEvent) => {
       const receipt = gaps.get(prefix + id);
-      if (!receipt || event?.kind !== 1984 || event.id !== id || !verifyEvent(event)) return;
-      if (receipt.processedAt != null) {
-        await this.restoreReceipt(db, event as SignedReport, receipt.firstSeenAt, receipt.processedAt);
-      } else if (receipt.ageDeferred) {
-        // An unstamped arrival enters the ordinary bounded retry loop.
-        await this.recordVerifiedReports([event as SignedReport], 'live', receipt.firstSeenAt, db);
-      }
+      if (!receipt || event?.id !== id) return;
+      await this.recoverOriginal(db, event as SignedReport, receipt);
     };
     // The original batch may have committed even though the live caller
     // lost the response. Prefer a verified local copy in that case. Never

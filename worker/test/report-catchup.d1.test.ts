@@ -816,6 +816,25 @@ describe('catch-up when the listener connects', () => {
       .bind(report.id).first()).toEqual({ processed_at: now - 999 });
   });
 
+  it('consults receipts on live redelivery after losing in-memory claims', async () => {
+    const w = await newWatcher();
+    await w.post('/start');
+    await settle(w.pending);
+    const firstSeenAt = nowSec() - 120;
+    const done = minorsReport(hex(0xbcc), nowSec() - 40);
+    const parked = minorsReport(hex(0xbcd), nowSec() - 35);
+    w.data.set('today-index-gap:' + done.id, { firstSeenAt, processedAt: firstSeenAt + 1 });
+    w.data.set('today-index-gap:' + parked.id, { firstSeenAt, processedAt: null });
+    relay.pushLive(done);
+    relay.pushLive(parked);
+    await settle(w.pending);
+    expect(bansFor(hex(0xbcc))).toHaveLength(0);
+    expect(bansFor(hex(0xbcd))).toHaveLength(0);
+    expect(await DB.prepare('SELECT first_seen_at, processed_at FROM report_arrivals WHERE report_id=?')
+      .bind(done.id).first()).toEqual({ first_seen_at: firstSeenAt, processed_at: firstSeenAt + 1 });
+    expect(w.data.has('today-index-gap:' + parked.id)).toBe(true);
+  });
+
   it('gives an untouched retry priority over eligible backed-off gaps', async () => {
     const now = nowSec();
     const backedOff = now - REPORT_RETRY_BACKOFF_SECONDS - 1;
@@ -3369,6 +3388,29 @@ describe('a report recorded but never processed', () => {
     expect(keycast.calls).toBe(1);
     expect(keycast.signals[0]).toBeUndefined();
     expect(await caseFor(pubkey)).toBe(report.id);
+  });
+
+  it('keeps a deferred report retryable when the restart walk finds it first', async () => {
+    const now = nowSec();
+    const pubkey = getPublicKey(generateSecretKey());
+    const target = hex(0xb71);
+    stubKeycast('ok');
+    const live = signed([['e', target, 'sexual_minors'], ['p', pubkey], ['report', 'NS-underageUser'],
+      ['client', 'diVine']], now - 900);
+    const w = await newWatcher(keycastEnv);
+    w.data.set('today-index-gap:' + live.id, { firstSeenAt: now - 800, processedAt: null, ageDeferred: true });
+    w.data.set('report-catchup-windows', [{ since: now - 1000, until: now - 600 }]);
+    relay.corpus = [live];
+    const realQuery = relayProfile.queryRelay;
+    vi.spyOn(relayProfile, 'queryRelay').mockImplementation(async (filter, ...args) =>
+      'ids' in filter ? { success: false } : realQuery(filter, ...args));
+    await w.post('/start');
+    await settle(w.pending);
+    await cron(w);
+    expect(await caseFor(pubkey)).toBe(live.id);
+    expect(await processedAt(live.id)).toEqual(expect.any(Number));
+    expect(bansFor(target)).toHaveLength(0);
+    expect(w.data.has('today-index-gap:' + live.id)).toBe(false);
   });
 
   it.each([false, true])('leaves a live report for retry during concurrent age intake (lost response=%s)', async lost => {
