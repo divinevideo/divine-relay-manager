@@ -34,7 +34,7 @@ import { nip19 } from 'nostr-tools';
 import { resolveZendeskCreds } from './zendesk-sync';
 import { ageReviewNotesJobId, autoDeletePendingWarning, bulkLegStoppedWarning, MAX_NOTES_PER_WRITE, notSavedWarning, type AccountBulkAction, type BulkNote } from '../../shared/bulk-moderation';
 import { suspendUser, unsuspendUser, banUser, clearVerifiedMinor, setVerifiedMinor, createMinorAccount, HEX_64, type KeycastEnv, type KeycastReason, type KeycastResult } from './keycast-client';
-import { suspendPubkey, unsuspendPubkey, banPubkey, type BanPubkeyResult, type SecretStoreSecret } from './nip86';
+import { suspendPubkey, unsuspendPubkey, banPubkey, readPubkeyBan, type BanPubkeyResult, type SecretStoreSecret } from './nip86';
 import { ageReviewRestrictionNotice, type CaseNotice, type SendCaseNotice } from './age-review-notice';
 import { markHumanReviewed } from './human-decision';
 import { buildAgeReviewIdentityBlock, buildClaimedParentName, toNpub } from './report-note';
@@ -92,30 +92,7 @@ function banApplied(succeeded: boolean, error: string | undefined): boolean {
   return succeeded || (error?.startsWith(BAN_APPLIED_PREFIX) ?? false);
 }
 
-// The start of every age-review decision row's reason, which ties the row to its case.
-function decisionReasonPrefix(caseId: string): string {
-  return `Age review case ${caseId}:`;
-}
 
-// Whether this case restricted the account, so a clear restores it: it is in a
-// state only a restriction leads to, or the decision log holds the case's
-// restrict row (a case reviewed again after its restriction). An unreadable log
-// reads as no: a restored message must not go to an account never restricted.
-async function restrictedUnderCase(db: D1Database | undefined, reviewCase: AgeReviewCase, caseId: string): Promise<boolean> {
-  const state = reviewCase.state as AgeReviewState;
-  if (isAccountRestrictedAgeReviewState(state) || state === 'submitted_for_review') return true;
-  if (!db) return false;
-  try {
-    const row = await db.prepare(
-      `SELECT 1 AS found FROM moderation_decisions
-       WHERE target_type = 'pubkey' AND target_id = ? AND action = ? AND reason LIKE ? LIMIT 1`,
-    ).bind(reviewCase.pubkey, AGE_REVIEW_DECISION_ACTION.restricted, `${decisionReasonPrefix(caseId)}%`).first();
-    return row !== null;
-  } catch (error) {
-    console.error('[age-review] Could not read whether the case restricted the account; no restored message:', error);
-    return false;
-  }
-}
 
 // Runs convergeProjection after a keycast projection landed (#192). The
 // projection itself already succeeded, so a failed re-arm is logged rather than
@@ -1102,7 +1079,7 @@ export async function handleUpdateAgeReviewCase(
       await env.DB.prepare(`
         INSERT INTO moderation_decisions (target_type, target_id, action, reason, moderator_pubkey, report_id)
         VALUES (?, ?, ?, ?, ?, ?)
-      `).bind('pubkey', existing.pubkey, decisionAction, `${decisionReasonPrefix(caseId)} ${existing.state} to ${requestedState}`,
+      `).bind('pubkey', existing.pubkey, decisionAction, `Age review case ${caseId}: ${existing.state} to ${requestedState}`,
         moderator ?? null, existing.report_id ?? null).run();
       decision = 'ok';
       // As /api/decisions does for an account: a person's decision keeps auto-hide off it.
@@ -1114,10 +1091,11 @@ export async function handleUpdateAgeReviewCase(
   }
 
   // Tell the person what happened: what to do and by when, once, when the
-  // account first enters a restricted state; that it is restored when a case
-  // that restricted it is cleared and the relay lifted the suspension; that it
-  // is banned when a denial's ban applied. Only what the enforcement above did:
-  // a failed unsuspend or ban is not announced. Non-critical: the outcome is
+  // account first enters a restricted state; that it is restored when a clear's
+  // relay unsuspend lifted a suspension (the relay refuses to unsuspend an
+  // account it has not suspended) and the account is not banned; that it is
+  // banned when a denial's ban applied. Only what the enforcement above did: a
+  // failed unsuspend or ban is not announced. Non-critical: the outcome is
   // reported (notice) but never fails the transition or counts towards
   // enforcementComplete. Awaited, not fire-and-forget, so the response says
   // whether it was sent.
@@ -1130,8 +1108,17 @@ export async function handleUpdateAgeReviewCase(
       // deadline job skips paused cases), so the message names no date.
       const deadline = subject.clock_paused ? null : subject.deadline_at;
       caseNotice = { action: 'ACCOUNT_SUSPENDED', suspension: ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline) };
-    } else if (clearedCase && relay === 'ok' && await restrictedUnderCase(env.DB, existing, caseId)) {
-      caseNotice = { action: 'ACCOUNT_RESTORED' };
+    } else if (clearedCase && relay === 'ok') {
+      // A banned account can still be on the suspended list, so a lifted
+      // suspension does not make it restored: as a manual Unsuspend does
+      // (restoreAfterManualUnsuspend), send it only on a confirmed "not banned".
+      // An unreadable list sends nothing and reports the message not sent.
+      const ban = await readPubkeyBan(existing.pubkey, env).catch(() => 'unknown' as const);
+      if (ban === false) caseNotice = { action: 'ACCOUNT_RESTORED' };
+      else if (ban === 'unknown') {
+        notice = 'failed';
+        console.error('[age-review] Ban list unreadable after a clear: no restored message sent');
+      }
     } else if (deniedCase && banApplied(relay === 'ok', relayError)) {
       caseNotice = { action: 'ACCOUNT_BANNED' };
     }

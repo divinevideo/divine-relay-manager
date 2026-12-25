@@ -343,8 +343,8 @@ export interface AgeReviewEnforcement {
   bulkFailures?: string[];
   keycast: EnforcementLegStatus;
   keycastError?: string;
-  /** The message telling the person their account is restricted and what to do. 'ok' only when
-   * moderation-service confirmed it was sent. Not an enforcement leg: it never makes
+  /** The message to the person about the case's outcome: restricted (and what to do), restored on a
+   * clear, or banned on a deny. 'ok' only when moderation-service confirmed it was sent. Not an enforcement leg: it never makes
    * enforcementComplete false. Optional so payloads from an older worker still type-check. */
   notice?: EnforcementLegStatus;
   /** The moderator decision row on the account (AGE_REVIEW_DECISION_ACTION) that lets the Reports

@@ -149,7 +149,7 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
       if (enforcement?.subjectClear === 'failed') failed.push('protected-minor registry');
       if (enforcement?.keycastMinorClear === 'failed') failed.push('protected-minor account projection');
       if (enforcement?.keycastMinorSet === 'failed') failed.push('protected-minor account flag');
-      // The message telling a restricted person what to do. Not an enforcement
+      // The message to the person (restricted, restored or banned). Not an enforcement
       // step, so it never makes a toast destructive, but a message that may not
       // have arrived must be said: the moderator would otherwise assume the
       // person knows. A worker that predates it sends no notice, and says nothing.
