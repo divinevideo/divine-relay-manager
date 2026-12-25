@@ -816,6 +816,50 @@ describe('catch-up when the listener connects', () => {
       .bind(report.id).first()).toEqual({ processed_at: now - 999 });
   });
 
+  it('rechecks a transient receipt lookup failure before processing a live report', async () => {
+    const w = await newWatcher();
+    await w.post('/start');
+    await settle(w.pending);
+    const report = minorsReport(hex(0xdf1), nowSec() - 10);
+    let reads = 0;
+    w.setOnGet(async key => {
+      if (key === 'today-index-gap:' + report.id && ++reads === 1) throw new Error('receipt read failed');
+    });
+    relay.pushLive(report);
+    await settle(w.pending);
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(bansFor(hex(0xdf1))).toHaveLength(1);
+  });
+
+  it('defers live effects until an arrival or marker is durable', async () => {
+    const w = await newWatcher();
+    await w.post('/start');
+    await settle(w.pending);
+    const report = minorsReport(hex(0xdf2), nowSec() - 10);
+    relay.corpus = [report];
+    const original = w.storage.put.bind(w.storage);
+    const spy = vi.spyOn(w.storage, 'put').mockImplementation(((key: string, value: unknown) => {
+      if (key === 'today-index-gap:' + report.id) throw new Error('gap write failed');
+      return original(key, value);
+    }) as typeof w.storage.put);
+    await DB.prepare(`CREATE TRIGGER fail_arrival BEFORE INSERT ON report_arrivals
+      BEGIN SELECT RAISE(ABORT, 'storage failed'); END`).run();
+    try {
+      relay.pushLive(report);
+      await settle(w.pending);
+      expect(bansFor(hex(0xdf2))).toHaveLength(0);
+      expect(await (await w.post('/internal/report-catchup')).json()).toMatchObject({ intakeReady: false });
+    } finally {
+      spy.mockRestore();
+      await DB.prepare('DROP TRIGGER fail_arrival').run();
+    }
+    await w.watcher.alarm();
+    await w.post('/internal/report-catchup');
+    const clock = shiftClock((REPORT_PROCESSING_GRACE_SECONDS + 60) * 1000);
+    try { await w.post('/internal/report-catchup'); } finally { clock.mockRestore(); }
+    expect(bansFor(hex(0xdf2))).toHaveLength(1);
+  });
+
   it('consults receipts on live redelivery after losing in-memory claims', async () => {
     const w = await newWatcher();
     await w.post('/start');
@@ -3388,6 +3432,27 @@ describe('a report recorded but never processed', () => {
     expect(keycast.calls).toBe(1);
     expect(keycast.signals[0]).toBeUndefined();
     expect(await caseFor(pubkey)).toBe(report.id);
+  });
+
+  it('retains deferred intake after a failed case write and retries only that step', async () => {
+    const w = await startedWatcher(keycastEnv);
+    stubKeycast('ok');
+    const pubkey = getPublicKey(generateSecretKey());
+    const report = underageReport(pubkey, nowSec() - 900);
+    const firstSeenAt = pastGrace();
+    await seedUnprocessed(report, firstSeenAt);
+    w.data.set('today-index-gap:' + report.id, { firstSeenAt, processedAt: null, ageDeferred: true });
+    await DB.prepare(`CREATE TRIGGER fail_case BEFORE INSERT ON age_review_cases
+      BEGIN SELECT RAISE(ABORT, 'case insert failed'); END`).run();
+    try {
+      await cron(w);
+      expect(await processedAt(report.id)).toBeNull();
+      expect(w.data.has('today-index-gap:' + report.id)).toBe(true);
+    } finally { await DB.prepare('DROP TRIGGER fail_case').run(); }
+    const clock = shiftClock((REPORT_RETRY_BACKOFF_SECONDS + 60) * 1000);
+    try { await cron(w); } finally { clock.mockRestore(); }
+    expect(await caseFor(pubkey)).toBe(report.id);
+    expect(w.data.has('today-index-gap:' + report.id)).toBe(false);
   });
 
   it('keeps a deferred report retryable when the restart walk finds it first', async () => {

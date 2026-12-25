@@ -181,6 +181,7 @@ type LiveReceipt = {
   firstSeenAt: number;
   processedAt: number | null;
   ageDeferred?: boolean;
+  unstarted?: boolean;
   alerted?: boolean;
 };
 const GAP_PREFIX = 'today-index-gap:';
@@ -1467,7 +1468,16 @@ export class ReportWatcher implements DurableObject {
     }
     const liveId = source === 'live' && this.env.DB && canonicalHex64(event.id);
     if (liveId && this.env.DB) {
-      const receipt = await this.indexGap(liveId);
+      let receipt: LiveReceipt | undefined;
+      try {
+        receipt = await this.indexGap(liveId).catch(() => this.indexGap(liveId));
+      } catch {
+        // Do not let a failed preflight consume the live claim or assume
+        // that no earlier handler ran. Recheck in a storage transaction.
+        if (verifyEvent(event as NostrEvent)) await this.deferUnstarted(liveId, Math.floor(Date.now() / 1000));
+        this.unclaimReport(liveId);
+        return;
+      }
       if (receipt) {
         await this.recoverOriginal(this.env.DB, event as SignedReport, receipt);
         return;
@@ -1509,8 +1519,8 @@ export class ReportWatcher implements DurableObject {
     // compares this clock. Live by default; catch-up passes its own source, and
     // sideEffects:false makes this write the only thing done. replayAdultReports
     // does not record. A report no path has seen has no row, and a missing row
-    // falls back to created_at. Live writes are non-critical (logged, never
-    // allowed to stop auto-hide or age review); catch-up rethrows arrival/index
+    // falls back to created_at. A live write failure is non-critical when
+    // the fallback receipt is durable. Catch-up rethrows arrival/index
     // write errors so unrecorded reports remain pending for retry. Only a
     // verified event is recorded, since the relay does not vouch for the id.
     const db = this.activeDb;
@@ -1537,7 +1547,12 @@ export class ReportWatcher implements DurableObject {
         // Preserve timing for record-only repair. A null completion is
         // deliberately ambiguous until the normal handler finishes.
         liveGap = { firstSeenAt: now, processedAt: null };
-        await this.saveIndexGap(event.id, liveGap);
+        if (!await this.saveIndexGap(event.id, liveGap)) {
+          // No action until at least one durable store has a receipt.
+          await this.deferUnstarted(event.id, now);
+          this.unclaimReport(event.id);
+          return;
+        }
       }
     }
 
@@ -1583,16 +1598,40 @@ export class ReportWatcher implements DurableObject {
   }
 
   private async indexGap(id: string) {
-    return this.unpersistedIndexGaps.get(id) ?? this.state.storage.get<LiveReceipt>(GAP_PREFIX + id);
+    const pending = this.unpersistedIndexGaps.get(id);
+    if (pending?.unstarted) {
+      await this.deferUnstarted(id, pending.firstSeenAt);
+      if (this.unpersistedIndexGaps.has(id)) throw new Error('Receipt check pending');
+    } else if (pending) return pending;
+    return this.state.storage.get<LiveReceipt>(GAP_PREFIX + id);
   }
 
-  private async saveIndexGap(id: string, receipt: LiveReceipt): Promise<void> {
+  private async deferUnstarted(id: string, firstSeenAt: number) {
+    const pending = { firstSeenAt, processedAt: null, unstarted: true };
+    this.unpersistedIndexGaps.set(id, pending);
+    try {
+      // A previous write may have committed before its response was lost.
+      // Never replace a pre-existing or uncertain outcome with a retry.
+      await this.state.storage.transaction(async tx => {
+        const key = GAP_PREFIX + id;
+        if (!await tx.get(key)) await tx.put(key, pending);
+      });
+      if (this.unpersistedIndexGaps.get(id) === pending) this.unpersistedIndexGaps.delete(id);
+    } catch {
+      // The health alarm preserves the old heartbeat and retries persistence.
+      await sendReportIndexAlert(this.env, 'Live intake storage unavailable. Check the relay directly and reconcile the outage before relying on report counts.');
+    }
+  }
+
+  private async saveIndexGap(id: string, receipt: LiveReceipt): Promise<boolean> {
     this.unpersistedIndexGaps.set(id, receipt);
     try {
       await this.state.storage.put(GAP_PREFIX + id, receipt);
       if (this.unpersistedIndexGaps.get(id) === receipt) this.unpersistedIndexGaps.delete(id);
+      return true;
     } catch {
       console.error('[ReportWatcher] Failed to persist an index gap');
+      return false;
     }
   }
 
@@ -1645,7 +1684,7 @@ export class ReportWatcher implements DurableObject {
         await this.createAgeReviewCase(event, reportedPubkey, retry);
       } catch (error) {
         // A retry whose Keycast lookup timed out stays unprocessed for its next try.
-        if (error instanceof KeycastLookupTimeoutError) throw error;
+        if (retry || error instanceof KeycastLookupTimeoutError) throw error;
         console.error('[ReportWatcher] Age review case creation failed:', error);
       } finally {
         this.pendingAgeReviewPubkeys.delete(reportedPubkey);
@@ -1826,9 +1865,12 @@ export class ReportWatcher implements DurableObject {
     if (report.kind !== 1984 || !verifyEvent(report as NostrEvent)) return;
     if (receipt.processedAt != null) {
       await this.restoreReceipt(db, report, receipt.firstSeenAt, receipt.processedAt);
-    } else if (receipt.ageDeferred) {
+    } else if (receipt.ageDeferred || receipt.unstarted) {
       if (this.claimedReportIds.has(report.id)) this.claimedReportIds.set(report.id, 'retry');
       await this.recordVerifiedReports([report], 'live', receipt.firstSeenAt, db);
+      // The normal retry queue now owns this untouched report. An age
+      // deferral instead keeps its marker to suppress the completed hide.
+      if (receipt.unstarted) await this.state.storage.delete(GAP_PREFIX + report.id);
     }
   }
 
@@ -1869,7 +1911,7 @@ export class ReportWatcher implements DurableObject {
     // lost the response. Prefer a verified local copy in that case. Never
     // fetch around an erasure, hidden copy or timing conflict.
     for (const [key, receipt] of gaps) {
-      if (receipt.processedAt == null && !receipt.ageDeferred) continue;
+      if (receipt.processedAt == null && !receipt.ageDeferred && !receipt.unstarted) continue;
       const id = key.slice(prefix.length);
       try {
         const local = await db.prepare(`SELECT i.report_id, i.erased_at, i.hidden_reason, i.event_json,
@@ -2578,6 +2620,7 @@ export class ReportWatcher implements DurableObject {
         this.schemaReady = true;
       } catch (error) {
         console.error('[ReportWatcher] Failed to ensure schema:', error);
+        if (retry) throw error;
         return;
       }
     }
@@ -2624,7 +2667,9 @@ export class ReportWatcher implements DurableObject {
     // Non-critical, so its own try/catch.
     // Preserve restart overlap until a failed live receipt is durable.
     for (const [id, receipt] of [...this.unpersistedIndexGaps].slice(0, 10)) {
-      if (this.unpersistedIndexGaps.get(id) === receipt) await this.saveIndexGap(id, receipt);
+      if (this.unpersistedIndexGaps.get(id) !== receipt) continue;
+      if (receipt.unstarted) await this.deferUnstarted(id, receipt.firstSeenAt);
+      else await this.saveIndexGap(id, receipt);
     }
     if (this.env.DB && this.readyIntakeSocket() && !this.unpersistedIndexGaps.size) {
       try {
