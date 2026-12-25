@@ -1,6 +1,7 @@
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { UserActions } from './UserActions';
 import { ApiError, BanNotConfirmedError } from '@/lib/adminApi';
@@ -28,6 +29,7 @@ const api = vi.hoisted(() => ({
   listTimedSuspensions: vi.fn(),
   previewSuspensionMessage: vi.fn(),
   getActiveAgeReviewCase: vi.fn(),
+  updateAgeReviewCase: vi.fn(),
   logDecision: vi.fn(),
 }));
 const toast = vi.hoisted(() => vi.fn());
@@ -52,6 +54,19 @@ vi.mock('@/hooks/useCurrentUser', () => ({
 }));
 
 const PUBKEY = 'a'.repeat(64);
+
+// The open case an under-16 report opens for the reported account.
+const OPEN_AGE_CASE = {
+  id: 'case-1',
+  pubkey: 'a'.repeat(64),
+  state: 'open_reported',
+  suspected_age_band: 'age_13_15',
+  deadline_at: new Date(Date.now() + 12 * 86_400_000).toISOString(),
+  clock_paused: 0,
+  clock_paused_at: null,
+  remaining_days_when_paused: null,
+  version: 2,
+} as const;
 
 // A minute-aligned end three days from now. A real-clock literal would turn
 // into "End time passed" once that date went by (F2).
@@ -107,7 +122,9 @@ beforeEach(() => {
 function renderWithProvider(ui: React.ReactElement, qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })) {
   return render(
     <QueryClientProvider client={qc}>
-      <TooltipProvider>{ui}</TooltipProvider>
+      <MemoryRouter>
+        <TooltipProvider>{ui}</TooltipProvider>
+      </MemoryRouter>
     </QueryClientProvider>
   );
 }
@@ -121,20 +138,23 @@ describe('UserActions', () => {
     expect(screen.getByRole('button', { name: /Delete All Content/i })).toBeInTheDocument();
   });
 
-  it('shows the Age Review hand-off (not Suspend) for an NS-underageUser report', () => {
+  it('shows the one-click under-16 Restrict (not Suspend) for an NS-underageUser report', async () => {
+    api.getActiveAgeReviewCase.mockResolvedValue({ success: true, case: OPEN_AGE_CASE });
     renderWithProvider(<UserActions pubkey={PUBKEY} context="report" reportCategory="NS-underageUser" />);
-    expect(screen.getByRole('button', { name: /Handle in Age Review/i })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Restrict: under 16' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'View case' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^Suspend User/i })).not.toBeInTheDocument();
     // Ban stays available as the severe-action escape hatch.
     expect(screen.getByRole('button', { name: /Ban User/i })).toBeInTheDocument();
   });
 
-  it('hides the bulk content actions for an NS-underageUser report (enforcement runs through the case)', () => {
+  it('hides the bulk content actions for an NS-underageUser report (enforcement runs through the case)', async () => {
+    api.getActiveAgeReviewCase.mockResolvedValue({ success: true, case: OPEN_AGE_CASE });
     renderWithProvider(<UserActions pubkey={PUBKEY} context="report" reportCategory="NS-underageUser" />);
     expect(screen.queryByRole('button', { name: /Age Restrict All/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Delete All Content/i })).not.toBeInTheDocument();
-    // The hand-off and the Ban escape hatch remain.
-    expect(screen.getByRole('button', { name: /Handle in Age Review/i })).toBeInTheDocument();
+    // The one-click Restrict and the Ban escape hatch remain.
+    expect(await screen.findByRole('button', { name: 'Restrict: under 16' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Ban User/i })).toBeInTheDocument();
   });
 
@@ -201,16 +221,31 @@ describe('UserActions', () => {
     );
   });
 
-  it('navigates to the age-review flow when the hand-off is clicked', () => {
-    renderWithProvider(<UserActions pubkey={PUBKEY} context="report" reportCategory="NS-underageUser" />);
-    fireEvent.click(screen.getByRole('button', { name: /Handle in Age Review/i }));
-    expect(navigate).toHaveBeenCalledWith(`/age-review?pubkey=${PUBKEY}`);
+  it('restricts the account through its case from the report, and tells the page the account changed', async () => {
+    api.getActiveAgeReviewCase.mockResolvedValue({ success: true, case: OPEN_AGE_CASE });
+    api.updateAgeReviewCase.mockResolvedValue({
+      success: true,
+      enforcementComplete: true,
+      case: { ...OPEN_AGE_CASE, state: 'restricted_pending_user_response', version: OPEN_AGE_CASE.version + 1 },
+      enforcement: { relay: 'ok', bulk: 'ok', keycast: 'ok', notice: 'ok' },
+    });
+    const onActionComplete = vi.fn();
+    renderWithProvider(<UserActions pubkey={PUBKEY} context="report" reportCategory="NS-underageUser" onActionComplete={onActionComplete} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Restrict: under 16' }));
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restrict' }));
+    await waitFor(() => expect(api.updateAgeReviewCase).toHaveBeenCalledWith(OPEN_AGE_CASE.id, {
+      state: 'restricted_pending_user_response',
+      expected_version: OPEN_AGE_CASE.version,
+    }));
+    await waitFor(() => expect(onActionComplete).toHaveBeenCalledWith(expect.objectContaining({ pubkey: PUBKEY, accountStatusChanged: true })));
+    // Made as the signed-in moderator, like every other account action here.
+    expect(tokensFor(moderatorApi, 'updateAgeReviewCase')).toEqual([MOD_TOKEN]);
   });
 
   it('keeps the generic Suspend for a non-underage report', () => {
     renderWithProvider(<UserActions pubkey={PUBKEY} context="report" reportCategory="NS-spam" />);
     expect(screen.getByRole('button', { name: /Suspend User/i })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /Handle in Age Review/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Restrict: under 16' })).not.toBeInTheDocument();
   });
 
   it('routes to Age Review when a bare suspend is guard-blocked (age_review_active)', async () => {
@@ -1638,13 +1673,17 @@ describe('UserActions timed suspensions', () => {
       expect(screen.queryByText(/no end date/i)).not.toBeInTheDocument();
     });
 
-    // F18: an underage report hands off to Age Review, which owns the
-    // suspension; the end line and Change end date stay out of it.
-    it('keeps the Age Review hand-off ahead of the end line for an underage report', async () => {
+    // F18: an underage report's suspension belongs to Age Review; the end line
+    // and Change end date stay out of it.
+    it('keeps the under-16 case controls ahead of the end line for an underage report', async () => {
       api.listTimedSuspensions.mockResolvedValue({ suspensions: [timer(threeDaysOut())], autoLift: true });
+      api.getActiveAgeReviewCase.mockResolvedValue({
+        success: true,
+        case: { ...OPEN_AGE_CASE, state: 'restricted_pending_user_response' },
+      });
       renderWithProvider(
         <UserActions pubkey={PUBKEY} context="report" reportCategory="NS-underageUser" isSuspended />, client());
-      expect(screen.getByRole('button', { name: /Handle in Age Review/i })).toBeInTheDocument();
+      expect(await screen.findByText(/Restricted, waiting for the person/)).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Change end date' })).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: /Unsuspend User/i })).not.toBeInTheDocument();
       expect(screen.queryByText(/Suspended until|Checking suspension end date/)).not.toBeInTheDocument();

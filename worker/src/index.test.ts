@@ -96,6 +96,36 @@ describe('age-review update lifetime', () => {
     await keptAlive;
     expect(keptAliveFinished).toBe(true);
   });
+
+  it('hands the update a restriction-message sender that sends the suspension notice through moderation-service', async () => {
+    const update = vi.spyOn(ageReview, 'handleUpdateAgeReviewCase')
+      .mockResolvedValue(new Response(JSON.stringify({ success: true }), { status: 200 }));
+    const notify = vi.fn(async (_req: Request) => new Response(JSON.stringify({ success: true, dm_sent: true, suspension_message: true }), { status: 200 }));
+    await worker.fetch(new Request('https://worker.test/api/age-review/cases/test-case', {
+      method: 'PATCH',
+      headers: { 'X-Admin-Key': 'test-admin-key', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: 'restricted_pending_user_response' }),
+    }), {
+      ALLOWED_ORIGINS: 'https://app.divine.video',
+      ADMIN_API_KEY: 'test-admin-key',
+      MODERATION_ADMIN_URL: 'https://moderation-api.divine.video',
+      SERVICE_API_TOKEN: 'test-token',
+      MODERATION_API: { fetch: notify },
+    } as never, { waitUntil: vi.fn() } as unknown as ExecutionContext);
+
+    const send = update.mock.calls[0][5];
+    expect(send).toBeTypeOf('function');
+    const suspension = { reason: 'other' as const, note: 'We got a report that you may be under 16.' };
+    expect(await send!('a'.repeat(64), suspension)).toBe(true);
+    const req = notify.mock.calls[0][0];
+    expect(req.url).toBe('https://moderation-api.divine.video/api/v1/notify');
+    expect(await req.json()).toEqual({
+      recipientPubkey: 'a'.repeat(64),
+      action: 'ACCOUNT_SUSPENDED',
+      reason: 'Account restricted for age review',
+      suspension,
+    });
+  });
 });
 
 function makeModerateMediaEnv(serviceApiToken: string | { get: () => Promise<string> }) {

@@ -11,6 +11,7 @@ import {
   isAccountRestrictedAgeReviewState,
   deriveResponseClock,
   type ModerationStatusResponse,
+  AGE_REVIEW_SUPPORT_EMAIL,
   DEADLINE_DAYS,
   defaultResolutionForBand,
   CLEAR_RESOLUTIONS,
@@ -33,6 +34,7 @@ import { resolveZendeskCreds } from './zendesk-sync';
 import { ageReviewNotesJobId, autoDeletePendingWarning, bulkLegStoppedWarning, MAX_NOTES_PER_WRITE, notSavedWarning, type AccountBulkAction, type BulkNote } from '../../shared/bulk-moderation';
 import { suspendUser, unsuspendUser, banUser, clearVerifiedMinor, setVerifiedMinor, createMinorAccount, HEX_64, type KeycastEnv, type KeycastReason, type KeycastResult } from './keycast-client';
 import { suspendPubkey, unsuspendPubkey, banPubkey, type BanPubkeyResult, type SecretStoreSecret } from './nip86';
+import { ageReviewRestrictionNotice, type SendRestrictionNotice } from './age-review-notice';
 import { buildAgeReviewIdentityBlock, buildClaimedParentName, toNpub } from './report-note';
 import {
   approvalRegistryStatements,
@@ -577,6 +579,9 @@ export async function handleUpdateAgeReviewCase(
   // case's moderator_pubkey column, which gates Greenlight attachment and
   // voluntary-case detection.
   moderator: string | undefined,
+  // Sends the person the restriction message (age-review-notice.ts). Without one, no message is
+  // sent and the response reports the notice as not attempted.
+  sendRestrictionNotice?: SendRestrictionNotice,
 ): Promise<Response> {
   if (!env.DB) return json({ success: false, error: 'Database not configured' }, 500, corsHeaders);
 
@@ -611,9 +616,17 @@ export async function handleUpdateAgeReviewCase(
     updates.push('state = ?');
     binds.push(body.state);
     updates.push("moderation_started_at = COALESCE(moderation_started_at, datetime('now'))");
-    // A voluntary application has no response clock until a human restricts it.
-    // Use the existing standard deadline, preserving any report's current clock.
-    if (isAccountRestrictedAgeReviewState(body.state as AgeReviewState) && !existing.deadline_at) {
+    // The response clock starts when the person is asked (#215): entering a
+    // restricted state from outside one gives them the full DEADLINE_DAYS from
+    // now, whether the case came from a report (whose clock started when the
+    // report arrived) or a voluntary application (which had none). Moving
+    // between restricted states keeps the running clock, and a paused clock
+    // keeps its paused remaining days.
+    if (
+      isAccountRestrictedAgeReviewState(body.state as AgeReviewState)
+      && !isAccountRestrictedAgeReviewState(existing.state as AgeReviewState)
+      && !existing.clock_paused
+    ) {
       responseDeadline = new Date(Date.now() + DEADLINE_DAYS * 24 * 60 * 60 * 1000).toISOString();
     }
     if (TERMINAL_STATES.includes(body.state as AgeReviewState)) {
@@ -1039,6 +1052,28 @@ export async function handleUpdateAgeReviewCase(
     }
   }
 
+  // Tell the person what happened and what to do, once, when the account first
+  // enters a restricted state. Non-critical: the account is restricted whatever
+  // becomes of the message, so the outcome is reported (notice) but never fails
+  // the transition or counts towards enforcementComplete. Awaited, not
+  // fire-and-forget, so the response says whether it was sent.
+  let notice: EnforcementLegStatus = 'not_attempted';
+  if (enteredRestrictedState && sendRestrictionNotice) {
+    const subject = updated ?? existing;
+    try {
+      // While the clock is paused the stored deadline is enforced by nothing (the
+      // deadline job skips paused cases), so the message names no date.
+      const deadline = subject.clock_paused ? null : subject.deadline_at;
+      const sent = await sendRestrictionNotice(existing.pubkey,
+        ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline));
+      notice = sent ? 'ok' : 'failed';
+      if (!sent) console.error('[age-review] Restriction message was not confirmed as sent');
+    } catch (error) {
+      notice = 'failed';
+      console.error('[age-review] Restriction message failed:', error);
+    }
+  }
+
   // A failed critical leg is reported (success:false, HTTP 207) so the
   // moderator/UI sees enforcement is incomplete. The DB state change persists;
   // remediation must re-run the failed downstream enforcement outside this
@@ -1050,7 +1085,7 @@ export async function handleUpdateAgeReviewCase(
     return json({ success: false, error: 'Case not found after update' }, 500, corsHeaders);
   }
   const enforcement: AgeReviewEnforcement = {
-    relay, relayError, bulk, bulkError, keycast, keycastError,
+    relay, relayError, bulk, bulkError, keycast, keycastError, notice,
     keycastMinorClear, keycastMinorClearError, subjectClear, subjectClearError,
     subjectActivate, subjectActivateError, keycastMinorSet, keycastMinorSetError,
     ...(keycastMinorSetUnclaimed ? { keycastMinorSetUnclaimed: true } : {}),
@@ -1554,7 +1589,7 @@ export async function handleGetModerationStatus(
         ? 'support_review_only'
         : activeCase.allowed_resolution,
       instructions: null,
-      supportEmail: 'contact@divine.video',
+      supportEmail: AGE_REVIEW_SUPPORT_EMAIL,
       moderationConversationPubkey: null,
       moderationConversationId: null,
       responseDeadline: deriveResponseClock(activeCase, now),

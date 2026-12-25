@@ -112,6 +112,7 @@ import {
 } from '../../shared/suspension';
 import { checkSuspensionMessage, describeSuspensionMessage, type SuspensionMessage } from '../../shared/suspension-message';
 import { suspendNotice, type SuspensionNotice } from './suspend-notice';
+import type { SendRestrictionNotice } from './age-review-notice';
 import { handleSuspensionMessagePreview, previewUnavailable } from './suspension-preview';
 
 const COORDINATED_AUTO_HIDE_ACTIONS = new Set<string>(AUTO_HIDE_STATE_ACTIONS);
@@ -1466,7 +1467,13 @@ export default {
         const caseId = path.replace('/api/age-review/cases/', '');
         // Deny also waits for ban confirmation before its remaining enforcement
         // legs. Keep those legs alive if the moderator disconnects mid-request.
-        return surviveDisconnect(handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator), ctx);
+        // Entering a restricted state sends the person the restriction message, recorded in
+        // the account's message log like a moderator's suspend notice.
+        const sendRestrictionNotice: SendRestrictionNotice = (pk, suspension) =>
+          notifyAndRecord(env, pk, 'ACCOUNT_SUSPENDED', 'Account restricted for age review',
+            { suspension, source: 'moderator', keepAlive: pending => ctx.waitUntil(pending) });
+        return surviveDisconnect(
+          handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator, sendRestrictionNotice), ctx);
       }
       if (path === '/api/age-review/create-minor-account' && request.method === 'POST') {
         if (env.DB) await ensureSchemaOnce(env.DB);
