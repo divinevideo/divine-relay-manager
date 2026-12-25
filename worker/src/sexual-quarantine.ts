@@ -82,6 +82,24 @@ export class SexualQuarantine {
     return c;
   }
 
+  // Read only the open-case index. Do not load evidence, bootstrap on a
+  // monitoring read or present a truncated page as the entire queue.
+  async reviewSummary(): Promise<{ count: number; oldestAt: number | null } | null> {
+    if (!await this.storage.get('sexual-scheduler-v3-ready')) {
+      if ((await this.storage.list({ prefix: PREFIX, limit: 1 })).size) return null;
+    }
+    const entries = await this.storage.list({ prefix: QUEUE, limit: 1000 });
+    if (entries.size === 1000) return null;
+    let oldestAt: number | null = null;
+    for (const key of entries.keys()) {
+      const match = /^[01]:([0-9]{16}):[0-9a-f]{64}$/.exec(key.slice(QUEUE.length));
+      if (!match || !Number.isSafeInteger(Number(match[1]))) return null;
+      const deadline = Number(match[1]);
+      oldestAt = Math.min(oldestAt ?? deadline, deadline);
+    }
+    return { count: entries.size, oldestAt };
+  }
+
   async list(): Promise<SexualCase[]> {
     return (await this.listPage()).cases;
   }

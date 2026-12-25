@@ -36,11 +36,15 @@ describe('account_notices schema', () => {
     const fresh = new Miniflare(miniflareOptions);
     try {
       const db2 = (await fresh.getD1Database('DB')) as unknown as D1Database;
-      await loadSchemaMigrations(db2, ['0029_account_notices.sql']);
-      const fromMigration = await schemaSql(db2);
+      await loadSchemaMigrations(db2, ['0001_initial_schema.sql', '0029_account_notices.sql', '0030_today_indexes.sql']);
+      const fromMigration = await schemaSql(db2, ['account_notices']);
+      const decisionsIndex = 'index:idx_today_decision_action';
+      const migrated = (await schemaSql(db2)).get(decisionsIndex);
+      expect(migrated).toBeDefined();
+      expect((await schemaSql(DB)).get(decisionsIndex)).toEqual(migrated);
       const fromEnsureSchema = await schemaSql(DB, ['account_notices']);
       expect([...fromMigration.keys()]).toEqual(
-        expect.arrayContaining(['table:account_notices', 'index:idx_account_notices_pubkey_created']));
+        expect.arrayContaining(['table:account_notices', 'index:idx_account_notices_pubkey_created', 'index:idx_today_notice_failures']));
       expect(fromEnsureSchema).toEqual(fromMigration);
     } finally { await fresh.dispose(); }
   });

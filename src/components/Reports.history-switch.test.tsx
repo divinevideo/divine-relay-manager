@@ -139,6 +139,40 @@ afterEach(() => {
   window.history.pushState({}, '', '/');
 });
 
+it('restores the individual pending row on a direct targetless sensitive link', async () => {
+  const signal = report('a'.repeat(64), 1751000001, [['report', 'csam']]);
+  stubWorker({ feed: [signal] });
+  renderAt('/reports/' + signal.id);
+  expect(await screen.findByText('Priority')).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByTestId('detail')).toHaveAttribute('data-report-id', signal.id));
+  expect(pendingSwitch()).toBeChecked();
+});
+
+it('orders the Today oldest view by first arrival in Grouped and All, despite a backdated report', async () => {
+  const backdated = report('1'.repeat(64), 1750000000, [['p', CSAM_PROFILE, 'spam']]);
+  const recent = report('2'.repeat(64), 1751000100, SPAM_REPORT.tags);
+  stubWorker({ feedReply: () => jsonResponse({ success: true, events: [backdated, recent, SPAM_REPORT],
+    report_arrivals: { [backdated.id]: 1751000200, [recent.id]: 1751000300, [SPAM_REPORT.id]: 1751000000 } }) });
+  renderAt('/reports?view=oldest');
+  const user = userEvent.setup();
+  const first = await screen.findByText(NOTE_SPAM);
+  expect(first.compareDocumentPosition(await screen.findByText(NPUB_CSAM)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  await user.click(screen.getByRole('tab', { name: /All/ }));
+  const rows = await screen.findAllByText(NOTE_SPAM);
+  expect(rows[0].compareDocumentPosition(await screen.findByText(NPUB_CSAM)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+it('opens a targetless sensitive report from the Today pending-review link', async () => {
+  const signal = report('a'.repeat(64), 1751000001, [['report', 'csam']]);
+  stubWorker({ feed: [signal] });
+  renderAt('/reports?view=sensitive');
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole('tab', { name: /Grouped/ }));
+  await user.click(await screen.findByRole('button', { name: /show 1 ungrouped/i }));
+  await user.click(await screen.findByText('Priority'));
+  expect(await screen.findByTestId('detail')).toHaveAttribute('data-report-id', signal.id);
+});
+
 // The labels read failed and the moderator went on without it, so the browser
 // cannot see that the worker already resolved the CSAM report in history.
 describe('a resolved CSAM report that only history holds, with labels overridden', () => {

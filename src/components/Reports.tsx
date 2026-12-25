@@ -77,7 +77,7 @@ import {
   type HandledBeforeView,
   type HandlingVerdict,
 } from "@/lib/reportResolution";
-import { handlingKeyOf, versionedHandling, versionPairsOf, type ReportStatus } from "../../shared/handling";
+import { handlingKeyOf, reportTime, versionedHandling, versionPairsOf, type ReportStatus } from "../../shared/handling";
 import { SWITCH_STATE_LABELS, buildSwitchMembership, humanHandledAutoHideTargets, type SwitchState } from "@/lib/sensitiveSwitch";
 import { mergeReportFeeds } from "@/lib/reportFeeds";
 import { historyFooterState } from "@/lib/historyFooter";
@@ -112,13 +112,14 @@ function ReportsListErrorFallback({ onRetry }: { onRetry: () => void }) {
 }
 
 // Sort options for moderation queue
-type SortOption = 'reports' | 'newest' | 'oldest' | 'category' | 'reporters';
+type SortOption = 'reports' | 'newest' | 'oldest' | 'arrival' | 'category' | 'reporters';
 
 const SORT_OPTIONS: { value: SortOption; label: string }[] = [
   { value: 'reports', label: 'Most Reports' },
   { value: 'reporters', label: 'Most Reporters' },
   { value: 'newest', label: 'Newest First' },
   { value: 'oldest', label: 'Oldest First' },
+  { value: 'arrival', label: 'First Received' },
   { value: 'category', label: 'By Category' },
 ];
 
@@ -516,12 +517,18 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // reports are back in hand (see selectedTargetLeftList).
   const [leftListFor, setLeftListFor] = useState<string | null>(null);
   const detailBoundaryRef = useRef<ErrorBoundary | null>(null);
-  const [viewMode, setViewMode] = useState<'consolidated' | 'individual'>('consolidated');
-  const [hideResolved, setHideResolved] = useState(true);
+  // Today links choose the starting view only. Switching filters after
+  // arrival belongs to the moderator, even while the query string remains.
+  const initialView = !selectedReportId && !searchParams.has('event') && !searchParams.has('pubkey')
+    ? searchParams.get('view') : null;
+  const [viewMode, setViewMode] = useState<'consolidated' | 'individual'>(
+    initialView === 'sensitive' || initialView === 'priority' ? 'individual' : 'consolidated',
+  );
+  const [hideResolved, setHideResolved] = useState(initialView !== 'sensitive');
   // The handled-before section below the main list (#324), collapsed by default.
-  const [handledBeforeOpen, setHandledBeforeOpen] = useState(false);
-  const [showPendingReview, setShowPendingReview] = useState(false);
-  const [sortBy, setSortBy] = useState<SortOption>('reports');
+  const [handledBeforeOpen, setHandledBeforeOpen] = useState(initialView === 'later');
+  const [showPendingReview, setShowPendingReview] = useState(initialView === 'sensitive');
+  const [sortBy, setSortBy] = useState<SortOption>(initialView === 'priority' ? 'category' : initialView === 'oldest' ? 'arrival' : 'reports');
   const [filterCategory, setFilterCategory] = useState<string | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(readFiltersOpen);
   const onFiltersOpenChange = (open: boolean) => {
@@ -596,7 +603,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     hideResolved: boolean;
     filterCategory: string | null;
     filterTargetType: TargetTypeFilter;
-  } | null>(null);
+  } | null>(initialView === 'sensitive' ? { hideResolved: true, filterCategory: null, filterTargetType: 'all' } : null);
   // Hide resolved as the moderator had it before a deep link's courtesy last
   // turned it off to show a resolved linked report. Null until a courtesy
   // does, and again once the moderator sets Hide resolved or the switch
@@ -1350,9 +1357,29 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
       }
     }
 
+    // Today measures waiting time from intake. Keep the existing creation
+    // date sort separate and compute the first qualifying arrival once per group.
+    const firstArrival = new Map<ConsolidatedReport, number>();
+    if (sortBy === 'arrival') {
+      for (const c of items) {
+        let first = Infinity;
+        for (const report of c.reports) {
+          if (splitHandledBefore && reportHandling({
+            target: c.target, authorPubkey: c.authorPubkey,
+            id: report.id, created_at: report.created_at,
+            handlingKey: handlingKeyOf(report) ?? undefined,
+          }, resolution).status === 'handled') continue;
+          first = Math.min(first, reportTime(report, arrivals));
+        }
+        firstArrival.set(c, first);
+      }
+    }
+
     // Apply sorting
     items.sort((a, b) => {
       switch (sortBy) {
+        case 'arrival':
+          return firstArrival.get(a)! - firstArrival.get(b)!;
         case 'reports':
           // Most reports first, then by date
           if (b.reports.length !== a.reports.length) {
@@ -1397,7 +1424,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
       consolidated: items.filter(c => groupStatusOf(c) === 'new'),
       handledBeforeConsolidated: items.filter(c => groupStatusOf(c) === 'handled_before'),
     };
-  }, [allConsolidated, hideResolved, showPendingReview, groupStatusOf, groupVerdictOf, switchMembership, filterCategory, filterTargetType, sortBy]);
+  }, [allConsolidated, hideResolved, showPendingReview, groupStatusOf, groupVerdictOf, switchMembership, filterCategory, filterTargetType, sortBy, arrivals, resolution]);
 
   // The groups the pane draws a target's context from: every grouped report,
   // or with the queue failed cold, when there is no list, the deep link's own
@@ -1536,14 +1563,14 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     if (showPendingReview) {
       items = items.filter(report => {
         const target = getGroupTarget(report);
-        if (!target) return false;
+        if (!target) return hasCsamSignal([report]);
         return switchMembership.has(reportTargetKey(target));
       });
     } else {
       // Default view: EXCLUDE items behind the switch (moderators don't see CSAM unless they opt in)
       items = items.filter(report => {
         const target = getGroupTarget(report);
-        if (!target) return true; // Keep reports without targets
+        if (!target) return !hasCsamSignal([report]);
         return !switchMembership.has(reportTargetKey(target));
       });
       // Also filter handled reports if toggle is on, each by its own time
@@ -1582,6 +1609,8 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
       switch (sortBy) {
         case 'newest':
           return b.created_at - a.created_at;
+        case 'arrival':
+          return reportTime(a, arrivals) - reportTime(b, arrivals);
         case 'oldest':
           return a.created_at - b.created_at;
         case 'category': {
@@ -1602,7 +1631,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
       filteredReports: items.filter(report => reportVerdictById.get(report.id)?.status !== 'handled_before'),
       handledBeforeReports: items.filter(report => reportVerdictById.get(report.id)?.status === 'handled_before'),
     };
-  }, [listReports, hideResolved, showPendingReview, reportVerdictById, switchMembership, filterCategory, filterTargetType, sortBy]);
+  }, [listReports, hideResolved, showPendingReview, reportVerdictById, switchMembership, filterCategory, filterTargetType, sortBy, arrivals]);
 
   const uniqueTargets = consolidated.length;
   const filteredReportsCount = filteredReports.length;
@@ -1610,7 +1639,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // reports in the All tab.
   const headerCount = viewMode === 'consolidated' ? uniqueTargets : filteredReportsCount;
 
-  // The pending-review badge counts the rows that view will list on entry: the
+  // The badge counts targetless sensitive reports individually, plus the
   // grouped targets behind the switch, auto-hidden or with an unanswered
   // CSAM-signal report. Not switchMembership.size -- auto-hidden members span
   // every decision on record, and a member with no report loaded here is a badge
@@ -1623,7 +1652,9 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     () => feedConsolidated.filter(c => switchMembership.has(reportTargetKey(c.target))),
     [feedConsolidated, switchMembership],
   );
-  const pendingReviewCount = pendingReviewRows.length;
+  const ungroupedSignals = useMemo(() => (reports ?? []).filter(report =>
+    !getGroupTarget(report) && hasCsamSignal([report])).length, [reports]);
+  const pendingReviewCount = pendingReviewRows.length + ungroupedSignals;
 
   // Whether a listed target is resolved, from both halves of the history view.
   // A target neither the feed nor a deep link carries came from resolved
@@ -1829,7 +1860,8 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   useEffect(() => {
     if (showPendingReview || !selectedReport || !deepLinkSelectedRef.current) return;
     const target = getGroupTarget(selectedReport);
-    if (target && switchMembership.has(reportTargetKey(target))) {
+    if (target ? switchMembership.has(reportTargetKey(target)) : hasCsamSignal([selectedReport])) {
+      if (!target) setViewMode('individual');
       enterPendingReview();
       switchOpenedByDeepLinkRef.current = true;
     }
@@ -2441,6 +2473,16 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
             </TabsList>
           </Tabs>
 
+          {showPendingReview && viewMode === 'consolidated' && ungroupedSignals > 0 && (
+            <Button variant="outline" size="sm" className="w-full" onClick={() => {
+              setFilterCategory(null);
+              setFilterTargetType('all');
+              setViewMode('individual');
+            }}>
+              Show {ungroupedSignals} ungrouped {ungroupedSignals === 1 ? 'report' : 'reports'} in All
+            </Button>
+          )}
+
           {/* Sort, type and category fold behind Filters, open by default and
               remembered per browser. Closed, the summary still names the sort
               and every active filter, so a narrowed list is never unexplained.
@@ -2596,6 +2638,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
                   id="pending-review"
                   checked={showPendingReview}
                   onCheckedChange={(checked) => {
+                    if (checked && ungroupedSignals) setViewMode('individual');
                     // The moderator owns the switch from here on.
                     switchOpenedByDeepLinkRef.current = false;
                     // Opened by hand, the switch saves Hide resolved as it is

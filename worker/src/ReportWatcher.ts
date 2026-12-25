@@ -225,6 +225,9 @@ export class ReportWatcher implements DurableObject {
   // Runtime state (not persisted across restarts)
   private schemaReady: boolean = false;
   private ws: WebSocket | null = null;
+  // Ephemeral generation for the two ends of a scheduled inventory read.
+  private intakeGeneration: string | null = null;
+  private pendingCoverageGap = false;
   // True once the catch-up window for this connection is saved. Until then the
   // health alarm must not stamp watcher_last_alive_at: a stamp taken before the
   // window is saved would hide the gap from the next restart.
@@ -349,13 +352,28 @@ export class ReportWatcher implements DurableObject {
       // Its public report-watcher proxy refuses the /internal/ namespace.
       if (path === '/internal/sexual-quarantine-maintenance' && request.method === 'POST') {
         await this.ensureSexualRecoveryAlarm();
-        return this.handleStatus();
+        const quarantine = await this.sexualQuarantine().reviewSummary().catch(() => null);
+        return Response.json({ success: true, status: this.getStatus(), quarantine });
       }
 
       // Same caller and the same refusal as above: the cron resumes pending
       // restart catch-up windows here.
       if (path === '/internal/report-catchup' && request.method === 'POST') {
-        return Response.json(await this.runCatchUp());
+        // An empty list of windows can also mean this connection has not
+        // saved its plan yet. Require the same acknowledged, planned socket
+        // on both sides of the pass before Today can rely on its result.
+        const socket = this.readyIntakeSocket();
+        const summary = await this.runCatchUp();
+        const partial = await this.hasCoverageGap().catch(() => true);
+        const stable = !!socket && socket === this.readyIntakeSocket() && summary.complete;
+        return Response.json({ ...summary, intakeReady: stable && !partial, partial, status: this.getStatus(),
+          generation: stable ? this.intakeGeneration : null });
+      }
+
+      if (path === '/internal/report-coverage' && request.method === 'GET') {
+        const partial = await this.hasCoverageGap().catch(() => true);
+        return Response.json({ status: this.getStatus(), partial,
+          generation: this.readyIntakeSocket() ? this.intakeGeneration : null });
       }
 
       if (path === '/config' && request.method === 'GET') {
@@ -887,9 +905,34 @@ export class ReportWatcher implements DurableObject {
     };
   }
 
-  /**
-   * Build status object
-   */
+  // These markers affect inventory confidence only. A live write failure
+  // marks the whole UTC day so a prolonged outage needs one key per day.
+  private async noteCoverageGap(key: string): Promise<void> {
+    try {
+      await this.state.storage.put('today-incomplete-' + key, true);
+    } catch {
+      this.pendingCoverageGap = true;
+      console.error('[ReportWatcher] Could not persist Today coverage warning');
+    }
+  }
+
+  private async hasCoverageGap(): Promise<boolean> {
+    if (this.pendingCoverageGap) {
+      // Lost details require a wider reconciliation. Never replay reports.
+      this.pendingCoverageGap = false;
+      await this.noteCoverageGap('unknown');
+      return true;
+    }
+    const gaps = await this.state.storage.list({ prefix: 'today-incomplete-', limit: 1 });
+    return gaps.size !== 0 || this.pendingCoverageGap;
+  }
+
+  // Both the heartbeat and the inventory depend on this connection.
+  private readyIntakeSocket(): WebSocket | null {
+    return this.running && this.catchUpPlannedForConnection && this.liveSubscriptionAcked
+      && this.ws?.readyState === WebSocket.OPEN ? this.ws : null;
+  }
+
   private getStatus(): ReportWatcherStatus {
     return {
       running: this.running,
@@ -932,6 +975,7 @@ export class ReportWatcher implements DurableObject {
     try {
       const socket = new WebSocket(relayUrl);
       this.ws = socket;
+      this.intakeGeneration = crypto.randomUUID();
 
       this.ws.addEventListener('open', () => {
         // A replaced or orphaned socket's late open must not subscribe, arm a
@@ -1150,6 +1194,7 @@ export class ReportWatcher implements DurableObject {
           db,
           relayUrl: this.env.RELAY_URL,
           storage: this.state.storage,
+          noteCoverageGap: second => this.noteCoverageGap('second:' + second),
           claim: (id) => this.claimReport(id),
           unclaim: (id) => this.unclaimReport(id),
           canBatch: (report, handlerEnabled) => this.canBatchCatchUpReport(report, handlerEnabled),
@@ -1481,6 +1526,17 @@ export class ReportWatcher implements DurableObject {
           this.eventsProcessed -= 1;
           throw error;
         }
+        await this.noteCoverageGap('live-' + new Date().toISOString().slice(0, 10));
+      }
+    } else if (source === 'live') {
+      // A first connection without a binding leaves no heartbeat to plan a
+      // later catch-up from. Record only a coverage warning for verified input.
+      try {
+        if (verifyEvent(event as unknown as NostrEvent)) {
+          await this.noteCoverageGap('live-' + new Date().toISOString().slice(0, 10));
+        }
+      } catch {
+        console.error('[ReportWatcher] Could not verify arrival for coverage check');
       }
     }
 
@@ -2409,10 +2465,7 @@ export class ReportWatcher implements DurableObject {
     // advance it. Without EOSE the relay may be delivering nothing, and a stamp
     // would move the next catch-up window past reports filed meanwhile.
     // Non-critical, so its own try/catch.
-    if (
-      this.running && this.catchUpPlannedForConnection && this.liveSubscriptionAcked && this.env.DB
-      && this.ws && this.ws.readyState === WebSocket.OPEN
-    ) {
+    if (this.env.DB && this.readyIntakeSocket()) {
       try {
         await metaStatement(this.env.DB, 'watcher_last_alive_at', Math.floor(Date.now() / 1000)).run();
       } catch (error) {

@@ -1140,8 +1140,9 @@ describe('the blocked pane Retry re-runs what failed', () => {
     expect(client.getQueryData(['resolution-label-targets', RELAY_URL])).toBeTruthy();
     expect(client.getQueryState(['resolution-label-targets', RELAY_URL])?.error).toBeTruthy();
     net.failing.add('/api/resolution-state');
-    client.removeQueries({ queryKey: ['resolution-state'] });
-    await act(async () => { await client.refetchQueries({ queryKey: ['resolution-state'] }).catch(() => {}); });
+    // Keep the active observer mounted. Removing the entry then refetching
+    // relied on an unrelated render recreating it between the two calls.
+    await act(async () => { await client.resetQueries({ queryKey: ['resolution-state'] }); });
 
     const retry = await screen.findByRole('button', { name: /^retry$/i });
     const before = net.count('/api/resolution-label-targets');

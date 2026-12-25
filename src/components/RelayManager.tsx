@@ -6,6 +6,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { EventsList } from "@/components/EventsList";
 import { UserManagement } from "@/components/UserManagement";
+import { TodayPage, TodayStatus } from "@/components/Today";
 import { Reports } from "@/components/Reports";
 import { Labels } from "@/components/Labels";
 import { DebugPanel } from "@/components/DebugPanel";
@@ -67,6 +68,7 @@ function saveTabOrder(order: TabId[]): void {
 
 // Map URL paths to tab values
 function getTabFromPath(pathname: string): string {
+  if (pathname === '/today' || pathname === '/today/') return 'today';
   if (pathname.startsWith('/events')) return 'events';
   if (pathname.startsWith('/users')) return 'users';
   if (pathname.startsWith('/reports')) return 'reports';
@@ -245,6 +247,9 @@ export function RelayManager() {
           container height regardless of the notice. */}
       <div className="flex-1 min-h-0 overflow-hidden container mx-auto px-4 py-4 flex flex-col">
         <AttributionNotice />
+        {!environmentChanged && <div className="flex mb-2">
+          <TodayStatus key={environmentKey} apiUrl={config.apiUrl} />
+        </div>}
         <Tabs value={currentTab} onValueChange={handleTabChange} className="flex-1 min-h-0 flex flex-col">
           <TabsList className="shrink-0 grid w-full grid-cols-8">
             {orderedTabs.map((tab) => {
@@ -272,6 +277,11 @@ export function RelayManager() {
             })}
           </TabsList>
 
+          {currentTab === 'today' && !environmentChanged && (
+            <div className="flex-1 min-h-0 overflow-y-auto mt-4">
+              <TodayPage key={environmentKey} apiUrl={config.apiUrl} />
+            </div>
+          )}
           <TabsContent value="events" className="flex-1 min-h-0 overflow-hidden mt-4">
             <EventsList relayUrl={config.relayUrl} />
           </TabsContent>

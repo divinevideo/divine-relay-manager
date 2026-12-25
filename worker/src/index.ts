@@ -15,6 +15,10 @@ import {
   type SecretStoreSecret,
 } from './nip86';
 import { ensureSchema } from './db';
+import { collectToday, readBrief, readToday, type WatcherCheck } from './today';
+import { followUpLanes } from '../../shared/today';
+import { readFollowUps } from './today-obligations';
+import { acknowledgeTodayAlert } from './today-alerts';
 import { backfillProtectedMinorSubjects, handleProtectedMinorServiceRoute } from './protected-minors';
 import { reportsMode } from './reports-filter';
 import {
@@ -199,6 +203,9 @@ interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLo
   PROTECTED_MINOR_TOMBSTONE_KEY?: string | SecretStoreSecret;
   // Slack webhook for age review deadline alerts
   SLACK_WEBHOOK_URL?: string;
+  TODAY_ALERTS_ENABLED?: string;
+  TODAY_BACKUP_WEBHOOK_URL?: string;
+  TODAY_READ_KEY?: string | SecretStoreSecret;
   // Environment identifier for deep links (e.g., "production", "staging")
   ENVIRONMENT?: string;
   // Cloudflare Access team domain and the audience (AUD) tag of the Access
@@ -932,6 +939,18 @@ export default {
         return handleConsentVideo(request, receiptId, env, corsHeaders);
       }
 
+      // A dedicated service binding caller can read this fixed aggregate only.
+      // The briefing key is never accepted by verifyAdminAccess.
+      if (path === '/api/internal/today' && request.method === 'GET') {
+        const supplied = request.headers.get('X-Today-Key');
+        const expected = supplied ? await resolveSecret(env.TODAY_READ_KEY).catch(() => null) : null;
+        const headers = { 'Cache-Control': 'private, no-store' };
+        if (!supplied || !expected || !secretsMatch(supplied, expected)) {
+          return Response.json({ error: 'Unauthorized' }, { status: 401, headers });
+        }
+        return Response.json(await readBrief(env.DB, Date.now()), { headers });
+      }
+
       // All other /api/* endpoints require admin access (CF Access or API key).
       // Routes with their own Access application (consent-video above, and
       // protected-minors once its path application exists, per
@@ -970,7 +989,7 @@ export default {
       // needsFreshModeratorLogin. Still one check per request.
       const moderator: string | undefined = request.headers.has(MODERATOR_LOGIN_HEADER)
         ? await verifyModeratorLogin(env, request.headers.get(MODERATOR_LOGIN_HEADER), {
-          fresh: needsFreshModeratorLogin(request.method, url),
+          fresh: path === '/api/today/ack' || path === '/api/today/follow-ups' || needsFreshModeratorLogin(request.method, url),
         })
         : undefined;
 
@@ -983,6 +1002,40 @@ export default {
       if (adminAuth.via === 'access' && moderatorLoginRequired(env) && await needsModeratorLogin(request, path)) {
         const gate = requireVerifiedModerator(moderator, corsHeaders);
         if (gate instanceof Response) return gate;
+      }
+
+      if (path === '/api/today' && request.method === 'GET') {
+        return Response.json(await readToday(env, Date.now()), {
+          headers: { ...corsHeaders, 'Cache-Control': 'private, no-store' },
+        });
+      }
+      if (path === '/api/today/follow-ups' && request.method === 'GET') {
+        const gate = requireVerifiedModerator(moderator, corsHeaders);
+        if (gate instanceof Response) return gate;
+        const lane = followUpLanes.find(key => key === url.searchParams.get('lane'));
+        const offset = Number(url.searchParams.get('offset') ?? 0);
+        if (!lane || !Number.isSafeInteger(offset) || offset < 0) {
+          return jsonResponse({ success: false, error: 'Invalid follow-up filter' }, 400, corsHeaders);
+        }
+        const headers = { ...corsHeaders, 'Cache-Control': 'private, no-store' };
+        try {
+          if (env.DB) return Response.json(await readFollowUps(env.DB, Date.now(), lane, offset), { headers });
+        } catch {
+          // A missing source must not look like a successful empty list.
+        }
+        return Response.json({ error: 'Follow-up unavailable' }, { status: 503, headers });
+      }
+      if (path === '/api/today/ack' && request.method === 'POST') {
+        const gate = requireVerifiedModerator(moderator, corsHeaders);
+        if (gate instanceof Response) return gate;
+        const id = url.searchParams.get('id');
+        if (!id || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)) {
+          return jsonResponse({ success: false, error: 'Invalid alert' }, 400, corsHeaders);
+        }
+        if (!env.DB) return jsonResponse({ success: false, error: 'Alert store unavailable' }, 503, corsHeaders);
+        const applied = await acknowledgeTodayAlert(env.DB, id, gate.pubkey, Date.now());
+        return applied ? jsonResponse({ success: true }, 200, corsHeaders)
+          : jsonResponse({ success: false, error: 'Alert changed. Refresh Today.' }, 409, corsHeaders);
       }
 
       // Standalone media viewer, linked from a Coop review card. Behind the same
@@ -1497,13 +1550,16 @@ export default {
   // case-recovery alarm, including on an already-resident DO with watching and
   // new admission disabled.
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+    const checkedAt = Date.now();
+    let watcherCheck: WatcherCheck | null = null;
     if (env.REPORT_WATCHER) {
       try {
         const id = env.REPORT_WATCHER.idFromName('singleton');
         const stub = env.REPORT_WATCHER.get(id);
         const response = await stub.fetch(new Request('https://do/internal/sexual-quarantine-maintenance', { method: 'POST' }));
         if (!response.ok) throw new Error(`ReportWatcher maintenance failed (${response.status})`);
-        const status = await response.json() as { status?: { running: boolean } };
+        const status = await response.json() as WatcherCheck;
+        watcherCheck = status;
         console.log(`[scheduled] ReportWatcher status: running=${status?.status?.running}`);
       } catch (error) {
         console.error('[scheduled] Failed to check ReportWatcher:', error);
@@ -1615,12 +1671,39 @@ export default {
         const stub = env.REPORT_WATCHER.get(env.REPORT_WATCHER.idFromName('singleton'));
         const response = await stub.fetch(new Request('https://do/internal/report-catchup', { method: 'POST' }));
         if (!response.ok) throw new Error(`ReportWatcher catch-up failed (${response.status})`);
-        const summary = await response.json() as { ran?: boolean; found?: number; handled?: number; complete?: boolean };
+        const summary = await response.json() as {
+          ran?: boolean; found?: number; handled?: number; complete?: boolean; intakeReady?: boolean; partial?: boolean;
+          status?: WatcherCheck['status']; generation?: string | null;
+        };
+        // A stop or restart may have happened during maintenance. Use the
+        // status sampled with the readiness verdict for this connection.
+        watcherCheck = {
+          ...watcherCheck, status: summary.status ?? watcherCheck?.status,
+          caughtUp: (summary.intakeReady === true || summary.partial === true)
+            && summary.complete === true && !!summary.generation,
+          confirm: async () => {
+            const response = await stub.fetch(new Request('https://do/internal/report-coverage'));
+            if (!response.ok) throw new Error('Report coverage unavailable');
+            const end = await response.json() as { status: NonNullable<WatcherCheck['status']>; generation: string | null; partial?: boolean };
+            return { status: end.status, same: !!end.generation && end.generation === summary.generation,
+              partial: summary.partial !== false || end.partial !== false };
+          },
+        };
         if (summary.ran) {
           console.log(`[scheduled] Report catch-up: found=${summary.found} handled=${summary.handled} complete=${summary.complete}`);
         }
       } catch (error) {
         console.error('[scheduled] Report catch-up failed:', error);
+      }
+    }
+
+    // Observe after the timer and catch-up work, even if either failed. This
+    // task may only record aggregate state and deliver configured alerts.
+    if (env.DB) {
+      try {
+        await collectToday(env, watcherCheck, checkedAt);
+      } catch (error) {
+        console.error('[scheduled] Today collection failed:', errorNameOnly(error));
       }
     }
 

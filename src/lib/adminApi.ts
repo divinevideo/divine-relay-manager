@@ -354,6 +354,18 @@ async function _apiRequestWithValidation<T>(
   return (data.result ?? data.event ?? data) as T;
 }
 
+export function getToday(apiUrl: string) {
+  return apiRequest<import('../../shared/today').Today>(apiUrl, '/api/today', 'GET');
+}
+
+export function getTodayFollowUps(apiUrl: string, lane: import('../../shared/today').FollowUpLane, offset: number, opts: LoginOpts) {
+  return apiRequest<import('../../shared/today').FollowUpPage>(apiUrl, `/api/today/follow-ups?lane=${lane}&offset=${offset}`, 'GET', undefined, opts);
+}
+
+export function acknowledgeToday(apiUrl: string, id: string, opts: LoginOpts) {
+  return apiRequest<{ success: true }>(apiUrl, '/api/today/ack?id=' + encodeURIComponent(id), 'POST', undefined, opts);
+}
+
 // Info endpoint
 export async function getWorkerInfo(apiUrl: string): Promise<InfoResponse> {
   return apiRequest<InfoResponse>(apiUrl, '/api/info', 'GET');

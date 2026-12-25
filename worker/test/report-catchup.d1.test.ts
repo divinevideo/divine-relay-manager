@@ -22,6 +22,8 @@ import {
   stopPeriodFor,
   type CatchUpWindow,
 } from '../src/report-catchup';
+import { collectToday, readToday } from '../src/today';
+import { tickTodayAlerts } from '../src/today-alerts';
 import { metaStatement, reportIndexRowStatements, type SignedReport } from '../src/report-index';
 import {
   REPORT_PROCESSING_GRACE_SECONDS,
@@ -676,6 +678,24 @@ describe('catch-up when the listener connects', () => {
     expect(await status.json()).toMatchObject({ status: { eventsProcessed: 2 } });
   });
 
+  it('keeps the coverage warning after the database binding returns without a prior heartbeat', async () => {
+    const w = await newWatcher({ DB: undefined });
+    await w.post('/start');
+    await settle(w.pending);
+    relay.pushLive(signed([['e', hex(77)], ['report', 'credible_threats']], nowSec()));
+    await settle(w.pending);
+    await w.post('/stop');
+    const restored = new ReportWatcher(w.state, watcherEnv());
+    await w.state.blockConcurrencyWhile(async () => {});
+    const post = (path: string) => restored.fetch(new Request('https://do' + path, { method: 'POST' }));
+    await post('/start');
+    await settle(w.pending);
+    await restored.alarm();
+    expect(await (await post('/internal/report-catchup')).json()).toMatchObject({
+      partial: true, intakeReady: false, complete: true,
+    });
+  });
+
   it('does not hand catch-up a report the live path handled but failed to record', async () => {
     const now = nowSec();
     await seedHeartbeat(now - 120);
@@ -712,6 +732,16 @@ describe('catch-up when the listener connects', () => {
 
     expect(await allRows(`SELECT report_id FROM report_arrivals WHERE report_id = '${a.id}'`)).toEqual([]);
     expect(bansFor(target)).toHaveLength(1);
+    // Dashboard coverage is independent from handling. A fresh heartbeat
+    // and a drained window list cannot certify a missed write. Simulate
+    // the end of the relay's visibility delay without rerunning intake.
+    w.data.set('report-catchup-windows', []);
+    await w.watcher.alarm();
+    expect(await (await w.post('/internal/report-catchup')).json()).toMatchObject({
+      intakeReady: false, partial: true, generation: expect.any(String),
+    });
+    expect(bansFor(target)).toHaveLength(1);
+    expect(await allRows('SELECT report_id FROM report_arrivals')).toEqual([]);
   });
 
   it('alerts once when one pass auto-hides more than ten reports', async () => {
@@ -884,6 +914,21 @@ describe('catch-up when the listener connects', () => {
     expect(String(alerts()[0][0])).toContain('a full page of 500 reports');
     expect(webhookPosts).toHaveLength(1);
     expect((await DB.prepare('SELECT COUNT(*) AS n FROM report_index').first<{ n: number }>())?.n).toBe(501);
+    const now = Date.now();
+    await tickTodayAlerts({ DB }, { urgent: 1 }, now - 1);
+    const check = await (await w.post('/internal/report-catchup')).json() as { partial: boolean };
+    expect(check.partial).toBe(true);
+    await collectToday({ DB }, { status: { running: true, connected: true }, caughtUp: true,
+      confirm: async () => ({ status: { running: true, connected: true }, same: true, partial: check.partial }) }, now);
+    const today = await readToday({ DB }, Date.now());
+    expect(today.metrics.urgent).toBeNull();
+    expect(today.alerts).toContainEqual(expect.objectContaining({ signal: 'urgent', count: 1 }));
+    expect(w.data.has('today-incomplete-second:' + second)).toBe(true);
+    // Simulate a separately reviewed DO migration after independent
+    // reconciliation. Neither a tick nor an acknowledgment clears this.
+    expect(await (await w.post('/internal/report-catchup')).json()).toMatchObject({ intakeReady: false });
+    await w.storage.delete('today-incomplete-second:' + second);
+    expect(await (await w.post('/internal/report-catchup')).json()).toMatchObject({ intakeReady: true });
   }, 60_000);
 
   it('two flooded seconds in one window cost one pass and one alert', async () => {
@@ -1077,6 +1122,12 @@ describe('catch-up when the listener connects', () => {
     expect(failMetaRead).toBe(false);
     expect(relay.queries).toEqual([]);
 
+    // A previous socket's heartbeat is still fresh. No saved window does
+    // not mean we have established the current connection's coverage.
+    expect(await (await w.post('/internal/report-catchup')).json()).toMatchObject({
+      complete: true, intakeReady: false,
+    });
+
     await w.watcher.alarm();
     await settle(w.pending);
     expect(bansFor(target)).toHaveLength(1);
@@ -1227,6 +1278,7 @@ describe('catch-up when the listener connects', () => {
     await w.post('/start');
     await settle(w.pending);
     // Connected and planned, but the relay has not acknowledged the REQ.
+    expect(await (await w.post('/internal/report-catchup')).json()).toMatchObject({ intakeReady: false });
     const stale = nowSec() - 500;
     await seedHeartbeat(stale);
     await w.watcher.alarm();
@@ -1237,7 +1289,12 @@ describe('catch-up when the listener connects', () => {
     await settle(w.pending);
     await w.watcher.alarm();
     expect(await readHeartbeat()).toBeGreaterThan(stale);
+    const pass = await (await w.post('/internal/report-catchup')).json() as { generation: string };
+    expect(pass).toMatchObject({ complete: true, intakeReady: true, generation: expect.any(String) });
+    const coverage = async () => (await w.watcher.fetch(new Request('https://do/internal/report-coverage'))).json();
+    expect(await coverage()).toMatchObject({ generation: pass.generation });
     await w.post('/stop');
+    expect(await coverage()).toMatchObject({ generation: null, status: { running: false } });
   });
 
   it('an EOSE on a replaced socket does not let the new socket stamp the heartbeat', async () => {
