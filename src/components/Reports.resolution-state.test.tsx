@@ -351,6 +351,36 @@ describe('resolution sources genuinely hide handled work (controls)', () => {
     expect(screen.getByText(REPORTED_NOTE)).toBeInTheDocument();
   });
 
+  // An under-16 report is about the account. A person's age-review decision on
+  // the account (restrict, clear, deny) answers the under-16 reports on its posts,
+  // and only those: a different report on the same kind of post stays.
+  const ageReviewRow = { target_type: 'pubkey', target_id: REPORTED_PUBKEY, action: 'age_review_restricted', moderator_pubkey: null, at: HANDLED_AT };
+  const authoredReportOf = (category: string) => ({
+    ...authoredEventReport(REPORTED_PUBKEY),
+    tags: [['e', AUTHORED_EVENT_ID, 'other'], ['p', REPORTED_PUBKEY], ['l', category, 'social.nos.ontology']],
+  });
+
+  it("hides an under-16 report on a post once its author's age-review case was decided", async () => {
+    stubFetch({
+      labels: 'empty', bannedPubkeys: 'empty', bannedEvents: 'empty', decisions: 'empty',
+      includeEventReport: true, extraReports: [authoredReportOf('NS-underageUser')], handlingRows: [ageReviewRow],
+    });
+    renderReports();
+
+    expect(await screen.findByText(REPORTED_NOTE)).toBeInTheDocument();
+    expect(screen.queryByText(AUTHORED_NOTE)).not.toBeInTheDocument();
+  });
+
+  it("keeps a different report on the post of an account whose age-review case was decided", async () => {
+    stubFetch({
+      labels: 'empty', bannedPubkeys: 'empty', bannedEvents: 'empty', decisions: 'empty',
+      includeEventReport: true, extraReports: [authoredReportOf('NS-harassment')], handlingRows: [ageReviewRow],
+    });
+    renderReports();
+
+    expect(await screen.findByText(AUTHORED_NOTE)).toBeInTheDocument();
+  });
+
   it('keeps an event target whose author is not banned', async () => {
     stubFetch({
       labels: 'empty', bannedPubkeys: 'empty', bannedEvents: 'empty', decisions: 'empty',

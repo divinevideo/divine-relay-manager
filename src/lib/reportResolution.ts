@@ -15,6 +15,9 @@ import {
   type HandlingRow,
   type ReportStatus,
 } from '../../shared/handling';
+import { AGE_REVIEW_DECISION_ACTIONS } from '../../shared/age-review';
+import { ageReviewCategory } from '../../shared/report-classification';
+import { UNDERAGE_REPORT_CATEGORY } from './constants';
 
 export interface ResolvableReport {
   target: ReportTarget;
@@ -83,6 +86,25 @@ export interface DatedReport extends ResolvableReport {
   // key: a list report on one version reads the address's decisions and its own
   // version's (handlingKeyOf). Absent: the target's key.
   handlingKey?: string;
+  // The report's tags, for its category: an under-16 report on a post is also
+  // answered by an age-review decision on the post's author (ageReviewDecisionAt).
+  tags?: unknown;
+}
+
+// When a person last decided the account's age-review case (restrict, clear or
+// deny), from its handling history, newest first. Null when there is no such
+// dated decision, or the account was reopened after it: a reopen ends what came
+// before it, as it does for every other handling.
+export function ageReviewDecisionAt(entry: HandlingEntry | undefined): number | null {
+  for (const h of entry?.history ?? []) {
+    if (h.action === REOPENED_ACTION) return null;
+    if (AGE_REVIEW_DECISION_ACTIONS.includes(h.action) && h.at !== null) return h.at;
+  }
+  return null;
+}
+
+function isUnderageReport(report: DatedReport): boolean {
+  return report.tags !== undefined && ageReviewCategory({ tags: report.tags }) === UNDERAGE_REPORT_CATEGORY;
 }
 
 type AutoHideTimingRow = { target_type: string; target_id: string; action: string; at: number | null };
@@ -274,6 +296,14 @@ export function reportHandling(report: DatedReport, ctx: HandlingContext): Handl
     ? reportStatus(time, entry)
     : isUndatedBan(banned, key, ctx) ? 'handled' : 'new';
   if (own === 'handled') return { status: own };
+  // An under-16 report is about the account, though it usually names a post: a
+  // person's age-review decision on the post's author after the report answers
+  // it, as the author's ban does below. Only under-16 reports: any other report
+  // on a restricted account's post keeps its own handling.
+  if (report.target.type === 'event' && report.authorPubkey && isUnderageReport(report)) {
+    const decidedAt = ageReviewDecisionAt(ctx.handling.get(`pubkey:${report.authorPubkey.toLowerCase()}`));
+    if (decidedAt !== null && decidedAt > time) return { status: 'handled' };
+  }
   // 'handled_before' on its own comes only from an entry.
   const ownVerdict = (): HandlingVerdict => {
     if (own !== 'handled_before' || !entry) return { status: own };
@@ -319,6 +349,7 @@ export function consolidatedHandling(
         id: report.id,
         created_at: report.created_at,
         handlingKey: handlingKeyOf(report) ?? undefined,
+        tags: report.tags,
       },
       ctx,
     );

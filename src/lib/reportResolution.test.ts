@@ -692,3 +692,57 @@ describe('series (list address) groups', () => {
     expect(handlingKeyOf({ tags: [['a', ADDRESS], ['p', OWNER]] })).toBe(`address:${ADDRESS}`);
   });
 });
+
+// An under-16 report is about the account, but usually names a post. A person's
+// age-review decision on the account (restrict, clear, deny) answers every
+// under-16 report on its posts filed before it, as an author's ban does.
+describe("under-16 reports and the author's age-review decision", () => {
+  const UNDERAGE_TAGS = [['e', EVENT, 'other'], ['p', AUTHOR], ['l', 'NS-underageUser', 'social.nos.ontology']];
+  const NUDITY_TAGS = [['e', EVENT, 'nudity'], ['p', AUTHOR]];
+  const underageReport = (created_at: number, tags: string[][] = UNDERAGE_TAGS) => ({
+    ...eventReport(created_at, AUTHOR),
+    tags,
+  });
+  const authorHistory = (history: { action: string; at: number | null }[]): HandlingEntry => ({
+    handledAt: Math.max(...history.map(h => h.at ?? -Infinity)),
+    history,
+  });
+
+  it.each(['age_review_restricted', 'age_review_cleared', 'age_review_denied'])(
+    "handles an under-16 report filed before the author's %s decision", (action) => {
+      const ctx = ctxWith({ handling: new Map([[`pubkey:${AUTHOR}`, authorHistory([{ action, at: 200 }])]]) });
+      expect(reportHandlingStatus(underageReport(150), ctx)).toBe('handled');
+    });
+
+  it('leaves an under-16 report filed after the decision new', () => {
+    const ctx = ctxWith({ handling: new Map([[`pubkey:${AUTHOR}`, authorHistory([{ action: 'age_review_restricted', at: 200 }])]]) });
+    expect(reportHandlingStatus(underageReport(250), ctx)).toBe('new');
+  });
+
+  it("does not let an age-review decision answer another kind of report on the author's post", () => {
+    const ctx = ctxWith({ handling: new Map([[`pubkey:${AUTHOR}`, authorHistory([{ action: 'age_review_restricted', at: 200 }])]]) });
+    expect(reportHandlingStatus(underageReport(150, NUDITY_TAGS), ctx)).toBe('new');
+  });
+
+  it("does not count the author's other decisions for an under-16 report", () => {
+    const ctx = ctxWith({ handling: new Map([[`pubkey:${AUTHOR}`, authorHistory([{ action: 'unsuspend_user', at: 200 }])]]) });
+    expect(reportHandlingStatus(underageReport(150), ctx)).toBe('new');
+  });
+
+  it('stops counting the decision once the account was reopened after it', () => {
+    const ctx = ctxWith({
+      handling: new Map([[`pubkey:${AUTHOR}`, authorHistory([{ action: 'reopened', at: 300 }, { action: 'age_review_restricted', at: 200 }])]]),
+    });
+    expect(reportHandlingStatus(underageReport(150), ctx)).toBe('new');
+  });
+
+  it('applies to each under-16 report in a group', () => {
+    const ctx = ctxWith({ handling: new Map([[`pubkey:${AUTHOR}`, authorHistory([{ action: 'age_review_denied', at: 200 }])]]) });
+    const group = {
+      target: { type: 'event' as const, value: EVENT },
+      authorPubkey: AUTHOR,
+      reports: [{ id: 'r1', created_at: 100, tags: UNDERAGE_TAGS }, { id: 'r2', created_at: 150, tags: UNDERAGE_TAGS }],
+    };
+    expect(consolidatedStatus(group, ctx)).toBe('handled');
+  });
+});

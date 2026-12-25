@@ -1463,6 +1463,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
         id: selectedReport.id,
         created_at: selectedReport.created_at,
         handlingKey: handlingKeyOf(selectedReport) ?? undefined,
+        tags: selectedReport.tags,
       },
       resolution,
     ));
@@ -1518,6 +1519,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
           id: report.id,
           created_at: report.created_at,
           handlingKey: handlingKeyOf(report) ?? undefined,
+          tags: report.tags,
         },
         resolution,
       ));
@@ -1762,6 +1764,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
         id: selectedReport.id,
         created_at: selectedReport.created_at,
         handlingKey: handlingKeyOf(selectedReport) ?? undefined,
+        tags: selectedReport.tags,
       },
       resolution,
     );
