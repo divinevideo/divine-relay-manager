@@ -25,6 +25,10 @@ describe('requireAccessToken', () => {
       .toThrow(/VITE_CF_ACCESS_CLIENT_ID/);
     expect(() => requireAccessToken('build', 'production', { VITE_CF_ACCESS_CLIENT_ID: 'id.access', VITE_CF_ACCESS_CLIENT_SECRET: '  ' }))
       .toThrow(/VITE_CF_ACCESS_CLIENT_SECRET/);
+    expect(() => requireAccessToken('build', 'production', { VITE_CF_ACCESS_CLIENT_ID: '\t', VITE_CF_ACCESS_CLIENT_SECRET: 'secret' }))
+      .toThrow(/VITE_CF_ACCESS_CLIENT_ID/);
+    expect(() => requireAccessToken('build', 'production', { VITE_CF_ACCESS_CLIENT_ID: 'id.access', VITE_CF_ACCESS_CLIENT_SECRET: '\r\n\t ' }))
+      .toThrow(/VITE_CF_ACCESS_CLIENT_SECRET/);
   });
 
   it('says how to fix it, including how to build without deploying', () => {
