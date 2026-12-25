@@ -362,7 +362,7 @@ export class ReportWatcher implements DurableObject {
         const socket = this.readyIntakeSocket();
         const summary = await this.runCatchUp();
         const intakeReady = !!socket && socket === this.readyIntakeSocket() && summary.complete;
-        return Response.json({ ...summary, intakeReady });
+        return Response.json({ ...summary, intakeReady, status: this.getStatus() });
       }
 
       if (path === '/config' && request.method === 'GET') {

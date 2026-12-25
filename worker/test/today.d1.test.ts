@@ -69,7 +69,7 @@ describe('scheduled briefing', () => {
     const quarantine = { count: 0, oldestAt: null };
     const status = { running: true, connected: true };
     await tickTodayAlerts({ DB }, { urgent: 1 }, now);
-    await collectToday({ DB }, { status, quarantine, caughtUp: false }, now + 1);
+    await collectToday({ DB }, { status, quarantine, caughtUp: false }, now + 1, now + 1);
     expect((await readBrief(DB, now + 2)).metrics.reports).toBeNull();
     expect(await listTodayAlerts(DB)).toContainEqual(expect.objectContaining({ signal: 'urgent' }));
     const previous = await readBrief(DB, now + 2);
@@ -89,12 +89,16 @@ describe('scheduled briefing', () => {
     const env = { DB, TODAY_ALERTS_ENABLED: 'true', SLACK_WEBHOOK_URL: 'https://example.invalid/' };
     const send = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('ok'));
     try {
-      await collectToday(env, { status: stopped, quarantine }, now + 5);
+      await collectToday(env, { status: stopped, quarantine }, now + 5, now + 5);
       expect((await readBrief(DB, now + 6)).metrics.sensitive).toBeNull();
       expect(send).not.toHaveBeenCalled();
-      await collectToday(env, { status: stopped, quarantine: { count: 1, oldestAt: now } }, now + 7);
+      await collectToday(env, { status: stopped, quarantine: { count: 1, oldestAt: now } }, now + 7, now + 7);
       expect(send).toHaveBeenCalledTimes(1);
       expect(await listTodayAlerts(DB)).toEqual([expect.objectContaining({ signal: 'quarantine' })]);
+      // A stale zero cannot clear the prior incident, or send a reminder.
+      await collectToday(env, { status: stopped, quarantine }, now + 8, now + 13 * 60_000);
+      expect(await listTodayAlerts(DB)).toEqual([expect.objectContaining({ signal: 'quarantine' })]);
+      expect(send).toHaveBeenCalledTimes(1);
     } finally {
       send.mockRestore();
     }

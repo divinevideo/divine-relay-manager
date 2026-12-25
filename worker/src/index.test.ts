@@ -7,6 +7,7 @@ import * as ageReview from './age-review';
 import * as accountStatus from './account-status';
 import * as retention from './retention';
 import * as timedSuspensions from './timed-suspensions';
+import * as today from './today';
 import * as reportCleanup from './report-cleanup';
 import * as labelIndex from './resolution-label-index';
 import { __clearModeratorLoginCache } from './moderator-identity';
@@ -3196,6 +3197,17 @@ describe('scheduled cron — restart catch-up', () => {
 
     expect(order).toEqual(['/internal/sexual-quarantine-maintenance', 'tick', 'cleanup', '/internal/report-catchup', 'labels']);
     expect(paths).toEqual(['POST /internal/sexual-quarantine-maintenance', 'POST /internal/report-catchup']);
+  });
+
+  it('observes a deliberate stop that landed during the other scheduled jobs', async () => {
+    vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+    vi.spyOn(reportCleanup, 'maybeRunReportCleanup').mockResolvedValue(null);
+    const collect = vi.spyOn(today, 'collectToday').mockResolvedValue(undefined);
+    const status = { running: false, connected: false, deliberatelyStoppedAt: Date.now() };
+    const { binding } = watcherCalls(async () => Response.json({ ran: false, intakeReady: false, status }));
+    const env = { DB: tolerantDb(), REPORT_WATCHER: binding } as never;
+    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx);
+    expect(collect.mock.calls[0][1]).toMatchObject({ status, caughtUp: false });
   });
 
   it('claims the daily report cleanup at the cron scheduled time, not the later wall clock', async () => {

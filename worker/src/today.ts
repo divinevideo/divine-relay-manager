@@ -1,6 +1,6 @@
 // One aggregate snapshot per scheduled pass. GETs never scan reports, contact
 // external systems, initialize tables, or mark anything reviewed.
-import { publicBrief, readSnapshot, todayKeys, type Snapshot, type Brief, type Today } from '../../shared/today';
+import { MAX_SNAPSHOT_AGE, publicBrief, readSnapshot, todayKeys, type Snapshot, type Brief, type Today } from '../../shared/today';
 import { readObligations } from './today-obligations';
 import { readTodayReports } from './today-reports';
 import { tickTodayAlerts, alertsForSnapshot } from './today-alerts';
@@ -45,6 +45,10 @@ export async function collectToday(env: TodayEnv, check: WatcherCheck | null, ch
     ON CONFLICT(singleton) DO UPDATE SET checked_at=excluded.checked_at, payload=excluded.payload, alerts_ready=0
     WHERE excluded.checked_at > today_snapshot.checked_at`).bind(checkedAt, JSON.stringify(snapshot)).run();
   if (!result.meta.changes) return;
+  // A delayed pass can finish after its oldest observation has expired.
+  // Keep that watermark for ordering, but do not clear, create or deliver
+  // incidents based on data the dashboard already treats as stale.
+  if (readAt < checkedAt || Math.max(Date.now(), readAt) - checkedAt > MAX_SNAPSHOT_AGE) return;
 
   const m = snapshot.metrics;
   const signals: Record<string, number | null> = {
