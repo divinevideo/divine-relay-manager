@@ -102,6 +102,13 @@ describe('scheduled briefing', () => {
       await collectToday(env, { status: stopped, quarantine: { count: 1, oldestAt: now } }, now + 7, now + 7);
       expect(send).toHaveBeenCalledTimes(1);
       expect(await listTodayAlerts(DB)).toEqual([expect.objectContaining({ signal: 'quarantine' })]);
+      // Fail an incident transition after the inventory statement. Both
+      // must roll back together so the old observation is still available.
+      await DB.prepare(`CREATE TRIGGER fail_observation BEFORE UPDATE ON today_alerts
+        WHEN NEW.signal='quarantine' BEGIN SELECT RAISE(ABORT, 'test'); END`).run();
+      await expect(collectToday(env, { status: stopped, quarantine }, now + 8, now + 8)).rejects.toThrow();
+      await DB.prepare('DROP TRIGGER fail_observation').run();
+      expect((await readBrief(DB, now + 9)).metrics.quarantine?.count).toBe(1);
       // A stale zero cannot clear the prior incident, or send a reminder.
       await collectToday(env, { status: stopped, quarantine }, now + 8, now + 13 * 60_000);
       expect(await listTodayAlerts(DB)).toEqual([expect.objectContaining({ signal: 'quarantine' })]);

@@ -102,5 +102,13 @@ describe('Today follow-up inventory', () => {
     expect(notices).toEqual({ count: 2, oldestAt: Date.parse('2026-07-01T12:00:00Z') });
     expect(bulkJobs).toEqual({ count: 5, oldestAt: Date.parse('2026-06-10T00:00:00Z') });
     expect(await db.prepare("SELECT status FROM bulk_jobs WHERE job_id='h'").first('status')).toBe('pending');
+    await db.prepare(`INSERT INTO timed_suspensions
+      (pubkey, status, set_at, restore_notice, restore_notice_at, restore_notice_attempts) VALUES
+      ('missed','lifted','2026-07-01','failed','2026-07-06',1),
+      ('recent','lifted','2026-07-01','failed','2026-07-08T11:00:00Z',1),
+      ('sent','lifted','2026-07-01','sent','2026-07-06',1)`).run();
+    expect((await readObligations(db, now)).notices?.count).toBe(3);
+    const page2 = await readFollowUps(db, now, 'notices', 0);
+    expect(page2.rows).toContainEqual(expect.objectContaining({ pubkey: 'missed', state: 'failed' }));
   });
 });

@@ -69,7 +69,8 @@ export async function acknowledgeTodayAlert(
   return result.meta.changes === 1;
 }
 
-async function observe(db: D1Database, signals: Record<string, number | null>, now: number): Promise<void> {
+async function observe(db: D1Database, signals: Record<string, number | null>, now: number,
+  snapshot?: D1PreparedStatement): Promise<boolean> {
   // Keep zero-count rows as watermarks so a slow older tick cannot resurrect a closed incident.
   await db.prepare(`CREATE TABLE IF NOT EXISTS today_alerts (
     signal TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, item_count INTEGER NOT NULL,
@@ -78,15 +79,20 @@ async function observe(db: D1Database, signals: Record<string, number | null>, n
     backup_state TEXT NOT NULL DEFAULT 'pending', backup_attempt INTEGER
   )`).run();
 
-  const updates: D1PreparedStatement[] = [];
+  // Snapshot and incident watermarks advance together, before webhook I/O.
+  // An unknown first observation also needs a watermark so an older pass
+  // cannot subsequently open a superseded incident.
+  const updates: D1PreparedStatement[] = snapshot ? [snapshot] : [];
   for (const signal of SIGNALS) {
     const count = signals[signal];
     if (count == null || !Number.isSafeInteger(count) || count < 0) {
       // Unknown keeps the previous count and escalation alive. It is still a
       // newer observation than a stale tick reporting an earlier zero.
       updates.push(db.prepare(`
-        UPDATE today_alerts SET observed_at = ? WHERE signal = ? AND observed_at < ?
-      `).bind(now, signal, now));
+        INSERT INTO today_alerts (signal, id, item_count, opened_at, observed_at) VALUES (?, ?, 0, ?, ?)
+        ON CONFLICT(signal) DO UPDATE SET observed_at=excluded.observed_at
+        WHERE observed_at < excluded.observed_at
+      `).bind(signal, crypto.randomUUID(), now, now));
       continue;
     }
     // The two statements are in the same D1 transaction. A rise re-arms both
@@ -105,7 +111,8 @@ async function observe(db: D1Database, signals: Record<string, number | null>, n
       UPDATE today_alerts SET item_count = ?, observed_at = ? WHERE signal = ? AND observed_at < ?
     `).bind(count, now, signal, now));
   }
-  if (updates.length) await db.batch(updates);
+  const result = await db.batch(updates);
+  return !snapshot || result[0].meta.changes === 1;
 }
 
 // All notices deliberately omit signal names, individual counts, incident IDs, identities and URLs.
@@ -121,7 +128,7 @@ async function post(url: string, environment: string | undefined, count: number,
       redirect: 'error',
       signal: AbortSignal.timeout(4000),
       body: JSON.stringify({
-        text: `[${scope}] ${prefix}. ${count} unacknowledged alert${count === 1 ? '' : 's'} in Relay Manager. Open Today.`,
+        text: `[${scope}] ${prefix}. ${count} unacknowledged alert${count === 1 ? '' : 's'} in this notification. Open Today for the full queue.`,
       }),
     });
     await response.body?.cancel();
@@ -158,11 +165,13 @@ async function deliver(env: AlertEnv, channel: Channel, now: number): Promise<vo
   const backupDue = channel === 'backup'
     ? "AND (primary_state IN ('failed','unconfigured') OR backup_attempt IS NOT NULL OR opened_at <= ?)"
     : '';
-  const args = [now, now, now - RETRY_MS];
+  // A successful post only pauses reminders for this channel. Keep
+  // the same incident id and the original escalation deadline.
+  const args = [now, now, now - ACK_WINDOW_MS, now - RETRY_MS];
   if (channel === 'backup') args.push(now - ESCALATE_MS);
   const { results } = await env.DB.prepare(`
     UPDATE today_alerts SET ${attempt} = ?, ${state} = 'pending'
-    WHERE ${active} AND ${state} != 'sent'
+    WHERE ${active} AND (${state} != 'sent' OR ${attempt} <= ?)
       AND (${attempt} IS NULL OR ${attempt} <= ?) ${backupDue}
     RETURNING id
   `).bind(...args).all<{ id: string }>();
@@ -176,9 +185,9 @@ async function deliver(env: AlertEnv, channel: Channel, now: number): Promise<vo
 }
 
 export async function tickTodayAlerts(
-  env: AlertEnv, signals: Record<string, number | null>, nowMs: number,
+  env: AlertEnv, signals: Record<string, number | null>, nowMs: number, snapshot?: D1PreparedStatement,
 ): Promise<void> {
-  await observe(env.DB, signals, nowMs);
+  if (!await observe(env.DB, signals, nowMs, snapshot)) return;
   await deliver(env, 'primary', nowMs);
   await deliver(env, 'backup', nowMs);
 }

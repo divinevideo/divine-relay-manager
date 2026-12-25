@@ -139,6 +139,15 @@ afterEach(() => {
   window.history.pushState({}, '', '/');
 });
 
+it('opens a targetless sensitive report from the Today pending-review link', async () => {
+  const signal = report('a'.repeat(64), 1751000001, [['report', 'csam']]);
+  stubWorker({ feed: [signal] });
+  renderAt('/reports?view=sensitive');
+  const user = userEvent.setup();
+  await user.click(await screen.findByText('Priority'));
+  expect(await screen.findByTestId('detail')).toHaveAttribute('data-report-id', signal.id);
+});
+
 // The labels read failed and the moderator went on without it, so the browser
 // cannot see that the worker already resolved the CSAM report in history.
 describe('a resolved CSAM report that only history holds, with labels overridden', () => {

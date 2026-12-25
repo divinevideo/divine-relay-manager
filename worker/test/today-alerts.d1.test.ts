@@ -58,6 +58,21 @@ describe('Today escalation', () => {
     expect(send).toHaveBeenCalledTimes(2);
   });
 
+  it('reminds each channel after four hours of silence and stops on acknowledgment', async () => {
+    await tickTodayAlerts(env(), { urgent: 1 }, now);
+    await tickTodayAlerts(env(), { urgent: 1 }, now + 15 * minute);
+    const [first] = await listTodayAlerts(db);
+    await tickTodayAlerts(env(), { urgent: 1 }, now + 239 * minute);
+    expect(send.mock.calls.map(([url]) => url)).toEqual([primary, backup]);
+    await tickTodayAlerts(env(), { urgent: 1 }, now + 240 * minute);
+    await tickTodayAlerts(env(), { urgent: 1 }, now + 255 * minute);
+    expect(send.mock.calls.map(([url]) => url)).toEqual([primary, backup, primary, backup]);
+    await db.prepare('UPDATE today_snapshot SET checked_at=?').bind(now + 255 * minute).run();
+    expect(await acknowledgeTodayAlert(db, first.id, actor, now + 256 * minute)).toBe(true);
+    await tickTodayAlerts(env(), { urgent: 1 }, now + 490 * minute);
+    expect(send).toHaveBeenCalledTimes(4);
+  });
+
   it('acknowledges a single generation without closing it or returning moderator details', async () => {
     expect(await listTodayAlerts(db)).toEqual([]);
     await tickTodayAlerts(env(), { watcher: 2 }, now);

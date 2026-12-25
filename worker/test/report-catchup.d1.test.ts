@@ -712,6 +712,15 @@ describe('catch-up when the listener connects', () => {
 
     expect(await allRows(`SELECT report_id FROM report_arrivals WHERE report_id = '${a.id}'`)).toEqual([]);
     expect(bansFor(target)).toHaveLength(1);
+    // A live write failure must survive even a healthy connection. The
+    // inventory may trust this socket again only after reconciliation.
+    const coverage = async () => (await w.watcher.fetch(new Request('https://do/internal/report-coverage'))).json();
+    expect(await coverage()).toMatchObject({ generation: null });
+    await DB.batch([
+      DB.prepare('INSERT INTO report_arrivals (report_id, first_seen_at) VALUES (?, ?)').bind(a.id, now),
+      ...reportIndexRowStatements(DB, [a as SignedReport], 'live', now),
+    ]);
+    expect(await coverage()).toMatchObject({ generation: expect.any(String) });
   });
 
   it('alerts once when one pass auto-hides more than ten reports', async () => {

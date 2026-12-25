@@ -51,13 +51,11 @@ export async function collectToday(env: TodayEnv, check: WatcherCheck | null, ch
   const snapshot = readSnapshot({ checkedAt, watcher, metrics: { ...obligations, ...reports, quarantine: check?.quarantine } });
   if (!snapshot) return;
   await db.prepare('CREATE TABLE IF NOT EXISTS today_snapshot (singleton INTEGER PRIMARY KEY CHECK(singleton=1), checked_at INTEGER NOT NULL, payload TEXT NOT NULL, alerts_ready INTEGER NOT NULL DEFAULT 0)').run();
-  const result = await db.prepare(`INSERT INTO today_snapshot (singleton, checked_at, payload) VALUES (1, ?, ?)
+  const save = db.prepare(`INSERT INTO today_snapshot (singleton, checked_at, payload) VALUES (1, ?, ?)
     ON CONFLICT(singleton) DO UPDATE SET checked_at=excluded.checked_at, payload=excluded.payload, alerts_ready=0
-    WHERE excluded.checked_at > today_snapshot.checked_at`).bind(checkedAt, JSON.stringify(snapshot)).run();
-  if (!result.meta.changes) return;
+    WHERE excluded.checked_at > today_snapshot.checked_at`).bind(checkedAt, JSON.stringify(snapshot));
   // A delayed pass can finish after its oldest observation has expired.
-  // Keep that watermark for ordering, but do not clear, create or deliver
-  // incidents based on data the dashboard already treats as stale.
+  // Discard it before changing either inventory or incidents.
   if (readAt < checkedAt || Math.max(Date.now(), readAt) - checkedAt > MAX_SNAPSHOT_AGE) return;
 
   const m = snapshot.metrics;
@@ -74,7 +72,7 @@ export async function collectToday(env: TodayEnv, check: WatcherCheck | null, ch
     sensitive: m.sensitive?.count ?? null,
     urgent: m.urgent?.count ?? null,
   };
-  await tickTodayAlerts({ DB: db, ENVIRONMENT: env.ENVIRONMENT, ...destinations(env) }, signals, checkedAt);
+  await tickTodayAlerts({ DB: db, ENVIRONMENT: env.ENVIRONMENT, ...destinations(env) }, signals, checkedAt, save);
   await db.prepare('UPDATE today_snapshot SET alerts_ready=1 WHERE checked_at=?').bind(checkedAt).run();
 }
 

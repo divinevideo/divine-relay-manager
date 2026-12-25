@@ -516,11 +516,13 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // reports are back in hand (see selectedTargetLeftList).
   const [leftListFor, setLeftListFor] = useState<string | null>(null);
   const detailBoundaryRef = useRef<ErrorBoundary | null>(null);
-  const [viewMode, setViewMode] = useState<'consolidated' | 'individual'>('consolidated');
   // Today links choose the starting view only. Switching filters after
   // arrival belongs to the moderator, even while the query string remains.
   const initialView = !selectedReportId && !searchParams.has('event') && !searchParams.has('pubkey')
     ? searchParams.get('view') : null;
+  const [viewMode, setViewMode] = useState<'consolidated' | 'individual'>(
+    initialView === 'sensitive' || initialView === 'priority' ? 'individual' : 'consolidated',
+  );
   const [hideResolved, setHideResolved] = useState(initialView !== 'sensitive');
   // The handled-before section below the main list (#324), collapsed by default.
   const [handledBeforeOpen, setHandledBeforeOpen] = useState(initialView === 'later');
@@ -1540,14 +1542,14 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     if (showPendingReview) {
       items = items.filter(report => {
         const target = getGroupTarget(report);
-        if (!target) return false;
+        if (!target) return hasCsamSignal([report]);
         return switchMembership.has(reportTargetKey(target));
       });
     } else {
       // Default view: EXCLUDE items behind the switch (moderators don't see CSAM unless they opt in)
       items = items.filter(report => {
         const target = getGroupTarget(report);
-        if (!target) return true; // Keep reports without targets
+        if (!target) return !hasCsamSignal([report]);
         return !switchMembership.has(reportTargetKey(target));
       });
       // Also filter handled reports if toggle is on, each by its own time
@@ -1614,7 +1616,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // reports in the All tab.
   const headerCount = viewMode === 'consolidated' ? uniqueTargets : filteredReportsCount;
 
-  // The pending-review badge counts the rows that view will list on entry: the
+  // The badge counts targetless sensitive reports individually, plus the
   // grouped targets behind the switch, auto-hidden or with an unanswered
   // CSAM-signal report. Not switchMembership.size -- auto-hidden members span
   // every decision on record, and a member with no report loaded here is a badge
@@ -1627,7 +1629,9 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     () => feedConsolidated.filter(c => switchMembership.has(reportTargetKey(c.target))),
     [feedConsolidated, switchMembership],
   );
-  const pendingReviewCount = pendingReviewRows.length;
+  const ungroupedSignals = useMemo(() => (reports ?? []).filter(report =>
+    !getGroupTarget(report) && hasCsamSignal([report])).length, [reports]);
+  const pendingReviewCount = pendingReviewRows.length + ungroupedSignals;
 
   // Whether a listed target is resolved, from both halves of the history view.
   // A target neither the feed nor a deep link carries came from resolved
@@ -2600,6 +2604,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
                   id="pending-review"
                   checked={showPendingReview}
                   onCheckedChange={(checked) => {
+                    if (checked && ungroupedSignals) setViewMode('individual');
                     // The moderator owns the switch from here on.
                     switchOpenedByDeepLinkRef.current = false;
                     // Opened by hand, the switch saves Hide resolved as it is

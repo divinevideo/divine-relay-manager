@@ -17,7 +17,7 @@ const lanes: Record<TodayKey, [string, string, string?]> = {
   later: ['New evidence', 'Reports after earlier handling. Compare against the previous decision.', '/reports?view=later'],
   reports: ['Report candidates', 'Review oldest first. Includes priority and previously handled targets.', '/reports?view=oldest'],
   ageReview: ['Active age cases', 'Includes upcoming deadlines and paused cases.', '/age-review'],
-  notices: ['Notices to verify', 'Failed or uncertain sends in the past seven days. Check before resending.'],
+  notices: ['Notices to verify', 'Seven days of delivery issues plus restoration timers needing manual follow-up. Check before resending.'],
   bulkJobs: ['Bulk operations', 'Stalled jobs or problems recorded in the past seven days. Check the original job.'],
   tickets: ['Linked tickets', 'Locally open records. Check live replies and appeals in Zendesk.'],
 };

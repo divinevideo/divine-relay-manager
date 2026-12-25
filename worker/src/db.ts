@@ -590,6 +590,10 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   )`).run();
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_account_notices_pubkey_created ON account_notices (pubkey, created_at)`).run();
 
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_today_notice_failures ON account_notices(julianday(created_at))
+    WHERE state IN ('failed','unconfirmed')`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_today_decision_action ON moderation_decisions(action, target_type, target_id)`).run();
+
   // The relay suspension a lift targets, so the lift removes only that one. Keep in sync with migration 0024.
   try {
     await db.prepare(`ALTER TABLE timed_suspensions ADD COLUMN lift_suspended_at TEXT`).run();

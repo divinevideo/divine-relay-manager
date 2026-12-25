@@ -1,6 +1,7 @@
 // Today inventory and an opt-in human follow-up view. No schema bootstraps or job healing.
 import { FOLLOW_UP_PAGE_SIZE, type FollowUpLane, type FollowUp, type FollowUpPage } from '../../shared/today';
 // A missing table or failed read leaves just that source unknown, never empty.
+import { RESTORE_NOTICE_MAX_ATTEMPTS, RESTORE_NOTICE_WINDOW_HOURS, STALE_CLAIM_MINUTES } from './timed-suspensions';
 import { openHoldQuery } from './today-reports';
 import { TERMINAL_STATES } from '../../shared/age-review';
 
@@ -33,9 +34,20 @@ function followUpSources(nowMs: number) {
         OR status IN ('lifting','keycast_pending')`, values: [now],
     },
     notices: {
-      time: 'created_at', fields: 'CAST(id AS TEXT) AS ref, pubkey, NULL AS eventId, state',
-      from: `account_notices WHERE state IN ('failed','unconfirmed')
-        AND julianday(created_at) BETWEEN julianday(?) AND julianday(?)`, values: [weekAgo, now],
+      time: 'created_at', fields: 'ref, pubkey, NULL AS eventId, state',
+      // Phase 3 of the timer can hand an unsent restoration to a person
+      // without a notice attempt. A delivered alert is not proof of repair.
+      from: `(SELECT CAST(id AS TEXT) AS ref, pubkey, state, created_at
+          FROM account_notices WHERE state IN ('failed','unconfirmed')
+            AND julianday(created_at) BETWEEN julianday(?) AND julianday(?)
+        UNION ALL SELECT 'restore timer' AS ref, pubkey, restore_notice AS state, restore_notice_at AS created_at
+          FROM timed_suspensions WHERE status IN ('lifted','keycast_pending')
+            AND restore_notice IN ('failed','unconfirmed','sending')
+            AND ((restore_notice_attempts >= ?
+                  AND (restore_notice <> 'sending' OR datetime(restore_notice_at) < datetime(?, ?)))
+              OR datetime(restore_notice_at) < datetime(?, ?)))`,
+      values: [weekAgo, now, RESTORE_NOTICE_MAX_ATTEMPTS, now, `-${STALE_CLAIM_MINUTES} minutes`,
+        now, `-${RESTORE_NOTICE_WINDOW_HOURS} hours`],
     },
     bulkJobs: {
       time: 'updated_at', fields: 'job_id AS ref, pubkey, NULL AS eventId, status AS state',
@@ -77,7 +89,7 @@ export async function readObligations(db: D1Database, nowMs: number): Promise<To
   const active = `state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')})`;
 
   // Both SQL fragments are fixed by the calls below. Only bound values vary.
-  async function count(time: string, from: string, ...values: string[]): Promise<ObligationCount | null> {
+  async function count(time: string, from: string, ...values: (string | number)[]): Promise<ObligationCount | null> {
     try {
       // Normalize both ISO and SQLite timestamps before ordering them.
       const query = db.prepare(`SELECT COUNT(*) AS count,

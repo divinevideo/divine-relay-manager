@@ -227,6 +227,7 @@ export class ReportWatcher implements DurableObject {
   private ws: WebSocket | null = null;
   // Ephemeral generation for the two ends of a scheduled inventory read.
   private intakeGeneration: string | null = null;
+  private readonly unpersistedIndexGaps = new Set<string>();
   // True once the catch-up window for this connection is saved. Until then the
   // health alarm must not stamp watcher_last_alive_at: a stamp taken before the
   // window is saved would hide the gap from the next restart.
@@ -363,13 +364,16 @@ export class ReportWatcher implements DurableObject {
         // on both sides of the pass before Today can rely on its result.
         const socket = this.readyIntakeSocket();
         const summary = await this.runCatchUp();
-        const intakeReady = !!socket && socket === this.readyIntakeSocket() && summary.complete;
+        const covered = summary.complete && await this.indexGapsReconciled().catch(() => false);
+        const intakeReady = !!socket && socket === this.readyIntakeSocket() && covered;
         return Response.json({ ...summary, intakeReady, status: this.getStatus(),
           generation: intakeReady ? this.intakeGeneration : null });
       }
 
       if (path === '/internal/report-coverage' && request.method === 'GET') {
-        return Response.json({ status: this.getStatus(), generation: this.readyIntakeSocket() ? this.intakeGeneration : null });
+        const covered = await this.indexGapsReconciled().catch(() => false);
+        return Response.json({ status: this.getStatus(),
+          generation: covered && this.readyIntakeSocket() ? this.intakeGeneration : null });
       }
 
       if (path === '/config' && request.method === 'GET') {
@@ -1499,6 +1503,15 @@ export class ReportWatcher implements DurableObject {
           this.eventsProcessed -= 1;
           throw error;
         }
+        // A live receipt can fail independently of the socket heartbeat.
+        // Remember only the verified id. Never retry the moderation action.
+        this.unpersistedIndexGaps.add(event.id);
+        try {
+          await this.state.storage.put('today-index-gap:' + event.id, true);
+          this.unpersistedIndexGaps.delete(event.id);
+        } catch {
+          console.error('[ReportWatcher] Failed to persist an index gap');
+        }
       }
     }
 
@@ -1729,6 +1742,31 @@ export class ReportWatcher implements DurableObject {
     } catch (error) {
       console.error('[ReportWatcher] Could not alert about given-up reports:', error);
     }
+  }
+
+  // A successful heartbeat does not repair a missed live write. Check
+  // both halves of the normal atomic write before trusting counts again.
+  private async indexGapsReconciled(): Promise<boolean> {
+    const db = this.env.DB;
+    if (!db) return false;
+    const prefix = 'today-index-gap:';
+    const gaps = await this.state.storage.list({ prefix, limit: 100 });
+    const ids = new Set([...gaps.keys()].map(key => key.slice(prefix.length)));
+    for (const id of this.unpersistedIndexGaps) {
+      if (ids.size >= 100) break;
+      ids.add(id);
+    }
+    if (ids.size === 0) return true;
+    const { results } = await db.prepare(`SELECT r.report_id FROM report_index r
+      INNER JOIN report_arrivals a ON a.report_id=r.report_id
+      WHERE r.report_id IN (SELECT value FROM json_each(?))`)
+      .bind(JSON.stringify([...ids])).all<{ report_id: string }>();
+    for (const { report_id } of results) {
+      await this.state.storage.delete(prefix + report_id);
+      this.unpersistedIndexGaps.delete(report_id);
+    }
+    const remaining = await this.state.storage.list({ prefix, limit: 1 });
+    return remaining.size === 0 && this.unpersistedIndexGaps.size === 0;
   }
 
   private async recordVerifiedReports(
