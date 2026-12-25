@@ -157,6 +157,28 @@ describe('Today indexed report candidates', () => {
     expect((await listTodayAlerts(DB)).some(a => a.signal === 'sensitive')).toBe(false);
   });
 
+  it('keeps counts unknown for unmatched receipts and still pages for indexed work', async () => {
+    const missing = report(8, [['e', B]], 100);
+    await DB.prepare('INSERT INTO report_arrivals(report_id,first_seen_at) VALUES (?,?)').bind(missing.id, NOW - 100).run();
+    expect(await read()).toEqual(unknown);
+    const status = { running: true, connected: true };
+    const check = { status, caughtUp: true, confirm: async () => ({ status, same: true }) };
+    await indexReports(DB, [report(1, [['e', A], ['report', 'credible_threats']], 50)], 'live', NOW);
+    const now = NOW * 1000 + 2000;
+    const urgent = () => listTodayAlerts(DB).then(rows => rows.find(row => row.signal === 'urgent'));
+    await collectToday({ DB }, check, now, now);
+    expect((await readBrief(DB, now)).metrics.urgent).toBeNull();
+    expect(await urgent()).toMatchObject({ count: 1 });
+    await action(A, 'event', 'dismissed', 1);
+    await collectToday({ DB }, check, now + 1, now + 1);
+    expect(await urgent()).toMatchObject({ count: 1 });
+    await indexReports(DB, [missing], 'catchup', NOW);
+    await DB.prepare('UPDATE report_index SET erased_at = ?, event_json = NULL WHERE report_id = ?').bind(NOW, missing.id).run();
+    await collectToday({ DB }, check, now + 2, now + 2);
+    expect(await urgent()).toBeUndefined();
+    expect(await read()).toEqual({ reports: empty, urgent: empty, sensitive: empty, later: empty });
+  });
+
   it('treats each series as one target and skips erased and hidden copies', async () => {
     const address = '30005:' + A + ':example';
     await indexReports(DB, [

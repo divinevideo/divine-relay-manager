@@ -29,9 +29,14 @@ function followUpSources(nowMs: number) {
   const staleBefore = new Date(nowMs - STALE_JOB_MS).toISOString();
   return {
     timers: {
-      time: 'COALESCE(ends_at, claimed_at, set_at)', fields: "'timer' AS ref, pubkey, NULL AS eventId, status AS state",
+      time: 'COALESCE(ends_at, claimed_at, set_at)',
+      // A relay lift can leave a login conflict for a human. The timer's
+      // escalation timestamp only confirms that an alert was sent.
+      fields: `'timer' AS ref, pubkey, NULL AS eventId,
+        CASE WHEN status = 'lifted' THEN 'verify login restoration' ELSE status END AS state`,
       from: `timed_suspensions WHERE (status = 'active' AND datetime(ends_at) <= datetime(?))
-        OR status IN ('lifting','keycast_pending')`, values: [now],
+        OR status IN ('lifting','keycast_pending')
+        OR (status = 'lifted' AND last_error IS NOT NULL)`, values: [now],
     },
     notices: {
       time: 'created_at', fields: 'ref, pubkey, NULL AS eventId, state',

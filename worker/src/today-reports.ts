@@ -159,7 +159,7 @@ export async function readTodayReports(env: { DB?: D1Database }, nowMs: number):
   try {
     // Pin reports, holds and the log high-water mark in one snapshot. Bound both result sets and check
     // event bytes inside SQLite before returning any report bodies to JS.
-    const [heartbeat, reports, watermark, holds] = await db.batch([
+    const [heartbeat, reports, watermark, holds, missing] = await db.batch([
       db.prepare("SELECT value FROM report_index_meta WHERE key = 'watcher_last_alive_at'"),
       db.prepare(`WITH sizes AS (
           SELECT length(CAST(event_json AS BLOB)) AS bytes FROM report_index
@@ -172,6 +172,11 @@ export async function readTodayReports(env: { DB?: D1Database }, nowMs: number):
         .bind(MAX_REPORTS + 1, MAX_BYTES),
       db.prepare('SELECT COALESCE(MAX(id), 0) AS through_id FROM moderation_decisions'),
       openHoldQuery(db, MAX_DECISIONS + 1, 0),
+      // Receipts predate the index. Catch-up skips seen ids, so a drained
+      // window cannot rule out an unmatched receipt. Tombstones count as
+      // indexed. Never request the original body for a hidden or erased row.
+      db.prepare(`SELECT 1 FROM report_arrivals a WHERE NOT EXISTS
+        (SELECT 1 FROM report_index r WHERE r.report_id = a.report_id) LIMIT 1`),
     ]);
     const alive = (heartbeat.results[0] as { value: unknown } | undefined)?.value;
     if (typeof alive !== 'number' || !Number.isSafeInteger(alive) || !Number.isFinite(nowMs)
@@ -181,7 +186,9 @@ export async function readTodayReports(env: { DB?: D1Database }, nowMs: number):
     const through = (watermark.results[0] as { through_id: number }).through_id;
     if (!Number.isSafeInteger(through)) return UNKNOWN;
     const decisions = await relevantDecisions(db, events, through, holds.results as Decision[]);
-    return decisions ? summarize(events, decisions) : UNKNOWN;
+    if (!decisions) return UNKNOWN;
+    const inventory = summarize(events, decisions);
+    return missing.results.length ? { metrics: UNKNOWN.metrics, page: inventory.page } : inventory;
   } catch {
     return UNKNOWN;
   }

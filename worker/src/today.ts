@@ -49,7 +49,8 @@ export async function collectToday(env: TodayEnv, check: WatcherCheck | null, ch
     watcher = state(end?.status);
     if (end?.same && watcher === 'connected') {
       reports = candidates;
-      partial = end.partial === true;
+      // The D1 snapshot itself can also prove a gap (unmatched receipt).
+      partial = end.partial === true || reports.metrics.reports === null;
     }
   }
   const snapshot = readSnapshot({ checkedAt, watcher, metrics: { ...obligations, ...(partial ? {} : reports?.metrics), quarantine: check?.quarantine } });

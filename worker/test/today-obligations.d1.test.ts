@@ -78,6 +78,23 @@ describe('Today follow-up inventory', () => {
     });
   });
 
+  it('keeps a refused login restoration visible after the relay lift and alert delivery', async () => {
+    const count = async () => (await readObligations(db, now)).timers!.count;
+    const before = await count();
+    await db.prepare(`INSERT INTO timed_suspensions (pubkey, status, set_at)
+      VALUES ('conflict', 'keycast_pending', '2026-07-01')`).run();
+    expect(await count()).toBe(before + 1);
+    await db.prepare(`UPDATE timed_suspensions SET status='lifted', last_error='test conflict',
+      restore_notice='withheld' WHERE pubkey='conflict'`).run();
+    expect(await count()).toBe(before + 1);
+    const rows = (await readFollowUps(db, now, 'timers', 0)).rows;
+    expect(rows).toContainEqual(expect.objectContaining({ pubkey: 'conflict', state: 'verify login restoration' }));
+    await db.prepare("UPDATE timed_suspensions SET last_alerted_at='2026-07-08' WHERE pubkey='conflict'").run();
+    expect(await count()).toBe(before + 1);
+    await db.prepare("UPDATE timed_suspensions SET last_error=NULL WHERE pubkey='conflict'").run();
+    expect(await count()).toBe(before);
+  });
+
   it('bounds notice failures and terminal job issues to seven days, without healing stale jobs on read', async () => {
     await db.prepare(`INSERT INTO account_notices (pubkey, kind, source, state, created_at, state_at) VALUES
       ('a','ACCOUNT_RESTORED','timer','failed','2026-07-01 12:00:00','2026-07-01'),
