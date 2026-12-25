@@ -4,7 +4,7 @@ import { ensureSchema } from '../src/db';
 import { indexReports, metaStatement, type SignedReport } from '../src/report-index';
 import { readFollowUps } from '../src/today-obligations';
 import { collectToday, readBrief } from '../src/today';
-import { listTodayAlerts } from '../src/today-alerts';
+import { acknowledgeTodayAlert, listTodayAlerts } from '../src/today-alerts';
 import { readTodayReports } from '../src/today-reports';
 
 let mf: Miniflare;
@@ -177,6 +177,32 @@ describe('Today indexed report candidates', () => {
     await collectToday({ DB }, check, now + 2, now + 2);
     expect(await urgent()).toBeUndefined();
     expect(await read()).toEqual({ reports: empty, urgent: empty, sensitive: empty, later: empty });
+  });
+
+  it('keeps an acknowledged high-water count until a complete snapshot establishes a decrease', async () => {
+    const status = { running: true, connected: true };
+    const tick = (at: number, partial: boolean) => collectToday({ DB }, {
+      status, caughtUp: true, confirm: async () => ({ status, same: true, partial }),
+    }, at, at);
+    const now = NOW * 1000 + 3000;
+    const get = async () => (await listTodayAlerts(DB)).find(x => x.signal === 'urgent')!;
+    await indexReports(DB, [A, B, C].map((key, i) => report(i + 1, [['e', key], ['report', 'credible_threats']], 50)), 'live', NOW);
+    await tick(now, false);
+    const initial = await get();
+    expect(initial.count).toBe(3);
+    expect(await acknowledgeTodayAlert(DB, initial.id, 'actor', now + 1)).toBe(true);
+    await DB.prepare('UPDATE report_index SET hidden_reason = ? WHERE target_id <> ?').bind('unknown', A).run();
+    await tick(now + 2, true);
+    expect(await get()).toMatchObject({ id: initial.id, acknowledgedAt: now + 1, count: 3 });
+    await DB.prepare('UPDATE report_index SET hidden_reason = NULL').run();
+    await tick(now + 3, false);
+    expect(await get()).toMatchObject({ id: initial.id, acknowledgedAt: now + 1, count: 3 });
+    await DB.prepare('UPDATE report_index SET hidden_reason = ? WHERE target_id <> ?').bind('unknown', A).run();
+    await tick(now + 4, false);
+    expect((await get()).count).toBe(1);
+    await DB.prepare('UPDATE report_index SET hidden_reason = NULL').run();
+    await tick(now + 5, true);
+    expect(await get()).toMatchObject({ count: 3, acknowledgedAt: null });
   });
 
   it('treats each series as one target and skips erased and hidden copies', async () => {

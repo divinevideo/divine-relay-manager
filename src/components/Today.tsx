@@ -11,7 +11,7 @@ const lanes: Record<TodayKey, [string, string, string?]> = {
   sensitive: ['Sensitive review', 'Pending holds or unanswered safety signals. Check visibility first.', '/reports?view=sensitive'],
   urgent: ['Priority reports', 'High-priority signals in the index. Check both report views.', '/reports?view=priority'],
   quarantine: ['Quarantine', 'Open holds and pending decisions. Earliest review deadline shown.', '/sexual-quarantine'],
-  ageDue: ['Age deadlines', 'Overdue or due within 48 hours. Check for support replies before closure.', '/age-review'],
+  ageDue: ['Age deadlines', 'Overdue, due within 48 hours or missing a reliable response clock. Check support replies.', '/age-review'],
   timers: ['Suspension follow-up', 'Due, lifting or needing login verification. Inspect conflicts even after a relay lift.', '/users'],
   privateHandoffs: ['Private handoffs', 'Intake still in progress or awaiting delivery. Check the downstream queue separately.'],
   later: ['New evidence', 'Reports after earlier handling. Compare against the previous decision.', '/reports?view=later'],

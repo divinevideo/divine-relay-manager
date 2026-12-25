@@ -70,7 +70,7 @@ export async function acknowledgeTodayAlert(
 }
 
 async function observe(db: D1Database, signals: Record<string, number | null>, now: number,
-  snapshot?: D1PreparedStatement): Promise<boolean> {
+  snapshot?: D1PreparedStatement, partialReports = false): Promise<boolean> {
   // Keep zero-count rows as watermarks so a slow older tick cannot resurrect a closed incident.
   await db.prepare(`CREATE TABLE IF NOT EXISTS today_alerts (
     signal TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, item_count INTEGER NOT NULL,
@@ -95,12 +95,16 @@ async function observe(db: D1Database, signals: Record<string, number | null>, n
       `).bind(signal, crypto.randomUUID(), now, now));
       continue;
     }
+    // A partial inventory establishes a lower bound only. Decreasing it
+    // would make recovery look like new work, cancelling an acknowledgment.
+    const lowerBound = partialReports && (signal === 'sensitive' || signal === 'urgent');
     // The two statements are in the same D1 transaction. A rise re-arms both
     // channels, preserving the escalation clock if nobody had acknowledged yet.
     updates.push(db.prepare(`
       INSERT INTO today_alerts (signal, id, item_count, opened_at, observed_at) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(signal) DO UPDATE SET
-        id = excluded.id, item_count = excluded.item_count, observed_at = excluded.observed_at,
+        id = excluded.id, observed_at = excluded.observed_at,
+        item_count = ${lowerBound ? 'MAX(item_count, excluded.item_count)' : 'excluded.item_count'},
         opened_at = CASE WHEN item_count > 0 AND acknowledged_at IS NULL THEN opened_at ELSE excluded.opened_at END,
         acknowledged_at = NULL, acknowledged_by = NULL,
         primary_state = 'pending', primary_attempt = NULL, backup_state = 'pending', backup_attempt = NULL
@@ -108,7 +112,8 @@ async function observe(db: D1Database, signals: Record<string, number | null>, n
         OR acknowledged_at <= excluded.observed_at - ?)
     `).bind(signal, crypto.randomUUID(), count, now, now, ACK_WINDOW_MS));
     updates.push(db.prepare(`
-      UPDATE today_alerts SET item_count = ?, observed_at = ? WHERE signal = ? AND observed_at < ?
+      UPDATE today_alerts SET item_count = ${lowerBound ? 'MAX(item_count, ?)' : '?'}, observed_at = ?
+      WHERE signal = ? AND observed_at < ?
     `).bind(count, now, signal, now));
   }
   const result = await db.batch(updates);
@@ -186,8 +191,10 @@ async function deliver(env: AlertEnv, channel: Channel, now: number): Promise<vo
 
 export async function tickTodayAlerts(
   env: AlertEnv, signals: Record<string, number | null>, nowMs: number, snapshot?: D1PreparedStatement,
-): Promise<void> {
-  if (!await observe(env.DB, signals, nowMs, snapshot)) return;
+  partialReports = false,
+): Promise<boolean> {
+  if (!await observe(env.DB, signals, nowMs, snapshot, partialReports)) return false;
   await deliver(env, 'primary', nowMs);
   await deliver(env, 'backup', nowMs);
+  return true;
 }

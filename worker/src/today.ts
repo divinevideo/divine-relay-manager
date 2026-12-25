@@ -80,7 +80,9 @@ export async function collectToday(env: TodayEnv, check: WatcherCheck | null, ch
     sensitive: observed(reports?.page?.sensitive),
     urgent: observed(reports?.page?.urgent),
   };
-  await tickTodayAlerts({ DB: db, ENVIRONMENT: env.ENVIRONMENT, ...destinations(env) }, signals, checkedAt, save);
+  const completed = await tickTodayAlerts({ DB: db, ENVIRONMENT: env.ENVIRONMENT, ...destinations(env) },
+    signals, checkedAt, save, partial);
+  if (!completed) return;
   await db.prepare('UPDATE today_snapshot SET alerts_ready=1 WHERE checked_at=?').bind(checkedAt).run();
 }
 

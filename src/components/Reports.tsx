@@ -2450,6 +2450,16 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
             </TabsList>
           </Tabs>
 
+          {showPendingReview && viewMode === 'consolidated' && ungroupedSignals > 0 && (
+            <Button variant="outline" size="sm" className="w-full" onClick={() => {
+              setFilterCategory(null);
+              setFilterTargetType('all');
+              setViewMode('individual');
+            }}>
+              Show {ungroupedSignals} ungrouped {ungroupedSignals === 1 ? 'report' : 'reports'} in All
+            </Button>
+          )}
+
           {/* Sort, type and category fold behind Filters, open by default and
               remembered per browser. Closed, the summary still names the sort
               and every active filter, so a narrowed list is never unexplained.

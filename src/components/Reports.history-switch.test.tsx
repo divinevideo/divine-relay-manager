@@ -153,6 +153,8 @@ it('opens a targetless sensitive report from the Today pending-review link', asy
   stubWorker({ feed: [signal] });
   renderAt('/reports?view=sensitive');
   const user = userEvent.setup();
+  await user.click(await screen.findByRole('tab', { name: /Grouped/ }));
+  await user.click(await screen.findByRole('button', { name: /show 1 ungrouped/i }));
   await user.click(await screen.findByText('Priority'));
   expect(await screen.findByTestId('detail')).toHaveAttribute('data-report-id', signal.id);
 });

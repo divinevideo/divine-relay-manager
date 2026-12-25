@@ -50,6 +50,15 @@ describe('Today follow-up inventory', () => {
     expect(ageDue).toEqual({ count: 2, oldestAt: Date.parse('2026-07-07T16:00:00.123Z') });
   });
 
+  it('flags unknown restricted clocks alongside known deadlines without inventing a due time', async () => {
+    const before = (await readObligations(db, now)).ageDue!;
+    await db.prepare(`INSERT INTO age_review_cases (id, pubkey, state, clock_paused, deadline_at, created_at) VALUES
+      ('bad1','bad1','restricted_pending_user_response',0,NULL,'2026-07-01'),
+      ('bad2','bad2','restricted_pending_support_email',0,'bad','2026-07-01'),
+      ('bad3','bad3','restricted_pending_parental_consent',1,'2026-07-15','2026-07-01')`).run();
+    expect((await readObligations(db, now)).ageDue).toEqual({ count: before.count + 3, oldestAt: before.oldestAt });
+  });
+
   it('counts only unfinished, unredacted handoffs and locally open tickets, with no linked identity', async () => {
     await db.prepare(`INSERT INTO private_report_intake
       (report_id, reported_pubkey, reporter_pubkey, gift_wrap_id, report_type, has_excerpt,

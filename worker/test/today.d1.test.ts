@@ -38,6 +38,10 @@ describe('scheduled briefing', () => {
       await DB.prepare('UPDATE today_snapshot SET alerts_ready=0').run();
       expect((await readToday({ DB }, now + 2)).alerts).toBeNull();
       expect(await acknowledgeTodayAlert(DB, incident!.id, 'actor', now + 2)).toBe(false);
+      // A duplicate collector cannot finish another run's interrupted delivery.
+      await collectToday({ DB }, null, now, now + 2);
+      expect((await readToday({ DB }, now + 2)).alerts).toBeNull();
+      expect(await acknowledgeTodayAlert(DB, incident!.id, 'actor', now + 2)).toBe(false);
       await DB.prepare('UPDATE today_snapshot SET alerts_ready=1').run();
       expect(await acknowledgeTodayAlert(DB, incident!.id, 'actor', now + 13 * 60000)).toBe(false);
       expect(JSON.stringify(brief)).not.toContain(incident!.id);

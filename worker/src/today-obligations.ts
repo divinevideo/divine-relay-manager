@@ -3,7 +3,7 @@ import { FOLLOW_UP_PAGE_SIZE, type FollowUpLane, type FollowUp, type FollowUpPag
 // A missing table or failed read leaves just that source unknown, never empty.
 import { RESTORE_NOTICE_MAX_ATTEMPTS, RESTORE_NOTICE_WINDOW_HOURS, STALE_CLAIM_MINUTES } from './timed-suspensions';
 import { openHoldQuery } from './today-reports';
-import { TERMINAL_STATES } from '../../shared/age-review';
+import { deriveResponseClock, TERMINAL_STATES, toUtcIso } from '../../shared/age-review';
 
 export type ObligationCount = {
   count: number;
@@ -90,7 +90,6 @@ export async function readFollowUps(db: D1Database, now: number, lane: FollowUpL
 }
 
 export async function readObligations(db: D1Database, nowMs: number): Promise<TodayObligations> {
-  const now = new Date(nowMs).toISOString();
   const active = `state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')})`;
 
   // Both SQL fragments are fixed by the calls below. Only bound values vary.
@@ -105,6 +104,38 @@ export async function readObligations(db: D1Database, nowMs: number): Promise<To
     }
   }
 
+  async function ageDeadlines(): Promise<ObligationCount | null> {
+    try {
+      const now = new Date(nowMs);
+      // Use the same clock contract as the case screen. An unreadable
+      // restricted clock needs a check today, even when marked paused.
+      const { results } = await db.prepare(`SELECT state, deadline_at, clock_paused,
+        clock_paused_at, remaining_days_when_paused FROM age_review_cases
+        WHERE ${active} LIMIT 10001`).bind(...TERMINAL_STATES)
+        .all<Parameters<typeof deriveResponseClock>[0]>();
+      if (results.length > 10_000) return null;
+      let count = 0;
+      let oldestAt: number | null = null;
+      for (const row of results) {
+        const clock = deriveResponseClock(row, now);
+        if (clock.clock === 'unknown') {
+          count++;
+          continue;
+        }
+        // Other open cases may have separate moderator follow-up deadlines.
+        const deadline = clock.clock === 'not_applicable' && row.clock_paused === 0
+          ? toUtcIso(row.deadline_at) : clock.deadlineAt;
+        if (deadline && Date.parse(deadline) <= nowMs + 2 * DAY_MS) {
+          count++;
+          oldestAt = Math.min(oldestAt ?? Infinity, Date.parse(deadline));
+        }
+      }
+      return { count, oldestAt };
+    } catch {
+      return null;
+    }
+  }
+
   const sources = followUpSources(nowMs);
   function followUp(lane: keyof typeof sources) {
     const { time, from, values } = sources[lane];
@@ -114,8 +145,7 @@ export async function readObligations(db: D1Database, nowMs: number): Promise<To
   const [ageReview, ageDue, privateHandoffs, timers, notices, bulkJobs, tickets] = await Promise.all([
     // Due is a subset of the open inventory. Its time is the earliest deadline.
     count('created_at', `age_review_cases WHERE ${active}`, ...TERMINAL_STATES),
-    count('deadline_at', `age_review_cases WHERE ${active} AND clock_paused = 0
-      AND julianday(deadline_at) <= julianday(?, '+48 hours')`, ...TERMINAL_STATES, now),
+    ageDeadlines(),
     // Includes attempts in flight. Completion is handoff, not downstream review.
     count('first_received_at', 'private_report_intake WHERE completed_at IS NULL AND redacted_at IS NULL'),
     followUp('timers'), followUp('notices'), followUp('bulkJobs'), followUp('tickets'),
