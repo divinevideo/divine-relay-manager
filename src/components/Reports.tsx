@@ -1837,7 +1837,8 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   useEffect(() => {
     if (showPendingReview || !selectedReport || !deepLinkSelectedRef.current) return;
     const target = getGroupTarget(selectedReport);
-    if (target && switchMembership.has(reportTargetKey(target))) {
+    if (target ? switchMembership.has(reportTargetKey(target)) : hasCsamSignal([selectedReport])) {
+      if (!target) setViewMode('individual');
       enterPendingReview();
       switchOpenedByDeepLinkRef.current = true;
     }

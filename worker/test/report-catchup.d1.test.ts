@@ -793,6 +793,36 @@ describe('catch-up when the listener connects', () => {
     expect(bansFor(hex(0xbf1))).toHaveLength(0);
   });
 
+  it('gives an untouched retry priority over eligible backed-off gaps', async () => {
+    const now = nowSec();
+    const backedOff = now - REPORT_RETRY_BACKOFF_SECONDS - 1;
+    const insert = (id: string, arrived: number, last: number | null) => DB.prepare(
+      'INSERT INTO report_arrivals (report_id, first_seen_at, retry_last_at) VALUES (?,?,?)'
+    ).bind(id, arrived, last);
+    await DB.batch([insert(hex(1), now - 5000, backedOff), insert(hex(2), now - 4000, null)]);
+    expect(await findUnprocessedReportIds(DB, now, now - REPORT_RETRY_BACKOFF_SECONDS, 1)).toEqual([hex(2)]);
+  });
+
+  it('continues repairing other receipts after one reference write fails', async () => {
+    const now = nowSec();
+    const first = minorsReport(hex(0xbfa), now - 20);
+    const second = minorsReport(hex(0xbfb), now - 30);
+    const w = await newWatcher();
+    await w.post('/start');
+    await settle(w.pending);
+    relay.corpus = [first, second];
+    for (const r of relay.corpus) w.data.set('today-index-gap:' + r.id, { firstSeenAt: now, processedAt: now });
+    await DB.prepare(`CREATE TRIGGER fail_first BEFORE INSERT ON report_index_refs
+      WHEN NEW.report_id = '${first.id}' BEGIN SELECT RAISE(ABORT, 'failed refs'); END`).run();
+    try {
+      await w.post('/internal/report-catchup');
+      expect(w.data.has('today-index-gap:' + first.id)).toBe(true);
+      expect(w.data.has('today-index-gap:' + second.id)).toBe(false);
+    } finally {
+      await DB.prepare('DROP TRIGGER fail_first').run();
+    }
+  });
+
   it('alerts once when one pass auto-hides more than ten reports', async () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     const alerts = () => errors.mock.calls.filter(call => String(call[0]).startsWith('[ALERT] [report-index]'));

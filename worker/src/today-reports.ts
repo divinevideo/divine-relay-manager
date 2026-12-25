@@ -79,17 +79,22 @@ function summarize(events: Parsed[], decisions: Decision[]): Inventory {
     include(reports, key, event.at);
     if (standing === 'handled_before') include(later, key, event.at);
     if (standing === 'handled') continue;
-    const { category, csamSignal } = classifyReport(event);
+    const { csamSignal } = classifyReport(event);
     const unanswered = csamSignal && reportStatus(event.at, answers.get(key)) !== 'handled';
     if (unanswered) include(sensitive, key, event.at);
     // A hold response answers that sensitive signal only. Independent
     // priority categories still require their own handling in Reports.
-    const priority = HIGH_PRIORITY_CATEGORIES.includes(category) && !(csamSignal && CSAM_CATEGORIES.includes(category));
+    const priority = event.tags.some(tag => {
+      const reason = tag[0] === 'report' || tag[0] === 'l' ? tag[1]
+        : tag[0] === 'e' || tag[0] === 'p' ? tag[2] : undefined;
+      return !!reason && HIGH_PRIORITY_CATEGORIES.includes(reason) && !(csamSignal && CSAM_CATEGORIES.includes(reason));
+    });
     if (unanswered || priority) include(urgent, key, event.at);
   }
   // A report without a target has no handling path. Keep it in the
   // visible inventory without permanently pinning a recurring incident.
-  const actionable = (items: Times) => [...items.keys()].filter(key => !key.startsWith('report:')).length;
+  const actionable = (items: Times) => [...items.keys()].filter(key =>
+    key.startsWith('address:') || /^(event|pubkey):[0-9a-f]{64}$/.test(key)).length;
   return {
     metrics: { reports: metric(reports), sensitive: metric(sensitive), urgent: metric(urgent), later: metric(later) },
     page: { sensitive: actionable(sensitive), urgent: actionable(urgent) },

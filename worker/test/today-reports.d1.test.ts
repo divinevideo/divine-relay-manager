@@ -123,6 +123,19 @@ describe('Today indexed report candidates', () => {
     expect(await pages()).toEqual([]);
   });
 
+  it('retains other priority tags after a hold answer and pages only reachable targets', async () => {
+    await indexReports(DB, [
+      report(1, [['e', A, 'credible_threats'], ['report', 'csam']], 80),
+      report(2, [['e', ''], ['report', 'csam']], 60),
+      report(3, [['p', 'malformed'], ['report', 'csam']], 50),
+    ], 'live', NOW);
+    await action(A, 'event', 'auto_hide_restored', 40);
+    expect(await readTodayReports({ DB }, NOW * 1000)).toMatchObject({
+      metrics: { urgent: metric(3, 80), sensitive: metric(2, 60) },
+      page: { urgent: 1, sensitive: 0 },
+    });
+  });
+
   it('treats each series as one target and skips erased and hidden copies', async () => {
     const address = '30005:' + A + ':example';
     await indexReports(DB, [

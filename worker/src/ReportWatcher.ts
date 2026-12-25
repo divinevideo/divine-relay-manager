@@ -1685,7 +1685,7 @@ export class ReportWatcher implements DurableObject {
    * Nothing can hold the batch back for good. A report whose handler is still
    * running is skipped, and the read fetches that many extra rows so the
    * batch stays full. Each try is counted before the handler runs, reports
-   * tried least go first, a report is tried again only after
+   * never tried or deferred go first, a report is tried again only after
    * REPORT_RETRY_BACKOFF_SECONDS, and after REPORT_RETRY_MAX_ATTEMPTS tries it
    * is given up and a person is alerted once (alertAbandonedReports).
    *
@@ -1809,11 +1809,16 @@ export class ReportWatcher implements DurableObject {
     // A budget stop can still supply verified originals. Each receipt is
     // independently verifiable, so retire complete matches and retry the rest.
     for (const candidate of (result.events ?? []).slice(0, ids.length)) {
-      const event = candidate as NostrEvent;
-      if (event?.kind !== 1984 || !ids.includes(event.id) || !verifyEvent(event)) continue;
-      const receipt = gaps.get(prefix + event.id);
-      if (receipt?.processedAt == null) continue;
-      await this.restoreReceipt(db, event as SignedReport, receipt.firstSeenAt, receipt.processedAt);
+      try {
+        const event = candidate as NostrEvent;
+        if (event?.kind !== 1984 || !ids.includes(event.id) || !verifyEvent(event)) continue;
+        const receipt = gaps.get(prefix + event.id);
+        if (receipt?.processedAt == null) continue;
+        await this.restoreReceipt(db, event as SignedReport, receipt.firstSeenAt, receipt.processedAt);
+      } catch {
+        // Keep this marker. A failed row must not stop independent repairs.
+        console.error('[ReportWatcher] Receipt repair incomplete');
+      }
     }
   }
 

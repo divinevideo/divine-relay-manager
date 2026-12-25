@@ -139,6 +139,15 @@ afterEach(() => {
   window.history.pushState({}, '', '/');
 });
 
+it('restores the individual pending row on a direct targetless sensitive link', async () => {
+  const signal = report('a'.repeat(64), 1751000001, [['report', 'csam']]);
+  stubWorker({ feed: [signal] });
+  renderAt('/reports/' + signal.id);
+  expect(await screen.findByText('Priority')).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByTestId('detail')).toHaveAttribute('data-report-id', signal.id));
+  expect(pendingSwitch()).toBeChecked();
+});
+
 it('opens a targetless sensitive report from the Today pending-review link', async () => {
   const signal = report('a'.repeat(64), 1751000001, [['report', 'csam']]);
   stubWorker({ feed: [signal] });
