@@ -112,7 +112,7 @@ import {
 } from '../../shared/suspension';
 import { checkSuspensionMessage, describeSuspensionMessage, type SuspensionMessage } from '../../shared/suspension-message';
 import { suspendNotice, type SuspensionNotice } from './suspend-notice';
-import type { SendRestrictionNotice } from './age-review-notice';
+import type { CaseNotice, SendCaseNotice } from './age-review-notice';
 import { handleSuspensionMessagePreview, previewUnavailable } from './suspension-preview';
 
 const COORDINATED_AUTO_HIDE_ACTIONS = new Set<string>(AUTO_HIDE_STATE_ACTIONS);
@@ -513,6 +513,28 @@ export async function notifyAndRecord(
     }), o.keepAlive);
   if ('error' in r) throw r.error;
   return r.state === 'sent' && (!o.requireNote || r.noteConfirmed === true);
+}
+
+const CASE_NOTICE_REASONS: Record<CaseNotice['action'], string> = {
+  ACCOUNT_SUSPENDED: 'Account restricted for age review',
+  ACCOUNT_RESTORED: 'Age review cleared',
+  ACCOUNT_BANNED: 'Age review denied',
+};
+
+/**
+ * Sends an age-review case's message through moderation-service and records it in the account's
+ * message log. The restriction counts as sent only with its note confirmed (requireNote).
+ * `source`: 'moderator' for a moderator's case decision, 'timer' for the deadline close.
+ */
+export function caseNoticeSender(
+  env: Env,
+  source: AccountNoticeSource,
+  keepAlive: (pending: Promise<unknown>) => void,
+): SendCaseNotice {
+  return (pk, notice) => notifyAndRecord(env, pk, notice.action, CASE_NOTICE_REASONS[notice.action], {
+    source, keepAlive,
+    ...(notice.action === 'ACCOUNT_SUSPENDED' && { suspension: notice.suspension, requireNote: true }),
+  });
 }
 
 /**
@@ -1472,13 +1494,11 @@ export default {
         const caseId = path.replace('/api/age-review/cases/', '');
         // Deny also waits for ban confirmation before its remaining enforcement
         // legs. Keep those legs alive if the moderator disconnects mid-request.
-        // Entering a restricted state sends the person the restriction message, recorded in
-        // the account's message log like a moderator's suspend notice.
-        const sendRestrictionNotice: SendRestrictionNotice = (pk, suspension) =>
-          notifyAndRecord(env, pk, 'ACCOUNT_SUSPENDED', 'Account restricted for age review',
-            { suspension, source: 'moderator', requireNote: true, keepAlive: pending => ctx.waitUntil(pending) });
+        // The case's messages to the person (restricted, restored, banned), recorded in the
+        // account's message log like a moderator's account notices.
         return surviveDisconnect(
-          handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator, sendRestrictionNotice), ctx);
+          handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator,
+            caseNoticeSender(env, 'moderator', pending => ctx.waitUntil(pending))), ctx);
       }
       if (path === '/api/age-review/create-minor-account' && request.method === 'POST') {
         if (env.DB) await ensureSchemaOnce(env.DB);
@@ -1534,7 +1554,7 @@ export default {
       // close expired under-13 cases
       try {
         await ensureSchemaOnce(env.DB);
-        await checkAgeReviewDeadlines(env);
+        await checkAgeReviewDeadlines(env, caseNoticeSender(env, 'timer', pending => ctx.waitUntil(pending)));
       } catch (error) {
         console.error('[scheduled] Age review deadline check failed:', error);
       }

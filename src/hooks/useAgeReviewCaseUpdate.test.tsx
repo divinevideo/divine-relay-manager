@@ -86,6 +86,25 @@ describe('useAgeReviewCaseUpdate', () => {
     }));
   });
 
+  // A clear or deny now messages the person too (restored, banned), so the
+  // moderator hears whether it went, even when nothing else needs saying.
+  it.each([
+    ['cleared', { state: 'cleared', resolution: 'not_minor' }],
+    ['denied_closed', { state: 'denied_closed' }],
+  ] as const)('says whether the person was told when a case is %s', async (state, updates) => {
+    updateAgeReviewCase.mockResolvedValue({
+      success: true, enforcementComplete: true,
+      case: { ...reviewCase, state, version: 3 },
+      enforcement: { ...allOk, notice: 'failed' },
+    });
+    const { result } = renderHook(() => useAgeReviewCaseUpdate(reviewCase), { wrapper });
+    act(() => { result.current.mutate(updates); });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      description: expect.stringContaining('The message to the person was not confirmed'),
+    }));
+  });
+
   it('adds the message line to the Keycast-not-applicable toast rather than replacing it', async () => {
     await restrictWith({ ...allOk, keycast: 'not_applicable', notice: 'failed' });
     expect(toast).toHaveBeenCalledTimes(1);

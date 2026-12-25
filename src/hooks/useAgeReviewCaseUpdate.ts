@@ -233,6 +233,9 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
           toast({ title: 'Case updated', description: [pointer, noticeLine].filter(Boolean).join(' ') });
         } else if (noticeLine && requestedState.startsWith('restricted_')) {
           toast({ title: 'Account restricted', description: `Suspended and posts age-restricted. ${noticeLine}` });
+        } else if (noticeLine) {
+          // A clear or deny messages the person too (restored, banned).
+          toast({ title: 'Case updated', description: noticeLine });
         }
       }
     },

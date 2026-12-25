@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
-import worker, { buildModerationServiceHeaders, moderationNoticeOutcome, notifyAccountState, notifyModerationService } from './index';
+import worker, { buildModerationServiceHeaders, caseNoticeSender, moderationNoticeOutcome, notifyAccountState, notifyModerationService } from './index';
 import { LABEL_PAGE_SIZE } from './resolution-labels';
 import { RELAY_WALK_PAGE_TIMEOUT_MS } from './relay-profile';
 import * as ageReview from './age-review';
@@ -116,7 +116,7 @@ describe('age-review update lifetime', () => {
     const send = update.mock.calls[0][5];
     expect(send).toBeTypeOf('function');
     const suspension = { reason: 'other' as const, note: 'We got a report that you may be under 16.' };
-    expect(await send!('a'.repeat(64), suspension)).toBe(true);
+    expect(await send!('a'.repeat(64), { action: 'ACCOUNT_SUSPENDED', suspension })).toBe(true);
     const req = notify.mock.calls[0][0];
     expect(req.url).toBe('https://moderation-api.divine.video/api/v1/notify');
     expect(await req.json()).toEqual({
@@ -125,6 +125,24 @@ describe('age-review update lifetime', () => {
       reason: 'Account restricted for age review',
       suspension,
     });
+  });
+});
+
+describe('caseNoticeSender', () => {
+  const env = { MODERATION_ADMIN_URL: 'https://moderation-api.divine.video', SERVICE_API_TOKEN: 'test-token' };
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    ['ACCOUNT_RESTORED', 'Age review cleared'],
+    ['ACCOUNT_BANNED', 'Age review denied'],
+  ] as const)('sends %s with no note, and counts it as sent', async (action, reason) => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ success: true, dm_sent: true }), { status: 200 }));
+    const send = caseNoticeSender(env as never, 'moderator', () => {});
+    expect(await send('a'.repeat(64), { action })).toBe(true);
+    const req = fetchSpy.mock.calls[0][0] as Request;
+    expect(await req.json()).toEqual({ recipientPubkey: 'a'.repeat(64), action, reason });
   });
 });
 
@@ -3388,6 +3406,16 @@ describe('scheduled cron — timed-suspension tick', () => {
   });
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  // An under-13 account closed at its deadline is told it was banned.
+  it('hands the deadline check a sender for the banned message', async () => {
+    const check = vi.spyOn(ageReview, 'checkAgeReviewDeadlines').mockResolvedValue(undefined);
+    vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+
+    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, cronEnv(recordingDb().db), ctx);
+
+    expect(check).toHaveBeenCalledWith(expect.anything(), expect.any(Function));
   });
 
   it('runs the tick even when the age-review deadline check throws', async () => {

@@ -35,7 +35,7 @@ import { resolveZendeskCreds } from './zendesk-sync';
 import { ageReviewNotesJobId, autoDeletePendingWarning, bulkLegStoppedWarning, MAX_NOTES_PER_WRITE, notSavedWarning, type AccountBulkAction, type BulkNote } from '../../shared/bulk-moderation';
 import { suspendUser, unsuspendUser, banUser, clearVerifiedMinor, setVerifiedMinor, createMinorAccount, HEX_64, type KeycastEnv, type KeycastReason, type KeycastResult } from './keycast-client';
 import { suspendPubkey, unsuspendPubkey, banPubkey, type BanPubkeyResult, type SecretStoreSecret } from './nip86';
-import { ageReviewRestrictionNotice, type SendRestrictionNotice } from './age-review-notice';
+import { ageReviewRestrictionNotice, type CaseNotice, type SendCaseNotice } from './age-review-notice';
 import { markHumanReviewed } from './human-decision';
 import { buildAgeReviewIdentityBlock, buildClaimedParentName, toNpub } from './report-note';
 import {
@@ -79,8 +79,42 @@ import {
 // nip86.ts for what funnelcake's modes mean here.
 function failUnlessPurgeConfirmed(result: BanPubkeyResult): { success: boolean; error?: string } {
   return result.contentRemovalUnconfirmed
-    ? { success: false, error: `Ban applied; content removal not confirmed: ${result.relayError}` }
+    ? { success: false, error: `${BAN_APPLIED_PREFIX} content removal not confirmed: ${result.relayError}` }
     : result;
+}
+
+const BAN_APPLIED_PREFIX = 'Ban applied;';
+
+// Whether a denial's relay ban is in effect: the leg succeeded, or only its
+// content purge went unconfirmed (failUnlessPurgeConfirmed). The person is
+// banned either way.
+function banApplied(succeeded: boolean, error: string | undefined): boolean {
+  return succeeded || (error?.startsWith(BAN_APPLIED_PREFIX) ?? false);
+}
+
+// The start of every age-review decision row's reason, which ties the row to its case.
+function decisionReasonPrefix(caseId: string): string {
+  return `Age review case ${caseId}:`;
+}
+
+// Whether this case restricted the account, so a clear restores it: it is in a
+// state only a restriction leads to, or the decision log holds the case's
+// restrict row (a case reviewed again after its restriction). An unreadable log
+// reads as no: a restored message must not go to an account never restricted.
+async function restrictedUnderCase(db: D1Database | undefined, reviewCase: AgeReviewCase, caseId: string): Promise<boolean> {
+  const state = reviewCase.state as AgeReviewState;
+  if (isAccountRestrictedAgeReviewState(state) || state === 'submitted_for_review') return true;
+  if (!db) return false;
+  try {
+    const row = await db.prepare(
+      `SELECT 1 AS found FROM moderation_decisions
+       WHERE target_type = 'pubkey' AND target_id = ? AND action = ? AND reason LIKE ? LIMIT 1`,
+    ).bind(reviewCase.pubkey, AGE_REVIEW_DECISION_ACTION.restricted, `${decisionReasonPrefix(caseId)}%`).first();
+    return row !== null;
+  } catch (error) {
+    console.error('[age-review] Could not read whether the case restricted the account; no restored message:', error);
+    return false;
+  }
 }
 
 // Runs convergeProjection after a keycast projection landed (#192). The
@@ -581,9 +615,9 @@ export async function handleUpdateAgeReviewCase(
   // case's moderator_pubkey column, which gates Greenlight attachment and
   // voluntary-case detection.
   moderator: string | undefined,
-  // Sends the person the restriction message (age-review-notice.ts). Without one, no message is
-  // sent and the response reports the notice as not attempted.
-  sendRestrictionNotice?: SendRestrictionNotice,
+  // Sends the person the case's message (age-review-notice.ts): restricted, restored or banned.
+  // Without one, no message is sent and the response reports the notice as not attempted.
+  sendCaseNotice?: SendCaseNotice,
 ): Promise<Response> {
   if (!env.DB) return json({ success: false, error: 'Database not configured' }, 500, corsHeaders);
 
@@ -1068,7 +1102,7 @@ export async function handleUpdateAgeReviewCase(
       await env.DB.prepare(`
         INSERT INTO moderation_decisions (target_type, target_id, action, reason, moderator_pubkey, report_id)
         VALUES (?, ?, ?, ?, ?, ?)
-      `).bind('pubkey', existing.pubkey, decisionAction, `Age review case ${caseId}: ${existing.state} to ${requestedState}`,
+      `).bind('pubkey', existing.pubkey, decisionAction, `${decisionReasonPrefix(caseId)} ${existing.state} to ${requestedState}`,
         moderator ?? null, existing.report_id ?? null).run();
       decision = 'ok';
       // As /api/decisions does for an account: a person's decision keeps auto-hide off it.
@@ -1079,25 +1113,37 @@ export async function handleUpdateAgeReviewCase(
     }
   }
 
-  // Tell the person what happened and what to do, once, when the account first
-  // enters a restricted state. Non-critical: the account is restricted whatever
-  // becomes of the message, so the outcome is reported (notice) but never fails
-  // the transition or counts towards enforcementComplete. Awaited, not
-  // fire-and-forget, so the response says whether it was sent.
+  // Tell the person what happened: what to do and by when, once, when the
+  // account first enters a restricted state; that it is restored when a case
+  // that restricted it is cleared and the relay lifted the suspension; that it
+  // is banned when a denial's ban applied. Only what the enforcement above did:
+  // a failed unsuspend or ban is not announced. Non-critical: the outcome is
+  // reported (notice) but never fails the transition or counts towards
+  // enforcementComplete. Awaited, not fire-and-forget, so the response says
+  // whether it was sent.
   let notice: EnforcementLegStatus = 'not_attempted';
-  if (enteredRestrictedState && sendRestrictionNotice) {
+  if (sendCaseNotice) {
     const subject = updated ?? existing;
-    try {
+    let caseNotice: CaseNotice | null = null;
+    if (enteredRestrictedState) {
       // While the clock is paused the stored deadline is enforced by nothing (the
       // deadline job skips paused cases), so the message names no date.
       const deadline = subject.clock_paused ? null : subject.deadline_at;
-      const sent = await sendRestrictionNotice(existing.pubkey,
-        ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline));
-      notice = sent ? 'ok' : 'failed';
-      if (!sent) console.error('[age-review] Restriction message was not confirmed as sent');
-    } catch (error) {
-      notice = 'failed';
-      console.error('[age-review] Restriction message failed:', error);
+      caseNotice = { action: 'ACCOUNT_SUSPENDED', suspension: ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline) };
+    } else if (clearedCase && relay === 'ok' && await restrictedUnderCase(env.DB, existing, caseId)) {
+      caseNotice = { action: 'ACCOUNT_RESTORED' };
+    } else if (deniedCase && banApplied(relay === 'ok', relayError)) {
+      caseNotice = { action: 'ACCOUNT_BANNED' };
+    }
+    if (caseNotice) {
+      try {
+        const sent = await sendCaseNotice(existing.pubkey, caseNotice);
+        notice = sent ? 'ok' : 'failed';
+        if (!sent) console.error(`[age-review] ${caseNotice.action} message was not confirmed as sent`);
+      } catch (error) {
+        notice = 'failed';
+        console.error(`[age-review] ${caseNotice.action} message failed:`, error);
+      }
     }
   }
 
@@ -3122,7 +3168,11 @@ async function cronCloseOutcome(
   return 'changed';
 }
 
-export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> {
+export async function checkAgeReviewDeadlines(
+  env: AgeReviewEnv,
+  // Tells an account closed at its deadline that it is banned (age-review-notice.ts).
+  sendCaseNotice?: SendCaseNotice,
+): Promise<void> {
   if (!env.DB) return;
 
   // Alert on cases approaching deadline (within 2 days), skip if alerted in last 12h.
@@ -3317,6 +3367,17 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
         console.log('[age-review] Relay banpubkey sent for expired case');
       } else {
         console.error(`[age-review] Relay banpubkey failed for expired case: ${relayBan.error}`);
+      }
+      // The person was told the account would be closed at its deadline; tell
+      // them it was. Non-critical: a failed message never stops the tick.
+      if (sendCaseNotice && banApplied(relayBan.success, relayBan.error)) {
+        try {
+          if (!await sendCaseNotice(row.pubkey, { action: 'ACCOUNT_BANNED' })) {
+            console.error('[age-review] Banned message for expired case was not confirmed as sent');
+          }
+        } catch (error) {
+          console.error('[age-review] Banned message for expired case failed:', error);
+        }
       }
     } catch (error) {
       console.error('[age-review] Relay banpubkey failed for expired case:', error);

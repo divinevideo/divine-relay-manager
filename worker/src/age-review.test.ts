@@ -4831,7 +4831,12 @@ describe('restricting a case', () => {
 
   // A database holding one case that records each statement's SQL and binds,
   // so a test can read what the transition's compare-and-swap wrote.
-  function recordingDb(reviewCase: AgeReviewCase, failRun: (sql: string) => boolean = () => false) {
+  function recordingDb(
+    reviewCase: AgeReviewCase,
+    failRun: (sql: string) => boolean = () => false,
+    // Whether the decision log holds this case's restrict row (restrictedUnderCase).
+    restrictedEarlier = false,
+  ) {
     const statements: { sql: string; binds: unknown[] }[] = [];
     const db = {
       prepare: vi.fn().mockImplementation((sql: string) => ({
@@ -4839,7 +4844,9 @@ describe('restricting a case', () => {
           statements.push({ sql, binds });
           return {
             all: vi.fn().mockResolvedValue({ results: [reviewCase] }),
-            first: vi.fn().mockResolvedValue(sql.includes('WHERE id = ?') ? reviewCase : null),
+            first: vi.fn().mockResolvedValue(
+              sql.includes('FROM moderation_decisions') ? (restrictedEarlier ? { found: 1 } : null)
+              : sql.includes('WHERE id = ?') ? reviewCase : null),
             run: failRun(sql)
               ? vi.fn().mockRejectedValue(new Error('D1 write failed'))
               : vi.fn().mockResolvedValue({ meta: { changes: 1 } }),
@@ -4941,7 +4948,9 @@ describe('restricting a case', () => {
     const body = await res.json() as { success: boolean; enforcement: { notice?: string } };
     expect(res.status).toBe(200);
     expect(send).toHaveBeenCalledOnce();
-    expect(send).toHaveBeenCalledWith(reviewCase.pubkey, { reason: 'other', note: expect.stringContaining('under 16') });
+    expect(send).toHaveBeenCalledWith(reviewCase.pubkey, {
+      action: 'ACCOUNT_SUSPENDED', suspension: { reason: 'other', note: expect.stringContaining('under 16') },
+    });
     expect(body.enforcement.notice).toBe('ok');
   });
 
@@ -4978,9 +4987,9 @@ describe('restricting a case', () => {
     const send = vi.fn().mockResolvedValue(true);
     await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
     expect(send).toHaveBeenCalledOnce();
-    const [, suspension] = send.mock.calls[0] as [string, { note: string }];
-    expect(suspension.note).not.toMatch(/ by \d/);
-    expect(suspension.note).toContain('to confirm your age.');
+    const [, notice] = send.mock.calls[0] as [string, { suspension: { note: string } }];
+    expect(notice.suspension.note).not.toMatch(/ by \d/);
+    expect(notice.suspension.note).toContain('to confirm your age.');
   });
 
   // The Reports queue counts a person's decision on the account for the account's
@@ -5023,10 +5032,10 @@ describe('restricting a case', () => {
     expect(json.enforcement.decision).toBe('failed');
   });
 
-  it('sends no DM on clear, deny or a move between restricted states', async () => {
+  it('sends no message on a move between restricted states, or clearing a case that never restricted the account', async () => {
     const cases: [AgeReviewCase['state'], Record<string, unknown>][] = [
       ['under_moderator_review', { state: 'cleared', resolution: 'not_minor' }],
-      ['under_moderator_review', { state: 'denied_closed' }],
+      ['open_reported', { state: 'cleared', resolution: 'not_minor' }],
       ['restricted_pending_user_response', { state: 'restricted_pending_support_email' }],
     ];
     for (const [state, body] of cases) {
@@ -5037,5 +5046,96 @@ describe('restricting a case', () => {
       expect(send).not.toHaveBeenCalled();
       expect(json.enforcement?.notice).toBe('not_attempted');
     }
+  });
+
+  // The person was told their account was restricted, so they hear how it ended.
+  it.each(['restricted_pending_user_response', 'restricted_pending_support_email', 'submitted_for_review'] as const)(
+    'tells the person their account is restored when a %s case is cleared', async (state) => {
+      const reviewCase = makeCase({ state });
+      const { db } = recordingDb(reviewCase);
+      const send = vi.fn().mockResolvedValue(true);
+      const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+      const json = await res.json() as { enforcement: { notice?: string } };
+      expect(send).toHaveBeenCalledExactlyOnceWith(reviewCase.pubkey, { action: 'ACCOUNT_RESTORED' });
+      expect(json.enforcement.notice).toBe('ok');
+    });
+
+  it('tells the person their account is restored when a case reviewed again after its restriction is cleared', async () => {
+    const reviewCase = makeCase({ state: 'under_moderator_review' });
+    const { db, statements } = recordingDb(reviewCase, undefined, true);
+    const send = vi.fn().mockResolvedValue(true);
+    await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    expect(send).toHaveBeenCalledExactlyOnceWith(reviewCase.pubkey, { action: 'ACCOUNT_RESTORED' });
+    const lookup = statements.find((s) => s.sql.includes('FROM moderation_decisions'));
+    expect(lookup?.binds).toEqual([reviewCase.pubkey, 'age_review_restricted', 'Age review case case-1:%']);
+  });
+
+  it('says nothing about a restore when the relay unsuspend did not apply', async () => {
+    vi.mocked(unsuspendPubkey).mockResolvedValueOnce({ success: false, error: 'relay down' });
+    const { db } = recordingDb(makeCase({ state: 'restricted_pending_user_response' }));
+    const send = vi.fn().mockResolvedValue(true);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    const json = await res.json() as { enforcement: { notice?: string } };
+    expect(send).not.toHaveBeenCalled();
+    expect(json.enforcement.notice).toBe('not_attempted');
+  });
+
+  it('tells the person their account is banned when a case is denied', async () => {
+    const reviewCase = makeCase({ state: 'under_moderator_review' });
+    const { db } = recordingDb(reviewCase);
+    const send = vi.fn().mockResolvedValue(true);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    const json = await res.json() as { enforcement: { notice?: string } };
+    expect(send).toHaveBeenCalledExactlyOnceWith(reviewCase.pubkey, { action: 'ACCOUNT_BANNED' });
+    expect(json.enforcement.notice).toBe('ok');
+  });
+
+  it('tells the person they are banned when the ban applied but its content purge was not confirmed', async () => {
+    vi.mocked(banPubkey).mockResolvedValueOnce({ success: true, contentRemovalUnconfirmed: true, relayError: 'purge timed out' } as never);
+    const { db } = recordingDb(makeCase({ state: 'under_moderator_review' }));
+    const send = vi.fn().mockResolvedValue(true);
+    await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.any(String), { action: 'ACCOUNT_BANNED' });
+  });
+
+  it('says nothing about a ban that did not apply', async () => {
+    vi.mocked(banPubkey).mockResolvedValueOnce({ success: false, error: 'relay down' } as never);
+    const { db } = recordingDb(makeCase({ state: 'under_moderator_review' }));
+    const send = vi.fn().mockResolvedValue(true);
+    await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
+describe('the deadline close tells the person', () => {
+  const expiredUnder13 = () => makeCase({ state: 'restricted_pending_user_response', suspected_age_band: 'under_13', deadline_at: new Date(Date.now() - 1000).toISOString() });
+  const deadlineDb = (expiredCase: AgeReviewCase) => ({
+    prepare: vi.fn().mockImplementation((sql: string) => ({
+      first: vi.fn().mockResolvedValue(null),
+      bind: vi.fn().mockReturnValue({
+        all: vi.fn().mockResolvedValue({ results: sql.includes('+2 days') ? [] : [expiredCase] }),
+        first: vi.fn().mockResolvedValue(null),
+        run: vi.fn().mockResolvedValue({ meta: { changes: 1 } }),
+      }),
+    })),
+  });
+
+  it('tells an under-13 account closed at its deadline that it is banned', async () => {
+    const expiredCase = expiredUnder13();
+    const send = vi.fn().mockResolvedValue(true);
+    await checkAgeReviewDeadlines(makeEnv(deadlineDb(expiredCase)), send);
+    expect(send).toHaveBeenCalledExactlyOnceWith(expiredCase.pubkey, { action: 'ACCOUNT_BANNED' });
+  });
+
+  it('says nothing when the deadline ban did not apply', async () => {
+    vi.mocked(banPubkey).mockResolvedValueOnce({ success: false, error: 'relay down' } as never);
+    const send = vi.fn().mockResolvedValue(true);
+    await checkAgeReviewDeadlines(makeEnv(deadlineDb(expiredUnder13())), send);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('carries on with the tick when the message throws', async () => {
+    const send = vi.fn().mockRejectedValue(new Error('moderation-service down'));
+    await expect(checkAgeReviewDeadlines(makeEnv(deadlineDb(expiredUnder13())), send)).resolves.toBeUndefined();
   });
 });
