@@ -175,10 +175,14 @@ const REPORT: NostrEvent = {
 // so a test can change it and rerender. Known not banned unless a test says
 // otherwise, as the queue says for most posts.
 let authorBanned: boolean | null | undefined;
+// Whether an age-review decision on the post's author keeps this under-16
+// report handled in the queue (keptByAgeReview).
+let keptByAgeReview: boolean;
 
 beforeEach(() => {
   vi.clearAllMocks();
   authorBanned = false;
+  keptByAgeReview = false;
   session.token = MOD_TOKEN;
   ctx.targetValue = TARGET_EVENT;
   ctx.targetType = 'event';
@@ -199,7 +203,7 @@ function renderDetail(onDismiss?: () => void) {
   const tree = () => (
     <QueryClientProvider client={qc}>
       <TooltipProvider>
-        <ReportDetail report={REPORT} onDismiss={onDismiss} authorBanned={authorBanned} />
+        <ReportDetail report={REPORT} onDismiss={onDismiss} authorBanned={authorBanned} keptByAgeReview={keptByAgeReview} />
       </TooltipProvider>
     </QueryClientProvider>
   );
@@ -1067,6 +1071,15 @@ describe('ReportDetail reopen keeps history', () => {
   // author's relay ban, the ban answers the post's reports filed before it, and
   // the post's own reopen row cannot bring those back, so Reopen must not be
   // offered.
+  // An age-review decision on the author answers the post's under-16 reports in
+  // the queue, and the post's own reopen row cannot bring them back.
+  it("does not offer Reopen on a post report the author's age-review decision keeps handled", () => {
+    keptByAgeReview = true;
+    renderDetail();
+
+    expect(screen.queryByRole('button', { name: /reopen/i })).not.toBeInTheDocument();
+  });
+
   it("does not offer Reopen on a post whose author the queue knows is banned", () => {
     authorBanned = true;
     renderDetail();

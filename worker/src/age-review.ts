@@ -11,6 +11,7 @@ import {
   isAccountRestrictedAgeReviewState,
   deriveResponseClock,
   type ModerationStatusResponse,
+  AGE_REVIEW_DECISION_ACTION,
   AGE_REVIEW_SUPPORT_EMAIL,
   DEADLINE_DAYS,
   defaultResolutionForBand,
@@ -35,6 +36,7 @@ import { ageReviewNotesJobId, autoDeletePendingWarning, bulkLegStoppedWarning, M
 import { suspendUser, unsuspendUser, banUser, clearVerifiedMinor, setVerifiedMinor, createMinorAccount, HEX_64, type KeycastEnv, type KeycastReason, type KeycastResult } from './keycast-client';
 import { suspendPubkey, unsuspendPubkey, banPubkey, type BanPubkeyResult, type SecretStoreSecret } from './nip86';
 import { ageReviewRestrictionNotice, type SendRestrictionNotice } from './age-review-notice';
+import { markHumanReviewed } from './human-decision';
 import { buildAgeReviewIdentityBlock, buildClaimedParentName, toNpub } from './report-note';
 import {
   approvalRegistryStatements,
@@ -1052,6 +1054,31 @@ export async function handleUpdateAgeReviewCase(
     }
   }
 
+  // A person's decision on the account: restrict, clear and deny each record one,
+  // so the Reports queue counts it for the account's under-16 reports, which
+  // usually name a post rather than the account. Non-critical, like the
+  // message below: the case and its enforcement stand whatever becomes of it.
+  let decision: EnforcementLegStatus = 'not_attempted';
+  const decisionAction = enteredRestrictedState ? AGE_REVIEW_DECISION_ACTION.restricted
+    : clearedCase ? AGE_REVIEW_DECISION_ACTION.cleared
+    : deniedCase ? AGE_REVIEW_DECISION_ACTION.denied
+    : null;
+  if (decisionAction && env.DB) {
+    try {
+      await env.DB.prepare(`
+        INSERT INTO moderation_decisions (target_type, target_id, action, reason, moderator_pubkey, report_id)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).bind('pubkey', existing.pubkey, decisionAction, `Age review case ${caseId}: ${existing.state} to ${requestedState}`,
+        moderator ?? null, existing.report_id ?? null).run();
+      decision = 'ok';
+      // As /api/decisions does for an account: a person's decision keeps auto-hide off it.
+      await markHumanReviewed(env.DB, 'pubkey', existing.pubkey);
+    } catch (error) {
+      decision = 'failed';
+      console.error('[age-review] Failed to record the moderator decision:', error);
+    }
+  }
+
   // Tell the person what happened and what to do, once, when the account first
   // enters a restricted state. Non-critical: the account is restricted whatever
   // becomes of the message, so the outcome is reported (notice) but never fails
@@ -1085,7 +1112,7 @@ export async function handleUpdateAgeReviewCase(
     return json({ success: false, error: 'Case not found after update' }, 500, corsHeaders);
   }
   const enforcement: AgeReviewEnforcement = {
-    relay, relayError, bulk, bulkError, keycast, keycastError, notice,
+    relay, relayError, bulk, bulkError, keycast, keycastError, notice, decision,
     keycastMinorClear, keycastMinorClearError, subjectClear, subjectClearError,
     subjectActivate, subjectActivateError, keycastMinorSet, keycastMinorSetError,
     ...(keycastMinorSetUnclaimed ? { keycastMinorSetUnclaimed: true } : {}),

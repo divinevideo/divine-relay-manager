@@ -419,7 +419,7 @@ export async function attemptAccountNotice(
   action: string,
   reason: string,
   o: { sha256?: string; eventId?: string; end?: NoticeEnd; signal?: AbortSignal; suspension?: SuspensionNotice } = {},
-): Promise<{ state: AccountNoticeState; action: string; error?: unknown }> {
+): Promise<{ state: AccountNoticeState; action: string; error?: unknown; noteConfirmed?: boolean }> {
   const { sha256, eventId, end, signal, suspension } = o;
   let notifyRequest: Request | null;
   try {
@@ -449,9 +449,10 @@ export async function attemptAccountNotice(
     // without the message, rather than none. Any other failure may have sent it.
     if (response.status === 400 && suspension) {
       console.error(`[notifyModerationService] Sending ${recipientPubkey} the suspension notice without the reason and note`);
-      return typeof end === 'object'
-        ? attemptAccountNotice(env, recipientPubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, { sha256, eventId, end, signal })
-        : attemptAccountNotice(env, recipientPubkey, action, reason, { sha256, eventId, end, signal });
+      const plain = typeof end === 'object'
+        ? await attemptAccountNotice(env, recipientPubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, { sha256, eventId, end, signal })
+        : await attemptAccountNotice(env, recipientPubkey, action, reason, { sha256, eventId, end, signal });
+      return { ...plain, noteConfirmed: false };
     }
     return { state: response.status === 400 ? 'failed' : 'unconfirmed', action };
   }
@@ -477,7 +478,8 @@ export async function attemptAccountNotice(
   const why = typeof result.reason === 'string' ? result.reason : null;
   const detail = !hasNote && why ? ` (${why})` : '';
   console.log(`[notifyModerationService] DM sent=${sent}${detail}`);
-  if (sent) return { state: 'sent', action };
+  // noteConfirmed: whether a request that carried the reason and note was answered as sent with them.
+  if (sent) return { state: 'sent', action, ...(suspension && { noteConfirmed: result.suspension_message === true }) };
   return { state: result.dm_sent === false && why !== null && DEFINITE_NOT_SENT_REASONS.has(why) ? 'failed' : 'unconfirmed', action };
 }
 
@@ -498,6 +500,9 @@ export async function notifyAndRecord(
   o: {
     end?: NoticeEnd; suspension?: SuspensionNotice; source: AccountNoticeSource;
     keepAlive?: (pending: Promise<unknown>) => void;
+    // Count the send as sent only when moderation-service confirmed the suspension note: for a
+    // message whose point is the note, a plain suspension notice is not the message.
+    requireNote?: boolean;
   },
 ): Promise<boolean> {
   const startedAt = new Date().toISOString();
@@ -507,7 +512,7 @@ export async function notifyAndRecord(
       pubkey, kind: r.action as AccountNoticeAction, source: o.source, state: r.state, startedAt,
     }), o.keepAlive);
   if ('error' in r) throw r.error;
-  return r.state === 'sent';
+  return r.state === 'sent' && (!o.requireNote || r.noteConfirmed === true);
 }
 
 /**
@@ -1471,7 +1476,7 @@ export default {
         // the account's message log like a moderator's suspend notice.
         const sendRestrictionNotice: SendRestrictionNotice = (pk, suspension) =>
           notifyAndRecord(env, pk, 'ACCOUNT_SUSPENDED', 'Account restricted for age review',
-            { suspension, source: 'moderator', keepAlive: pending => ctx.waitUntil(pending) });
+            { suspension, source: 'moderator', requireNote: true, keepAlive: pending => ctx.waitUntil(pending) });
         return surviveDisconnect(
           handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator, sendRestrictionNotice), ctx);
       }

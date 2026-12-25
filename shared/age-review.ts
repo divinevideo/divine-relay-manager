@@ -219,6 +219,15 @@ export function restrictionStateForBand(
   }
 }
 
+/** The decision rows a moderator's restrict, clear and deny write on the account. The Reports
+ * queue counts them as a person handling the account's under-16 reports. */
+export const AGE_REVIEW_DECISION_ACTION = {
+  restricted: 'age_review_restricted',
+  cleared: 'age_review_cleared',
+  denied: 'age_review_denied',
+} as const;
+export const AGE_REVIEW_DECISION_ACTIONS: readonly string[] = Object.values(AGE_REVIEW_DECISION_ACTION);
+
 export const RESOLUTION_TYPES = [
   'support_email_only',
   'parent_video_or_email',
@@ -338,6 +347,10 @@ export interface AgeReviewEnforcement {
    * moderation-service confirmed it was sent. Not an enforcement leg: it never makes
    * enforcementComplete false. Optional so payloads from an older worker still type-check. */
   notice?: EnforcementLegStatus;
+  /** The moderator decision row on the account (AGE_REVIEW_DECISION_ACTION) that lets the Reports
+   * queue count the account's under-16 reports as handled. Not an enforcement leg. Optional so
+   * payloads from an older worker still type-check. */
+  decision?: EnforcementLegStatus;
   /** Keycast verified_minor clear on revoke/deny (issue #147). Optional so
    * payloads from an older worker still type-check. */
   keycastMinorClear?: EnforcementLegStatus;
