@@ -257,6 +257,19 @@ describe('age-review handler on real D1', () => {
     expect(body.case.state).toBe('restricted_pending_user_response');
     expect((await rowOf('c5')).state).toBe('restricted_pending_user_response');
   });
+
+  // The Reports queue reads this row as a person handling the account's under-16 reports.
+  it('records the restrict as a moderator decision on the account in moderation_decisions', async () => {
+    await DB.prepare('DELETE FROM moderation_decisions').run();
+    await insertCase('c6', 'open_reported');
+    const res = await patch('c6', { state: 'restricted_pending_user_response' });
+    const body = await res.json() as { enforcement: { decision: string } };
+    expect(body.enforcement.decision).toBe('ok');
+    const row = await DB.prepare(
+      "SELECT target_type, target_id, action, moderator_pubkey FROM moderation_decisions WHERE target_id = 'pk_c6'",
+    ).first<{ target_type: string; target_id: string; action: string; moderator_pubkey: string | null }>();
+    expect(row).toEqual({ target_type: 'pubkey', target_id: 'pk_c6', action: 'age_review_restricted', moderator_pubkey: null });
+  });
 });
 
 describe('concurrent parent-consent submissions on real D1', () => {
