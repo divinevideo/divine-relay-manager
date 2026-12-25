@@ -7,7 +7,7 @@ import {
   versionedHandling, versionPairsOf, VERSION_DECISIONS_COUNT_BEFORE, type HandlingRow,
 } from '../../shared/handling';
 import { getGroupTarget, getVersionKey, isStringTag, reportTargetKey } from '../../shared/report-target';
-import { classifyReport, CSAM_CATEGORIES, HIGH_PRIORITY_CATEGORIES } from '../../shared/report-classification';
+import { classifyReport, hasPriorityReason } from '../../shared/report-classification';
 
 type Metric = { count: number; oldestAt: number | null };
 type ReportMetrics = Record<'reports' | 'sensitive' | 'urgent' | 'later', Metric | null>;
@@ -84,11 +84,7 @@ function summarize(events: Parsed[], decisions: Decision[]): Inventory {
     if (unanswered) include(sensitive, key, event.at);
     // A hold response answers that sensitive signal only. Independent
     // priority categories still require their own handling in Reports.
-    const priority = event.tags.some(tag => {
-      const reason = tag[0] === 'report' || tag[0] === 'l' ? tag[1]
-        : tag[0] === 'e' || tag[0] === 'p' ? tag[2] : undefined;
-      return !!reason && HIGH_PRIORITY_CATEGORIES.includes(reason) && !(csamSignal && CSAM_CATEGORIES.includes(reason));
-    });
+    const priority = hasPriorityReason(event, csamSignal);
     if (unanswered || priority) include(urgent, key, event.at);
   }
   // A report without a target has no handling path. Keep it in the

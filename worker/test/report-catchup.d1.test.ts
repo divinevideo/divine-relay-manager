@@ -793,6 +793,29 @@ describe('catch-up when the listener connects', () => {
     expect(bansFor(hex(0xbf1))).toHaveLength(0);
   });
 
+  it('uses a matching signed local copy after a lost response and alerts on unresolved intake', async () => {
+    const now = nowSec();
+    const report = minorsReport(hex(0xbc3), now - 1200);
+    const w = await newWatcher({ SLACK_WEBHOOK_URL: WEBHOOK_URL });
+    await w.post('/start');
+    await settle(w.pending);
+    const firstSeenAt = now - 1000;
+    w.data.set('today-index-gap:' + report.id, { firstSeenAt, processedAt: now - 999 });
+    w.data.set('today-index-gap:' + hex(0xbc4), { firstSeenAt, processedAt: null });
+    await DB.batch([
+      DB.prepare('INSERT INTO report_arrivals (report_id, first_seen_at) VALUES (?, ?)').bind(report.id, firstSeenAt),
+      ...reportIndexRowStatements(DB, [report as SignedReport], 'live', firstSeenAt),
+    ]);
+    await w.post('/internal/report-catchup');
+    await w.post('/internal/report-catchup');
+    expect(w.data.has('today-index-gap:' + report.id)).toBe(false);
+    expect(w.data.has('today-index-gap:' + hex(0xbc4))).toBe(true);
+    expect(webhookPosts).toHaveLength(1);
+    expect(bansFor(hex(0xbc3))).toHaveLength(0);
+    expect(await DB.prepare('SELECT processed_at FROM report_arrivals WHERE report_id=?')
+      .bind(report.id).first()).toEqual({ processed_at: now - 999 });
+  });
+
   it('gives an untouched retry priority over eligible backed-off gaps', async () => {
     const now = nowSec();
     const backedOff = now - REPORT_RETRY_BACKOFF_SECONDS - 1;
@@ -3348,8 +3371,22 @@ describe('a report recorded but never processed', () => {
     expect(await caseFor(pubkey)).toBe(report.id);
   });
 
-  it('leaves a live report for a retry when a timing-out retry was opening its account\'s case', async () => {
-    const w = await startedWatcher(keycastEnv);
+  it.each([false, true])('leaves a live report for retry during concurrent age intake (lost response=%s)', async lost => {
+    let loseNext = false;
+    const flaky = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'batch' && loseNext) {
+          loseNext = false;
+          return async (statements: D1PreparedStatement[]) => {
+            await target.batch(statements);
+            throw new Error('lost committed response');
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const w = await startedWatcher({ ...keycastEnv, DB: flaky });
     const pubkey = getPublicKey(generateSecretKey());
     const retried = underageReport(pubkey, nowSec() - 900);
     await seedUnprocessed(retried, pastGrace());
@@ -3384,9 +3421,12 @@ describe('a report recorded but never processed', () => {
       [['e', target, 'sexual_minors'], ['p', pubkey], ['report', 'NS-underageUser'], ['client', 'diVine']],
       nowSec(),
     );
+    loseNext = lost;
     relay.pushLive(live);
     await waitFor(() => bansFor(target).length === 1);
     await untilHandlerLeft(w, live.id);
+    expect(loseNext).toBe(false);
+    if (lost) expect(w.data.has('today-index-gap:' + live.id)).toBe(true);
     limits.at(-1)?.abort(new DOMException('timed out', 'TimeoutError'));
     await pass;
 
@@ -3406,6 +3446,7 @@ describe('a report recorded but never processed', () => {
     expect(await processedAt(retried.id)).toEqual(expect.any(Number));
     // Its hide already ran live and is not sent again.
     expect(bansFor(target)).toHaveLength(1);
+    expect(w.data.has('today-index-gap:' + live.id)).toBe(false);
   });
 
   it('a live report left for a retry after its claim was evicted keeps the claim list within its cap', async () => {

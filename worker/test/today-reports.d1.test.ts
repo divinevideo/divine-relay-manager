@@ -136,6 +136,11 @@ describe('Today indexed report candidates', () => {
     });
   });
 
+  it('uses only the category tags eligible in the linked reports queue', async () => {
+    await indexReports(DB, [report(1, [['e', A, 'spam'], ['e', B, 'credible_threats']], 20)], 'live', NOW);
+    expect((await read()).urgent).toEqual(empty);
+  });
+
   it('treats each series as one target and skips erased and hidden copies', async () => {
     const address = '30005:' + A + ':example';
     await indexReports(DB, [
