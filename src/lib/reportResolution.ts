@@ -99,6 +99,27 @@ function isUnderageReport(report: DatedReport): boolean {
   return report.tags !== undefined && ageReviewCategory({ tags: report.tags }) === UNDERAGE_REPORT_CATEGORY;
 }
 
+// An under-16 report is about the account, though it usually names a post: a
+// person's age-review decision on that account (an account report's target, or
+// a post report's author) after the report answers it. Only under-16 reports:
+// any other report on the account or its posts keeps its own handling
+// (isHumanHandling leaves these decisions out of every target's entry).
+function answeredByAgeReview(report: DatedReport, ctx: HandlingContext, time: number): boolean {
+  const account = report.target.type === 'pubkey' ? report.target.value
+    : report.target.type === 'event' ? report.authorPubkey : undefined;
+  if (!account || !isUnderageReport(report)) return false;
+  const decidedAt = ctx.ageReviewDecided?.get(account.toLowerCase());
+  return decidedAt !== undefined && decidedAt > time;
+}
+
+// Whether an age-review decision on a post's author keeps this report handled
+// whatever the post's own handling says: a Reopen of the post cannot bring it
+// back, so the pane does not offer one, as for an author ban (#432). Read apart
+// from the report's status, which its own handling may already settle.
+export function keptByAgeReview(report: DatedReport, ctx: HandlingContext): boolean {
+  return report.target.type === 'event' && answeredByAgeReview(report, ctx, reportTime(report, ctx.arrivals));
+}
+
 type AutoHideTimingRow = { target_type: string; target_id: string; action: string; at: number | null };
 
 // Each target with a row of one of `actions`, keyed as stored, with the
@@ -204,9 +225,6 @@ export interface HandlingVerdict {
   entry?: HandlingEntry;
   via?: 'own' | 'author';
   ban?: HandledBeforeBan;
-  // A post's under-16 report kept handled by an age-review decision on its
-  // author: the post's own Reopen cannot bring it back.
-  byAgeReview?: true;
 }
 
 // A relay ban on the account a handled-before report names: the account
@@ -291,20 +309,9 @@ export function reportHandling(report: DatedReport, ctx: HandlingContext): Handl
     ? reportStatus(time, entry)
     : isUndatedBan(banned, key, ctx) ? 'handled' : 'new';
   if (own === 'handled') return { status: own };
-  // An under-16 report is about the account, though it usually names a post: a
-  // person's age-review decision on that account after the report answers it,
-  // as an author's ban does below. Only under-16 reports: any other report on
-  // the account or its posts keeps its own handling (isHumanHandling leaves
-  // these decisions out of every target's entry). On a post, a Reopen of the
-  // post would not bring the report back, so the verdict says what keeps it.
-  const account = report.target.type === 'pubkey' ? report.target.value
-    : report.target.type === 'event' ? report.authorPubkey : undefined;
-  if (account && isUnderageReport(report)) {
-    const decidedAt = ctx.ageReviewDecided?.get(account.toLowerCase());
-    if (decidedAt !== undefined && decidedAt > time) {
-      return report.target.type === 'event' ? { status: 'handled', byAgeReview: true } : { status: 'handled' };
-    }
-  }
+  // An age-review decision on the account answers its under-16 reports, as an
+  // author's ban does below (keptByAgeReview says when that holds on a post).
+  if (answeredByAgeReview(report, ctx, time)) return { status: 'handled' };
   // 'handled_before' on its own comes only from an entry.
   const ownVerdict = (): HandlingVerdict => {
     if (own !== 'handled_before' || !entry) return { status: own };

@@ -69,6 +69,7 @@ import {
   consolidatedHandling,
   handledBeforeBanText,
   handledBeforeView,
+  keptByAgeReview,
   newestReport,
   queueResolution,
   reportHandling,
@@ -1505,13 +1506,14 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   }, [selectedReport, authorByTarget, bannedPubkeys, bannedPubkeySet]);
 
   // Whether the queue keeps the open report handled by an age-review decision on
-  // its post's author (byAgeReview): the pane then does not offer Reopen, as for
-  // an author ban (#432), since the post's own reopen cannot bring it back.
+  // its post's author (keptByAgeReview), whatever the post's own handling says:
+  // the pane then does not offer Reopen, as for an author ban (#432), since the
+  // post's own reopen cannot bring it back.
   const selectedKeptByAgeReview = useMemo(() => {
     if (!selectedReport) return false;
     const target = getGroupTarget(selectedReport);
     if (!target) return false;
-    return reportHandling(
+    return keptByAgeReview(
       {
         target,
         authorPubkey: authorByTarget.get(reportTargetKey(target)),
@@ -1521,7 +1523,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
         tags: selectedReport.tags,
       },
       resolution,
-    ).byAgeReview === true;
+    );
   }, [resolution, selectedReport, authorByTarget]);
 
   // Each listed report's own standing, by `resolution`, for the All tab: its

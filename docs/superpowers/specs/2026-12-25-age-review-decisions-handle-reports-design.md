@@ -49,9 +49,9 @@ already acted on, and can act on them twice. Rabble asked for the pieces to be c
 - **Queue** (`src/lib/reportResolution.ts`): `datedHandling` builds `ageReviewDecided`, the latest
   dated age-review decision per account after the account's latest dated reopen. `reportHandling`
   reads an `NS-underageUser` report as `handled` when the account it is about (an account report's
-  target, or a post report's agreed author) was decided after the report. A post report's verdict
-  carries `byAgeReview`, and the pane withholds Reopen for it (the post's reopen cannot bring it
-  back), as it does for an author ban (#432). `DatedReport` carries the report's tags so the
+  target, or a post report's agreed author) was decided after the report. `keptByAgeReview` says
+  when that holds on a post, read apart from the post's own handling, and the pane withholds Reopen
+  for it (the post's reopen cannot bring it back), as it does for an author ban (#432). `DatedReport` carries the report's tags so the
   category can be read; the three `Reports.tsx` call sites and `consolidatedHandling` pass them.
   `sensitiveSwitch` deliberately does not, so a report with a CSAM signal stays behind the switch.
 - **Toast** (gap 4): the live restriction sender reports whether moderation-service confirmed the

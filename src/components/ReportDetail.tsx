@@ -151,7 +151,7 @@ interface ReportDetailProps {
   // ignores case, so it cannot stand in for this. Unused on an account report.
   authorBanned?: boolean | null;
   // Whether an age-review decision on the post's author keeps this under-16
-  // report handled in the queue (byAgeReview in lib/reportResolution). The
+  // report handled in the queue (keptByAgeReview in lib/reportResolution). The
   // post's own Reopen cannot bring it back, so Reopen is not offered.
   keptByAgeReview?: boolean;
   // What the queue groups this report by: its list address for a list report,

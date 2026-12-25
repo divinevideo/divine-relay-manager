@@ -6,6 +6,7 @@ import {
   bannedAuthor,
   handledBeforeBanText,
   isBanDecision,
+  keptByAgeReview,
   newestReport,
   confirmedAutoHideTargets,
   queueResolution,
@@ -744,8 +745,26 @@ describe("under-16 reports and the account's age-review decision", () => {
     expect(reportHandlingStatus(postReport(150), ctx)).toBe('handled');
   });
 
-  it("marks a post report's verdict as kept by the age review, so the pane does not offer a Reopen that cannot bring it back", () => {
-    expect(reportHandling(postReport(150), ctxFrom([row('age_review_restricted', 200)]))).toEqual({ status: 'handled', byAgeReview: true });
+  it("says a post report is kept by the age review, so the pane does not offer a Reopen that cannot bring it back", () => {
+    expect(keptByAgeReview(postReport(150), ctxFrom([row('age_review_restricted', 200)]))).toBe(true);
+  });
+
+  // The post's own handling settles its status first, but reopening the post
+  // would still leave the report handled by the age review.
+  it("says a post report is kept by the age review when the post's own handling also answers it", () => {
+    const ctx = ctxFrom([row('ban_event', 180, 'event', EVENT), row('age_review_restricted', 200)]);
+    expect(reportHandlingStatus(postReport(150), ctx)).toBe('handled');
+    expect(keptByAgeReview(postReport(150), ctx)).toBe(true);
+  });
+
+  it('does not say an account report is kept by the age review: reopening the account ends the decision', () => {
+    expect(keptByAgeReview(accountReport(150, 'NS-underageUser'), ctxFrom([row('age_review_cleared', 200)]))).toBe(false);
+  });
+
+  it('does not say a report filed after the decision, or another kind of report, is kept by the age review', () => {
+    const ctx = ctxFrom([row('age_review_restricted', 200)]);
+    expect(keptByAgeReview(postReport(250), ctx)).toBe(false);
+    expect(keptByAgeReview(postReport(150, NUDITY_TAGS), ctx)).toBe(false);
   });
 
   it('applies to each under-16 report in a group', () => {

@@ -176,7 +176,7 @@ const REPORT: NostrEvent = {
 // otherwise, as the queue says for most posts.
 let authorBanned: boolean | null | undefined;
 // Whether an age-review decision on the post's author keeps this under-16
-// report handled in the queue (byAgeReview).
+// report handled in the queue (keptByAgeReview).
 let keptByAgeReview: boolean;
 
 beforeEach(() => {
