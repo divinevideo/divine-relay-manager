@@ -132,6 +132,10 @@ function unansweredReports(
       if (autoHideAt === null || autoHideAt === undefined) return false;
       if (autoHideAt > reportTime(report, resolution.arrivals)) return false;
     }
+    // No `tags`, deliberately: without them the age-review rule (an age-review
+    // decision answering the account's under-16 reports) does not apply here, so
+    // a report with a CSAM signal stays behind the switch even when the account's
+    // age-review case was decided.
     return reportHandlingStatus(
       {
         target: c.target,

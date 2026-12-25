@@ -150,6 +150,10 @@ interface ReportDetailProps {
   // an unchecked one. The pane's own ban check reads another author (the event's) and
   // ignores case, so it cannot stand in for this. Unused on an account report.
   authorBanned?: boolean | null;
+  // Whether an age-review decision on the post's author keeps this under-16
+  // report handled in the queue (byAgeReview in lib/reportResolution). The
+  // post's own Reopen cannot bring it back, so Reopen is not offered.
+  keptByAgeReview?: boolean;
   // What the queue groups this report by: its list address for a list report,
   // else the event or account. Declared ahead of the series panel and episode
   // banner, which read it.
@@ -204,7 +208,7 @@ function reviewToast(
 // reads none of its own.
 const NO_DECISIONS_TO_SHOW = { decisions: [], hasDecisions: false, isPending: false, error: null };
 
-export function ReportDetail({ report, allReportsForTarget, allReportsForTargetTruncated = false, targetReportsMayBePartial = false, targetLeftList = false, onDismiss, switchState, handledBefore, queueHandled = false, authorBanned = null, groupTarget, seriesItems, onOpenReport }: ReportDetailProps) {
+export function ReportDetail({ report, allReportsForTarget, allReportsForTargetTruncated = false, targetReportsMayBePartial = false, targetLeftList = false, onDismiss, switchState, handledBefore, queueHandled = false, authorBanned = null, keptByAgeReview = false, groupTarget, seriesItems, onOpenReport }: ReportDetailProps) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const api = useAdminApi();
@@ -692,7 +696,7 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
   const goesByAuthorBan = !!seriesAddress || context.target?.type === 'event';
   const banKeepsHandled = goesByAuthorBan ? authorBanned === true : isUserBanned;
   const canReopen = (hasHandlingDecisions || queueHandled)
-    && !banKeepsHandled && (!!seriesAddress || !isEventDeleted);
+    && !banKeepsHandled && !keptByAgeReview && (!!seriesAddress || !isEventDeleted);
   const reopenPromise = goesByAuthorBan && authorBanned === null ? REOPEN_PROMISE_AUTHOR_UNKNOWN : REOPEN_PROMISE;
 
   // The decision log card's "Already Handled" title and colour.

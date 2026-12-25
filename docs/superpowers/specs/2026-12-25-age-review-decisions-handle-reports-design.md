@@ -41,14 +41,19 @@ already acted on, and can act on them twice. Rabble asked for the pieces to be c
   pubkey, action `age_review_restricted` / `age_review_cleared` / `age_review_denied`, the verified
   moderator (or null), the case's `report_id`. Non-critical: awaited in try/catch, logged on failure,
   reported as `enforcement.decision` (`ok` / `failed` / `not_attempted`), never part of
-  `enforcementComplete`. An account-level under-16 report (target `pubkey`) is then handled by the
-  existing rule with no other change.
-- **Shared**: `AGE_REVIEW_DECISION_ACTIONS` lists the three actions.
-- **Queue** (`reportHandling`, `src/lib/reportResolution.ts`): a report whose category is
-  `NS-underageUser` and whose target is a post with an agreed author also reads as `handled` when
-  the author's account history has an age-review decision dated after the report, with no reopen
-  of the account after that decision. `DatedReport` carries the report's tags so the category can
-  be read; `consolidatedHandling` and the two `Reports.tsx` call sites pass them.
+  `enforcementComplete`.
+- **Not handling in itself** (`shared/handling.ts` `isHumanHandling`): these rows do not count as a
+  target's handling. Counted generically, a decision on the account would answer every report on
+  the account, CSAM included (caught in review). The worker's attention feed therefore keeps every
+  report, as an upper bound.
+- **Queue** (`src/lib/reportResolution.ts`): `datedHandling` builds `ageReviewDecided`, the latest
+  dated age-review decision per account after the account's latest dated reopen. `reportHandling`
+  reads an `NS-underageUser` report as `handled` when the account it is about (an account report's
+  target, or a post report's agreed author) was decided after the report. A post report's verdict
+  carries `byAgeReview`, and the pane withholds Reopen for it (the post's reopen cannot bring it
+  back), as it does for an author ban (#432). `DatedReport` carries the report's tags so the
+  category can be read; the three `Reports.tsx` call sites and `consolidatedHandling` pass them.
+  `sensitiveSwitch` deliberately does not, so a report with a CSAM signal stays behind the switch.
 - **Toast** (gap 4): the live restriction sender reports whether moderation-service confirmed the
   note (`suspension_message: true`). The response says `enforcement.notice: 'ok'` only then; a send
   without the note is `failed`, so the toast's "not confirmed" line shows.

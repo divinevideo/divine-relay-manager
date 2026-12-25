@@ -695,54 +695,65 @@ describe('series (list address) groups', () => {
 
 // An under-16 report is about the account, but usually names a post. A person's
 // age-review decision on the account (restrict, clear, deny) answers every
-// under-16 report on its posts filed before it, as an author's ban does.
-describe("under-16 reports and the author's age-review decision", () => {
+// under-16 report on the account or its posts filed before it. It answers no
+// other report: those rows are not handling in themselves.
+describe("under-16 reports and the account's age-review decision", () => {
   const UNDERAGE_TAGS = [['e', EVENT, 'other'], ['p', AUTHOR], ['l', 'NS-underageUser', 'social.nos.ontology']];
   const NUDITY_TAGS = [['e', EVENT, 'nudity'], ['p', AUTHOR]];
-  const underageReport = (created_at: number, tags: string[][] = UNDERAGE_TAGS) => ({
-    ...eventReport(created_at, AUTHOR),
-    tags,
+  const postReport = (created_at: number, tags: string[][] = UNDERAGE_TAGS) => ({ ...eventReport(created_at, AUTHOR), tags });
+  const accountReport = (created_at: number, category: string) => ({
+    id: REPORT_ID, created_at, target: { type: 'pubkey' as const, value: AUTHOR },
+    tags: [['p', AUTHOR, 'other'], ['l', category, 'social.nos.ontology']],
   });
-  const authorHistory = (history: { action: string; at: number | null }[]): HandlingEntry => ({
-    handledAt: Math.max(...history.map(h => h.at ?? -Infinity)),
-    history,
+  const row = (action: string, at: number | null, target_type = 'pubkey', target_id = AUTHOR): HandlingRow =>
+    ({ target_type, target_id, action, moderator_pubkey: MODERATOR, at });
+  const ctxFrom = (rows: HandlingRow[]) => queueResolution({
+    dated: datedHandling(rows, []), arrivals: new Map(), bannedPubkeys: new Set(), bannedEvents: new Set(),
   });
 
   it.each(['age_review_restricted', 'age_review_cleared', 'age_review_denied'])(
-    "handles an under-16 report filed before the author's %s decision", (action) => {
-      const ctx = ctxWith({ handling: new Map([[`pubkey:${AUTHOR}`, authorHistory([{ action, at: 200 }])]]) });
-      expect(reportHandlingStatus(underageReport(150), ctx)).toBe('handled');
+    "handles an under-16 report on a post filed before the author's %s decision", (action) => {
+      expect(reportHandlingStatus(postReport(150), ctxFrom([row(action, 200)]))).toBe('handled');
     });
 
+  it('handles an under-16 report on the account itself filed before the decision', () => {
+    expect(reportHandlingStatus(accountReport(150, 'NS-underageUser'), ctxFrom([row('age_review_cleared', 200)]))).toBe('handled');
+  });
+
   it('leaves an under-16 report filed after the decision new', () => {
-    const ctx = ctxWith({ handling: new Map([[`pubkey:${AUTHOR}`, authorHistory([{ action: 'age_review_restricted', at: 200 }])]]) });
-    expect(reportHandlingStatus(underageReport(250), ctx)).toBe('new');
+    expect(reportHandlingStatus(postReport(250), ctxFrom([row('age_review_restricted', 200)]))).toBe('new');
   });
 
-  it("does not let an age-review decision answer another kind of report on the author's post", () => {
-    const ctx = ctxWith({ handling: new Map([[`pubkey:${AUTHOR}`, authorHistory([{ action: 'age_review_restricted', at: 200 }])]]) });
-    expect(reportHandlingStatus(underageReport(150, NUDITY_TAGS), ctx)).toBe('new');
+  // An age-review decision must not quietly answer a CSAM, child-safety or any
+  // other report on the same account.
+  it.each(['NS-csam', 'NS-harassment'])('keeps a %s report on the account new after an age-review decision', (category) => {
+    expect(reportHandlingStatus(accountReport(150, category), ctxFrom([row('age_review_cleared', 200)]))).toBe('new');
   });
 
-  it("does not count the author's other decisions for an under-16 report", () => {
-    const ctx = ctxWith({ handling: new Map([[`pubkey:${AUTHOR}`, authorHistory([{ action: 'unsuspend_user', at: 200 }])]]) });
-    expect(reportHandlingStatus(underageReport(150), ctx)).toBe('new');
+  it("keeps another kind of report on the author's post new", () => {
+    expect(reportHandlingStatus(postReport(150, NUDITY_TAGS), ctxFrom([row('age_review_restricted', 200)]))).toBe('new');
   });
 
   it('stops counting the decision once the account was reopened after it', () => {
-    const ctx = ctxWith({
-      handling: new Map([[`pubkey:${AUTHOR}`, authorHistory([{ action: 'reopened', at: 300 }, { action: 'age_review_restricted', at: 200 }])]]),
-    });
-    expect(reportHandlingStatus(underageReport(150), ctx)).toBe('new');
+    const ctx = ctxFrom([row('age_review_restricted', 200), row(REOPENED_ACTION, 300)]);
+    expect(reportHandlingStatus(postReport(150), ctx)).toBe('new');
+  });
+
+  it('counts a decision made after a reopen', () => {
+    const ctx = ctxFrom([row(REOPENED_ACTION, 100), row('age_review_denied', 200)]);
+    expect(reportHandlingStatus(postReport(150), ctx)).toBe('handled');
+  });
+
+  it("marks a post report's verdict as kept by the age review, so the pane does not offer a Reopen that cannot bring it back", () => {
+    expect(reportHandling(postReport(150), ctxFrom([row('age_review_restricted', 200)]))).toEqual({ status: 'handled', byAgeReview: true });
   });
 
   it('applies to each under-16 report in a group', () => {
-    const ctx = ctxWith({ handling: new Map([[`pubkey:${AUTHOR}`, authorHistory([{ action: 'age_review_denied', at: 200 }])]]) });
     const group = {
       target: { type: 'event' as const, value: EVENT },
       authorPubkey: AUTHOR,
       reports: [{ id: 'r1', created_at: 100, tags: UNDERAGE_TAGS }, { id: 'r2', created_at: 150, tags: UNDERAGE_TAGS }],
     };
-    expect(consolidatedStatus(group, ctx)).toBe('handled');
+    expect(consolidatedStatus(group, ctxFrom([row('age_review_denied', 200)]))).toBe('handled');
   });
 });

@@ -1504,6 +1504,26 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     return bannedAuthor({ target, authorPubkey }, bannedPubkeySet) !== undefined;
   }, [selectedReport, authorByTarget, bannedPubkeys, bannedPubkeySet]);
 
+  // Whether the queue keeps the open report handled by an age-review decision on
+  // its post's author (byAgeReview): the pane then does not offer Reopen, as for
+  // an author ban (#432), since the post's own reopen cannot bring it back.
+  const selectedKeptByAgeReview = useMemo(() => {
+    if (!selectedReport) return false;
+    const target = getGroupTarget(selectedReport);
+    if (!target) return false;
+    return reportHandling(
+      {
+        target,
+        authorPubkey: authorByTarget.get(reportTargetKey(target)),
+        id: selectedReport.id,
+        created_at: selectedReport.created_at,
+        handlingKey: handlingKeyOf(selectedReport) ?? undefined,
+        tags: selectedReport.tags,
+      },
+      resolution,
+    ).byAgeReview === true;
+  }, [resolution, selectedReport, authorByTarget]);
+
   // Each listed report's own standing, by `resolution`, for the All tab: its
   // place (main list or section), its tag, and the resolved count read it.
   // Each report by its own time (#324): its arrival by id, else its created_at.
@@ -2291,6 +2311,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
         handledBefore={selectedHandledBefore}
         queueHandled={selectedQueueHandled}
         authorBanned={selectedAuthorBanned}
+        keptByAgeReview={selectedKeptByAgeReview}
         groupTarget={selectedTarget}
         seriesItems={seriesItems}
         onOpenReport={handleSelectReport}

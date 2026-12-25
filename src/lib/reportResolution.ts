@@ -77,6 +77,10 @@ export interface HandlingContext {
   // auto-hide, after any reopen. While the relay still bans the target, that
   // confirm dates the ban (see withConfirmedBan). Absent: no confirms known.
   confirmedAutoHide?: ReadonlyMap<string, number | null>;
+  // ageReviewDecisionTimes: when a person last decided each account's age-review
+  // case, after any reopen. It answers the account's under-16 reports only.
+  // Absent: no age-review decisions known.
+  ageReviewDecided?: ReadonlyMap<string, number>;
 }
 
 export interface DatedReport extends ResolvableReport {
@@ -86,21 +90,9 @@ export interface DatedReport extends ResolvableReport {
   // key: a list report on one version reads the address's decisions and its own
   // version's (handlingKeyOf). Absent: the target's key.
   handlingKey?: string;
-  // The report's tags, for its category: an under-16 report on a post is also
-  // answered by an age-review decision on the post's author (ageReviewDecisionAt).
+  // The report's tags, for its category: an under-16 report is also answered by
+  // an age-review decision on the account it is about (ageReviewDecided).
   tags?: unknown;
-}
-
-// When a person last decided the account's age-review case (restrict, clear or
-// deny), from its handling history, newest first. Null when there is no such
-// dated decision, or the account was reopened after it: a reopen ends what came
-// before it, as it does for every other handling.
-export function ageReviewDecisionAt(entry: HandlingEntry | undefined): number | null {
-  for (const h of entry?.history ?? []) {
-    if (h.action === REOPENED_ACTION) return null;
-    if (AGE_REVIEW_DECISION_ACTIONS.includes(h.action) && h.at !== null) return h.at;
-  }
-  return null;
 }
 
 function isUnderageReport(report: DatedReport): boolean {
@@ -212,6 +204,9 @@ export interface HandlingVerdict {
   entry?: HandlingEntry;
   via?: 'own' | 'author';
   ban?: HandledBeforeBan;
+  // A post's under-16 report kept handled by an age-review decision on its
+  // author: the post's own Reopen cannot bring it back.
+  byAgeReview?: true;
 }
 
 // A relay ban on the account a handled-before report names: the account
@@ -297,12 +292,18 @@ export function reportHandling(report: DatedReport, ctx: HandlingContext): Handl
     : isUndatedBan(banned, key, ctx) ? 'handled' : 'new';
   if (own === 'handled') return { status: own };
   // An under-16 report is about the account, though it usually names a post: a
-  // person's age-review decision on the post's author after the report answers
-  // it, as the author's ban does below. Only under-16 reports: any other report
-  // on a restricted account's post keeps its own handling.
-  if (report.target.type === 'event' && report.authorPubkey && isUnderageReport(report)) {
-    const decidedAt = ageReviewDecisionAt(ctx.handling.get(`pubkey:${report.authorPubkey.toLowerCase()}`));
-    if (decidedAt !== null && decidedAt > time) return { status: 'handled' };
+  // person's age-review decision on that account after the report answers it,
+  // as an author's ban does below. Only under-16 reports: any other report on
+  // the account or its posts keeps its own handling (isHumanHandling leaves
+  // these decisions out of every target's entry). On a post, a Reopen of the
+  // post would not bring the report back, so the verdict says what keeps it.
+  const account = report.target.type === 'pubkey' ? report.target.value
+    : report.target.type === 'event' ? report.authorPubkey : undefined;
+  if (account && isUnderageReport(report)) {
+    const decidedAt = ctx.ageReviewDecided?.get(account.toLowerCase());
+    if (decidedAt !== undefined && decidedAt > time) {
+      return report.target.type === 'event' ? { status: 'handled', byAgeReview: true } : { status: 'handled' };
+    }
   }
   // 'handled_before' on its own comes only from an entry.
   const ownVerdict = (): HandlingVerdict => {
@@ -394,6 +395,28 @@ export function newestReport<R extends { id: string; created_at: number }>(
 export interface DatedHandling {
   handling: Map<string, HandlingEntry>;
   logged: Set<string>;
+  // ageReviewDecisionTimes.
+  ageReviewDecided: Map<string, number>;
+}
+
+// When a person last decided each account's age-review case (restrict, clear or
+// deny), by the account's pubkey as stored, unix seconds. Only a decision after
+// the account's latest dated reopen counts: a reopen ends what came before it,
+// as it does for every other handling. An undated row predates every dated one,
+// so an undated decision never counts and an undated reopen ends none.
+export function ageReviewDecisionTimes(rows: readonly HandlingRow[]): Map<string, number> {
+  const decided = new Map<string, number>();
+  const reopened = new Map<string, number>();
+  for (const row of rows) {
+    if (row.target_type !== 'pubkey' || row.at === null) continue;
+    const latest = row.action === REOPENED_ACTION ? reopened
+      : AGE_REVIEW_DECISION_ACTIONS.includes(row.action) ? decided : null;
+    if (latest) latest.set(row.target_id, Math.max(latest.get(row.target_id) ?? -Infinity, row.at));
+  }
+  for (const [pubkey, at] of decided) {
+    if (at <= (reopened.get(pubkey) ?? -Infinity)) decided.delete(pubkey);
+  }
+  return decided;
 }
 
 export function datedHandling(
@@ -411,7 +434,7 @@ export function datedHandling(
       logged.add(`${row.target_type}:${row.target_id}`);
     }
   }
-  return { handling: handlingByTarget(handlingRows, labelTargets), logged };
+  return { handling: handlingByTarget(handlingRows, labelTargets), logged, ageReviewDecided: ageReviewDecisionTimes(handlingRows) };
 }
 
 // What the queue's verdicts read: the dated rule's context, built from the
@@ -437,5 +460,6 @@ export function queueResolution(args: {
     bannedPubkeys: args.bannedPubkeys,
     bannedEvents: args.bannedEvents,
     confirmedAutoHide: args.confirmedAutoHide,
+    ageReviewDecided: args.dated.ageReviewDecided,
   };
 }
