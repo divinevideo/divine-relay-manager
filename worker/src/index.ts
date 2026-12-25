@@ -1671,8 +1671,8 @@ export default {
         const stub = env.REPORT_WATCHER.get(env.REPORT_WATCHER.idFromName('singleton'));
         const response = await stub.fetch(new Request('https://do/internal/report-catchup', { method: 'POST' }));
         if (!response.ok) throw new Error(`ReportWatcher catch-up failed (${response.status})`);
-        const summary = await response.json() as { ran?: boolean; found?: number; handled?: number; complete?: boolean };
-        if (watcherCheck) watcherCheck.caughtUp = summary.complete === true;
+        const summary = await response.json() as { ran?: boolean; found?: number; handled?: number; complete?: boolean; intakeReady?: boolean };
+        if (watcherCheck) watcherCheck.caughtUp = summary.intakeReady === true && summary.complete === true;
         if (summary.ran) {
           console.log(`[scheduled] Report catch-up: found=${summary.found} handled=${summary.handled} complete=${summary.complete}`);
         }

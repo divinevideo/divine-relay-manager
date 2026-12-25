@@ -356,7 +356,13 @@ export class ReportWatcher implements DurableObject {
       // Same caller and the same refusal as above: the cron resumes pending
       // restart catch-up windows here.
       if (path === '/internal/report-catchup' && request.method === 'POST') {
-        return Response.json(await this.runCatchUp());
+        // An empty list of windows can also mean this connection has not
+        // saved its plan yet. Require the same acknowledged, planned socket
+        // on both sides of the pass before Today can rely on its result.
+        const socket = this.readyIntakeSocket();
+        const summary = await this.runCatchUp();
+        const intakeReady = !!socket && socket === this.readyIntakeSocket() && summary.complete;
+        return Response.json({ ...summary, intakeReady });
       }
 
       if (path === '/config' && request.method === 'GET') {
@@ -888,9 +894,12 @@ export class ReportWatcher implements DurableObject {
     };
   }
 
-  /**
-   * Build status object
-   */
+  // Both the heartbeat and the inventory depend on this connection.
+  private readyIntakeSocket(): WebSocket | null {
+    return this.running && this.catchUpPlannedForConnection && this.liveSubscriptionAcked
+      && this.ws?.readyState === WebSocket.OPEN ? this.ws : null;
+  }
+
   private getStatus(): ReportWatcherStatus {
     return {
       running: this.running,
@@ -2410,10 +2419,7 @@ export class ReportWatcher implements DurableObject {
     // advance it. Without EOSE the relay may be delivering nothing, and a stamp
     // would move the next catch-up window past reports filed meanwhile.
     // Non-critical, so its own try/catch.
-    if (
-      this.running && this.catchUpPlannedForConnection && this.liveSubscriptionAcked && this.env.DB
-      && this.ws && this.ws.readyState === WebSocket.OPEN
-    ) {
+    if (this.env.DB && this.readyIntakeSocket()) {
       try {
         await metaStatement(this.env.DB, 'watcher_last_alive_at', Math.floor(Date.now() / 1000)).run();
       } catch (error) {

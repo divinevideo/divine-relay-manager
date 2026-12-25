@@ -1077,6 +1077,12 @@ describe('catch-up when the listener connects', () => {
     expect(failMetaRead).toBe(false);
     expect(relay.queries).toEqual([]);
 
+    // A previous socket's heartbeat is still fresh. No saved window does
+    // not mean we have established the current connection's coverage.
+    expect(await (await w.post('/internal/report-catchup')).json()).toMatchObject({
+      complete: true, intakeReady: false,
+    });
+
     await w.watcher.alarm();
     await settle(w.pending);
     expect(bansFor(target)).toHaveLength(1);
@@ -1227,6 +1233,7 @@ describe('catch-up when the listener connects', () => {
     await w.post('/start');
     await settle(w.pending);
     // Connected and planned, but the relay has not acknowledged the REQ.
+    expect(await (await w.post('/internal/report-catchup')).json()).toMatchObject({ intakeReady: false });
     const stale = nowSec() - 500;
     await seedHeartbeat(stale);
     await w.watcher.alarm();
@@ -1237,6 +1244,7 @@ describe('catch-up when the listener connects', () => {
     await settle(w.pending);
     await w.watcher.alarm();
     expect(await readHeartbeat()).toBeGreaterThan(stale);
+    expect(await (await w.post('/internal/report-catchup')).json()).toMatchObject({ complete: true, intakeReady: true });
     await w.post('/stop');
   });
 
