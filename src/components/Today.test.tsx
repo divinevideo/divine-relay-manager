@@ -1,0 +1,88 @@
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { TodayPage, TodayStatus } from './Today';
+import { ReviewBrief } from './ReviewBrief';
+import { todayKeys } from '../../shared/today';
+
+vi.mock('@/hooks/useDivineSession', () => ({ useDivineSession: () => ({ getModeratorToken: () => 'verified-login' }) }));
+const apiUrl = 'https://api.example.test';
+const snapshot = () => ({
+  checkedAt: Date.now(), stale: false, watcher: 'connected',
+  metrics: { timers: { count: 0, oldestAt: Date.now() }, ...Object.fromEntries(todayKeys.map(key => [key, { count: 0, oldestAt: null }])),
+    sensitive: { count: 2, oldestAt: Date.now() - 3600000 }, notices: null },
+  alerts: [{ id: 'incident', signal: 'sensitive', openedAt: Date.now(), count: 2, acknowledgedAt: null,
+    primary: 'failed', backup: 'sent' }],
+  delivery: { primary: true, backup: true },
+});
+function mount() {
+  render(<QueryClientProvider client={new QueryClient({defaultOptions:{ queries:{retry:false} }})}>
+    <MemoryRouter><TodayStatus apiUrl={apiUrl} /><TodayPage apiUrl={apiUrl} /></MemoryRouter>
+  </QueryClientProvider>);
+}
+afterEach(() => vi.unstubAllGlobals());
+
+describe('Today', () => {
+  it('keeps missing data distinct, shows the hold and acknowledges only an alert with the login', async () => {
+    const data = snapshot();
+    const fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        data.alerts = [];
+        return Response.json({ success: true });
+      }
+      return Response.json(data);
+    });
+    vi.stubGlobal('fetch', fetch);
+    mount();
+    const ack = await screen.findByRole('button', { name: /Acknowledge/ });
+    expect(screen.getByText('Notices to verify').closest('li')).toHaveTextContent('Unknown');
+    expect(screen.getByRole('link', { name: /Sensitive review/ })).toHaveAttribute('href', '/reports?view=sensitive');
+    expect(screen.getByText(/2 sensitive/)).toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    fireEvent.click(ack);
+    await waitFor(() => expect(fetch.mock.calls.some(([url, init]) => url.endsWith('/api/today/ack?id=incident')
+      && new Headers(init?.headers).get('X-Divine-Login-Token') === 'verified-login')).toBe(true));
+    await waitFor(() => expect(screen.queryByRole('button', { name: /Acknowledge/ })).toBeNull());
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  });
+  it('requests follow-up references only on demand and keeps them out of the agent brief', async () => {
+    const data = snapshot();
+    data.metrics.timers.count = 1;
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const fetch = vi.fn(async (url: string) => url.includes('follow-ups')
+      ? Response.json({ rows: [{ ref: 'timer', state: 'lifting', pubkey: 'a'.repeat(64), at: Date.now() }], more: false })
+      : Response.json(data));
+    vi.stubGlobal('fetch', fetch);
+    mount();
+    const open = await screen.findByRole('button', { name: /Inspect Suspension follow-up/i });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    fireEvent.click(open);
+    expect(await screen.findByRole('link', { name: /lifting/ })).toHaveAttribute('href', '/users/' + 'a'.repeat(64));
+    fireEvent.click(screen.getByRole('button', { name: /Copy agent brief/ }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(expect.stringContaining('sensitive')));
+    expect(writeText).toHaveBeenCalledWith(expect.not.stringMatching(/incident|lifting|aaaaaa|verified-login/));
+  });
+  it('fails visibly on stale data and does not offer an old alert for acknowledgment', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...snapshot(), stale: true })));
+    mount();
+    expect(await screen.findByText(/Snapshot unavailable/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Acknowledge/ })).toBeNull();
+    expect(screen.queryByText(/2 sensitive/)).toBeNull();
+  });
+  it('shows the native queues on an outage', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 503 })));
+    mount();
+    expect(await screen.findByText(/Snapshot unavailable/)).toBeInTheDocument();
+    expect(screen.getByRole('link', {name:/Age deadlines/})).toHaveAttribute('href', '/age-review');
+  });
+  it('keeps decision preparation local and prioritizes evidence gaps', () => {
+    render(<ReviewBrief sensitive={false} incomplete={true} later={true} unverified={true}
+      scope="Post" reports={3} reporters={1} />);
+    expect(screen.getByText(/Verify the account/)).toBeInTheDocument();
+    expect(screen.getByText(/incomplete/i)).toBeInTheDocument();
+    expect(screen.getByText(/3 reports/)).toHaveTextContent('1 reporting account');
+    expect(screen.queryByRole('button')).toBeNull();
+  });
+});

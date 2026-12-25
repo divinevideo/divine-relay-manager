@@ -36,6 +36,7 @@ import {
   refreshBannedEventReadsAfterUnsuspend,
   suspendBannedEventReads,
 } from "@/lib/bannedEventKey";
+import { ReviewBrief } from "@/components/ReviewBrief";
 import { useUserSummary } from "@/hooks/useUserSummary";
 import { useModerationStatus } from "@/hooks/useModerationStatus";
 import { ThreadContext } from "@/components/ThreadContext";
@@ -1400,6 +1401,15 @@ export function ReportDetail({ report, allReportsForTarget, allReportsForTargetT
             </span>
           </div>
 
+          <ReviewBrief
+            scope={seriesAddress ? 'List' : context.target?.type === 'event' ? 'Post' : context.target?.type === 'pubkey' ? 'Account' : 'Unknown target'}
+            reports={allReportsForTarget?.length || 1}
+            reporters={new Set((allReportsForTarget?.length ? allReportsForTarget : [report]).map(item => item.pubkey)).size}
+            later={!!handledBefore}
+            sensitive={isHighPriorityCategory || hasHighPriorityReports === true || !!switchState}
+            unverified={accountNamedOnly}
+            incomplete={historyIncomplete || targetReportsMayBePartial || allReportsForTargetTruncated || targetLeftList || !context.target}
+          />
           {/* Linked Zendesk ticket(s), when the report has a valid lookup target. */}
           {!withholdReportedEvent && (linkedTicketEventId || linkedTicketPubkey) && (
             <div className="flex items-start gap-2">

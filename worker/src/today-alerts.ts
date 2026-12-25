@@ -22,6 +22,8 @@ interface AlertEnv {
 }
 
 const ESCALATE_MS = 15 * 60_000;
+// With aggregate counts a new case can replace an old one without a rise.
+const ACK_WINDOW_MS = 4 * 60 * 60_000;
 const RETRY_MS = 5 * 60_000;
 
 async function hasStore(db: D1Database): Promise<boolean> {
@@ -79,8 +81,9 @@ async function observe(db: D1Database, signals: Record<string, number | null>, n
         opened_at = CASE WHEN item_count > 0 AND acknowledged_at IS NULL THEN opened_at ELSE excluded.opened_at END,
         acknowledged_at = NULL, acknowledged_by = NULL,
         primary_state = 'pending', primary_attempt = NULL, backup_state = 'pending', backup_attempt = NULL
-      WHERE excluded.observed_at > observed_at AND (excluded.item_count > item_count OR excluded.item_count = 0)
-    `).bind(signal, crypto.randomUUID(), count, now, now));
+      WHERE excluded.observed_at > observed_at AND (excluded.item_count > item_count OR excluded.item_count = 0
+        OR acknowledged_at <= excluded.observed_at - ?)
+    `).bind(signal, crypto.randomUUID(), count, now, now, ACK_WINDOW_MS));
     updates.push(db.prepare(`
       UPDATE today_alerts SET item_count = ?, observed_at = ? WHERE signal = ? AND observed_at < ?
     `).bind(count, now, signal, now));

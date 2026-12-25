@@ -81,6 +81,17 @@ describe('Today escalation', () => {
     expect((await listTodayAlerts(db))[0].id).not.toBe(next.id);
   });
 
+  it('re-arms persistent counts after four hours even if replacement cases leave the total unchanged', async () => {
+    await tickTodayAlerts(env(), { sensitive: 1 }, now);
+    const [first] = await listTodayAlerts(db);
+    await acknowledgeTodayAlert(db, first.id, actor, now + minute);
+    await tickTodayAlerts(env(), { sensitive: 1 }, now + 240 * minute);
+    expect(send).toHaveBeenCalledTimes(1);
+    await tickTodayAlerts(env(), { sensitive: 1 }, now + 241 * minute);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect((await listTodayAlerts(db))[0].acknowledgedAt).toBeNull();
+  });
+
   it('makes missing destinations visible and delivers after configuration recovers', async () => {
     await tickTodayAlerts({ DB: db }, { coverage: 1 }, now);
     expect(send).not.toHaveBeenCalled();

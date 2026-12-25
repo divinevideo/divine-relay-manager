@@ -517,11 +517,15 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   const [leftListFor, setLeftListFor] = useState<string | null>(null);
   const detailBoundaryRef = useRef<ErrorBoundary | null>(null);
   const [viewMode, setViewMode] = useState<'consolidated' | 'individual'>('consolidated');
-  const [hideResolved, setHideResolved] = useState(true);
+  // Today links choose the starting view only. Switching filters after
+  // arrival belongs to the moderator, even while the query string remains.
+  const initialView = !selectedReportId && !searchParams.has('event') && !searchParams.has('pubkey')
+    ? searchParams.get('view') : null;
+  const [hideResolved, setHideResolved] = useState(initialView !== 'sensitive');
   // The handled-before section below the main list (#324), collapsed by default.
-  const [handledBeforeOpen, setHandledBeforeOpen] = useState(false);
-  const [showPendingReview, setShowPendingReview] = useState(false);
-  const [sortBy, setSortBy] = useState<SortOption>('reports');
+  const [handledBeforeOpen, setHandledBeforeOpen] = useState(initialView === 'later');
+  const [showPendingReview, setShowPendingReview] = useState(initialView === 'sensitive');
+  const [sortBy, setSortBy] = useState<SortOption>(initialView === 'priority' ? 'category' : initialView === 'oldest' ? 'oldest' : 'reports');
   const [filterCategory, setFilterCategory] = useState<string | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(readFiltersOpen);
   const onFiltersOpenChange = (open: boolean) => {
@@ -596,7 +600,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
     hideResolved: boolean;
     filterCategory: string | null;
     filterTargetType: TargetTypeFilter;
-  } | null>(null);
+  } | null>(initialView === 'sensitive' ? { hideResolved: true, filterCategory: null, filterTargetType: 'all' } : null);
   // Hide resolved as the moderator had it before a deep link's courtesy last
   // turned it off to show a resolved linked report. Null until a courtesy
   // does, and again once the moderator sets Hide resolved or the switch

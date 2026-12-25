@@ -349,7 +349,8 @@ export class ReportWatcher implements DurableObject {
       // Its public report-watcher proxy refuses the /internal/ namespace.
       if (path === '/internal/sexual-quarantine-maintenance' && request.method === 'POST') {
         await this.ensureSexualRecoveryAlarm();
-        return this.handleStatus();
+        const quarantine = await this.sexualQuarantine().reviewSummary().catch(() => null);
+        return Response.json({ success: true, status: this.getStatus(), quarantine });
       }
 
       // Same caller and the same refusal as above: the cron resumes pending

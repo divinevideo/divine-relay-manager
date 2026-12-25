@@ -1,4 +1,5 @@
-// Aggregate-only reads for Today. No schema bootstraps, job healing, or case data.
+// Today inventory and an opt-in human follow-up view. No schema bootstraps or job healing.
+import { FOLLOW_UP_PAGE_SIZE, type FollowUpLane, type FollowUp, type FollowUpPage } from '../../shared/today';
 // A missing table or failed read leaves just that source unknown, never empty.
 import { TERMINAL_STATES } from '../../shared/age-review';
 
@@ -18,10 +19,47 @@ const DAY_MS = 86_400_000;
 // stale rows to failed, which a read-only briefing must never do.
 const STALE_JOB_MS = 30 * 60_000;
 
-export async function readObligations(db: D1Database, nowMs: number): Promise<TodayObligations> {
+// Keep the human list and aggregate on exactly the same predicates. Only
+// module constants provide SQL fragments. Dates and pagination are bound.
+function followUpSources(nowMs: number) {
   const now = new Date(nowMs).toISOString();
   const weekAgo = new Date(nowMs - 7 * DAY_MS).toISOString();
   const staleBefore = new Date(nowMs - STALE_JOB_MS).toISOString();
+  return {
+    timers: {
+      time: 'COALESCE(ends_at, claimed_at, set_at)', fields: "'timer' AS ref, pubkey, NULL AS eventId, status AS state",
+      from: `timed_suspensions WHERE (status = 'active' AND datetime(ends_at) <= datetime(?))
+        OR status IN ('lifting','keycast_pending')`, values: [now],
+    },
+    notices: {
+      time: 'created_at', fields: 'CAST(id AS TEXT) AS ref, pubkey, NULL AS eventId, state',
+      from: `account_notices WHERE state IN ('failed','unconfirmed')
+        AND julianday(created_at) BETWEEN julianday(?) AND julianday(?)`, values: [weekAgo, now],
+    },
+    bulkJobs: {
+      time: 'updated_at', fields: 'job_id AS ref, pubkey, NULL AS eventId, status AS state',
+      from: `bulk_jobs WHERE (status IN ('pending','running') AND julianday(updated_at) < julianday(?))
+        OR (julianday(updated_at) BETWEEN julianday(?) AND julianday(?) AND
+          (status = 'failed' OR (status = 'done' AND (failures <> '[]' OR failures_dropped > 0))))`,
+      values: [staleBefore, weekAgo, now],
+    },
+    tickets: {
+      time: 'created_at', fields: 'CAST(ticket_id AS TEXT) AS ref, author_pubkey AS pubkey, event_id AS eventId, status AS state',
+      from: "zendesk_tickets WHERE status = 'open'", values: [],
+    },
+  };
+}
+
+export async function readFollowUps(db: D1Database, now: number, lane: FollowUpLane, offset: number): Promise<FollowUpPage> {
+  const { time, fields, from, values } = followUpSources(now)[lane];
+  const { results } = await db.prepare(`SELECT ${fields}, ROUND(unixepoch(${time}, 'subsec') * 1000) AS at
+    FROM ${from} ORDER BY at, ref, pubkey LIMIT ? OFFSET ?`)
+    .bind(...values, FOLLOW_UP_PAGE_SIZE + 1, offset).all<FollowUp>();
+  return { rows: results.slice(0, FOLLOW_UP_PAGE_SIZE), more: results.length > FOLLOW_UP_PAGE_SIZE };
+}
+
+export async function readObligations(db: D1Database, nowMs: number): Promise<TodayObligations> {
+  const now = new Date(nowMs).toISOString();
   const active = `state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')})`;
 
   // Both SQL fragments are fixed by the calls below. Only bound values vary.
@@ -36,6 +74,12 @@ export async function readObligations(db: D1Database, nowMs: number): Promise<To
     }
   }
 
+  const sources = followUpSources(nowMs);
+  function followUp(lane: FollowUpLane) {
+    const { time, from, values } = sources[lane];
+    return count(time, from, ...values);
+  }
+
   const [ageReview, ageDue, privateHandoffs, timers, notices, bulkJobs, tickets] = await Promise.all([
     // Due is a subset of the open inventory. Its time is the earliest deadline.
     count('created_at', `age_review_cases WHERE ${active}`, ...TERMINAL_STATES),
@@ -43,19 +87,7 @@ export async function readObligations(db: D1Database, nowMs: number): Promise<To
       AND julianday(deadline_at) <= julianday(?, '+48 hours')`, ...TERMINAL_STATES, now),
     // Includes attempts in flight. Completion is handoff, not downstream review.
     count('first_received_at', 'private_report_intake WHERE completed_at IS NULL AND redacted_at IS NULL'),
-    count('COALESCE(ends_at, claimed_at, set_at)', `timed_suspensions WHERE
-      (status = 'active' AND datetime(ends_at) <= datetime(?)) OR status IN ('lifting','keycast_pending')`, now),
-    // Notice attempts and completed job problems have no resolution flag. Show
-    // seven days of history, but keep unfinished stale jobs visible at any age.
-    count('created_at', `account_notices WHERE state IN ('failed','unconfirmed')
-      AND julianday(created_at) BETWEEN julianday(?) AND julianday(?)`, weekAgo, now),
-    count('updated_at', `bulk_jobs WHERE
-      (status IN ('pending','running') AND julianday(updated_at) < julianday(?))
-      OR (julianday(updated_at) BETWEEN julianday(?) AND julianday(?) AND
-        (status = 'failed' OR (status = 'done' AND (failures <> '[]' OR failures_dropped > 0))))`,
-      staleBefore, weekAgo, now),
-    // Local ticket links only. This cannot establish the live support backlog.
-    count('created_at', "zendesk_tickets WHERE status = 'open'"),
+    followUp('timers'), followUp('notices'), followUp('bulkJobs'), followUp('tickets'),
   ]);
   return { ageReview, ageDue, privateHandoffs, timers, notices, bulkJobs, tickets };
 }

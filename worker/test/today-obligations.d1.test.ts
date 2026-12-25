@@ -2,7 +2,7 @@ import { Miniflare } from 'miniflare';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ensureBulkJobsTable } from '../src/bulk-moderate';
 import { ensureSchema } from '../src/db';
-import { readObligations } from '../src/today-obligations';
+import { readFollowUps, readObligations } from '../src/today-obligations';
 import { ensureZendeskTable } from '../src/zendesk-sync';
 
 const now = Date.parse('2026-07-08T12:00:00Z');
@@ -94,6 +94,11 @@ describe('Today follow-up inventory', () => {
       ('g','p','hide','running','2026-06-01','2026-07-08T11:29:59Z','[]',0),
       ('h','p','hide','pending','2026-06-01','2026-06-10','[]',0)`).run();
     const { notices, bulkJobs } = await readObligations(db, now);
+    const page = await readFollowUps(db, now, 'bulkJobs', 0);
+    expect(page.rows.map(row => row.ref)).toEqual(['h', 'b', 'c', 'a', 'g']);
+    expect(JSON.stringify(page)).not.toContain('warning');
+    expect((await readFollowUps(db, now, 'bulkJobs', 4)).rows).toHaveLength(1);
+    expect((await readFollowUps(db, now, 'notices', 0)).rows).toHaveLength(2);
     expect(notices).toEqual({ count: 2, oldestAt: Date.parse('2026-07-01T12:00:00Z') });
     expect(bulkJobs).toEqual({ count: 5, oldestAt: Date.parse('2026-06-10T00:00:00Z') });
     expect(await db.prepare("SELECT status FROM bulk_jobs WHERE job_id='h'").first('status')).toBe('pending');

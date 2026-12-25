@@ -815,3 +815,19 @@ describe('adult sexual report quarantine', () => {
     expect((await q.get(EVENT))?.reviewAcceptedAt).toBeDefined();
   });
 });
+
+describe('quarantine queue summary', () => {
+  it('reads only the queue index, covers both priorities and refuses incomplete results', async () => {
+    const f = fixture();
+    const q = f.engine();
+    f.data.set('sexual-case:pending-upgrade', {});
+    expect(await q.reviewSummary()).toBeNull();
+    f.data.set('sexual-scheduler-v3-ready', true);
+    expect(await q.reviewSummary()).toEqual({ count: 0, oldestAt: null });
+    f.data.set('sexual-review-v3:1:0000000000000042:' + EVENT, EVENT);
+    f.data.set('sexual-review-v3:0:0000000000000099:' + HASH, HASH);
+    expect(await q.reviewSummary()).toEqual({ count: 2, oldestAt: 42 });
+    f.data.set('sexual-review-v3:broken', EVENT);
+    expect(await q.reviewSummary()).toBeNull();
+  });
+});
