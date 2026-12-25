@@ -14,6 +14,8 @@ import { submitSignedConsent, consentPayloadHash } from '../src/test-helpers/sig
 import worker from '../src/index';
 import { __clearModeratorLoginCache } from '../src/moderator-identity';
 import { partialEnv } from '../src/test-helpers/partial-env';
+import { emptyManagementState, managementFake, suspension } from '../src/test-helpers/management-fake';
+import { generateSecretKey, nip19 } from 'nostr-tools';
 
 let mf: Miniflare;
 let DB: D1Database;
@@ -1830,5 +1832,135 @@ describe('the verified moderator on the age-review PATCH', () => {
     expect(warn).toHaveBeenCalledWith(
       `[moderator-identity] /api/age-review/cases: claimed moderator ${'c'.repeat(64)} differs from verified ${VERIFIED}`,
     );
+  });
+});
+
+describe('restored message on clear through the relay fake', () => {
+  const PK = 'e'.repeat(64);
+  const NSEC = nip19.nsecEncode(generateSecretKey());
+
+  beforeEach(reset);
+  afterEach(() => vi.restoreAllMocks());
+
+  async function seedCase(id: string, state: string) {
+    await DB.prepare(
+      `INSERT INTO age_review_cases (id, pubkey, state, suspected_age_band, allowed_resolution, deadline_at, clock_paused, version)
+       VALUES (?, ?, ?, 'age_13_15', 'parent_video_or_email', ?, 0, 0)`,
+    ).bind(id, PK, state, new Date(Date.now() + 9 * 864e5).toISOString()).run();
+  }
+
+  function clearEnv() {
+    return partialEnv<Parameters<typeof handleUpdateAgeReviewCase>[2]>({
+      DB,
+      RELAY_URL: 'wss://relay.test',
+      NOSTR_NSEC: NSEC,
+    });
+  }
+
+  it.each(['open_reported', 'under_moderator_review'] as const)(
+    'sends no restored message when clearing %s and the relay had not suspended the account',
+    async (state) => {
+      managementFake(emptyManagementState());
+      await seedCase(`unsuspended-${state}`, state);
+      const send = vi.fn().mockResolvedValue(true);
+
+      const res = await handleUpdateAgeReviewCase(
+        new Request(`https://api.test/api/age-review/cases/unsuspended-${state}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ state: 'cleared', resolution: 'not_minor' }),
+        }),
+        `unsuspended-${state}`,
+        clearEnv(),
+        cors,
+        undefined,
+        send,
+      );
+      const json = await res.json() as { enforcement: { relay: string; notice: string } };
+
+      expect(json.enforcement.relay).toBe('ok');
+      expect(json.enforcement.notice).toBe('not_attempted');
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+
+  it('sends ACCOUNT_RESTORED when the relay had suspended the account and it is not banned', async () => {
+    const state = emptyManagementState();
+    state.suspended.set(PK, suspension('age_review'));
+    const fake = managementFake(state);
+    await seedCase('suspended-clear', 'needs_follow_up');
+    const send = vi.fn().mockResolvedValue(true);
+
+    const res = await handleUpdateAgeReviewCase(
+      new Request('https://api.test/api/age-review/cases/suspended-clear', {
+        method: 'PATCH',
+        body: JSON.stringify({ state: 'cleared', resolution: 'not_minor' }),
+      }),
+      'suspended-clear',
+      clearEnv(),
+      cors,
+      undefined,
+      send,
+    );
+    const json = await res.json() as { enforcement: { relay: string; notice: string } };
+
+    expect(json.enforcement.relay).toBe('ok');
+    expect(json.enforcement.notice).toBe('ok');
+    expect(send).toHaveBeenCalledExactlyOnceWith(PK, { action: 'ACCOUNT_RESTORED' });
+    expect(state.suspended.has(PK)).toBe(false);
+    const methods = fake.rpcCalls.map((c) => c.method);
+    expect(methods.indexOf('listsuspendedpubkeys')).toBeGreaterThanOrEqual(0);
+    expect(methods.indexOf('listsuspendedpubkeys')).toBeLessThan(methods.indexOf('unsuspendpubkey'));
+  });
+
+  it('sends no restored message when the account is both suspended and banned', async () => {
+    const state = emptyManagementState();
+    state.suspended.set(PK, suspension('age_review'));
+    state.banned.add(PK);
+    managementFake(state);
+    await seedCase('banned-clear', 'restricted_pending_user_response');
+    const send = vi.fn().mockResolvedValue(true);
+
+    const res = await handleUpdateAgeReviewCase(
+      new Request('https://api.test/api/age-review/cases/banned-clear', {
+        method: 'PATCH',
+        body: JSON.stringify({ state: 'cleared', resolution: 'not_minor' }),
+      }),
+      'banned-clear',
+      clearEnv(),
+      cors,
+      undefined,
+      send,
+    );
+    const json = await res.json() as { enforcement: { relay: string; notice: string } };
+
+    expect(json.enforcement.relay).toBe('ok');
+    expect(json.enforcement.notice).toBe('not_attempted');
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('sends no restored message and reports notice failed when listsuspendedpubkeys fails', async () => {
+    const state = emptyManagementState();
+    state.suspended.set(PK, suspension('age_review'));
+    state.fail = { listsuspendedpubkeys: true };
+    managementFake(state);
+    await seedCase('unreadable-clear', 'restricted_pending_user_response');
+    const send = vi.fn().mockResolvedValue(true);
+
+    const res = await handleUpdateAgeReviewCase(
+      new Request('https://api.test/api/age-review/cases/unreadable-clear', {
+        method: 'PATCH',
+        body: JSON.stringify({ state: 'cleared', resolution: 'not_minor' }),
+      }),
+      'unreadable-clear',
+      clearEnv(),
+      cors,
+      undefined,
+      send,
+    );
+    const json = await res.json() as { enforcement: { relay: string; notice: string } };
+
+    expect(json.enforcement.relay).toBe('ok');
+    expect(json.enforcement.notice).toBe('failed');
+    expect(send).not.toHaveBeenCalled();
   });
 });

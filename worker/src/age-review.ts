@@ -35,6 +35,7 @@ import { resolveZendeskCreds } from './zendesk-sync';
 import { ageReviewNotesJobId, autoDeletePendingWarning, bulkLegStoppedWarning, MAX_NOTES_PER_WRITE, notSavedWarning, type AccountBulkAction, type BulkNote } from '../../shared/bulk-moderation';
 import { suspendUser, unsuspendUser, banUser, clearVerifiedMinor, setVerifiedMinor, createMinorAccount, HEX_64, type KeycastEnv, type KeycastReason, type KeycastResult } from './keycast-client';
 import { suspendPubkey, unsuspendPubkey, banPubkey, readPubkeyBan, type BanPubkeyResult, type SecretStoreSecret } from './nip86';
+import { readSuspensionEntry, type SuspensionEntry } from './suspended-content';
 import { ageReviewRestrictionNotice, type CaseNotice, type SendCaseNotice } from './age-review-notice';
 import { markHumanReviewed } from './human-decision';
 import { buildAgeReviewIdentityBlock, buildClaimedParentName, toNpub } from './report-note';
@@ -858,6 +859,7 @@ export async function handleUpdateAgeReviewCase(
   let bulkActionTriggered: string | undefined;
   let relay: EnforcementLegStatus = 'not_attempted';
   let relayError: string | undefined;
+  let priorSuspension: SuspensionEntry | 'unknown' | null = null;
   let keycast: EnforcementLegStatus = 'not_attempted';
   let keycastError: string | undefined;
   let keycastMinorClear: EnforcementLegStatus = 'not_attempted';
@@ -899,6 +901,14 @@ export async function handleUpdateAgeReviewCase(
   };
 
   if (requestedState !== undefined) {
+    // Plain unsuspendpubkey is an unconditional delete that answers ok whether
+    // or not the pubkey was suspended. Read the suspended list before lifting
+    // so a clear only sends ACCOUNT_RESTORED when a suspension was actually in
+    // place.
+    if (clearedCase && sendCaseNotice) {
+      priorSuspension = await readSuspensionEntry(existing.pubkey, env).catch(() => 'unknown' as const);
+    }
+
     // Relay-level pubkey enforcement: suspendpubkey (reversible) hides the user's
     // existing events AND blocks new writes regardless of key custody (Keycast
     // suspend does not stop a self-custody / local-key signer); unsuspendpubkey
@@ -1092,13 +1102,13 @@ export async function handleUpdateAgeReviewCase(
 
   // Tell the person what happened: what to do and by when, once, when the
   // account first enters a restricted state; that it is restored when a clear's
-  // relay unsuspend lifted a suspension (the relay refuses to unsuspend an
-  // account it has not suspended) and the account is not banned; that it is
-  // banned when a denial's ban applied. Only what the enforcement above did: a
-  // failed unsuspend or ban is not announced. Non-critical: the outcome is
-  // reported (notice) but never fails the transition or counts towards
-  // enforcementComplete. Awaited, not fire-and-forget, so the response says
-  // whether it was sent.
+  // relay unsuspend actually lifted a suspension (confirmed by reading the
+  // suspended list before unsuspendpubkey, which succeeds unconditionally) and
+  // the account is not banned; that it is banned when a denial's ban applied.
+  // Only what the enforcement above did: a failed unsuspend or ban is not
+  // announced. Non-critical: the outcome is reported (notice) but never fails
+  // the transition or counts towards enforcementComplete. Awaited, not
+  // fire-and-forget, so the response says whether it was sent.
   let notice: EnforcementLegStatus = 'not_attempted';
   if (sendCaseNotice) {
     const subject = updated ?? existing;
@@ -1109,15 +1119,20 @@ export async function handleUpdateAgeReviewCase(
       const deadline = subject.clock_paused ? null : subject.deadline_at;
       caseNotice = { action: 'ACCOUNT_SUSPENDED', suspension: ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline) };
     } else if (clearedCase && relay === 'ok') {
-      // A banned account can still be on the suspended list, so a lifted
-      // suspension does not make it restored: as a manual Unsuspend does
-      // (restoreAfterManualUnsuspend), send it only on a confirmed "not banned".
-      // An unreadable list sends nothing and reports the message not sent.
-      const ban = await readPubkeyBan(existing.pubkey, env).catch(() => 'unknown' as const);
-      if (ban === false) caseNotice = { action: 'ACCOUNT_RESTORED' };
-      else if (ban === 'unknown') {
+      if (priorSuspension === 'unknown') {
         notice = 'failed';
-        console.error('[age-review] Ban list unreadable after a clear: no restored message sent');
+        console.error('[age-review] Suspension list unreadable before a clear: no restored message sent');
+      } else if (priorSuspension?.suspended) {
+        // A banned account can still be on the suspended list, so a lifted
+        // suspension does not make it restored: as a manual Unsuspend does
+        // (restoreAfterManualUnsuspend), send it only on a confirmed "not banned".
+        // An unreadable list sends nothing and reports the message not sent.
+        const ban = await readPubkeyBan(existing.pubkey, env).catch(() => 'unknown' as const);
+        if (ban === false) caseNotice = { action: 'ACCOUNT_RESTORED' };
+        else if (ban === 'unknown') {
+          notice = 'failed';
+          console.error('[age-review] Ban list unreadable after a clear: no restored message sent');
+        }
       }
     } else if (deniedCase && banApplied(relay === 'ok', relayError)) {
       caseNotice = { action: 'ACCOUNT_BANNED' };
