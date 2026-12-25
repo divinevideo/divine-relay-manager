@@ -2,7 +2,10 @@ import { Miniflare } from 'miniflare';
 import { describe, expect, it, beforeAll, afterAll, vi } from 'vitest';
 import { collectToday, readBrief, readToday } from '../src/today';
 import { ensureSchema } from '../src/db';
-import { listTodayAlerts } from '../src/today-alerts';
+import { ensureBulkJobsTable } from '../src/bulk-moderate';
+import { ensureZendeskTable } from '../src/zendesk-sync';
+import { metaStatement } from '../src/report-index';
+import { acknowledgeTodayAlert, listTodayAlerts, tickTodayAlerts } from '../src/today-alerts';
 import worker from '../src/index';
 import { partialEnv } from '../src/test-helpers/partial-env';
 
@@ -34,7 +37,9 @@ describe('scheduled briefing', () => {
       // A failed alert pass must not offer the preceding tick's acknowledgment.
       await DB.prepare('UPDATE today_snapshot SET alerts_ready=0').run();
       expect((await readToday({ DB }, now + 2)).alerts).toBeNull();
+      expect(await acknowledgeTodayAlert(DB, incident!.id, 'actor', now + 2)).toBe(false);
       await DB.prepare('UPDATE today_snapshot SET alerts_ready=1').run();
+      expect(await acknowledgeTodayAlert(DB, incident!.id, 'actor', now + 13 * 60000)).toBe(false);
       expect(JSON.stringify(brief)).not.toContain(incident!.id);
       const env = partialEnv<Parameters<typeof worker.fetch>[1]>({ DB, ADMIN_API_KEY: 'human', ALLOWED_ORIGINS: '',
         MODERATOR_LOGIN_URL: 'https://login.example.invalid' });
@@ -53,6 +58,35 @@ describe('scheduled briefing', () => {
       expect((await DB.prepare('SELECT COUNT(*) AS n FROM moderation_decisions').first())?.n).toBe(0);
     } finally {
       outbound.mockRestore();
+    }
+  });
+
+  it('keeps incidents open until catch-up completes and never pages solely for a planned stop', async () => {
+    await ensureBulkJobsTable(DB);
+    await ensureZendeskTable(DB);
+    const now = Date.now() + 10000;
+    await metaStatement(DB, 'watcher_last_alive_at', Math.floor(now / 1000)).run();
+    const quarantine = { count: 0, oldestAt: null };
+    const status = { running: true, connected: true };
+    await tickTodayAlerts({ DB }, { urgent: 1 }, now);
+    await collectToday({ DB }, { status, quarantine, caughtUp: false }, now + 1);
+    expect((await readBrief(DB, now + 2)).metrics.reports).toBeNull();
+    expect(await listTodayAlerts(DB)).toContainEqual(expect.objectContaining({ signal: 'urgent' }));
+    await collectToday({ DB }, { status, quarantine, caughtUp: true }, now + 3);
+    expect((await readBrief(DB, now + 4)).metrics.reports?.count).toBe(0);
+    expect(await listTodayAlerts(DB)).toEqual([]);
+    const stopped = { running: false, connected: false, deliberatelyStoppedAt: now };
+    const env = { DB, TODAY_ALERTS_ENABLED: 'true', SLACK_WEBHOOK_URL: 'https://example.invalid/' };
+    const send = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('ok'));
+    try {
+      await collectToday(env, { status: stopped, quarantine }, now + 5);
+      expect((await readBrief(DB, now + 6)).metrics.sensitive).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+      await collectToday(env, { status: stopped, quarantine: { count: 1, oldestAt: now } }, now + 7);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(await listTodayAlerts(DB)).toEqual([expect.objectContaining({ signal: 'quarantine' })]);
+    } finally {
+      send.mockRestore();
     }
   });
 });

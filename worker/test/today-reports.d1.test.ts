@@ -98,7 +98,7 @@ describe('Today indexed report candidates', () => {
     expect((await read()).reports).toEqual(empty);
   });
 
-  it('refuses corrupt data and truncated snapshots instead of returning partial totals', async () => {
+  it('refuses corrupt data and keeps new reports visible past 25,000 historical decisions', async () => {
     await indexReports(DB, [report(1, [['e', A]], 100)], 'live', NOW);
     await DB.exec("UPDATE report_index SET event_json = '{}'");
     expect(await read()).toEqual(unknown);
@@ -108,6 +108,7 @@ describe('Today indexed report candidates', () => {
       INSERT INTO moderation_decisions(target_id,target_type,action) SELECT i,'event','dismissed' FROM ids`);
     for (let chunk = 0; chunk < 10; chunk++) await insert.run();
     await action(A, 'event', 'dismissed', 1);
-    expect(await read()).toEqual(unknown);
+    await indexReports(DB, [report(2, [['e', A]], 10), report(3, [['e', B], ['report', 'csam']], 8)], 'live', NOW);
+    expect(await read()).toEqual({ reports: metric(1, 8), sensitive: metric(1, 8), urgent: metric(1, 8), later: empty });
   });
 });

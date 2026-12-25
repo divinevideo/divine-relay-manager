@@ -4,9 +4,9 @@
 import { AUTO_HIDE_ACTION, AUTO_HIDE_STATE_ACTIONS, pendingReviewTargetKeys } from '../../shared/autohide';
 import {
   handlingByTarget, handlingKeyOf, reportStatus, REOPENED_ACTION,
-  versionedHandling, versionPairsOf, type HandlingRow,
+  versionedHandling, versionPairsOf, VERSION_DECISIONS_COUNT_BEFORE, type HandlingRow,
 } from '../../shared/handling';
-import { getGroupTarget, isStringTag, reportTargetKey } from '../../shared/report-target';
+import { getGroupTarget, getVersionKey, isStringTag, reportTargetKey } from '../../shared/report-target';
 import { classifyReport, HIGH_PRIORITY_CATEGORIES } from '../../shared/report-classification';
 
 type Metric = { count: number; oldestAt: number | null };
@@ -40,8 +40,9 @@ function parseReport(row: Indexed) {
   return { tags: event.tags as string[][], content: event.content as string, id: row.report_id, at: row.arrived };
 }
 
-function summarize(rows: Indexed[], decisions: Decision[]): ReportMetrics {
-  const events = rows.map(parseReport);
+type Parsed = ReturnType<typeof parseReport>;
+
+function summarize(events: Parsed[], decisions: Decision[]): ReportMetrics {
   const handling = handlingByTarget(decisions, []);
   for (const [key, entry] of versionedHandling(decisions, [], versionPairsOf(events))) handling.set(key, entry);
 
@@ -84,6 +85,44 @@ function summarize(rows: Indexed[], decisions: Decision[]): ReportMetrics {
   return { reports: metric(reports), sensitive: metric(sensitive), urgent: metric(urgent), later: metric(later) };
 }
 
+// Only read history for the targets in this snapshot. A list may also
+// inherit a decision on its reported version. Derive keys from the reports
+// themselves because older index rows can have obsolete target columns.
+async function relevantDecisions(db: D1Database, events: Parsed[], through: number, holds: Decision[]) {
+  const targets = new Map<string, [string, string]>();
+  for (const event of events) {
+    const target = getGroupTarget(event);
+    if (target) targets.set(reportTargetKey(target), [target.type, target.value]);
+    const version = getVersionKey(event);
+    if (version) targets.set(version, ['event', version.slice('event:'.length)]);
+  }
+
+  // Open holds without a current report still need review. The target
+  // queries below supply all relevant transitions for the other holds.
+  const rows = holds.filter(row => !targets.has(row.target_type + ':' + row.target_id));
+  const keys = [...targets.values()];
+  for (let start = 0; start < keys.length; start += 500) {
+    // Only the newest occurrence of each kind of decision affects standing.
+    // Preserve the list-version cutoff, the automated marker and the row-id
+    // tie break. The append-only log's high-water mark pins every chunk.
+    const page = await db.prepare(`WITH ranked AS (
+      SELECT d.id, d.target_type, d.target_id, d.action, unixepoch(d.created_at) AS at,
+        CASE WHEN d.moderator_pubkey = 'auto' THEN 'auto' END AS moderator_pubkey,
+        row_number() OVER (PARTITION BY d.target_type, d.target_id, d.action,
+          d.moderator_pubkey IS 'auto', COALESCE(unixepoch(d.created_at) >= ?, 0)
+          ORDER BY unixepoch(d.created_at) DESC, d.id DESC) AS rank
+      FROM json_each(?) k CROSS JOIN moderation_decisions d
+      WHERE d.target_type = json_extract(k.value, '$[0]') AND d.target_id = json_extract(k.value, '$[1]')
+        AND d.id <= ?
+    ) SELECT id, target_type, target_id, action, moderator_pubkey, at FROM ranked WHERE rank=1 LIMIT ?`)
+      .bind(VERSION_DECISIONS_COUNT_BEFORE, JSON.stringify(keys.slice(start, start + 500)), through,
+        MAX_DECISIONS - rows.length + 1).all<Decision>();
+    rows.push(...page.results);
+    if (rows.length > MAX_DECISIONS) return null;
+  }
+  return rows;
+}
+
 /**
  * Local candidates only. The watcher heartbeat confirms a recent subscription,
  * not a complete historical backfill. Resolution labels and current relay bans
@@ -93,9 +132,9 @@ export async function readTodayReports(env: { DB?: D1Database }, nowMs: number):
   const db = env.DB;
   if (!db) return UNKNOWN;
   try {
-    // Keep all three reads in one snapshot. Bound both result sets and check
+    // Pin reports, holds and the log high-water mark in one snapshot. Bound both result sets and check
     // event bytes inside SQLite before returning any report bodies to JS.
-    const [heartbeat, reports, decisions] = await db.batch([
+    const [heartbeat, reports, watermark, holds] = await db.batch([
       db.prepare("SELECT value FROM report_index_meta WHERE key = 'watcher_last_alive_at'"),
       db.prepare(`WITH sizes AS (
           SELECT length(CAST(event_json AS BLOB)) AS bytes FROM report_index
@@ -106,18 +145,25 @@ export async function readTodayReports(env: { DB?: D1Database }, nowMs: number):
           FROM report_index r LEFT JOIN report_arrivals a ON a.report_id = r.report_id
          WHERE r.erased_at IS NULL AND r.hidden_reason IS NULL LIMIT ?1`)
         .bind(MAX_REPORTS + 1, MAX_BYTES),
-      db.prepare(`SELECT id, target_type, target_id, action,
-                         CASE WHEN moderator_pubkey = 'auto' THEN 'auto' END AS moderator_pubkey,
-                         unixepoch(created_at) AS at
-                    FROM moderation_decisions
-                   WHERE target_type IN ('event','pubkey','address')
-                   ORDER BY id LIMIT ?`).bind(MAX_DECISIONS + 1),
+      db.prepare('SELECT COALESCE(MAX(id), 0) AS through_id FROM moderation_decisions'),
+      db.prepare(`WITH states AS (
+        SELECT id, target_type, target_id, action, unixepoch(created_at) AS at,
+          row_number() OVER (PARTITION BY target_type, target_id ORDER BY unixepoch(created_at) DESC, id DESC) AS rank
+        FROM moderation_decisions WHERE target_type IN ('event','pubkey','address')
+          AND action IN (${AUTO_HIDE_STATE_ACTIONS.map(() => '?').join(',')})
+      ) SELECT id, target_type, target_id, action, at FROM states WHERE rank=1 AND action IN (?,?,?) LIMIT ?`)
+        .bind(...AUTO_HIDE_STATE_ACTIONS, AUTO_HIDE_ACTION.hidden, AUTO_HIDE_ACTION.unresolved,
+          AUTO_HIDE_ACTION.restoreFailed, MAX_DECISIONS + 1),
     ]);
     const alive = (heartbeat.results[0] as { value: unknown } | undefined)?.value;
     if (typeof alive !== 'number' || !Number.isSafeInteger(alive) || !Number.isFinite(nowMs)
         || nowMs - alive * 1000 > 300_000 || alive * 1000 > nowMs + 60_000
-        || reports.results.length > MAX_REPORTS || decisions.results.length > MAX_DECISIONS) return UNKNOWN;
-    return summarize(reports.results as Indexed[], decisions.results as Decision[]);
+        || reports.results.length > MAX_REPORTS || holds.results.length > MAX_DECISIONS) return UNKNOWN;
+    const events = (reports.results as Indexed[]).map(parseReport);
+    const through = (watermark.results[0] as { through_id: number }).through_id;
+    if (!Number.isSafeInteger(through)) return UNKNOWN;
+    const decisions = await relevantDecisions(db, events, through, holds.results as Decision[]);
+    return decisions ? summarize(events, decisions) : UNKNOWN;
   } catch {
     return UNKNOWN;
   }

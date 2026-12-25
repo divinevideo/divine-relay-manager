@@ -1,3 +1,5 @@
+import { MAX_SNAPSHOT_AGE } from '../../shared/today';
+
 // One durable, aggregate incident per signal. Acknowledgment silences this generation
 // without deciding a report. Only a fresh zero clears the incident.
 const SIGNALS = ['ageDue', 'privateHandoffs', 'timers', 'watcher', 'quarantine', 'sensitive', 'urgent', 'coverage'] as const;
@@ -48,7 +50,9 @@ export async function acknowledgeTodayAlert(
   const result = await db.prepare(`
     UPDATE today_alerts SET acknowledged_at = ?, acknowledged_by = ?
     WHERE id = ? AND item_count > 0 AND acknowledged_at IS NULL
-  `).bind(nowMs, moderator, id).run();
+      AND EXISTS (SELECT 1 FROM today_snapshot WHERE singleton=1 AND alerts_ready=1
+                  AND checked_at BETWEEN ? AND ?)
+  `).bind(nowMs, moderator, id, nowMs - MAX_SNAPSHOT_AGE, nowMs).run();
   return result.meta.changes === 1;
 }
 

@@ -15,6 +15,7 @@ type TodayEnv = {
 export type WatcherCheck = {
   status?: { running: boolean; connected: boolean; deliberatelyStoppedAt?: number | null };
   quarantine?: unknown;
+  caughtUp?: boolean;
 };
 
 function destinations(env: TodayEnv) {
@@ -29,7 +30,12 @@ export async function collectToday(env: TodayEnv, check: WatcherCheck | null, ch
   const status = check?.status;
   const watcher = !status ? 'unknown' : status.deliberatelyStoppedAt != null ? 'stopped'
     : status.running && status.connected ? 'connected' : 'disconnected';
-  const [obligations, reports] = await Promise.all([readObligations(db, checkedAt), readTodayReports(env, checkedAt)]);
+  // A recent heartbeat can precede a completed restart catch-up. An
+  // incomplete inventory must never clear an existing report incident.
+  const [obligations, reports] = await Promise.all([
+    readObligations(db, checkedAt),
+    watcher === 'connected' && check?.caughtUp === true ? readTodayReports(env, checkedAt) : null,
+  ]);
   const snapshot = readSnapshot({ checkedAt, watcher, metrics: { ...obligations, ...reports, quarantine: check?.quarantine } });
   if (!snapshot) return;
   await db.prepare('CREATE TABLE IF NOT EXISTS today_snapshot (singleton INTEGER PRIMARY KEY CHECK(singleton=1), checked_at INTEGER NOT NULL, payload TEXT NOT NULL, alerts_ready INTEGER NOT NULL DEFAULT 0)').run();
@@ -40,8 +46,11 @@ export async function collectToday(env: TodayEnv, check: WatcherCheck | null, ch
 
   const m = snapshot.metrics;
   const signals: Record<string, number | null> = {
-    watcher: watcher === 'connected' ? 0 : 1,
-    coverage: todayKeys.filter(key => !m[key]).length,
+    watcher: watcher === 'connected' || watcher === 'stopped' ? 0 : 1,
+    // A planned stop has its own reminder policy. Keep missing report
+    // counts visible without paging solely because intake was stopped.
+    coverage: todayKeys.filter(key => !m[key] && !(watcher === 'stopped'
+      && ['reports', 'urgent', 'sensitive', 'later'].includes(key))).length,
     ageDue: m.ageDue?.count ?? null,
     timers: m.timers?.count ?? null,
     quarantine: m.quarantine?.count ?? null,

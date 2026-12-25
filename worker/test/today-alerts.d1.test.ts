@@ -25,6 +25,8 @@ beforeAll(async () => {
 });
 beforeEach(async () => {
   await db.prepare('DROP TABLE IF EXISTS today_alerts').run();
+  await db.prepare('CREATE TABLE IF NOT EXISTS today_snapshot (singleton INTEGER PRIMARY KEY, checked_at INTEGER, alerts_ready INTEGER)').run();
+  await db.prepare('INSERT OR REPLACE INTO today_snapshot VALUES (1, ?, 1)').bind(now).run();
   vi.stubGlobal('fetch', send.mockReset().mockImplementation(async () => ok()));
 });
 afterEach(() => { vi.unstubAllGlobals(); });

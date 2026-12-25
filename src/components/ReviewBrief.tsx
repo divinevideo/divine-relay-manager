@@ -19,7 +19,7 @@ export function ReviewBrief({ scope, reports, reporters, later, sensitive, unver
       {!later && !sensitive && !unverified && !incomplete && <p>Check the original context and any evidence against the allegation. Repeated reports alone do not establish a violation.</p>}
       <details>
         <summary className="cursor-pointer text-muted-foreground">Before acting</summary>
-        <p>Confirm the target and scope, existing holds, timing, notice and linked tickets. Dismissal can lift an automatic hold and close a ticket. Check the resulting state before repeating an action.</p>
+        <p>Confirm the target and scope, existing holds, timing, notice and support history. Dismissal can lift an automatic hold and close a ticket. Check the resulting state before repeating an action.</p>
       </details>
     </aside>
   );
