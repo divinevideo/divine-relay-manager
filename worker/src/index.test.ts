@@ -3210,6 +3210,50 @@ describe('scheduled cron — restart catch-up', () => {
     expect(collect.mock.calls[0][1]).toMatchObject({ status, caughtUp: false });
   });
 
+  it('trusts report counts only while the relay connection that caught up is still the current one', async () => {
+    vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+    vi.spyOn(reportCleanup, 'maybeRunReportCleanup').mockResolvedValue(null);
+    const collect = vi.spyOn(today, 'collectToday').mockResolvedValue(undefined);
+    const status = { running: true, connected: true };
+    let catchUpGeneration: string | null = 'connection-1';
+    let coverageGeneration: string | null = 'connection-1';
+    let coveragePartial = false;
+    const paths: string[] = [];
+    const doFetch = vi.fn(async (request: Request) => {
+      const path = new URL(request.url).pathname;
+      paths.push(`${request.method} ${path}`);
+      if (path === '/internal/report-catchup') {
+        return Response.json({ ran: false, complete: true, intakeReady: true, partial: false, status, generation: catchUpGeneration });
+      }
+      if (path === '/internal/report-coverage') {
+        return Response.json({ status, generation: coverageGeneration, partial: coveragePartial });
+      }
+      return Response.json({ status });
+    });
+    const binding = { idFromName: vi.fn().mockReturnValue('singleton-id'), get: vi.fn().mockReturnValue({ fetch: doFetch }) };
+    const run = () => worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent,
+      { DB: tolerantDb(), REPORT_WATCHER: binding } as never, ctx);
+
+    await run();
+    const check = collect.mock.calls[0][1]!;
+    expect(check.caughtUp).toBe(true);
+    expect(await check.confirm!()).toEqual({ status, same: true, partial: false });
+    expect(paths).toContain('GET /internal/report-coverage');
+    // A coverage warning recorded during the D1 read makes the counts partial.
+    coveragePartial = true;
+    expect(await check.confirm!()).toMatchObject({ same: true, partial: true });
+    coveragePartial = false;
+    coverageGeneration = 'connection-2';
+    expect(await check.confirm!()).toMatchObject({ same: false });
+    coverageGeneration = null;
+    expect(await check.confirm!()).toMatchObject({ same: false });
+
+    // A ready verdict without a generation cannot be confirmed later.
+    catchUpGeneration = null;
+    await run();
+    expect(collect.mock.calls[1][1]).toMatchObject({ caughtUp: false });
+  });
+
   it('claims the daily report cleanup at the cron scheduled time, not the later wall clock', async () => {
     vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
     const cleanup = vi.spyOn(reportCleanup, 'maybeRunReportCleanup').mockResolvedValue(null);
