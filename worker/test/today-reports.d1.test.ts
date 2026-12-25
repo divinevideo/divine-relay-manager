@@ -103,8 +103,11 @@ describe('Today indexed report candidates', () => {
     await DB.exec("UPDATE report_index SET event_json = '{}'");
     expect(await read()).toEqual(unknown);
     await DB.exec('DELETE FROM report_index');
-    await DB.prepare(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < 25001)
-      INSERT INTO moderation_decisions(target_id,target_type,action) SELECT i,'event','dismissed' FROM ids`).run();
+    // Keep each setup write short enough for the local Miniflare connection.
+    const insert = DB.prepare(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < 2500)
+      INSERT INTO moderation_decisions(target_id,target_type,action) SELECT i,'event','dismissed' FROM ids`);
+    for (let chunk = 0; chunk < 10; chunk++) await insert.run();
+    await action(A, 'event', 'dismissed', 1);
     expect(await read()).toEqual(unknown);
   });
 });
