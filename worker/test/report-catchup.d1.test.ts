@@ -678,6 +678,24 @@ describe('catch-up when the listener connects', () => {
     expect(await status.json()).toMatchObject({ status: { eventsProcessed: 2 } });
   });
 
+  it('keeps the coverage warning after the database binding returns without a prior heartbeat', async () => {
+    const w = await newWatcher({ DB: undefined });
+    await w.post('/start');
+    await settle(w.pending);
+    relay.pushLive(signed([['e', hex(77)], ['report', 'credible_threats']], nowSec()));
+    await settle(w.pending);
+    await w.post('/stop');
+    const restored = new ReportWatcher(w.state, watcherEnv());
+    await w.state.blockConcurrencyWhile(async () => {});
+    const post = (path: string) => restored.fetch(new Request('https://do' + path, { method: 'POST' }));
+    await post('/start');
+    await settle(w.pending);
+    await restored.alarm();
+    expect(await (await post('/internal/report-catchup')).json()).toMatchObject({
+      partial: true, intakeReady: false, complete: true,
+    });
+  });
+
   it('does not hand catch-up a report the live path handled but failed to record', async () => {
     const now = nowSec();
     await seedHeartbeat(now - 120);

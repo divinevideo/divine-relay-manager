@@ -1528,6 +1528,16 @@ export class ReportWatcher implements DurableObject {
         }
         await this.noteCoverageGap('live-' + new Date().toISOString().slice(0, 10));
       }
+    } else if (source === 'live') {
+      // A first connection without a binding leaves no heartbeat to plan a
+      // later catch-up from. Record only a coverage warning for verified input.
+      try {
+        if (verifyEvent(event as unknown as NostrEvent)) {
+          await this.noteCoverageGap('live-' + new Date().toISOString().slice(0, 10));
+        }
+      } catch {
+        console.error('[ReportWatcher] Could not verify arrival for coverage check');
+      }
     }
 
     if (sideEffects) {

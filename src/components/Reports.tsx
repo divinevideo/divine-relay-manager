@@ -77,7 +77,7 @@ import {
   type HandledBeforeView,
   type HandlingVerdict,
 } from "@/lib/reportResolution";
-import { handlingKeyOf, versionedHandling, versionPairsOf, type ReportStatus } from "../../shared/handling";
+import { handlingKeyOf, reportTime, versionedHandling, versionPairsOf, type ReportStatus } from "../../shared/handling";
 import { SWITCH_STATE_LABELS, buildSwitchMembership, humanHandledAutoHideTargets, type SwitchState } from "@/lib/sensitiveSwitch";
 import { mergeReportFeeds } from "@/lib/reportFeeds";
 import { historyFooterState } from "@/lib/historyFooter";
@@ -112,13 +112,14 @@ function ReportsListErrorFallback({ onRetry }: { onRetry: () => void }) {
 }
 
 // Sort options for moderation queue
-type SortOption = 'reports' | 'newest' | 'oldest' | 'category' | 'reporters';
+type SortOption = 'reports' | 'newest' | 'oldest' | 'arrival' | 'category' | 'reporters';
 
 const SORT_OPTIONS: { value: SortOption; label: string }[] = [
   { value: 'reports', label: 'Most Reports' },
   { value: 'reporters', label: 'Most Reporters' },
   { value: 'newest', label: 'Newest First' },
   { value: 'oldest', label: 'Oldest First' },
+  { value: 'arrival', label: 'First Received' },
   { value: 'category', label: 'By Category' },
 ];
 
@@ -527,7 +528,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
   // The handled-before section below the main list (#324), collapsed by default.
   const [handledBeforeOpen, setHandledBeforeOpen] = useState(initialView === 'later');
   const [showPendingReview, setShowPendingReview] = useState(initialView === 'sensitive');
-  const [sortBy, setSortBy] = useState<SortOption>(initialView === 'priority' ? 'category' : initialView === 'oldest' ? 'oldest' : 'reports');
+  const [sortBy, setSortBy] = useState<SortOption>(initialView === 'priority' ? 'category' : initialView === 'oldest' ? 'arrival' : 'reports');
   const [filterCategory, setFilterCategory] = useState<string | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(readFiltersOpen);
   const onFiltersOpenChange = (open: boolean) => {
@@ -1356,9 +1357,29 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
       }
     }
 
+    // Today measures waiting time from intake. Keep the existing creation
+    // date sort separate and compute the first qualifying arrival once per group.
+    const firstArrival = new Map<ConsolidatedReport, number>();
+    if (sortBy === 'arrival') {
+      for (const c of items) {
+        let first = Infinity;
+        for (const report of c.reports) {
+          if (splitHandledBefore && reportHandling({
+            target: c.target, authorPubkey: c.authorPubkey,
+            id: report.id, created_at: report.created_at,
+            handlingKey: handlingKeyOf(report) ?? undefined,
+          }, resolution).status === 'handled') continue;
+          first = Math.min(first, reportTime(report, arrivals));
+        }
+        firstArrival.set(c, first);
+      }
+    }
+
     // Apply sorting
     items.sort((a, b) => {
       switch (sortBy) {
+        case 'arrival':
+          return firstArrival.get(a)! - firstArrival.get(b)!;
         case 'reports':
           // Most reports first, then by date
           if (b.reports.length !== a.reports.length) {
@@ -1403,7 +1424,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
       consolidated: items.filter(c => groupStatusOf(c) === 'new'),
       handledBeforeConsolidated: items.filter(c => groupStatusOf(c) === 'handled_before'),
     };
-  }, [allConsolidated, hideResolved, showPendingReview, groupStatusOf, groupVerdictOf, switchMembership, filterCategory, filterTargetType, sortBy]);
+  }, [allConsolidated, hideResolved, showPendingReview, groupStatusOf, groupVerdictOf, switchMembership, filterCategory, filterTargetType, sortBy, arrivals, resolution]);
 
   // The groups the pane draws a target's context from: every grouped report,
   // or with the queue failed cold, when there is no list, the deep link's own
@@ -1588,6 +1609,8 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
       switch (sortBy) {
         case 'newest':
           return b.created_at - a.created_at;
+        case 'arrival':
+          return reportTime(a, arrivals) - reportTime(b, arrivals);
         case 'oldest':
           return a.created_at - b.created_at;
         case 'category': {
@@ -1608,7 +1631,7 @@ export function Reports({ relayUrl, selectedReportId }: ReportsProps) {
       filteredReports: items.filter(report => reportVerdictById.get(report.id)?.status !== 'handled_before'),
       handledBeforeReports: items.filter(report => reportVerdictById.get(report.id)?.status === 'handled_before'),
     };
-  }, [listReports, hideResolved, showPendingReview, reportVerdictById, switchMembership, filterCategory, filterTargetType, sortBy]);
+  }, [listReports, hideResolved, showPendingReview, reportVerdictById, switchMembership, filterCategory, filterTargetType, sortBy, arrivals]);
 
   const uniqueTargets = consolidated.length;
   const filteredReportsCount = filteredReports.length;

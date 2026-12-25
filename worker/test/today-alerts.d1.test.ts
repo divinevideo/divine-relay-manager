@@ -125,6 +125,19 @@ describe('Today escalation', () => {
     expect((await listTodayAlerts(db))[0].backup).toBe('sent');
   });
 
+  it('remembers immediate backup delivery when a primary retry succeeds after interruption', async () => {
+    await tickTodayAlerts(env(), {}, now - 1);
+    await db.prepare(`CREATE TRIGGER interrupt_backup BEFORE UPDATE OF backup_state ON today_alerts
+      WHEN OLD.primary_state='failed' AND NEW.backup_attempt > 0 BEGIN SELECT RAISE(ABORT, 'test'); END`).run();
+    send.mockResolvedValueOnce(new Response('failed', { status: 503 }));
+    await expect(tickTodayAlerts(env(), { urgent: 1 }, now)).rejects.toThrow();
+    expect(send.mock.calls.map(([url]) => url)).toEqual([primary]);
+    await db.prepare('DROP TRIGGER interrupt_backup').run();
+    await tickTodayAlerts(env(), { urgent: 1 }, now + 5 * minute);
+    expect(send.mock.calls.map(([url]) => url)).toEqual([primary, primary, backup]);
+    expect((await listTodayAlerts(db))[0]).toMatchObject({ primary: 'sent', backup: 'sent' });
+  });
+
   it('immediately tries the backup on a failed primary, then retries only failed destinations', async () => {
     send.mockResolvedValueOnce(new Response(null, { status: 503 })).mockRejectedValueOnce(new Error('private-error'));
     await tickTodayAlerts(env(), { privateHandoffs: 3 }, now);

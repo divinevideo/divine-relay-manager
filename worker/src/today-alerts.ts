@@ -150,9 +150,16 @@ async function deliver(env: AlertEnv, channel: Channel, now: number): Promise<vo
   const state = `${channel}_state`;
   const attempt = `${channel}_attempt`;
   const active = 'item_count > 0 AND acknowledged_at IS NULL AND observed_at <= ?';
+  // A zero backup attempt means due now with no prior claim. Persist
+  // this in the primary outcome update so an interruption followed by a
+  // successful retry cannot cancel the fallback. Preserve existing leases.
+  const fallback = ', backup_attempt = COALESCE(backup_attempt, 0)';
   if (!url) {
+    const pending = channel === 'primary'
+      ? ', primary_attempt = NULL' + (env.TODAY_BACKUP_WEBHOOK_URL ? fallback : '')
+      : '';
     await env.DB.prepare(`
-      UPDATE today_alerts SET ${state} = 'unconfigured', ${attempt} = NULL
+      UPDATE today_alerts SET ${state} = 'unconfigured'${pending}
       WHERE ${active} AND ${state} != 'sent'
     `).bind(now).run();
     return;
@@ -184,7 +191,7 @@ async function deliver(env: AlertEnv, channel: Channel, now: number): Promise<vo
   const outcome = await post(url, env.ENVIRONMENT, results.length, channel);
   // A slow response must not overwrite a later claim or a new generation.
   await env.DB.prepare(`
-    UPDATE today_alerts SET ${state} = ?
+    UPDATE today_alerts SET ${state} = ?${channel === 'primary' && outcome === 'failed' ? fallback : ''}
     WHERE ${attempt} = ? AND id IN (${results.map(() => '?').join(',')})
   `).bind(outcome, now, ...results.map(row => row.id)).run();
 }

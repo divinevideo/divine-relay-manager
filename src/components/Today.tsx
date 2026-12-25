@@ -15,7 +15,7 @@ const lanes: Record<TodayKey, [string, string, string?]> = {
   timers: ['Suspension follow-up', 'Due, lifting or needing login verification. Inspect conflicts even after a relay lift.', '/users'],
   privateHandoffs: ['Private handoffs', 'Intake still in progress or awaiting delivery. Check the downstream queue separately.'],
   later: ['New evidence', 'Reports after earlier handling. Compare against the previous decision.', '/reports?view=later'],
-  reports: ['Report candidates', 'Review oldest first. Includes priority and previously handled targets.', '/reports?view=oldest'],
+  reports: ['Report candidates', 'Review by arrival time. Also check Pending review and new evidence.', '/reports?view=oldest'],
   ageReview: ['Active age cases', 'Includes upcoming deadlines and paused cases.', '/age-review'],
   notices: ['Notices to verify', 'Seven days of delivery issues plus restoration timers needing manual follow-up. Check before resending.'],
   bulkJobs: ['Bulk operations', 'Stalled jobs or problems recorded in the past seven days. Check the original job.'],

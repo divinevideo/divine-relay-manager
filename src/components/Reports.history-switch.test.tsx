@@ -148,6 +148,20 @@ it('restores the individual pending row on a direct targetless sensitive link', 
   expect(pendingSwitch()).toBeChecked();
 });
 
+it('orders the Today oldest view by first arrival in Grouped and All, despite a backdated report', async () => {
+  const backdated = report('1'.repeat(64), 1750000000, [['p', CSAM_PROFILE, 'spam']]);
+  const recent = report('2'.repeat(64), 1751000100, SPAM_REPORT.tags);
+  stubWorker({ feedReply: () => jsonResponse({ success: true, events: [backdated, recent, SPAM_REPORT],
+    report_arrivals: { [backdated.id]: 1751000200, [recent.id]: 1751000300, [SPAM_REPORT.id]: 1751000000 } }) });
+  renderAt('/reports?view=oldest');
+  const user = userEvent.setup();
+  const first = await screen.findByText(NOTE_SPAM);
+  expect(first.compareDocumentPosition(await screen.findByText(NPUB_CSAM)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  await user.click(screen.getByRole('tab', { name: /All/ }));
+  const rows = await screen.findAllByText(NOTE_SPAM);
+  expect(rows[0].compareDocumentPosition(await screen.findByText(NPUB_CSAM)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
 it('opens a targetless sensitive report from the Today pending-review link', async () => {
   const signal = report('a'.repeat(64), 1751000001, [['report', 'csam']]);
   stubWorker({ feed: [signal] });
