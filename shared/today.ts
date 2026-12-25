@@ -68,7 +68,7 @@ export function publicBrief(snapshot: Snapshot | null, now: number): Brief {
 }
 
 // Only the verified human route returns references. Never include them in Brief.
-export const followUpLanes = ['timers', 'notices', 'bulkJobs', 'tickets'] as const;
+export const followUpLanes = ['sensitive', 'timers', 'notices', 'bulkJobs', 'tickets'] as const;
 export type FollowUpLane = typeof followUpLanes[number];
 export const FOLLOW_UP_PAGE_SIZE = 20;
 export type FollowUp = {

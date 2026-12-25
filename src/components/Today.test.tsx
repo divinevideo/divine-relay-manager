@@ -64,6 +64,17 @@ describe('Today', () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(expect.stringContaining('sensitive')));
     expect(writeText).toHaveBeenCalledWith(expect.not.stringMatching(/incident|lifting|aaaaaa|verified-login/));
   });
+  it('shows the complete hold reference on demand even without a report to open', async () => {
+    const id = 'f'.repeat(64);
+    const fetch = vi.fn(async (url: string) => url.includes('follow-ups?lane=sensitive')
+      ? Response.json({ rows: [{ ref: 'event:' + id, state: 'auto_hidden', eventId: id, at: Date.now() }], more: false })
+      : Response.json(snapshot()));
+    vi.stubGlobal('fetch', fetch);
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Inspect open holds' }));
+    expect(await screen.findByText(/event:ffff/)).toHaveTextContent(id);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
   it('fails visibly on stale data and does not offer an old alert for acknowledgment', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...snapshot(), stale: true })));
     mount();

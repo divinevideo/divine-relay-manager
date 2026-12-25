@@ -7,7 +7,7 @@ import {
   versionedHandling, versionPairsOf, VERSION_DECISIONS_COUNT_BEFORE, type HandlingRow,
 } from '../../shared/handling';
 import { getGroupTarget, getVersionKey, isStringTag, reportTargetKey } from '../../shared/report-target';
-import { classifyReport, HIGH_PRIORITY_CATEGORIES } from '../../shared/report-classification';
+import { classifyReport, CSAM_CATEGORIES, HIGH_PRIORITY_CATEGORIES } from '../../shared/report-classification';
 
 type Metric = { count: number; oldestAt: number | null };
 type ReportMetrics = Record<'reports' | 'sensitive' | 'urgent' | 'later', Metric | null>;
@@ -77,10 +77,14 @@ function summarize(events: Parsed[], decisions: Decision[]): ReportMetrics {
     if (standing === 'handled' && !pending.has(key)) continue;
     include(reports, key, event.at);
     if (standing === 'handled_before') include(later, key, event.at);
-    if (standing === 'handled' || reportStatus(event.at, answers.get(key)) === 'handled') continue;
+    if (standing === 'handled') continue;
     const { category, csamSignal } = classifyReport(event);
-    if (csamSignal) include(sensitive, key, event.at);
-    if (csamSignal || HIGH_PRIORITY_CATEGORIES.includes(category)) include(urgent, key, event.at);
+    const unanswered = csamSignal && reportStatus(event.at, answers.get(key)) !== 'handled';
+    if (unanswered) include(sensitive, key, event.at);
+    // A hold response answers that sensitive signal only. Independent
+    // priority categories still require their own handling in Reports.
+    const priority = HIGH_PRIORITY_CATEGORIES.includes(category) && !(csamSignal && CSAM_CATEGORIES.includes(category));
+    if (unanswered || priority) include(urgent, key, event.at);
   }
   return { reports: metric(reports), sensitive: metric(sensitive), urgent: metric(urgent), later: metric(later) };
 }
@@ -123,6 +127,19 @@ async function relevantDecisions(db: D1Database, events: Parsed[], through: numb
   return rows;
 }
 
+// The signed-in inspection path and the scheduled count must agree,
+// including holds with no report left in the feed.
+export function openHoldQuery(db: D1Database, limit: number, offset: number): D1PreparedStatement {
+  return db.prepare(`WITH states AS (
+        SELECT id, target_type, target_id, action, unixepoch(created_at) AS at,
+          row_number() OVER (PARTITION BY target_type, target_id ORDER BY unixepoch(created_at) DESC, id DESC) AS rank
+        FROM moderation_decisions WHERE target_type IN ('event','pubkey','address')
+          AND action IN (${AUTO_HIDE_STATE_ACTIONS.map(() => '?').join(',')})
+      ) SELECT id, target_type, target_id, action, at FROM states WHERE rank=1 AND action IN (?,?,?) ORDER BY at, id LIMIT ? OFFSET ?`)
+        .bind(...AUTO_HIDE_STATE_ACTIONS, AUTO_HIDE_ACTION.hidden, AUTO_HIDE_ACTION.unresolved,
+          AUTO_HIDE_ACTION.restoreFailed, limit, offset);
+}
+
 /**
  * Local candidates only. The watcher heartbeat confirms a recent subscription,
  * not a complete historical backfill. Resolution labels and current relay bans
@@ -146,14 +163,7 @@ export async function readTodayReports(env: { DB?: D1Database }, nowMs: number):
          WHERE r.erased_at IS NULL AND r.hidden_reason IS NULL LIMIT ?1`)
         .bind(MAX_REPORTS + 1, MAX_BYTES),
       db.prepare('SELECT COALESCE(MAX(id), 0) AS through_id FROM moderation_decisions'),
-      db.prepare(`WITH states AS (
-        SELECT id, target_type, target_id, action, unixepoch(created_at) AS at,
-          row_number() OVER (PARTITION BY target_type, target_id ORDER BY unixepoch(created_at) DESC, id DESC) AS rank
-        FROM moderation_decisions WHERE target_type IN ('event','pubkey','address')
-          AND action IN (${AUTO_HIDE_STATE_ACTIONS.map(() => '?').join(',')})
-      ) SELECT id, target_type, target_id, action, at FROM states WHERE rank=1 AND action IN (?,?,?) LIMIT ?`)
-        .bind(...AUTO_HIDE_STATE_ACTIONS, AUTO_HIDE_ACTION.hidden, AUTO_HIDE_ACTION.unresolved,
-          AUTO_HIDE_ACTION.restoreFailed, MAX_DECISIONS + 1),
+      openHoldQuery(db, MAX_DECISIONS + 1, 0),
     ]);
     const alive = (heartbeat.results[0] as { value: unknown } | undefined)?.value;
     if (typeof alive !== 'number' || !Number.isSafeInteger(alive) || !Number.isFinite(nowMs)

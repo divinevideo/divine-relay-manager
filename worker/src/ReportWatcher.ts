@@ -225,6 +225,8 @@ export class ReportWatcher implements DurableObject {
   // Runtime state (not persisted across restarts)
   private schemaReady: boolean = false;
   private ws: WebSocket | null = null;
+  // Ephemeral generation for the two ends of a scheduled inventory read.
+  private intakeGeneration: string | null = null;
   // True once the catch-up window for this connection is saved. Until then the
   // health alarm must not stamp watcher_last_alive_at: a stamp taken before the
   // window is saved would hide the gap from the next restart.
@@ -362,7 +364,12 @@ export class ReportWatcher implements DurableObject {
         const socket = this.readyIntakeSocket();
         const summary = await this.runCatchUp();
         const intakeReady = !!socket && socket === this.readyIntakeSocket() && summary.complete;
-        return Response.json({ ...summary, intakeReady, status: this.getStatus() });
+        return Response.json({ ...summary, intakeReady, status: this.getStatus(),
+          generation: intakeReady ? this.intakeGeneration : null });
+      }
+
+      if (path === '/internal/report-coverage' && request.method === 'GET') {
+        return Response.json({ status: this.getStatus(), generation: this.readyIntakeSocket() ? this.intakeGeneration : null });
       }
 
       if (path === '/config' && request.method === 'GET') {
@@ -942,6 +949,7 @@ export class ReportWatcher implements DurableObject {
     try {
       const socket = new WebSocket(relayUrl);
       this.ws = socket;
+      this.intakeGeneration = crypto.randomUUID();
 
       this.ws.addEventListener('open', () => {
         // A replaced or orphaned socket's late open must not subscribe, arm a

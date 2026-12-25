@@ -1,6 +1,7 @@
 // Today inventory and an opt-in human follow-up view. No schema bootstraps or job healing.
 import { FOLLOW_UP_PAGE_SIZE, type FollowUpLane, type FollowUp, type FollowUpPage } from '../../shared/today';
 // A missing table or failed read leaves just that source unknown, never empty.
+import { openHoldQuery } from './today-reports';
 import { TERMINAL_STATES } from '../../shared/age-review';
 
 export type ObligationCount = {
@@ -51,6 +52,19 @@ function followUpSources(nowMs: number) {
 }
 
 export async function readFollowUps(db: D1Database, now: number, lane: FollowUpLane, offset: number): Promise<FollowUpPage> {
+  if (lane === 'sensitive') {
+    const { results } = await openHoldQuery(db, FOLLOW_UP_PAGE_SIZE + 1, offset)
+      .all<{ target_type: string; target_id: string; action: string; at: number | null }>();
+    return {
+      more: results.length > FOLLOW_UP_PAGE_SIZE,
+      rows: results.slice(0, FOLLOW_UP_PAGE_SIZE).map(row => ({
+        ref: row.target_type + ':' + row.target_id,
+        eventId: row.target_type === 'event' ? row.target_id : null,
+        pubkey: row.target_type === 'pubkey' ? row.target_id : null,
+        state: row.action, at: row.at === null ? null : row.at * 1000,
+      })),
+    };
+  }
   const { time, fields, from, values } = followUpSources(now)[lane];
   const { results } = await db.prepare(`SELECT ${fields}, ROUND(unixepoch(${time}, 'subsec') * 1000) AS at
     FROM ${from} ORDER BY at, ref, pubkey LIMIT ? OFFSET ?`)
@@ -75,7 +89,7 @@ export async function readObligations(db: D1Database, nowMs: number): Promise<To
   }
 
   const sources = followUpSources(nowMs);
-  function followUp(lane: FollowUpLane) {
+  function followUp(lane: keyof typeof sources) {
     const { time, from, values } = sources[lane];
     return count(time, from, ...values);
   }

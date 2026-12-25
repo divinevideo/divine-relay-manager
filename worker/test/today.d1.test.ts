@@ -72,12 +72,19 @@ describe('scheduled briefing', () => {
     await collectToday({ DB }, { status, quarantine, caughtUp: false }, now + 1, now + 1);
     expect((await readBrief(DB, now + 2)).metrics.reports).toBeNull();
     expect(await listTodayAlerts(DB)).toContainEqual(expect.objectContaining({ signal: 'urgent' }));
+    const stoppedDuringRead = { running: false, connected: false, deliberatelyStoppedAt: now + 2 };
+    await collectToday({ DB }, { status, quarantine, caughtUp: true,
+      confirm: async () => ({ status: stoppedDuringRead, same: false }) }, now + 2, now + 2);
     const previous = await readBrief(DB, now + 2);
+    expect(previous.watcher).toBe('stopped');
+    expect(previous.metrics.urgent).toBeNull();
+    expect(await listTodayAlerts(DB)).toContainEqual(expect.objectContaining({ signal: 'urgent' }));
     // A slow catch-up can span several healthy heartbeats. It must not
     // invalidate the next read or make earlier observations look newer.
     const readAt = now + 90_000;
     await metaStatement(DB, 'watcher_last_alive_at', Math.floor(readAt / 1000)).run();
-    await collectToday({ DB }, { status, quarantine, caughtUp: true }, now + 3, readAt);
+    await collectToday({ DB }, { status, quarantine, caughtUp: true,
+      confirm: async () => ({ status, same: true }) }, now + 3, readAt);
     const fresh = await readBrief(DB, readAt);
     expect(fresh.checkedAt).toBe(now + 3);
     expect(fresh.metrics.reports?.count).toBe(0);

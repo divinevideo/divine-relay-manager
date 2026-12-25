@@ -98,17 +98,18 @@ function FollowUps({ lane, apiUrl }: { lane: FollowUpLane; apiUrl: string }) {
   return <div className="mt-1 text-sm">
     {status === 'open'
       ? <button className="underline" onClick={() => { setPage(undefined); setStatus('closed'); }}>Close details</button>
-      : <button className="underline" aria-label={'Inspect ' + lanes[lane][0]} disabled={status === 'loading'} onClick={() => load(0)}>
-        {status === 'loading' ? 'Checking…' : 'Inspect'}
+      : <button className="underline" aria-label={lane === 'sensitive' ? 'Inspect open holds' : 'Inspect ' + lanes[lane][0]} disabled={status === 'loading'} onClick={() => load(0)}>
+        {status === 'loading' ? 'Checking…' : lane === 'sensitive' ? 'Inspect open holds' : 'Inspect'}
       </button>}
     {status === 'error' && <p role="alert">Details unavailable. Check your Divine sign-in and try again.</p>}
     {page && <div>
       <p className="text-xs mt-1">Live records, oldest first. Verify current state before any retry.</p>
+      {lane === 'sensitive' && <p className="text-xs mt-1">Holds only. If the report is missing, use the full target reference to verify the hold in the protected tools. Check unanswered signals separately in Pending review.</p>}
       {!page.rows.length && <p>No records on this page.</p>}
       <ul className="divide-y">{page.rows.map((row, i) => {
         const valid = (key: string | null) => key && /^[a-f0-9]{64}$/i.test(key);
         const href = valid(row.eventId) ? '/reports?event=' + row.eventId : valid(row.pubkey) ? '/users/' + row.pubkey : null;
-        const label = [row.ref, row.state, href && (row.eventId || row.pubkey)?.slice(0, 10)].filter(Boolean).join(' · ');
+        const label = [row.ref, row.state, lane !== 'sensitive' && href && (row.eventId || row.pubkey)?.slice(0, 10)].filter(Boolean).join(' · ');
         return <li key={i} className="py-2 break-all">
           {href ? <Link className="underline" to={href}>{label}</Link> : label}
           {row.at != null && <p className="text-xs">{new Date(row.at).toLocaleString()}</p>}

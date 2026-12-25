@@ -2,6 +2,9 @@ import { Miniflare } from 'miniflare';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { ensureSchema } from '../src/db';
 import { indexReports, metaStatement, type SignedReport } from '../src/report-index';
+import { readFollowUps } from '../src/today-obligations';
+import { collectToday } from '../src/today';
+import { listTodayAlerts } from '../src/today-alerts';
 import { readTodayReports } from '../src/today-reports';
 
 let mf: Miniflare;
@@ -76,6 +79,24 @@ describe('Today indexed report candidates', () => {
     expect((await read()).sensitive).toEqual(metric(1, 40));
     await action(A, 'event', 'reopened', 30);
     expect((await read()).sensitive).toEqual(metric(2, 100));
+  });
+
+  it('keeps an independent threat open after a hold restoration and exposes orphan holds only on inspection', async () => {
+    await indexReports(DB, [report(1, [['e', A], ['report', 'csam']], 90),
+      report(2, [['e', A, 'credible_threats']], 70)], 'live', NOW);
+    await action(A, 'event', 'auto_hidden', 60);
+    await action(B, 'event', 'auto_hidden', 50);
+    const status = { running: true, connected: true };
+    const check = { status, caughtUp: true, confirm: async () => ({ status, same: true }) };
+    await collectToday({ DB }, check, NOW * 1000, NOW * 1000);
+    const prior = (await listTodayAlerts(DB)).find(row => row.signal === 'urgent');
+    expect(prior?.count).toBe(1);
+    await action(A, 'event', 'auto_hide_restored', 40);
+    expect(await read()).toMatchObject({ urgent: metric(1, 70), sensitive: metric(1, 50) });
+    await collectToday({ DB }, check, NOW * 1000 + 1, NOW * 1000 + 1);
+    expect(await listTodayAlerts(DB)).toContainEqual(prior);
+    expect((await readFollowUps(DB, NOW * 1000, 'sensitive', 0)).rows)
+      .toEqual([expect.objectContaining({ eventId: B, state: 'auto_hidden' })]);
   });
 
   it('keeps target-tag priority outside the separate sensitive switch and ignores automatic rows', async () => {

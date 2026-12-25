@@ -1673,13 +1673,19 @@ export default {
         if (!response.ok) throw new Error(`ReportWatcher catch-up failed (${response.status})`);
         const summary = await response.json() as {
           ran?: boolean; found?: number; handled?: number; complete?: boolean; intakeReady?: boolean;
-          status?: WatcherCheck['status'];
+          status?: WatcherCheck['status']; generation?: string | null;
         };
         // A stop or restart may have happened during maintenance. Use the
         // status sampled with the readiness verdict for this connection.
         watcherCheck = {
           ...watcherCheck, status: summary.status ?? watcherCheck?.status,
-          caughtUp: summary.intakeReady === true && summary.complete === true,
+          caughtUp: summary.intakeReady === true && summary.complete === true && !!summary.generation,
+          confirm: async () => {
+            const response = await stub.fetch(new Request('https://do/internal/report-coverage'));
+            if (!response.ok) throw new Error('Report coverage unavailable');
+            const end = await response.json() as { status: NonNullable<WatcherCheck['status']>; generation: string | null };
+            return { status: end.status, same: !!end.generation && end.generation === summary.generation };
+          },
         };
         if (summary.ran) {
           console.log(`[scheduled] Report catch-up: found=${summary.found} handled=${summary.handled} complete=${summary.complete}`);

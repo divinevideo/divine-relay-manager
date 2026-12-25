@@ -1,6 +1,6 @@
 // One aggregate snapshot per scheduled pass. GETs never scan reports, contact
 // external systems, initialize tables, or mark anything reviewed.
-import { MAX_SNAPSHOT_AGE, publicBrief, readSnapshot, todayKeys, type Snapshot, type Brief, type Today } from '../../shared/today';
+import { MAX_SNAPSHOT_AGE, publicBrief, readSnapshot, todayKeys, type Snapshot, type Brief, type Today, type WatcherState } from '../../shared/today';
 import { readObligations } from './today-obligations';
 import { readTodayReports } from './today-reports';
 import { tickTodayAlerts, alertsForSnapshot } from './today-alerts';
@@ -16,6 +16,7 @@ export type WatcherCheck = {
   status?: { running: boolean; connected: boolean; deliberatelyStoppedAt?: number | null };
   quarantine?: unknown;
   caughtUp?: boolean;
+  confirm?: () => Promise<{ status: NonNullable<WatcherCheck['status']>; same: boolean }>;
 };
 
 function destinations(env: TodayEnv) {
@@ -27,17 +28,26 @@ function destinations(env: TodayEnv) {
 export async function collectToday(env: TodayEnv, check: WatcherCheck | null, checkedAt: number, readAt = Date.now()): Promise<void> {
   const db = env.DB;
   if (!db) return;
-  const status = check?.status;
-  const watcher = !status ? 'unknown' : status.deliberatelyStoppedAt != null ? 'stopped'
+  const state = (status: WatcherCheck['status']): WatcherState => !status ? 'unknown'
+    : status.deliberatelyStoppedAt != null ? 'stopped'
     : status.running && status.connected ? 'connected' : 'disconnected';
+  let watcher = state(check?.status);
   // A recent heartbeat can precede a completed restart catch-up. An
   // incomplete inventory must never clear an existing report incident.
   // Keep the earliest observation for ordering and freshness. The
   // heartbeat and deadlines need the actual read clock after catch-up.
-  const [obligations, reports] = await Promise.all([
+  const [obligations, candidates] = await Promise.all([
     readObligations(db, readAt),
     watcher === 'connected' && check?.caughtUp === true ? readTodayReports(env, readAt) : null,
   ]);
+  // A stop or reconnect between catch-up and the D1 read invalidates
+  // report coverage. Never let those counts close an existing incident.
+  let reports = null;
+  if (candidates) {
+    const end = await check?.confirm?.().catch(() => null);
+    watcher = state(end?.status);
+    if (end?.same && watcher === 'connected') reports = candidates;
+  }
   const snapshot = readSnapshot({ checkedAt, watcher, metrics: { ...obligations, ...reports, quarantine: check?.quarantine } });
   if (!snapshot) return;
   await db.prepare('CREATE TABLE IF NOT EXISTS today_snapshot (singleton INTEGER PRIMARY KEY CHECK(singleton=1), checked_at INTEGER NOT NULL, payload TEXT NOT NULL, alerts_ready INTEGER NOT NULL DEFAULT 0)').run();

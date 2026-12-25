@@ -1244,8 +1244,12 @@ describe('catch-up when the listener connects', () => {
     await settle(w.pending);
     await w.watcher.alarm();
     expect(await readHeartbeat()).toBeGreaterThan(stale);
-    expect(await (await w.post('/internal/report-catchup')).json()).toMatchObject({ complete: true, intakeReady: true });
+    const pass = await (await w.post('/internal/report-catchup')).json() as { generation: string };
+    expect(pass).toMatchObject({ complete: true, intakeReady: true, generation: expect.any(String) });
+    const coverage = async () => (await w.watcher.fetch(new Request('https://do/internal/report-coverage'))).json();
+    expect(await coverage()).toMatchObject({ generation: pass.generation });
     await w.post('/stop');
+    expect(await coverage()).toMatchObject({ generation: null, status: { running: false } });
   });
 
   it('an EOSE on a replaced socket does not let the new socket stamp the heartbeat', async () => {
