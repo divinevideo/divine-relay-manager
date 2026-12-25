@@ -740,6 +740,14 @@ describe("under-16 reports and the account's age-review decision", () => {
     expect(reportHandlingStatus(postReport(150), ctx)).toBe('new');
   });
 
+  // A decision or reopen row written with an upper-case pubkey still matches
+  // the author the queue knows, which reportHandling compares in lower case.
+  it('matches decision and reopen rows to the account whatever their case', () => {
+    expect(reportHandlingStatus(postReport(150), ctxFrom([row('age_review_restricted', 200, 'pubkey', AUTHOR.toUpperCase())]))).toBe('handled');
+    const reopened = ctxFrom([row('age_review_restricted', 200), row(REOPENED_ACTION, 300, 'pubkey', AUTHOR.toUpperCase())]);
+    expect(reportHandlingStatus(postReport(150), reopened)).toBe('new');
+  });
+
   it('counts a decision made after a reopen', () => {
     const ctx = ctxFrom([row(REOPENED_ACTION, 100), row('age_review_denied', 200)]);
     expect(reportHandlingStatus(postReport(150), ctx)).toBe('handled');

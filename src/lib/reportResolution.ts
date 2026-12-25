@@ -407,7 +407,8 @@ export interface DatedHandling {
 }
 
 // When a person last decided each account's age-review case (restrict, clear or
-// deny), by the account's pubkey as stored, unix seconds. Only a decision after
+// deny), by the account's pubkey in lower case (reportHandling looks it up so),
+// unix seconds. Only a decision after
 // the account's latest dated reopen counts: a reopen ends what came before it,
 // as it does for every other handling. An undated row predates every dated one,
 // so an undated decision never counts and an undated reopen ends none.
@@ -418,7 +419,8 @@ export function ageReviewDecisionTimes(rows: readonly HandlingRow[]): Map<string
     if (row.target_type !== 'pubkey' || row.at === null) continue;
     const latest = row.action === REOPENED_ACTION ? reopened
       : AGE_REVIEW_DECISION_ACTIONS.includes(row.action) ? decided : null;
-    if (latest) latest.set(row.target_id, Math.max(latest.get(row.target_id) ?? -Infinity, row.at));
+    const pubkey = row.target_id.toLowerCase();
+    if (latest) latest.set(pubkey, Math.max(latest.get(pubkey) ?? -Infinity, row.at));
   }
   for (const [pubkey, at] of decided) {
     if (at <= (reopened.get(pubkey) ?? -Infinity)) decided.delete(pubkey);
