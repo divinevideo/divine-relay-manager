@@ -1131,15 +1131,22 @@ export async function handleUpdateAgeReviewCase(
   const restarted = undoAppeal && undoRestartsResponse(existing)
     && updated?.state === existing.state && updated.deadline_at === responseDeadline && !updated.clock_paused;
   if ((enteredRestrictedState || restarted) && sendRestrictionNotice) {
-    const subject = updated ?? existing;
     try {
-      // While the clock is paused the stored deadline is enforced by nothing (the
-      // deadline job skips paused cases), so the message names no date.
-      const deadline = subject.clock_paused ? null : subject.deadline_at;
-      const sent = await sendRestrictionNotice(existing.pubkey,
-        ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline, !!subject.appeal_deadline_at));
-      notice = sent ? 'ok' : 'failed';
-      if (!sent) console.error('[age-review] Restriction message was not confirmed as sent');
+      // Enforcement can outlast an appeal or undo. An undo restoring the
+      // deadline sends its own notice. Never follow it with the older one.
+      const subject = await env.DB.prepare('SELECT * FROM age_review_cases WHERE id = ?')
+        .bind(caseId).first<AgeReviewCase>();
+      const superseded = enteredRestrictedState && (existing.appeal_deadline_at || updated?.appeal_deadline_at)
+        && !subject?.appeal_deadline_at && !subject?.clock_paused;
+      if (subject && isAccountRestrictedAgeReviewState(subject.state) && !superseded
+        && (!restarted || (!subject.clock_paused && subject.deadline_at === responseDeadline))) {
+        const deadline = subject.clock_paused ? null : subject.deadline_at;
+        const sent = await sendRestrictionNotice(existing.pubkey,
+          ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline, !!subject.appeal_deadline_at));
+        notice = sent ? 'ok' : 'failed';
+        if (!sent) console.error('[age-review] Restriction message was not confirmed as sent');
+      }
+      updated = subject;
     } catch (error) {
       notice = 'failed';
       console.error('[age-review] Restriction message failed:', error);

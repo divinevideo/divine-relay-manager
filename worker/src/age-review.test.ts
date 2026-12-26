@@ -4832,6 +4832,7 @@ describe('restricting a case', () => {
   // A database holding one case that records each statement's SQL and binds,
   // so a test can read what the transition's compare-and-swap wrote.
   function recordingDb(reviewCase: AgeReviewCase, failRun: (sql: string) => boolean = () => false) {
+    let stored = reviewCase;
     const statements: { sql: string; binds: unknown[] }[] = [];
     const db = {
       prepare: vi.fn().mockImplementation((sql: string) => ({
@@ -4839,10 +4840,15 @@ describe('restricting a case', () => {
           statements.push({ sql, binds });
           return {
             all: vi.fn().mockResolvedValue({ results: [reviewCase] }),
-            first: vi.fn().mockResolvedValue(sql.includes('WHERE id = ?') ? reviewCase : null),
+            first: vi.fn().mockResolvedValue(sql.includes('WHERE id = ?') ? stored : null),
             run: failRun(sql)
               ? vi.fn().mockRejectedValue(new Error('D1 write failed'))
-              : vi.fn().mockResolvedValue({ meta: { changes: 1 } }),
+              : vi.fn(async () => {
+                if (sql.startsWith('UPDATE age_review_cases SET state = ?')) {
+                  stored = { ...stored, state: binds[0] as AgeReviewCase['state'] };
+                }
+                return { meta: { changes: 1 } };
+              }),
           };
         }),
       })),

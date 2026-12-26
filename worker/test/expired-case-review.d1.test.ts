@@ -309,6 +309,26 @@ describe('age review agent', () => {
     expect((await second()).status).toBe(results[1].status);
   });
 
+  it.each(['mark', 'undo'])('checks for %s during restriction before sending the notice', async action => {
+    await insert('a', 'under_13', { state: 'open_reported' });
+    if (action === 'undo') await mark();
+    const notify = vi.fn(async () => true);
+    const change = (body: object) => handleUpdateAgeReviewCase(new Request('https://api.test/case', {
+      method: 'PATCH', body: JSON.stringify(body),
+    }), 'a', env, {}, undefined, notify);
+    let interveningStatus;
+    vi.mocked(runBulkModeration).mockImplementationOnce(async () => {
+      interveningStatus = (action === 'undo' ? await change({ undo_appeal: true, expected_version: 4 }) : await mark()).status;
+      return { success: true, eventsProcessed: 0, mediaProcessed: 0, mediaSkipped: 0, failures: [], notes: [] };
+    });
+    await change({ state: 'restricted_pending_support_email' });
+    expect(interveningStatus).toBe(200);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      note: expect.stringContaining(action === 'undo' ? 'contact Divine support' : 'received your appeal'),
+    }));
+  });
+
   it('puts the appeal deadline on a new internal restriction ticket', async () => {
     await insert('a', 'under_13', { state: 'open_reported' });
     await mark();
