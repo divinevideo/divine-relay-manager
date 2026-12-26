@@ -14,6 +14,7 @@ import {
   AGE_REVIEW_DECISION_ACTION,
   AGE_REVIEW_SUPPORT_EMAIL,
   DEADLINE_DAYS,
+  appealOwnsPause,
   undoRestartsResponse,
   defaultResolutionForBand,
   CLEAR_RESOLUTIONS,
@@ -634,8 +635,8 @@ export async function handleUpdateAgeReviewCase(
     return json({ success: false, error: 'The response clock is paused during an appeal' }, 409, corsHeaders);
   }
   if (undoAppeal) {
-    updates.push('appeal_deadline_at = NULL', 'appeal_owns_pause = 0', 'last_alerted_at = NULL');
-    if (existing.appeal_owns_pause) {
+    updates.push('appeal_deadline_at = NULL', 'appeal_pause_from = NULL', 'last_alerted_at = NULL', 'alert_claimed_at = NULL');
+    if (appealOwnsPause(existing)) {
       updates.push('clock_paused = 0', 'clock_paused_at = NULL', 'remaining_days_when_paused = NULL');
       if (existing.remaining_days_when_paused != null) {
         responseDeadline = new Date(Date.now() + existing.remaining_days_when_paused * 86400000).toISOString();
@@ -667,11 +668,11 @@ export async function handleUpdateAgeReviewCase(
     if (
       isAccountRestrictedAgeReviewState(body.state as AgeReviewState)
       && !isAccountRestrictedAgeReviewState(existing.state as AgeReviewState)
-      && (!existing.clock_paused || existing.appeal_owns_pause)
+      && (!existing.clock_paused || appealOwnsPause(existing))
     ) {
       responseDeadline = new Date(Date.now() + DEADLINE_DAYS * 24 * 60 * 60 * 1000).toISOString();
       // An appeal received before restriction freezes the new full window.
-      if (existing.appeal_owns_pause) {
+      if (appealOwnsPause(existing)) {
         updates.push('remaining_days_when_paused = ?');
         binds.push(DEADLINE_DAYS);
       }
@@ -682,7 +683,7 @@ export async function handleUpdateAgeReviewCase(
         if (body.expected_version === undefined || body.expected_appeal_deadline_at !== existing.appeal_deadline_at) {
           return json({ success: false, error: 'Reload and review the appeal before deciding' }, 409, corsHeaders);
         }
-        updates.push('appeal_deadline_at = NULL', 'appeal_owns_pause = 0');
+        updates.push('appeal_deadline_at = NULL', 'appeal_pause_from = NULL');
       }
       updates.push("closed_at = COALESCE(closed_at, datetime('now'))", 'claim_link_url = NULL');
     }
@@ -1760,7 +1761,7 @@ export async function handleParentContact(
       result = await env.DB.prepare(`
         UPDATE age_review_cases
         SET parent_contact_email = ?,
-            state = 'restricted_pending_support_email', appeal_owns_pause = 0,
+            state = 'restricted_pending_support_email', appeal_pause_from = NULL,
             updated_at = datetime('now'), version = version + 1
         WHERE id = ? AND version = ?
       `).bind(body.email, caseId, current.version).run();
@@ -2233,7 +2234,7 @@ export async function handleParentConsent(
       : deadline ? Math.max(0, (deadline.getTime() - now.getTime()) / (24 * 60 * 60 * 1000)) : DEADLINE_DAYS;
     const result = await env.DB.prepare(`
       UPDATE age_review_cases SET parent_contact_email = ?, state = 'submitted_for_review',
-        clock_paused = 1, clock_paused_at = ?, remaining_days_when_paused = ?, appeal_owns_pause = 0,
+        clock_paused = 1, clock_paused_at = ?, remaining_days_when_paused = ?, appeal_pause_from = NULL,
         updated_at = datetime('now'), version = version + 1
       WHERE id = ? AND pubkey = ? AND version = ?
         AND EXISTS (SELECT 1 FROM age_review_parent_consent_submissions
@@ -3111,7 +3112,7 @@ export async function handleAgeReviewReplyWebhook(
     const result = await env.DB.prepare(`
       UPDATE age_review_cases
       SET state = 'submitted_for_review',
-          clock_paused = 1, appeal_owns_pause = 0,
+          clock_paused = 1, appeal_pause_from = NULL,
           clock_paused_at = ?,
           remaining_days_when_paused = ?,
           updated_at = datetime('now'),
@@ -3517,10 +3518,10 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
   // window and out of the auto-close set -- so alert (throttled to 12h) to keep a
   // human in the loop.
   if (!env.SLACK_WEBHOOK_URL) return;
-  // Claim before delivery so overlapping ticks and unrelated edits cannot
-  // duplicate the alert. A new appeal or undo resets last_alerted_at.
+  // Lease for a single tick. Only confirmed delivery starts the 12-hour
+  // throttle. Another tick can retry if this one stops before dispatch.
   const expiredNeedsAction = await env.DB.prepare(`
-    UPDATE age_review_cases SET last_alerted_at = datetime('now')
+    UPDATE age_review_cases SET alert_claimed_at = datetime('now')
     WHERE state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')})
       AND (
         datetime(appeal_deadline_at) <= datetime('now')
@@ -3529,16 +3530,18 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
           AND datetime(deadline_at) < datetime('now'))
       )
       AND (last_alerted_at IS NULL OR last_alerted_at < datetime('now', '-12 hours'))
+      AND (alert_claimed_at IS NULL OR alert_claimed_at <= datetime('now', '-5 minutes'))
     RETURNING *
-  `).bind(...TERMINAL_STATES, ...ACCOUNT_RESTRICTED_AGE_REVIEW_STATES).all<AgeReviewCase>();
+  `).bind(...TERMINAL_STATES, ...ACCOUNT_RESTRICTED_AGE_REVIEW_STATES).all<AgeReviewCase & { alert_claimed_at: string }>();
 
   const claimed = expiredNeedsAction.results;
-  if (claimed.length && !await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired_needs_action', claimed)) {
-    for (const row of claimed) {
-      await env.DB.prepare(`UPDATE age_review_cases SET last_alerted_at = NULL
-        WHERE id = ? AND last_alerted_at = ? AND appeal_deadline_at IS ?`)
-        .bind(row.id, row.last_alerted_at, row.appeal_deadline_at).run();
-    }
+  if (!claimed.length) return;
+  const sent = await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired_needs_action', claimed);
+  for (const row of claimed) {
+    await env.DB.prepare(`UPDATE age_review_cases SET alert_claimed_at = NULL,
+      last_alerted_at = CASE WHEN ? THEN datetime('now') ELSE last_alerted_at END
+      WHERE id = ? AND alert_claimed_at = ? AND appeal_deadline_at IS ?`)
+      .bind(sent ? 1 : 0, row.id, row.alert_claimed_at, row.appeal_deadline_at).run();
   }
 }
 

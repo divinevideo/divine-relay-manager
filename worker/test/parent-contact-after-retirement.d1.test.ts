@@ -77,7 +77,7 @@ describe('a 16+ claim through parent-contact on a claimed 16+ case', () => {
   it('keeps the contact pause when a moderator undoes an earlier appeal', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}'));
     const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
-    await DB.prepare(`UPDATE age_review_cases SET clock_paused = 1, appeal_owns_pause = 1,
+    await DB.prepare(`UPDATE age_review_cases SET clock_paused = 1, appeal_pause_from = state,
       remaining_days_when_paused = 4, appeal_deadline_at = datetime('now', '+2 days')`).run();
     expect((await contact(id)).status).toBe(200);
     const undo = new Request('https://api.test/case', { method: 'PATCH',

@@ -135,7 +135,7 @@ describe('AgeReviewDetail', () => {
   it('warns when the corrected notice after undo fails', async () => {
     updateAgeReviewCase.mockResolvedValueOnce({ success: true, enforcement: { notice: 'failed' } });
     renderDetail(makeCase({ state: 'restricted_pending_user_response', clock_paused: 1,
-      appeal_owns_pause: 1, remaining_days_when_paused: 15, appeal_deadline_at: '2026-01-01T00:00:00Z' }));
+      appeal_pause_from: 'restricted_pending_user_response', remaining_days_when_paused: 15, appeal_deadline_at: '2026-01-01T00:00:00Z' }));
     fireEvent.click(screen.getByRole('button', { name: 'Undo appeal' }));
     expect(await screen.findByText(/send the updated deadline/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Confirm undo' }));

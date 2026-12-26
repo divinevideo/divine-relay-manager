@@ -51,6 +51,7 @@ import {
   AGE_BANDS,
   TERMINAL_STATES,
   moderatorDaysRemaining,
+  appealOwnsPause,
   undoRestartsResponse,
   restrictionStateForBand,
   type AgeReviewCase,
@@ -570,7 +571,7 @@ export function AgeReviewDetail({ caseData: c }: Props) {
                     title="Undo this appeal?"
                     summary={undoRestartsResponse(c)
                       ? "The response clock will resume. We’ll send the updated deadline to the person."
-                      : c.appeal_owns_pause
+                      : appealOwnsPause(c)
                         ? "The response clock will resume. If time has run out, an under-13 case may be closed and deleted on the next check."
                         : "The separate pause on the response clock will stay in place."}
                     confirmLabel="Confirm undo"

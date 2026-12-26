@@ -104,7 +104,7 @@ export async function handleAgeReviewAgent(
   const remaining = deadline ? Math.max(0, (Date.parse(deadline) - now.getTime()) / DAY) : null;
   const update = db.prepare(`
     UPDATE age_review_cases SET appeal_deadline_at = ?, last_alerted_at = NULL,
-      appeal_owns_pause = CASE WHEN clock_paused = 1 THEN 0 ELSE 1 END,
+      alert_claimed_at = NULL, appeal_pause_from = CASE WHEN clock_paused = 0 THEN state END,
       clock_paused_at = CASE WHEN clock_paused = 1 THEN clock_paused_at ELSE ? END,
       remaining_days_when_paused = CASE WHEN clock_paused = 1 THEN remaining_days_when_paused ELSE ? END,
       clock_paused = 1, updated_at = datetime('now'), version = version + 1

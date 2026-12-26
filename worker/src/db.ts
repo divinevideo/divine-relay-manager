@@ -197,7 +197,8 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     `closed_at TEXT`,
     `redacted_at TEXT`,
     `appeal_deadline_at TEXT`,
-    `appeal_owns_pause INTEGER NOT NULL DEFAULT 0`,
+    `appeal_pause_from TEXT`,
+    `alert_claimed_at TEXT`,
     `clear_resolution TEXT CHECK (clear_resolution IN ('approved_minor', 'not_minor'))`,
   ]) {
     try {
@@ -243,14 +244,9 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   await db.prepare(`CREATE TRIGGER IF NOT EXISTS guard_open_age_appeal BEFORE UPDATE OF state, clock_paused ON age_review_cases
     WHEN NEW.appeal_deadline_at IS NOT NULL AND (
       NEW.clock_paused IS NOT 1 OR NEW.state IN ('cleared', 'denied_closed')
-      OR (NEW.appeal_owns_pause = 1 AND NEW.state GLOB 'restricted_*' AND OLD.state NOT GLOB 'restricted_*'
+      OR (NEW.appeal_pause_from IS NOT NULL AND NEW.state GLOB 'restricted_*' AND OLD.state NOT GLOB 'restricted_*'
         AND NEW.remaining_days_when_paused IS NOT 15))
     BEGIN SELECT RAISE(ABORT, 'open appeal requires a paused active case'); END`).run();
-  await db.prepare(`CREATE TRIGGER IF NOT EXISTS keep_age_contact_pause AFTER UPDATE OF parent_contact_email, clock_paused_at ON age_review_cases
-    WHEN OLD.appeal_deadline_at IS NOT NULL AND NEW.appeal_owns_pause = 1
-      AND (NEW.state = 'submitted_for_review'
-        OR (NEW.state = 'restricted_pending_support_email' AND NEW.parent_contact_email IS NOT NULL))
-    BEGIN UPDATE age_review_cases SET appeal_owns_pause = 0 WHERE id = NEW.id; END`).run();
   await db.prepare(`CREATE TRIGGER IF NOT EXISTS redact_age_review_activity AFTER UPDATE OF redacted_at ON age_review_cases
     WHEN NEW.redacted_at IS NOT NULL
     BEGIN DELETE FROM age_review_activity WHERE case_id = NEW.id; END`).run();

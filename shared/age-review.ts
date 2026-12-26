@@ -271,10 +271,19 @@ export function moderatorDaysRemaining(c: AgeReviewCase, now = Date.now()): numb
     : getDaysRemaining(c);
 }
 
+// An older Worker can take parent contact during rollback without knowing
+// about appeals. Recognize that pause without a second write to its case.
+export function appealOwnsPause(c: AgeReviewCase): boolean {
+  if (!c.appeal_pause_from) return false;
+  if (c.state === c.appeal_pause_from) return true;
+  return c.state !== 'submitted_for_review'
+    && !(c.state === 'restricted_pending_support_email' && c.parent_contact_email);
+}
+
 // Undo can give a restricted person a new date to act by. A separate pause
 // or an already exhausted window does not start a new response period.
 export function undoRestartsResponse(c: AgeReviewCase): boolean {
-  return !!c.appeal_owns_pause && isAccountRestrictedAgeReviewState(c.state)
+  return appealOwnsPause(c) && isAccountRestrictedAgeReviewState(c.state)
     && (c.remaining_days_when_paused ?? 0) > 0;
 }
 
@@ -289,7 +298,7 @@ export interface AgeReviewCase {
   parent_contact_email: string | null;
   deadline_at: string | null;
   appeal_deadline_at?: string | null;
-  appeal_owns_pause?: number;
+  appeal_pause_from?: AgeReviewState | null;
   clock_paused: number;
   clock_paused_at: string | null;
   remaining_days_when_paused: number | null;

@@ -78,7 +78,7 @@ it.each(['undo', 'cleared', 'denied_closed'])('publishes opaque open, overdue an
   const overdue = JSON.parse(String(calls[1].body));
   expect(overdue).toMatchObject({ key: first.key, tier: 'interrupt_now', status: 'open' });
   expect(overdue.observed_at > first.observed_at).toBe(true);
-  await DB.prepare('UPDATE age_review_cases SET state = ?, appeal_deadline_at = NULL, appeal_owns_pause = 0')
+  await DB.prepare('UPDATE age_review_cases SET state = ?, appeal_deadline_at = NULL, appeal_pause_from = NULL')
     .bind(state === 'undo' ? 'open_reported' : state).run();
   await flush();
   const closed = JSON.parse(String(calls[2].body));
@@ -103,7 +103,7 @@ it('a delayed ack cannot remove an undo or a new appeal', async () => {
   await start();
   vi.mocked(fetch).mockResolvedValueOnce(Response.json({ enabled: true })).mockImplementationOnce(async (_, init) => {
     calls.push(init!);
-    await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = NULL, appeal_owns_pause = 0").run();
+    await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = NULL, appeal_pause_from = NULL").run();
     await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = '2099-01-01T00:00:00.000Z'").run();
     return new Response(null, { status: 204 });
   });

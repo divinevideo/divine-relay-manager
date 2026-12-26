@@ -479,8 +479,9 @@ describe('appeal deadlines', () => {
     await insert('a', 'age_16_plus_claimed');
     await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '+4 days')").run();
     await mark();
-    await DB.prepare(`UPDATE age_review_cases SET parent_contact_email = 'parent@example.com',
+    const saved = await DB.prepare(`UPDATE age_review_cases SET parent_contact_email = 'parent@example.com',
       state = 'restricted_pending_support_email', version = version + 1 WHERE id = 'a'`).run();
+    expect(saved.meta.changes).toBe(1); // Older contact handlers check this before outreach.
     const notify = vi.fn(async () => true);
     await handleUpdateAgeReviewCase(new Request('https://api.test/case', { method: 'PATCH',
       body: JSON.stringify({ undo_appeal: true, expected_version: 4 }),
@@ -539,6 +540,17 @@ describe('appeal deadlines', () => {
     expect(banPubkey).not.toHaveBeenCalled();
     expect(banUser).not.toHaveBeenCalled();
     expect(runBulkModeration).not.toHaveBeenCalled();
+  });
+
+  it('retries a past-due alert after a tick stops before delivery', async () => {
+    await insert('a', 'under_13');
+    await mark();
+    const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
+    await DB.prepare(`UPDATE age_review_cases SET appeal_deadline_at = datetime('now', '-1 day'),
+      alert_claimed_at = datetime('now', '-6 minutes')`).run();
+    await checkAgeReviewDeadlines({ ...env, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
+    expect(slack).toHaveBeenCalledTimes(1);
+    expect((await row('a'))!.last_alerted_at).not.toBeNull();
   });
 
   it.each(['overlap', 'edit', 'retry'])('claims only one past-due alert during %s', async scenario => {

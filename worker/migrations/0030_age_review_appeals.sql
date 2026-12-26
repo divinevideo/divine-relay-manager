@@ -1,7 +1,8 @@
 -- Keep in sync with ensureSchema in src/db.ts. A non-null deadline marks an
 -- open appeal. Undo resumes only a clock that the appeal itself paused.
 ALTER TABLE age_review_cases ADD COLUMN appeal_deadline_at TEXT;
-ALTER TABLE age_review_cases ADD COLUMN appeal_owns_pause INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE age_review_cases ADD COLUMN appeal_pause_from TEXT;
+ALTER TABLE age_review_cases ADD COLUMN alert_claimed_at TEXT;
 CREATE TABLE IF NOT EXISTS age_review_activity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     case_id TEXT NOT NULL REFERENCES age_review_cases(id) ON DELETE CASCADE,
@@ -17,14 +18,9 @@ CREATE INDEX IF NOT EXISTS idx_age_review_activity_case ON age_review_activity(c
 CREATE TRIGGER IF NOT EXISTS guard_open_age_appeal BEFORE UPDATE OF state, clock_paused ON age_review_cases
     WHEN NEW.appeal_deadline_at IS NOT NULL AND (
       NEW.clock_paused IS NOT 1 OR NEW.state IN ('cleared', 'denied_closed')
-      OR (NEW.appeal_owns_pause = 1 AND NEW.state GLOB 'restricted_*' AND OLD.state NOT GLOB 'restricted_*'
+      OR (NEW.appeal_pause_from IS NOT NULL AND NEW.state GLOB 'restricted_*' AND OLD.state NOT GLOB 'restricted_*'
         AND NEW.remaining_days_when_paused IS NOT 15))
     BEGIN SELECT RAISE(ABORT, 'open appeal requires a paused active case'); END;
-CREATE TRIGGER IF NOT EXISTS keep_age_contact_pause AFTER UPDATE OF parent_contact_email, clock_paused_at ON age_review_cases
-    WHEN OLD.appeal_deadline_at IS NOT NULL AND NEW.appeal_owns_pause = 1
-      AND (NEW.state = 'submitted_for_review'
-        OR (NEW.state = 'restricted_pending_support_email' AND NEW.parent_contact_email IS NOT NULL))
-    BEGIN UPDATE age_review_cases SET appeal_owns_pause = 0 WHERE id = NEW.id; END;
 CREATE TRIGGER IF NOT EXISTS redact_age_review_activity AFTER UPDATE OF redacted_at ON age_review_cases
     WHEN NEW.redacted_at IS NOT NULL
     BEGIN DELETE FROM age_review_activity WHERE case_id = NEW.id; END;
