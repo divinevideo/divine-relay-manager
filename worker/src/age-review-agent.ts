@@ -83,12 +83,21 @@ export async function handleAgeReviewAgent(
   }
 
   if (!only('case_id', 'source_link') || !validSource(link)) return invalid();
-  if (current.appeal_deadline_at) return Response.json({ success: true, case: current });
+  // A different message is not a retry. Never acknowledge a link we didn't
+  // record, including when two messages race to open the same appeal.
+  const replay = async () => {
+    const open = await db.prepare(`SELECT ${FIELDS} FROM age_review_cases
+      WHERE id = ? AND appeal_deadline_at IS NOT NULL AND
+        (SELECT content FROM age_review_activity WHERE case_id = ? AND kind = 'appealed'
+         ORDER BY id DESC LIMIT 1) = ?`).bind(id, id, link).first();
+    return open ? Response.json({ success: true, case: open }) : changed();
+  };
+  if (current.appeal_deadline_at) return replay();
   // Use the message permalink as the idempotency key across moderator undo.
   // The version check below still fences an undo concurrent with this read.
   const seen = await db.prepare(`SELECT 1 FROM age_review_activity
     WHERE case_id = ? AND kind = 'appealed' AND content = ? LIMIT 1`).bind(id, link).first();
-  if (seen) return fail(409, 'A moderator already undid this appeal');
+  if (seen) return replay();
   const deadline = toUtcIso(current.deadline_at);
   const remaining = deadline ? Math.max(0, (Date.parse(deadline) - now.getTime()) / DAY) : null;
   const update = db.prepare(`
@@ -101,7 +110,5 @@ export async function handleAgeReviewAgent(
   `).bind(new Date(now.getTime() + APPEAL_DAYS * DAY).toISOString(), now.toISOString(), remaining,
     id, current.version, ...TERMINAL_STATES);
   await db.batch([activity('appealed', link), update]);
-  // A concurrent mark is a success too. Never retry over a moderator's decision.
-  const landed = await read();
-  return landed?.appeal_deadline_at ? Response.json({ success: true, case: landed }) : changed();
+  return replay();
 }

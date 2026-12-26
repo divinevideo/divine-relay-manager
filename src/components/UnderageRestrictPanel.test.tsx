@@ -154,6 +154,16 @@ describe('UnderageRestrictPanel', () => {
     await waitFor(() => expect(onRestricted).toHaveBeenCalledOnce());
   });
 
+  it('shows who must act on an overdue appeal instead of counting frozen days', async () => {
+    api.getActiveAgeReviewCase.mockResolvedValue({ success: true, case: makeCase({
+      state: 'restricted_pending_support_email', clock_paused: 1, remaining_days_when_paused: 4,
+      appeal_deadline_at: '2020-01-01T00:00:00Z',
+    }) });
+    renderPanel();
+    expect(await screen.findByText(/Appeal overdue.*moderator/)).toBeInTheDocument();
+    expect(screen.queryByText(/waiting for the person|4 days left/)).not.toBeInTheDocument();
+  });
+
   it('shows a restricted case as waiting for the person, with the days left', async () => {
     api.getActiveAgeReviewCase.mockResolvedValue({
       success: true,

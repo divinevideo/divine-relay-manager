@@ -274,9 +274,45 @@ describe('age review agent', () => {
     expect(await row('a')).toMatchObject({ appeal_deadline_at: null, version: 4 });
     const next = await request(prefix + 'mark_appealed', 'POST', { case_id: 'a', source_link: source + '#reply-2' });
     expect(next.status).toBe(200);
-    expect([200, 207]).toContain((await patch('a', { state: 'cleared', resolution: 'not_minor', expected_version: 5 })).status);
+    const decision = { state: 'cleared', resolution: 'not_minor', expected_version: 5 };
+    expect((await patch('a', decision)).status).toBe(409);
+    expect([200, 207]).toContain((await patch('a', { ...decision, expected_appeal_deadline_at: (await row('a'))!.appeal_deadline_at })).status);
     expect(await row('a')).toMatchObject({ state: 'cleared', appeal_deadline_at: null });
     expect((await mark()).status).toBe(409);
+  });
+
+  it('does not accept a decision from a client that cannot acknowledge the appeal', async () => {
+    await insert('a', 'under_13');
+    await mark();
+    expect((await patch('a', { state: 'denied_closed', expected_version: 3 })).status).toBe(409);
+    expect(banPubkey).not.toHaveBeenCalled();
+    expect(runBulkModeration).not.toHaveBeenCalled();
+  });
+
+  it('acknowledges only the recorded permalink for sequential and concurrent deliveries', async () => {
+    await insert('a', 'under_13');
+    const second = () => request(prefix + 'mark_appealed', 'POST', { case_id: 'a', source_link: source + '#other' });
+    const results = await Promise.all([mark(), second()]);
+    expect(results.map(r => r.status).sort()).toEqual([200, 409]);
+    expect(await history()).toHaveLength(1);
+    expect((await mark()).status).toBe(results[0].status);
+    expect((await second()).status).toBe(results[1].status);
+  });
+
+  it('puts the appeal deadline on a new internal restriction ticket', async () => {
+    await insert('a', 'under_13', { state: 'open_reported' });
+    await mark();
+    const due = (await row('a'))!.appeal_deadline_at!.split('T')[0];
+    const send = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ticket: { id: 42 } }));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await handleUpdateAgeReviewCase(new Request('https://api.test/case', { method: 'PATCH',
+      body: JSON.stringify({ state: 'restricted_pending_support_email', expected_version: 3 }),
+    }), 'a', { ...env, ZENDESK_SUBDOMAIN: 'test', ZENDESK_EMAIL: 'agent@example.com', ZENDESK_API_TOKEN: 'test',
+      ZENDESK_FIELD_AGE_REVIEW_DEADLINE: '123' }, {}, undefined);
+    const ticket = JSON.parse(String(send.mock.calls[0][1]?.body)).ticket;
+    expect(ticket.comment.body).toContain('Appeal deadline ' + due);
+    expect(ticket.custom_fields).toContainEqual({ id: 123, value: due });
+    expect(await row('a')).toMatchObject({ clock_paused: 1, remaining_days_when_paused: 15 });
   });
 
   it('returns only matching active case metadata and stores inert notes separately', async () => {

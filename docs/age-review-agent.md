@@ -23,7 +23,8 @@ Send JSON by POST to `/api/internal/age-review/<tool>` with
 | `add_case_note` | `{"case_id":"case-1","text":"Support received a reply."}` | Saves a plain text note of up to 2,000 characters. A retry adds another note. |
 
 Use a stable HTTPS permalink unique to the source message, without credentials
-or signed access parameters. Replaying that exact link after a moderator's
+or signed access parameters. A different link while an appeal is open gets
+409 and needs a person to review it. Replaying the original link after a moderator's
 undo returns 409. A new message needs its own permalink. The Worker never
 fetches it. Keep private message contents and personal details out of notes.
 Activity is visible to moderators and follows case redaction and deletion.

@@ -103,7 +103,7 @@ async function convergeAfterProjection(
  */
 type AgeReviewCaseIdentity = Pick<
   Partial<AgeReviewCase>,
-  'account_name' | 'account_nip05' | 'account_vine_username'
+  'account_name' | 'account_nip05' | 'account_vine_username' | 'appeal_deadline_at'
 >;
 
 export interface AgeReviewEnv extends BulkModerateEnv, KeycastEnv, ConsentVideoEnv {
@@ -658,8 +658,9 @@ export async function handleUpdateAgeReviewCase(
     }
     if (TERMINAL_STATES.includes(body.state as AgeReviewState)) {
       if (existing.appeal_deadline_at) {
-        if (body.expected_version === undefined) {
-          return json({ success: false, error: 'Reload the appealed case before deciding' }, 409, corsHeaders);
+        // An older tab can poll the latest version without displaying appeals.
+        if (body.expected_version === undefined || body.expected_appeal_deadline_at !== existing.appeal_deadline_at) {
+          return json({ success: false, error: 'Reload and review the appeal before deciding' }, 409, corsHeaders);
         }
         updates.push('appeal_deadline_at = NULL', 'appeal_owns_pause = 0');
       }
@@ -863,7 +864,7 @@ export async function handleUpdateAgeReviewCase(
         caseId,
         existing.pubkey,
         (updated?.suspected_age_band ?? existing.suspected_age_band) as AgeBand,
-        updated?.deadline_at ?? existing.deadline_at,
+        (updated ?? existing).appeal_deadline_at ?? (updated ?? existing).deadline_at,
         env,
         updated ?? existing,
       );
@@ -1802,7 +1803,7 @@ export async function handleParentContact(
     }
   } else {
     try {
-      await createAgeReviewTicket(caseId, body.email, written.suspected_age_band as AgeBand, written.deadline_at, env, written);
+      await createAgeReviewTicket(caseId, body.email, written.suspected_age_band as AgeBand, written.appeal_deadline_at ?? written.deadline_at, env, written);
     } catch (error) {
       console.error('[age-review] Failed to create Zendesk ticket:', error);
     }
@@ -2753,6 +2754,7 @@ async function attachIdentityToParentContact(args: {
         accountNip05: identity.account_nip05,
         accountVineUsername: identity.account_vine_username,
         originTicketId,
+        appeal: !!identity.appeal_deadline_at,
         deadlineAt: deadlineAt ? deadlineAt.split('T')[0] : null,
       }),
       zendesk,
@@ -2805,7 +2807,7 @@ async function updateTicketWithParentContact(
     parentEmail,
     caseId: identity.id ?? '',
     ageBand,
-    deadlineAt: identity.deadline_at ?? null,
+    deadlineAt: identity.appeal_deadline_at ?? identity.deadline_at ?? null,
     originTicketId: ticketId,
     identity,
     zendesk,
@@ -2850,6 +2852,7 @@ async function createAgeReviewInternalTicket(
       accountName: identity.account_name,
       accountNip05: identity.account_nip05,
       accountVineUsername: identity.account_vine_username,
+      appeal: !!identity.appeal_deadline_at,
       deadlineAt: deadlineAt ? deadlineAt.split('T')[0] : null,
     }),
     '',

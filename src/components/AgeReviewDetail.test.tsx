@@ -551,6 +551,15 @@ describe('AgeReviewDetail', () => {
     expect(updateAgeReviewCase).not.toHaveBeenCalled();
   });
 
+  it('acknowledges the displayed appeal in a moderator decision', async () => {
+    const due = '2020-01-01T00:00:00Z';
+    renderDetail(makeCase({ version: 3, clock_paused: 1, appeal_deadline_at: due }));
+    fireEvent.click(screen.getByRole('button', { name: /Deny.*Close/ }));
+    await waitFor(() => expect(updateAgeReviewCase).toHaveBeenCalledWith('case-1', expect.objectContaining({
+      state: 'denied_closed', expected_version: 3, expected_appeal_deadline_at: due,
+    })));
+  });
+
   it('shows Deny & Delete with confirmation when auto-delete is on', async () => {
     getAgeReviewConfig.mockResolvedValue({ auto_delete_on_deny: true });
     renderDetail(makeCase());

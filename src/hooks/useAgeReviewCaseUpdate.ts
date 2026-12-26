@@ -68,7 +68,11 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
     mutationFn: (updates: Record<string, unknown>) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       pendingStateRef.current = updates.state as string | undefined;
-      return act.updateAgeReviewCase(c.id, { ...updates, expected_version: c.version });
+      const deciding = TERMINAL_STATES.includes(updates.state as AgeReviewState);
+      return act.updateAgeReviewCase(c.id, {
+        ...updates, expected_version: c.version,
+        ...(deciding && c.appeal_deadline_at ? { expected_appeal_deadline_at: c.appeal_deadline_at } : {}),
+      });
     },
     // Capture the mutated case's identity at mutate time: onSuccess/onError
     // fire with the LATEST render's closure, so after a mid-flight case

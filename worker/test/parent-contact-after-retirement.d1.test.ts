@@ -5,7 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools';
 import type { AgeReviewCase, ModerationStatusResponse } from '../../shared/age-review';
 import { ensureSchema } from '../src/db';
-import { checkAgeReviewDeadlines, type AgeReviewEnv } from '../src/age-review';
+import { checkAgeReviewDeadlines, handleUpdateAgeReviewCase, type AgeReviewEnv } from '../src/age-review';
 import { partialEnv } from '../src/test-helpers/partial-env';
 import worker from '../src/index';
 
@@ -80,7 +80,10 @@ describe('a 16+ claim through parent-contact on a claimed 16+ case', () => {
     await DB.prepare(`UPDATE age_review_cases SET clock_paused = 1, appeal_owns_pause = 1,
       remaining_days_when_paused = 4, appeal_deadline_at = datetime('now', '+2 days')`).run();
     expect((await contact(id)).status).toBe(200);
-    expect(await row(id)).toMatchObject({ clock_paused: 1, appeal_owns_pause: 0, remaining_days_when_paused: 4 });
+    const undo = new Request('https://api.test/case', { method: 'PATCH',
+      body: JSON.stringify({ undo_appeal: true, expected_version: (await row(id))!.version }) });
+    expect((await handleUpdateAgeReviewCase(undo, id, partialEnv<AgeReviewEnv>({ DB }), {}, undefined)).status).toBe(200);
+    expect(await row(id)).toMatchObject({ clock_paused: 1, appeal_deadline_at: null, remaining_days_when_paused: 4 });
   });
 
   it('is left alone by the deadline cron once paused, while an unpaused expired case goes to a moderator', async () => {

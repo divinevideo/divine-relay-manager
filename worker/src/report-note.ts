@@ -249,6 +249,7 @@ export interface AgeReviewIdentityInput extends AgeReviewIdentityCandidates {
   ageBand: string;
   originTicketId?: number | null;
   deadlineAt?: string | null;
+  appeal?: boolean;
 }
 
 /**
@@ -309,7 +310,8 @@ export function buildAgeReviewIdentityBlock(input: AgeReviewIdentityInput): stri
   if (input.originTicketId) lines.push('', `Origin ticket ${input.originTicketId}`);
   // Always emitted. "No deadline" is a real case state, and an absent line
   // would read as a rendering fault rather than the fact that there is none.
-  lines.push(`Deadline ${sanitizeInline(input.deadlineAt ?? undefined) ?? 'not set'}`);
+  const label = input.appeal ? 'Appeal deadline' : 'Deadline';
+  lines.push(`${label} ${sanitizeInline(input.deadlineAt ?? undefined) ?? 'not set'}`);
 
   return lines.join('\n');
 }
