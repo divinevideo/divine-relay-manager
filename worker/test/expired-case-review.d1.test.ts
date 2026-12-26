@@ -201,11 +201,12 @@ describe('the under-13 expiry Slack alert', () => {
     slack.mock.calls.map(([, init]) => String((init as RequestInit).body))
       .filter(b => b.includes('under-13 age review case(s) expired'));
 
-  it('alerts a moderator once when the expired under-13 close repeatedly fails', async () => {
+  it.each([false, true])('alerts once when the under-13 close repeatedly fails (recent warning: %s)', async warned => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
     await insert('u13', 'under_13');
-    await DB.prepare('UPDATE age_review_cases SET last_alerted_at = NULL').run();
+    await DB.prepare(`UPDATE age_review_cases SET deadline_at = datetime('now', '-1 minute'),
+      last_alerted_at = CASE WHEN ? THEN datetime('now', '-5 minutes') END`).bind(warned ? 1 : 0).run();
     await DB.prepare(`CREATE TRIGGER fail_expiry BEFORE UPDATE OF state ON age_review_cases
       WHEN NEW.state = 'denied_closed' BEGIN SELECT RAISE(ABORT, 'failed close'); END`).run();
     try {

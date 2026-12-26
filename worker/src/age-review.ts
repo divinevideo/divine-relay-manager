@@ -3226,7 +3226,8 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     if (sent) {
       for (const row of approaching.results) {
         await env.DB.prepare(
-          `UPDATE age_review_cases SET last_alerted_at = datetime('now') WHERE id = ? AND version = ?`
+          `UPDATE age_review_cases SET last_alerted_at = datetime('now') WHERE id = ? AND version = ?
+            AND datetime(deadline_at) > datetime('now')`
         ).bind(row.id, row.version).run();
       }
     }
@@ -3542,7 +3543,9 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
         OR (appeal_deadline_at IS NULL AND clock_paused = 0
           AND datetime(deadline_at) < datetime('now'))
       )
-      AND (last_alerted_at IS NULL OR last_alerted_at < datetime('now', '-12 hours'))
+      -- A warning before the deadline must not throttle the first overdue alert.
+      AND (last_alerted_at IS NULL OR last_alerted_at < datetime('now', '-12 hours')
+        OR datetime(last_alerted_at) < datetime(coalesce(appeal_deadline_at, deadline_at)))
       AND (alert_claimed_at IS NULL OR alert_claimed_at <= datetime('now', '-5 minutes'))
     RETURNING *
   `).bind(...TERMINAL_STATES).all<AgeReviewCase & { alert_claimed_at: string }>();
