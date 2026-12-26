@@ -274,10 +274,12 @@ export function moderatorDaysRemaining(c: AgeReviewCase, now = Date.now()): numb
 // An older Worker can take parent contact during rollback without knowing
 // about appeals. Recognize that pause without a second write to its case.
 export function appealOwnsPause(c: AgeReviewCase): boolean {
-  if (!c.appeal_pause_from) return false;
-  if (c.state === c.appeal_pause_from) return true;
-  return c.state !== 'submitted_for_review'
-    && !(c.state === 'restricted_pending_support_email' && c.parent_contact_email);
+  return c.appeal_pause_from === c.state;
+}
+
+export function needsDeadlineNotice(c: AgeReviewCase): boolean {
+  return !!c.pending_notice_deadline && c.pending_notice_deadline === c.deadline_at
+    && !c.clock_paused && !c.appeal_deadline_at && isAccountRestrictedAgeReviewState(c.state);
 }
 
 // Undo can give a restricted person a new date to act by. A separate pause
@@ -299,6 +301,7 @@ export interface AgeReviewCase {
   deadline_at: string | null;
   appeal_deadline_at?: string | null;
   appeal_pause_from?: AgeReviewState | null;
+  pending_notice_deadline?: string | null;
   clock_paused: number;
   clock_paused_at: string | null;
   remaining_days_when_paused: number | null;

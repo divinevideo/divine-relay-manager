@@ -658,6 +658,12 @@ export async function handleUpdateAgeReviewCase(
     }
     updates.push('state = ?');
     binds.push(body.state);
+    // Carry only an appeal-owned pause forward. A mismatched marker records
+    // an older Worker advancing the case independently during a rollback.
+    if (existing.appeal_deadline_at && !TERMINAL_STATES.includes(body.state as AgeReviewState)) {
+      updates.push('appeal_pause_from = ?');
+      binds.push(appealOwnsPause(existing) ? body.state : null);
+    }
     updates.push("moderation_started_at = COALESCE(moderation_started_at, datetime('now'))");
     // The response clock starts when the person is asked (#215): entering a
     // restricted state from outside one gives them the full DEADLINE_DAYS from
@@ -746,6 +752,12 @@ export async function handleUpdateAgeReviewCase(
     responseDeadline = newDeadline;
   }
 
+  // Keep the moderator follow-up visible even if the request stops between
+  // committing undo and sending its corrected notice.
+  if (undoAppeal && undoRestartsResponse(existing)) {
+    updates.push('pending_notice_deadline = ?');
+    binds.push(responseDeadline);
+  }
   if (responseDeadline !== existing.deadline_at) {
     updates.push('deadline_at = ?');
     binds.push(responseDeadline);
@@ -1150,6 +1162,12 @@ export async function handleUpdateAgeReviewCase(
           const sent = await sendRestrictionNotice(existing.pubkey,
             ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline, !!subject.appeal_deadline_at));
           notice = sent ? 'ok' : 'failed';
+          if (sent && restarted) {
+            await env.DB.prepare(`UPDATE age_review_cases SET pending_notice_deadline = NULL
+              WHERE id = ? AND pending_notice_deadline = ? AND deadline_at = ? AND clock_paused = 0`)
+              .bind(caseId, deadline, deadline).run();
+            updated.pending_notice_deadline = null;
+          }
           if (!sent) console.error('[age-review] Restriction message was not confirmed as sent');
         }
       }

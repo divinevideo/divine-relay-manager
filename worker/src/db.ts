@@ -198,6 +198,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     `redacted_at TEXT`,
     `appeal_deadline_at TEXT`,
     `appeal_pause_from TEXT`,
+    `pending_notice_deadline TEXT`,
     `alert_claimed_at TEXT`,
     `clear_resolution TEXT CHECK (clear_resolution IN ('approved_minor', 'not_minor'))`,
   ]) {
@@ -244,6 +245,8 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   await db.prepare(`CREATE TRIGGER IF NOT EXISTS guard_open_age_appeal BEFORE UPDATE OF state, clock_paused ON age_review_cases
     WHEN NEW.appeal_deadline_at IS NOT NULL AND (
       NEW.clock_paused IS NOT 1 OR NEW.state IN ('cleared', 'denied_closed')
+      OR (OLD.appeal_pause_from IS NOT NULL AND OLD.appeal_pause_from <> OLD.state
+        AND NEW.appeal_pause_from = NEW.state)
       OR (NEW.appeal_pause_from IS NOT NULL AND NEW.state GLOB 'restricted_*' AND OLD.state NOT GLOB 'restricted_*'
         AND NEW.remaining_days_when_paused IS NOT 15))
     BEGIN SELECT RAISE(ABORT, 'open appeal requires a paused active case'); END`).run();

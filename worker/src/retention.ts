@@ -369,10 +369,10 @@ export async function runRetentionDisposal(env: RetentionEnv): Promise<Retention
     });
     // BATCH_LIMIT (100) ids stay within D1's 100 bound parameters.
     const cases = db.prepare(`DELETE FROM age_review_cases
-      WHERE id IN (SELECT c.id FROM age_review_cases c WHERE c.id IN (${ids.map(() => '?').join(', ')}) AND ${due})`)
+      WHERE id IN (SELECT c.id FROM age_review_cases c WHERE c.id IN (${ids.map(() => '?').join(', ')}) AND ${due}) RETURNING id`)
       .bind(...ids);
     const outcomes = await db.batch([...notes, cases]);
-    result.casesDeleted = outcomes[outcomes.length - 1].meta.changes;
+    result.casesDeleted = outcomes[outcomes.length - 1].results.length;
   });
 
   // A private report's reporter link follows its age-review case: once the

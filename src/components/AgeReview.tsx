@@ -29,6 +29,7 @@ import {
   AGE_BANDS,
   TERMINAL_STATES,
   moderatorDaysRemaining,
+  needsDeadlineNotice,
   statesForTab,
   listStateParam,
   type AgeReviewState,
@@ -602,6 +603,7 @@ export function AgeReview() {
                         <Badge variant="outline" className="text-[10px] h-4 px-1">
                           {BAND_LABELS[c.suspected_age_band]}
                         </Badge>
+                        {needsDeadlineNotice(c) && <Badge variant="destructive">Check notice</Badge>}
                         {c.appeal_deadline_at ? (
                           <Badge className="text-[10px] h-4 px-1">Appealed</Badge>
                         ) : c.clock_paused ? (

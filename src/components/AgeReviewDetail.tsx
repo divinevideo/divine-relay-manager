@@ -51,6 +51,7 @@ import {
   AGE_BANDS,
   TERMINAL_STATES,
   moderatorDaysRemaining,
+  needsDeadlineNotice,
   appealOwnsPause,
   undoRestartsResponse,
   restrictionStateForBand,
@@ -315,6 +316,12 @@ export function AgeReviewDetail({ caseData: c }: Props) {
               </span>
             ) : null}
           </div>
+
+          {needsDeadlineNotice(c) && (
+            <p role="alert" className="text-sm text-destructive">
+              Delivery of the restored deadline is unconfirmed. Check the message history and contact the person through support if needed.
+            </p>
+          )}
 
           <AccountTypeIndicator
             accountStatus={accountStatus}

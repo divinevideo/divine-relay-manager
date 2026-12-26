@@ -335,6 +335,7 @@ describe('age review agent', () => {
   it('puts the appeal deadline on a new internal restriction ticket', async () => {
     await insert('a', 'under_13', { state: 'open_reported' });
     await mark();
+    await DB.prepare("UPDATE age_review_cases SET parent_contact_email = 'saved@example.test'").run();
     const due = (await row('a'))!.appeal_deadline_at!.split('T')[0];
     const send = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ticket: { id: 42 } }));
     vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -360,7 +361,9 @@ describe('age review agent', () => {
     }));
     expect(await undo.json()).toMatchObject({ enforcement: { notice: 'failed' } });
     await checkAgeReviewDeadlines(env);
-    expect(await row('a')).toMatchObject({ state: restricted.state, clock_paused: 0 });
+    const resumed = (await row('a'))!;
+    expect(resumed).toMatchObject({ state: restricted.state, clock_paused: 0 });
+    expect(resumed.pending_notice_deadline).toBe(resumed.deadline_at);
     expect(banUser).not.toHaveBeenCalled();
   });
 
@@ -473,6 +476,20 @@ describe('appeal deadlines', () => {
     await checkAgeReviewDeadlines(env);
     expect(await row('a')).toMatchObject({ state: 'open_reported', appeal_deadline_at: null });
     expect(banUser).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('preserves a legacy reply through Re-review, restrict again = %s', async restrict => {
+    await insert('a', 'under_13');
+    await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '+4 days')").run();
+    await mark();
+    await DB.prepare(`UPDATE age_review_cases SET state = 'submitted_for_review', clock_paused = 1,
+      clock_paused_at = datetime('now'), version = version + 1`).run();
+    await patch('a', { state: 'under_moderator_review' });
+    if (restrict) await patch('a', { state: 'restricted_pending_support_email' });
+    await patch('a', { undo_appeal: true, expected_version: (await row('a'))!.version });
+    expect(await row('a')).toMatchObject({ clock_paused: 1, appeal_deadline_at: null,
+      state: restrict ? 'restricted_pending_support_email' : 'under_moderator_review' });
+    expect((await row('a'))!.remaining_days_when_paused).toBeCloseTo(4, 3);
   });
 
   it('preserves a legacy parent contact pause on undo', async () => {

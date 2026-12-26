@@ -132,6 +132,12 @@ function renderDetail(caseData: AgeReviewCase) {
 }
 
 describe('AgeReviewDetail', () => {
+  it('keeps an unconfirmed deadline visible after reloading the case', () => {
+    const deadline = '2027-01-01T00:00:00Z';
+    renderDetail(makeCase({ state: 'restricted_pending_support_email', deadline_at: deadline, pending_notice_deadline: deadline }));
+    expect(screen.getByText(/Check the message history/)).toBeInTheDocument();
+  });
+
   it('warns when the corrected notice after undo fails', async () => {
     updateAgeReviewCase.mockResolvedValueOnce({ success: true, enforcement: { notice: 'failed' } });
     renderDetail(makeCase({ state: 'restricted_pending_user_response', clock_paused: 1,
