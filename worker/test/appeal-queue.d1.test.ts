@@ -19,7 +19,15 @@ const start = () => worker.fetch(new Request('https://example.test/api/internal/
 }), partialEnv<Parameters<typeof worker.fetch>[1]>({ ...settings, DB }), {} as ExecutionContext);
 const flush = () => publishAppealDecisions({ ...settings, DB });
 beforeAll(async () => {
-  mf = new Miniflare({ modules: true, script: 'export default {}', compatibilityDate: '2024-12-01', d1Databases: ['DB'] });
+  // Node accepts redirect modes that workerd rejects. Construct the
+  // producer's requests in the configured runtime without sending them.
+  mf = new Miniflare({
+    modules: true, compatibilityDate: '2024-12-01', d1Databases: ['DB'],
+    script: `export default { async fetch(req) {
+      const init = await req.json();
+      return new Response(new Request('https://example.test/', init).redirect);
+    } }`,
+  });
   DB = await mf.getD1Database('DB') as unknown as D1Database;
   await ensureSchema(DB);
 });
@@ -31,7 +39,7 @@ beforeEach(async () => {
   await DB.prepare("INSERT INTO age_review_cases (id, pubkey) VALUES ('private-case','private-pubkey')").run();
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
     expect(url).toBe(endpoint);
-    expect(init?.redirect).toBe('error');
+    expect(init?.redirect).toBe('manual');
     expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer producer-test');
     if (init?.method === 'POST') {
       calls.push(init);
@@ -142,7 +150,10 @@ it('sends only the dedicated Access pair to the pinned destination on both reque
   expect(vi.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST']);
   for (const [url, init] of vi.mocked(fetch).mock.calls) {
     expect(url).toBe(endpoint);
-    expect(init?.redirect).toBe('error');
+    const checked = await mf.dispatchFetch('https://example.test/', {
+      method: 'POST', body: JSON.stringify({ method: init?.method, redirect: init?.redirect }),
+    });
+    expect(await checked.text()).toBe('manual');
     const headers = new Headers(init?.headers);
     expect(headers.get('CF-Access-Client-Id')).toBe('test-client');
     expect(headers.get('CF-Access-Client-Secret')).toBe('test-secret');
@@ -154,7 +165,7 @@ it.each(['open', 'resolved'])('keeps %s observations until Brain confirms persis
   if (state === 'resolved') await DB.prepare('UPDATE age_review_cases SET appeal_deadline_at = NULL').run();
   const pending = () => DB.prepare('SELECT COUNT(*) FROM age_review_appeal_queue WHERE retry_at IS NOT NULL').first('COUNT(*)');
   for (const response of [
-    new Response('login'), new Response(null, { status: 204 }), Response.json({ changed: true }),
+    new Response(null, { status: 307 }), new Response('login'), new Response(null, { status: 204 }), Response.json({ changed: true }),
     new Response('{"changed":true}', { status: 202 }), Response.json({ changed: 1 }, { status: 202 }),
   ]) {
     vi.mocked(fetch).mockResolvedValueOnce(Response.json({ enabled: true })).mockResolvedValueOnce(response);

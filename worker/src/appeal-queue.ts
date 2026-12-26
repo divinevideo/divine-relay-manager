@@ -40,7 +40,7 @@ async function enabledHeaders(env: AppealQueueEnv): Promise<Record<string, strin
     }
     const res = await fetch(endpoint, {
       method: 'GET', headers: { ...headers, 'Cache-Control': 'no-store' },
-      redirect: 'error', signal: AbortSignal.timeout(3000),
+      redirect: 'manual', signal: AbortSignal.timeout(3000),
     });
     return await confirmed(res, 'enabled') ? headers : null;
   } catch {
@@ -71,7 +71,7 @@ export async function publishAppealDecisions(env: AppealQueueEnv): Promise<void>
   for (const item of batch.results) {
     try {
       const res = await fetch(endpoint, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(3000),
+        method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(3000),
         headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           key: item.key, deadline: item.deadline, observed_at: item.observed_at, tier: item.tier,
