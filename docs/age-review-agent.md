@@ -56,7 +56,12 @@ queue link leave Relay Manager. No case IDs, account data, support links or
 notes are included.
 
 Before activation, provision dedicated Cloudflare Access service authorization
-for this producer for **both GET and POST** at the agreed endpoint. For example,
-trusted egress can supply the Access headers for that exact destination.
-The queue bearer alone does not grant Access. Never reuse moderator or shared
-Access credentials. Leave writes disabled until both layers are configured.
+for this producer for **both GET and POST** at the agreed endpoint. Set
+`OPS_APPEALS_CF_CLIENT_ID` and `OPS_APPEALS_CF_CLIENT_SECRET` together.
+A partial pair disables writes. Omit both only when trusted egress supplies
+the producer's Access headers. Never reuse moderator or shared credentials.
+Leave writes disabled until both layers are configured.
+
+Enablement requires HTTP 200 JSON with `enabled: true`. Only HTTP 202 JSON
+with a boolean `changed` acknowledges delivery. Both true and false count.
+A login page or an empty success response leaves the item pending.

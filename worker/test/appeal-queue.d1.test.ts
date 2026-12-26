@@ -33,8 +33,11 @@ beforeEach(async () => {
     expect(url).toBe(endpoint);
     expect(init?.redirect).toBe('error');
     expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer producer-test');
-    if (init?.method === 'POST') calls.push(init);
-    else expect(new Headers(init?.headers).get('Cache-Control')).toBe('no-store');
+    if (init?.method === 'POST') {
+      calls.push(init);
+      return Response.json({ changed: true }, { status: 202 });
+    }
+    expect(new Headers(init?.headers).get('Cache-Control')).toBe('no-store');
     return Response.json({ enabled: true });
   });
 });
@@ -42,6 +45,8 @@ afterEach(() => { vi.restoreAllMocks(); });
 
 it('refuses agent writes by default, for an untrusted destination or when Brain is disabled', async () => {
   for (const overrides of [
+    { OPS_APPEALS_CF_CLIENT_ID: 'id' }, { OPS_APPEALS_CF_CLIENT_SECRET: 'secret' },
+    { OPS_APPEALS_CF_CLIENT_ID: 'id', OPS_APPEALS_CF_CLIENT_SECRET: ' ' },
     { OPS_AGENT_WRITES_ENABLED: undefined }, { OPS_APPEALS_QUEUE_TOKEN: '' },
     { OPS_DECISION_QUEUE_URL: endpoint + '?other' }, { OPS_DECISION_QUEUE_URL: 'https://example.test/webhooks/ops/decisions' },
   ]) {
@@ -52,7 +57,7 @@ it('refuses agent writes by default, for an untrusted destination or when Brain 
     expect(res.status).toBe(503);
   }
   expect(fetch).not.toHaveBeenCalled();
-  for (const response of [Response.json({ enabled: false }), new Response(null, { status: 302 }), new Response('bad')]) {
+  for (const response of [Response.json({ enabled: false }), new Response(null, { status: 302 }), new Response('bad'), new Response('{"enabled":true}')]) {
     vi.mocked(fetch).mockResolvedValueOnce(response);
     expect((await start()).status).toBe(503);
   }
@@ -99,13 +104,24 @@ it('keeps a failed delivery for retry and never publishes while disabled', async
   expect(calls).toHaveLength(1);
 });
 
+it('stops a batch if the queue becomes unavailable', async () => {
+  await start();
+  await DB.prepare('UPDATE age_review_cases SET appeal_deadline_at = NULL').run();
+  await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = '2099-01-01T00:00:00.000Z'").run();
+  vi.mocked(fetch).mockClear().mockResolvedValueOnce(Response.json({ enabled: true }))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }));
+  await flush();
+  expect(fetch).toHaveBeenCalledTimes(2); // one GET and one POST
+  expect((await DB.prepare('SELECT key FROM age_review_appeal_queue WHERE retry_at IS NOT NULL').all()).results).toHaveLength(2);
+});
+
 it('a delayed ack cannot remove an undo or a new appeal', async () => {
   await start();
   vi.mocked(fetch).mockResolvedValueOnce(Response.json({ enabled: true })).mockImplementationOnce(async (_, init) => {
     calls.push(init!);
     await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = NULL, appeal_pause_from = NULL").run();
     await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = '2099-01-01T00:00:00.000Z'").run();
-    return new Response(null, { status: 204 });
+    return Response.json({ changed: false }, { status: 202 });
   });
   await flush();
   await flush();
@@ -113,4 +129,42 @@ it('a delayed ack cannot remove an undo or a new appeal', async () => {
   const [first, ...next] = calls.map(call => JSON.parse(String(call.body)));
   expect(next).toContainEqual(expect.objectContaining({ key: first.key, status: 'resolved' }));
   expect(next).toContainEqual(expect.objectContaining({ key: expect.not.stringMatching(first.key), status: 'open' }));
+});
+
+it('sends only the dedicated Access pair to the pinned destination on both requests', async () => {
+  await start();
+  const producer = { ...settings, DB, OPS_APPEALS_CF_CLIENT_ID: 'test-client',
+    OPS_APPEALS_CF_CLIENT_SECRET: { get: async () => 'test-secret' } };
+  vi.mocked(fetch).mockClear();
+  await publishAppealDecisions({ ...producer, OPS_DECISION_QUEUE_URL: endpoint + '/other' });
+  expect(fetch).not.toHaveBeenCalled();
+  await publishAppealDecisions(producer);
+  expect(vi.mocked(fetch).mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST']);
+  for (const [url, init] of vi.mocked(fetch).mock.calls) {
+    expect(url).toBe(endpoint);
+    expect(init?.redirect).toBe('error');
+    const headers = new Headers(init?.headers);
+    expect(headers.get('CF-Access-Client-Id')).toBe('test-client');
+    expect(headers.get('CF-Access-Client-Secret')).toBe('test-secret');
+  }
+});
+
+it.each(['open', 'resolved'])('keeps %s observations until Brain confirms persistence', async state => {
+  await start();
+  if (state === 'resolved') await DB.prepare('UPDATE age_review_cases SET appeal_deadline_at = NULL').run();
+  const pending = () => DB.prepare('SELECT COUNT(*) FROM age_review_appeal_queue WHERE retry_at IS NOT NULL').first('COUNT(*)');
+  for (const response of [
+    new Response('login'), new Response(null, { status: 204 }), Response.json({ changed: true }),
+    new Response('{"changed":true}', { status: 202 }), Response.json({ changed: 1 }, { status: 202 }),
+  ]) {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ enabled: true })).mockResolvedValueOnce(response);
+    await flush();
+    expect(await pending()).toBe(1);
+    await DB.prepare('UPDATE age_review_appeal_queue SET retry_at = CURRENT_TIMESTAMP').run();
+  }
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ enabled: true })).mockResolvedValueOnce(
+    new Response('{"changed":false}', { status: 202, headers: { 'Content-Type': 'application/json; charset=utf-8' } }),
+  );
+  await flush();
+  expect(await pending()).toBe(0);
 });
