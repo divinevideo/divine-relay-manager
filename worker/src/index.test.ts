@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
-import worker, { buildModerationServiceHeaders, caseNoticeSender, moderationNoticeOutcome, notifyAccountState, notifyModerationService } from './index';
+import worker, { buildModerationServiceHeaders, CASE_NOTICE_ANSWER_WITHIN_MS, caseNoticeSender, moderationNoticeOutcome, notifyAccountState, notifyModerationService } from './index';
 import { LABEL_PAGE_SIZE } from './resolution-labels';
 import { RELAY_WALK_PAGE_TIMEOUT_MS } from './relay-profile';
 import * as ageReview from './age-review';
@@ -126,6 +126,37 @@ describe('age-review update lifetime', () => {
       suspension,
     });
   });
+
+  // A send still going after the moderator's budget must not cost them the
+  // decision's response: the sender answers 'pending' and keeps the send alive,
+  // which records it in the account's message history when it ends.
+  it("hands the update a sender that answers 'pending' for a send that stalls, and keeps it alive", async () => {
+    const update = vi.spyOn(ageReview, 'handleUpdateAgeReviewCase')
+      .mockResolvedValue(new Response(JSON.stringify({ success: true }), { status: 200 }));
+    const waitUntil = vi.fn();
+    await worker.fetch(new Request('https://worker.test/api/age-review/cases/test-case', {
+      method: 'PATCH',
+      headers: { 'X-Admin-Key': 'test-admin-key', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: 'cleared' }),
+    }), {
+      ALLOWED_ORIGINS: 'https://app.divine.video',
+      ADMIN_API_KEY: 'test-admin-key',
+      MODERATION_ADMIN_URL: 'https://moderation-api.divine.video',
+      SERVICE_API_TOKEN: 'test-token',
+      MODERATION_API: { fetch: () => new Promise<Response>(() => {}) },
+    } as never, { waitUntil } as unknown as ExecutionContext);
+    const send = update.mock.calls[0][5]!;
+    waitUntil.mockClear();
+    vi.useFakeTimers();
+    try {
+      const answer = send('a'.repeat(64), { action: 'ACCOUNT_RESTORED' });
+      await vi.advanceTimersByTimeAsync(CASE_NOTICE_ANSWER_WITHIN_MS);
+      expect(await answer).toBe('pending');
+      expect(waitUntil).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('caseNoticeSender', () => {
@@ -152,10 +183,29 @@ describe('caseNoticeSender', () => {
     vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => {}));
     const binds: unknown[][] = [];
     const DB = { prepare: () => ({ bind: (...b: unknown[]) => { binds.push(b); return { run: async () => ({}) }; } }) };
-    const send = caseNoticeSender({ ...env, DB } as never, 'timer', () => {}, 20);
+    const send = caseNoticeSender({ ...env, DB } as never, 'timer', () => {}, { timeoutMs: 20 });
     await expect(send('a'.repeat(64), { action: 'ACCOUNT_BANNED' })).rejects.toMatchObject({ name: 'TimeoutError' });
     expect(binds).toHaveLength(1);
     expect(binds[0]).toEqual(['a'.repeat(64), 'ACCOUNT_BANNED', 'timer', null, 'unconfirmed', expect.any(String), expect.any(String)]);
+  });
+
+  // The moderator's sender: a send still going after its budget is left to finish
+  // on its own, kept alive, and recorded as it ends.
+  it("answers 'pending' for a send still going after its budget, then records it when it ends", async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    let answer!: (r: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>((resolve) => { answer = resolve; }));
+    const binds: unknown[][] = [];
+    const DB = { prepare: () => ({ bind: (...b: unknown[]) => { binds.push(b); return { run: async () => ({}) }; } }) };
+    const kept: Promise<unknown>[] = [];
+    const send = caseNoticeSender({ ...env, DB } as never, 'moderator', (p) => { kept.push(p); }, { answerWithinMs: 20 });
+    expect(await send('a'.repeat(64), { action: 'ACCOUNT_RESTORED' })).toBe('pending');
+    expect(kept).toHaveLength(1);
+    expect(binds).toHaveLength(0);
+    answer(new Response(JSON.stringify({ success: true, dm_sent: true }), { status: 200 }));
+    await kept[0];
+    expect(binds).toHaveLength(1);
+    expect(binds[0]).toEqual(['a'.repeat(64), 'ACCOUNT_RESTORED', 'moderator', null, 'sent', expect.any(String), expect.any(String)]);
   });
 });
 

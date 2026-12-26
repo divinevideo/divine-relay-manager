@@ -505,7 +505,8 @@ export async function notifyAndRecord(
     requireNote?: boolean;
     // Stop waiting for the send after this long: recorded as unconfirmed (it may still have gone
     // out), and its TimeoutError rethrown. Only a scheduled job passes one, as tickSuspensionIo
-    // does: a moderator's request waits, so a slow send that went out is recorded as sent.
+    // does. A moderator's case update stops waiting instead (caseNoticeSender's answerWithinMs) and
+    // lets the send finish, so a slow send that went out is recorded as sent.
     timeoutMs?: number;
   },
 ): Promise<boolean> {
@@ -530,22 +531,45 @@ const CASE_NOTICE_REASONS: Record<CaseNotice['action'], string> = {
   ACCOUNT_BANNED: 'Age review denied',
 };
 
+// How long a moderator's case update waits for its message before answering without it. The
+// browser gives the whole request 30s (API_TIMEOUT_MS in src/lib/adminApi.ts), the enforcement legs
+// before the message use much of that, and a decision whose response is lost cannot be retried (the
+// case is closed), so the message gets a short budget of its own.
+export const CASE_NOTICE_ANSWER_WITHIN_MS = 5_000;
+
 /**
  * Sends an age-review case's message through moderation-service and records it in the account's
  * message log. The restriction counts as sent only with its note confirmed (requireNote).
  * `source`: 'moderator' for a moderator's case decision, 'timer' for the deadline close.
- * `timeoutMs`: the deadline close's limit on each send (notifyAndRecord).
+ * `limits.timeoutMs`: give up on the send after this long (notifyAndRecord); the deadline close's.
+ * `limits.answerWithinMs`: answer 'pending' after this long and leave the send to finish, kept
+ * alive by `keepAlive`, which records it in the message log as it ends; a moderator's.
  */
 export function caseNoticeSender(
   env: Env,
   source: AccountNoticeSource,
   keepAlive: (pending: Promise<unknown>) => void,
-  timeoutMs?: number,
+  limits: { timeoutMs?: number; answerWithinMs?: number } = {},
 ): SendCaseNotice {
-  return (pk, notice) => notifyAndRecord(env, pk, notice.action, CASE_NOTICE_REASONS[notice.action], {
-    source, keepAlive, timeoutMs,
-    ...(notice.action === 'ACCOUNT_SUSPENDED' && { suspension: notice.suspension, requireNote: true }),
-  });
+  return async (pk, notice) => {
+    const sending = notifyAndRecord(env, pk, notice.action, CASE_NOTICE_REASONS[notice.action], {
+      source, keepAlive, timeoutMs: limits.timeoutMs,
+      ...(notice.action === 'ACCOUNT_SUSPENDED' && { suspension: notice.suspension, requireNote: true }),
+    });
+    if (limits.answerWithinMs === undefined) return sending;
+    let timer!: ReturnType<typeof setTimeout>;
+    const late = new Promise<'pending'>((resolve) => { timer = setTimeout(() => resolve('pending'), limits.answerWithinMs); });
+    try {
+      const first = await Promise.race([sending, late]);
+      if (first === 'pending') {
+        keepAlive(sending.catch((error: unknown) =>
+          console.error(`[caseNoticeSender] ${notice.action} message failed after the response:`, errorNameOnly(error))));
+      }
+      return first;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 }
 
 /**
@@ -1509,7 +1533,7 @@ export default {
         // account's message log like a moderator's account notices.
         return surviveDisconnect(
           handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator,
-            caseNoticeSender(env, 'moderator', pending => ctx.waitUntil(pending))), ctx);
+            caseNoticeSender(env, 'moderator', pending => ctx.waitUntil(pending), { answerWithinMs: CASE_NOTICE_ANSWER_WITHIN_MS })), ctx);
       }
       if (path === '/api/age-review/create-minor-account' && request.method === 'POST') {
         if (env.DB) await ensureSchemaOnce(env.DB);
@@ -1565,7 +1589,7 @@ export default {
       // close expired under-13 cases
       try {
         await ensureSchemaOnce(env.DB);
-        await checkAgeReviewDeadlines(env, caseNoticeSender(env, 'timer', pending => ctx.waitUntil(pending), TICK_NOTICE_TIMEOUT_MS));
+        await checkAgeReviewDeadlines(env, caseNoticeSender(env, 'timer', pending => ctx.waitUntil(pending), { timeoutMs: TICK_NOTICE_TIMEOUT_MS }));
       } catch (error) {
         console.error('[scheduled] Age review deadline check failed:', error);
       }
