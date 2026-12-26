@@ -247,8 +247,11 @@ export async function ensureSchema(db: D1Database): Promise<void> {
       NEW.clock_paused IS NOT 1 OR NEW.state IN ('cleared', 'denied_closed')
       OR (OLD.appeal_pause_from IS NOT NULL AND OLD.appeal_pause_from <> OLD.state
         AND NEW.appeal_pause_from = NEW.state)
-      OR (NEW.appeal_pause_from IS NOT NULL AND NEW.state GLOB 'restricted_*' AND OLD.state NOT GLOB 'restricted_*'
-        AND NEW.remaining_days_when_paused IS NOT 15))
+      OR (OLD.appeal_pause_from = OLD.state AND NEW.state <> OLD.state
+        AND NEW.appeal_pause_from = OLD.state
+        AND NEW.state <> 'submitted_for_review'
+        AND NOT (OLD.state = 'restricted_pending_user_response'
+          AND NEW.state = 'restricted_pending_support_email' AND NEW.parent_contact_email IS NOT NULL)))
     BEGIN SELECT RAISE(ABORT, 'open appeal requires a paused active case'); END`).run();
   await db.prepare(`CREATE TRIGGER IF NOT EXISTS redact_age_review_activity AFTER UPDATE OF redacted_at ON age_review_cases
     WHEN NEW.redacted_at IS NOT NULL

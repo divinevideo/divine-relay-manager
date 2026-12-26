@@ -14,15 +14,19 @@ CREATE TABLE IF NOT EXISTS age_review_activity (
     created_at TEXT NOT NULL
   );
 CREATE INDEX IF NOT EXISTS idx_age_review_activity_case ON age_review_activity(case_id, id);
--- Protect against rollback. A first restriction must still grant the full
--- DEADLINE_DAYS response window. Parent contact takes over the pause.
+-- During rollback an older Worker cannot carry the appeal pause across a
+-- state change. Allow parent contact and submission to take their own pause.
+-- Only an appeal-aware writer may carry or explicitly release ownership.
 CREATE TRIGGER IF NOT EXISTS guard_open_age_appeal BEFORE UPDATE OF state, clock_paused ON age_review_cases
     WHEN NEW.appeal_deadline_at IS NOT NULL AND (
       NEW.clock_paused IS NOT 1 OR NEW.state IN ('cleared', 'denied_closed')
       OR (OLD.appeal_pause_from IS NOT NULL AND OLD.appeal_pause_from <> OLD.state
         AND NEW.appeal_pause_from = NEW.state)
-      OR (NEW.appeal_pause_from IS NOT NULL AND NEW.state GLOB 'restricted_*' AND OLD.state NOT GLOB 'restricted_*'
-        AND NEW.remaining_days_when_paused IS NOT 15))
+      OR (OLD.appeal_pause_from = OLD.state AND NEW.state <> OLD.state
+        AND NEW.appeal_pause_from = OLD.state
+        AND NEW.state <> 'submitted_for_review'
+        AND NOT (OLD.state = 'restricted_pending_user_response'
+          AND NEW.state = 'restricted_pending_support_email' AND NEW.parent_contact_email IS NOT NULL)))
     BEGIN SELECT RAISE(ABORT, 'open appeal requires a paused active case'); END;
 CREATE TRIGGER IF NOT EXISTS redact_age_review_activity AFTER UPDATE OF redacted_at ON age_review_cases
     WHEN NEW.redacted_at IS NOT NULL

@@ -467,6 +467,20 @@ describe('appeal deadlines', () => {
     expect(clearVerifiedMinor).not.toHaveBeenCalled();
   });
 
+  it('rejects legacy Begin Review and lets a current moderator preserve the appeal through undo', async () => {
+    await insert('a', 'under_13', { state: 'open_reported' });
+    await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '+4 days')").run();
+    await mark();
+    await expect(DB.prepare(`UPDATE age_review_cases SET state = 'under_moderator_review',
+      version = version + 1 WHERE id = 'a'`).run()).rejects.toThrow(/open appeal/);
+    expect((await patch('a', { state: 'under_moderator_review', expected_version: 3 })).status).toBe(200);
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 864e5);
+    expect((await patch('a', { undo_appeal: true, expected_version: 4 })).status).toBe(200);
+    const current = (await row('a'))!;
+    expect(current).toMatchObject({ clock_paused: 0, appeal_deadline_at: null });
+    expect((Date.parse(current.deadline_at!) - Date.now()) / 864e5).toBeCloseTo(4, 3);
+  });
+
   it('rejects a legacy restriction that would resume an expired report window on undo', async () => {
     await insert('a', 'under_13', { state: 'open_reported' });
     await mark();
