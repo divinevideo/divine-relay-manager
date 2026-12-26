@@ -3275,6 +3275,8 @@ export async function checkAgeReviewDeadlines(
   // Two passes: every expired case is closed and banned first, and only then
   // auto-deleted (see the second pass for why).
   const closedRows: AgeReviewCase[] = [];
+  // Accounts to tell they were banned, sent after the auto-deletes (below).
+  const bannedToTell: string[] = [];
   // Whether to keep a pending auto-delete line for each case closed below
   // (keepAutoDeletePending). Read once for the tick; if it cannot be read, no
   // line is kept, and the second pass reads the config again for each case.
@@ -3300,6 +3302,11 @@ export async function checkAgeReviewDeadlines(
     // as closed if the cron's close landed (cronCloseOutcome). Residual: if
     // the re-read fails too and the close had committed, the case is closed
     // but gets no bans or delete from this or any later tick; the log says so.
+    // Whether this tick's own compare-and-swap is known to have closed the case.
+    // A close recovered through cronCloseOutcome may be an overlapping tick's,
+    // which sends its own banned message, so it sends none: a missed message
+    // rather than a second one.
+    let ownClose = true;
     try {
       const closeResult = await env.DB.prepare(`
         UPDATE age_review_cases
@@ -3327,6 +3334,7 @@ export async function checkAgeReviewDeadlines(
         continue;
       }
       console.log('[age-review] Close threw but had committed; continuing as closed');
+      ownClose = false;
     }
     console.log('[age-review] Auto-closed expired case');
     // Before the bans: from here on the case is closed, and only the second
@@ -3385,17 +3393,7 @@ export async function checkAgeReviewDeadlines(
       } else {
         console.error(`[age-review] Relay banpubkey failed for expired case: ${relayBan.error}`);
       }
-      // The person was told the account would be closed at its deadline; tell
-      // them it was. Non-critical: a failed message never stops the tick.
-      if (sendCaseNotice && banApplied(relayBan.success, relayBan.error)) {
-        try {
-          if (!await sendCaseNotice(row.pubkey, { action: 'ACCOUNT_BANNED' })) {
-            console.error('[age-review] Banned message for expired case was not confirmed as sent');
-          }
-        } catch (error) {
-          console.error('[age-review] Banned message for expired case failed:', error);
-        }
-      }
+      if (ownClose && banApplied(relayBan.success, relayBan.error)) bannedToTell.push(row.pubkey);
     } catch (error) {
       console.error('[age-review] Relay banpubkey failed for expired case:', error);
     }
@@ -3447,6 +3445,22 @@ export async function checkAgeReviewDeadlines(
       }
     } catch (error) {
       console.error('[age-review] Auto-delete failed for expired case:', error);
+    }
+  }
+
+  // The person was told the account would be closed at its deadline; tell them
+  // it was. After every case's bans and auto-delete, so a message that hangs
+  // holds up none of them: a closed case is never picked up again by a later
+  // tick. Non-critical: a failed message never stops the tick.
+  if (sendCaseNotice) {
+    for (const pubkey of bannedToTell) {
+      try {
+        if (!await sendCaseNotice(pubkey, { action: 'ACCOUNT_BANNED' })) {
+          console.error('[age-review] Banned message for expired case was not confirmed as sent');
+        }
+      } catch (error) {
+        console.error('[age-review] Banned message for expired case failed:', error);
+      }
     }
   }
 

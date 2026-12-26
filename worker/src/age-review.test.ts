@@ -5233,8 +5233,69 @@ describe('the deadline close tells the person', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it('carries on with the tick when the message throws', async () => {
-    const send = vi.fn().mockRejectedValue(new Error('moderation-service down'));
-    await expect(checkAgeReviewDeadlines(makeEnv(deadlineDb(expiredUnder13())), send)).resolves.toBeUndefined();
+  // Expired under-13 cases for two accounts, as the expiry SELECT returns them.
+  const twoExpired = () => [
+    makeCase({ id: 'case-a', pubkey: 'a'.repeat(64), state: 'restricted_pending_user_response', suspected_age_band: 'under_13', deadline_at: new Date(Date.now() - 1000).toISOString() }),
+    makeCase({ id: 'case-b', pubkey: 'b'.repeat(64), state: 'restricted_pending_user_response', suspected_age_band: 'under_13', deadline_at: new Date(Date.now() - 1000).toISOString() }),
+  ];
+  const twoCaseDb = (cases: AgeReviewCase[]) => ({
+    prepare: vi.fn().mockImplementation((sql: string) => ({
+      first: vi.fn().mockResolvedValue(null),
+      bind: vi.fn().mockReturnValue({
+        all: vi.fn().mockResolvedValue({ results: sql.includes('+2 days') ? [] : cases }),
+        first: vi.fn().mockResolvedValue(null),
+        run: vi.fn().mockResolvedValue({ meta: { changes: 1 } }),
+      }),
+    })),
+  });
+
+  it("carries on with the next case's message when one throws", async () => {
+    const [a, b] = twoExpired();
+    const send = vi.fn().mockRejectedValueOnce(new Error('moderation-service down')).mockResolvedValue(true);
+    await expect(checkAgeReviewDeadlines(makeEnv(twoCaseDb([a, b])), send)).resolves.toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenLastCalledWith(b.pubkey, { action: 'ACCOUNT_BANNED' });
+  });
+
+  // A message is not enforcement: one that hangs must not hold up the other
+  // cases' bans or any case's auto-delete. A case already closed is never
+  // picked up again by a later tick.
+  it("finishes every case's bans and auto-deletes while a message is still outstanding", async () => {
+    const [a, b] = twoExpired();
+    vi.mocked(banPubkey).mockClear();
+    vi.mocked(runBulkModeration).mockClear();
+    const send = vi.fn().mockReturnValue(new Promise<boolean>(() => {}));
+    void checkAgeReviewDeadlines(makeEnv(twoCaseDb([a, b])), send);
+    await vi.waitFor(() => expect(send).toHaveBeenCalled());
+    expect(banPubkey).toHaveBeenCalledWith(a.pubkey, 'age_review_expired', expect.anything());
+    expect(banPubkey).toHaveBeenCalledWith(b.pubkey, 'age_review_expired', expect.anything());
+    expect(runBulkModeration).toHaveBeenCalledWith(expect.anything(), a.pubkey, 'delete-all', expect.any(String));
+    expect(runBulkModeration).toHaveBeenCalledWith(expect.anything(), b.pubkey, 'delete-all', expect.any(String));
+  });
+
+  // A close whose write threw but that the re-read finds landed may be another,
+  // overlapping tick's close of the same case, which sends its own message.
+  // Only a tick whose own compare-and-swap answered is sure the close is its.
+  it('sends no message for a close it cannot tell is its own', async () => {
+    const expiredCase = expiredUnder13();
+    vi.mocked(banPubkey).mockClear();
+    const db = {
+      prepare: vi.fn().mockImplementation((sql: string) => ({
+        first: vi.fn().mockResolvedValue(null),
+        bind: vi.fn().mockReturnValue({
+          all: vi.fn().mockResolvedValue({ results: sql.includes('+2 days') ? [] : [expiredCase] }),
+          first: vi.fn().mockResolvedValue(sql.startsWith('SELECT state, version, resolution_note')
+            ? { state: 'denied_closed', version: expiredCase.version + 1, resolution_note: 'Auto-closed: deadline expired with no response' }
+            : null),
+          run: sql.includes("SET state = 'denied_closed'")
+            ? vi.fn().mockRejectedValue(new Error('D1 network error'))
+            : vi.fn().mockResolvedValue({ meta: { changes: 1 } }),
+        }),
+      })),
+    };
+    const send = vi.fn().mockResolvedValue(true);
+    await checkAgeReviewDeadlines(makeEnv(db), send);
+    expect(banPubkey).toHaveBeenCalledWith(expiredCase.pubkey, 'age_review_expired', expect.anything());
+    expect(send).not.toHaveBeenCalled();
   });
 });
