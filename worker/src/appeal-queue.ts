@@ -17,8 +17,8 @@ async function enabledToken(env: AppealQueueEnv): Promise<string | null> {
     const token = typeof binding === 'string' ? binding : await binding?.get();
     if (!token?.trim()) return null;
     const res = await fetch(endpoint, {
-      method: 'GET', headers: { Authorization: `Bearer ${token}` }, redirect: 'error',
-      cache: 'no-store', signal: AbortSignal.timeout(3000),
+      method: 'GET', headers: { Authorization: `Bearer ${token}`, 'Cache-Control': 'no-store' },
+      redirect: 'error', signal: AbortSignal.timeout(3000),
     });
     return res.status === 200 && (await res.json<{ enabled?: boolean }>()).enabled === true ? token : null;
   } catch {

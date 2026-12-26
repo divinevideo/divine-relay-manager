@@ -34,6 +34,7 @@ beforeEach(async () => {
     expect(init?.redirect).toBe('error');
     expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer producer-test');
     if (init?.method === 'POST') calls.push(init);
+    else expect(new Headers(init?.headers).get('Cache-Control')).toBe('no-store');
     return Response.json({ enabled: true });
   });
 });
