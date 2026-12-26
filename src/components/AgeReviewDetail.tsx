@@ -476,8 +476,9 @@ export function AgeReviewDetail({ caseData: c }: Props) {
                 try {
                   await api.asModerator(getModeratorToken()).removeAgeReviewNote(c.id, entry.id);
                   await activity.refetch();
-                } catch {
-                  toast({ title: 'Could not remove note', variant: 'destructive' });
+                } catch (error) {
+                  toast({ title: 'Could not remove note', variant: 'destructive',
+                    description: error instanceof ApiError ? error.message : undefined });
                 }
               }}>Remove note</Button>
             )}
@@ -635,7 +636,9 @@ export function AgeReviewDetail({ caseData: c }: Props) {
                   This case's pubkey is not lowercase 64-character hex, so it cannot be approved as a protected minor. "Clear without approval" is still available.
                 </p>
               )}
-              <div className="flex gap-2 pt-1">
+              {/* A poll can bring in an appeal while a confirmation is open. Never
+                  transfer a prior confirmation to the newly loaded version. */}
+              <div key={`${c.id}:${c.version}`} className="flex gap-2 pt-1">
                 {c.suspected_age_band === 'age_13_15' && isApprovablePubkey(c.pubkey) && (
                   <ConfirmDialog
                     trigger={

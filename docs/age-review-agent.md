@@ -22,10 +22,12 @@ Send JSON by POST to `/api/internal/age-review/<tool>` with
 | `mark_appealed` | `{"case_id":"case-1","source_link":"https://support.example/t/1"}` | The case with its response clock paused. Repeating while open keeps the original deadline and audit entry. |
 | `add_case_note` | `{"case_id":"case-1","text":"Support received a reply."}` | Saves a plain text note of up to 2,000 characters. A retry adds another note. |
 
-Use a stable HTTPS message permalink without credentials or signed access
-parameters. The Worker never fetches it. Keep private message contents and
-personal details out of notes. Activity is visible to moderators and follows
-case redaction and deletion. Only moderators can remove a note or undo a mark.
+Use a stable HTTPS permalink unique to the source message, without credentials
+or signed access parameters. Replaying that exact link after a moderator's
+undo returns 409. A new message needs its own permalink. The Worker never
+fetches it. Keep private message contents and personal details out of notes.
+Activity is visible to moderators and follows case redaction and deletion.
+Moderators can undo a mark and remove notes unless a retention hold bars removal.
 
 A non-null `appeal_deadline_at` means the appeal is open, even after that
 deadline. A 409 means the case changed or closed. Reload and send conflicts

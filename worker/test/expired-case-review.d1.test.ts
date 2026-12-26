@@ -269,7 +269,11 @@ describe('age review agent', () => {
     expect((await mark()).status).toBe(200);
     expect((await patch('a', { undo_appeal: true, expected_version: 3 })).status).toBe(200);
     expect(await row('a')).toMatchObject({ clock_paused: 1, remaining_days_when_paused: 6 });
-    expect((await mark()).status).toBe(200);
+    // A retry of the same message must not reverse a human undo.
+    expect((await mark()).status).toBe(409);
+    expect(await row('a')).toMatchObject({ appeal_deadline_at: null, version: 4 });
+    const next = await request(prefix + 'mark_appealed', 'POST', { case_id: 'a', source_link: source + '#reply-2' });
+    expect(next.status).toBe(200);
     expect([200, 207]).toContain((await patch('a', { state: 'cleared', resolution: 'not_minor', expected_version: 5 })).status);
     expect(await row('a')).toMatchObject({ state: 'cleared', appeal_deadline_at: null });
     expect((await mark()).status).toBe(409);
@@ -302,6 +306,22 @@ describe('age review agent', () => {
     expect((await request('/api/age-review/activity/a/' + audit.id, 'DELETE', undefined, adminHeaders)).status).toBe(404);
     expect(await history()).toHaveLength(1);
     await DB.prepare("UPDATE age_review_cases SET redacted_at = datetime('now') WHERE id = 'a'").run();
+    expect(await history()).toEqual([]);
+  });
+
+  it.each([['a', 'redaction'], [null, 'all'], ['a', 'deletion']])('preserves notes under a hold (key %s, stage %s) until release', async (key, stage) => {
+    await insert('a', 'under_13');
+    await request(prefix + 'add_case_note', 'POST', { case_id: 'a', text: 'test' });
+    const [note] = await history();
+    const path = '/api/age-review/activity/a/' + note.id;
+    await DB.prepare(`INSERT INTO retention_legal_holds
+      (id, record_type, record_key, disposal_stage, authorized_role, starts_at, review_at)
+      VALUES (?, 'age_review_case', ?, ?, 'test', datetime('now'), datetime('now', '+1 day'))`)
+      .bind(stage, key, stage).run();
+    expect((await request(path, 'DELETE', undefined, adminHeaders)).status).toBe(409);
+    expect(await history()).toEqual([note]);
+    await DB.prepare("UPDATE retention_legal_holds SET released_at = datetime('now')").run();
+    expect((await request(path, 'DELETE', undefined, adminHeaders)).status).toBe(200);
     expect(await history()).toEqual([]);
   });
 

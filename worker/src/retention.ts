@@ -140,6 +140,11 @@ const noHold = (recordType: string, recordKey: string, stage: string) => `NOT EX
     AND (h.expires_at IS NULL OR datetime(h.expires_at) > datetime('now'))
 )`;
 
+// Removing an intake note disposes of case detail outside the scheduled sweep.
+export const AGE_REVIEW_NOTE_DISPOSABLE = `
+  ${noHold('age_review_case', 'age_review_activity.case_id', 'redaction')}
+  AND ${noHold('age_review_case', 'age_review_activity.case_id', 'deletion')}`;
+
 // Whether a suspension note's year is up, for a query that calls its moderation_decisions row `d`.
 // The account history uses it too, so a late run never shows a note past its year.
 export const SUSPENSION_NOTE_EXPIRED = `datetime(d.created_at) <= datetime('now', '-${RETENTION_DAYS.suspensionNote} days')`;

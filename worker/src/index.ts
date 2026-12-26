@@ -72,7 +72,7 @@ import { listAddressValue, parseListAddress } from '../../shared/list-report';
 import { getAutoHideStates, getHandlingRows } from './resolution-state';
 import { isHex64, isLowerHex64 } from './hex';
 import { resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
-import { runRetentionDisposal } from './retention';
+import { AGE_REVIEW_NOTE_DISPOSABLE, runRetentionDisposal } from './retention';
 import { errorNameOnly } from './error-name';
 import { noticeStateOf, readAccountNotices, recordAccountNotice, type AccountNoticeSource, type AccountNoticeState } from './account-notices';
 import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
@@ -1457,11 +1457,15 @@ export default {
       if (note && request.method === 'DELETE') {
         if (!env.DB) return jsonResponse({ success: false }, 503, corsHeaders);
         await ensureSchemaOnce(env.DB);
-        const removed = await env.DB.prepare(
-          "DELETE FROM age_review_activity WHERE case_id = ? AND id = ? AND kind = 'note'"
-        ).bind(note[1], note[2]).run();
-        const success = removed.meta.changes === 1;
-        return jsonResponse({ success }, success ? 200 : 404, corsHeaders);
+        const target = "case_id = ? AND id = ? AND kind = 'note'";
+        const removed = await env.DB.prepare(`DELETE FROM age_review_activity
+          WHERE ${target} AND ${AGE_REVIEW_NOTE_DISPOSABLE}`).bind(note[1], note[2]).run();
+        if (removed.meta.changes === 1) return jsonResponse({ success: true }, 200, corsHeaders);
+        const held = await env.DB.prepare(`SELECT 1 FROM age_review_activity WHERE ${target}`)
+          .bind(note[1], note[2]).first();
+        return held
+          ? jsonResponse({ success: false, error: 'A retention hold prevents removing this note' }, 409, corsHeaders)
+          : jsonResponse({ success: false, error: 'Note not found' }, 404, corsHeaders);
       }
       if (path.startsWith('/api/age-review/activity/') && request.method === 'GET') {
         if (!env.DB) return jsonResponse({ success: false }, 503, corsHeaders);

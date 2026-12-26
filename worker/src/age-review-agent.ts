@@ -84,6 +84,11 @@ export async function handleAgeReviewAgent(
 
   if (!only('case_id', 'source_link') || !validSource(link)) return invalid();
   if (current.appeal_deadline_at) return Response.json({ success: true, case: current });
+  // Use the message permalink as the idempotency key across moderator undo.
+  // The version check below still fences an undo concurrent with this read.
+  const seen = await db.prepare(`SELECT 1 FROM age_review_activity
+    WHERE case_id = ? AND kind = 'appealed' AND content = ? LIMIT 1`).bind(id, link).first();
+  if (seen) return fail(409, 'A moderator already undid this appeal');
   const deadline = toUtcIso(current.deadline_at);
   const remaining = deadline ? Math.max(0, (Date.parse(deadline) - now.getTime()) / DAY) : null;
   const update = db.prepare(`

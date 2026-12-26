@@ -537,6 +537,20 @@ describe('AgeReviewDetail', () => {
     expect(screen.queryByRole('button', { name: /Deny.*Delete/ })).not.toBeInTheDocument();
   });
 
+  it.each([/Deny.*Delete/, /Approve as protected minor/])('dismisses %s confirmation when an appeal arrives', async name => {
+    getAgeReviewConfig.mockResolvedValue({ auto_delete_on_deny: true });
+    const { rerender, queryClient } = renderDetail(makeCase({ version: 2 }));
+    fireEvent.click(await screen.findByRole('button', { name }));
+    expect(await screen.findByRole('alertdialog')).toBeInTheDocument();
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <AgeReviewDetail caseData={makeCase({ version: 3, clock_paused: 1, appeal_deadline_at: '2026-12-27T00:00:00Z' })} />
+      </QueryClientProvider>
+    );
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(updateAgeReviewCase).not.toHaveBeenCalled();
+  });
+
   it('shows Deny & Delete with confirmation when auto-delete is on', async () => {
     getAgeReviewConfig.mockResolvedValue({ auto_delete_on_deny: true });
     renderDetail(makeCase());
