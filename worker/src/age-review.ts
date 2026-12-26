@@ -3213,6 +3213,9 @@ export async function handleAgeReviewReplyWebhook(
 // Cron: deadline checker + Slack alerts
 // ---------------------------------------------------------------------------
 
+// How many expired under-13 cases one deadline tick closes (checkAgeReviewDeadlines).
+const AUTO_CLOSE_BATCH_LIMIT = 10;
+
 // The note the expiry cron's close writes. One constant, so the close and the
 // re-read after a close that threw (cronCloseOutcome) cannot drift apart.
 const AUTO_CLOSE_NOTE = 'Auto-closed: deadline expired with no response';
@@ -3248,6 +3251,9 @@ export async function checkAgeReviewDeadlines(
   env: AgeReviewEnv,
   // Tells an account closed at its deadline that it is banned (age-review-notice.ts).
   sendCaseNotice?: SendCaseNotice,
+  // The cron's waitUntil. Given one, the banned messages are handed to it and
+  // this returns without waiting for them; without one, it waits for them last.
+  keepAlive?: (pending: Promise<unknown>) => void,
 ): Promise<void> {
   if (!env.DB) return;
 
@@ -3309,10 +3315,14 @@ export async function checkAgeReviewDeadlines(
   // alert below fires this tick. Under-13 cases keep the automatic close:
   // Divine's published policy commits to closing an under-13 account and
   // deleting its data within 15 days of learning the holder's age.
+  // At most AUTO_CLOSE_BATCH_LIMIT under-13 cases are closed in one tick. Each
+  // closed case's message can take ~20s (its ban-list read and send limits), and
+  // a delete can take most of the invocation's subrequests. The rest stay
+  // restricted and expired, so the next tick (5 minutes on) closes them.
   const autoClosing: AgeReviewCase[] = [];
   for (const row of expired.results) {
     if (row.suspected_age_band === 'under_13') {
-      autoClosing.push(row);
+      if (autoClosing.length < AUTO_CLOSE_BATCH_LIMIT) autoClosing.push(row);
       continue;
     }
     try {
@@ -3441,6 +3451,15 @@ export async function checkAgeReviewDeadlines(
       }
     }
 
+    // banpubkey answers ok for an account already on the ban list, such as one
+    // Reports banned (and messaged) while the case was open, so as on a
+    // moderator's deny, only a ban list read before it tells a new ban.
+    const priorBan = sendCaseNotice && ownClose
+      ? await noticeRead('Ban-list read', () => readPubkeyBan(row.pubkey, env))
+      : null;
+    if (priorBan === true) console.log('[age-review] Expired case was already banned; no banned message');
+    else if (priorBan === 'unknown') console.error('[age-review] Ban list unreadable before an expired case\'s ban; no banned message');
+
     // purge the user's events at the relay (one-way) -- the case is closed
     // by deadline, matching the deny outcome. Best-effort; logged on failure.
     // Runs even when a newer approval kept the subject active: as on inline
@@ -3452,7 +3471,7 @@ export async function checkAgeReviewDeadlines(
       } else {
         console.error(`[age-review] Relay banpubkey failed for expired case: ${relayBan.error}`);
       }
-      if (ownClose && banApplied(relayBan.success, relayBan.error)) bannedToTell.push(row.pubkey);
+      if (priorBan === false && banApplied(relayBan.success, relayBan.error)) bannedToTell.push(row.pubkey);
     } catch (error) {
       console.error('[age-review] Relay banpubkey failed for expired case:', error);
     }
@@ -3508,20 +3527,15 @@ export async function checkAgeReviewDeadlines(
   }
 
   // The person was told the account would be closed at its deadline; tell them
-  // it was. After every case's bans and auto-delete, so a message that hangs
-  // holds up none of them: a closed case is never picked up again by a later
-  // tick. Non-critical: a failed message never stops the tick.
-  if (sendCaseNotice) {
-    for (const pubkey of bannedToTell) {
-      try {
-        if (!await sendCaseNotice(pubkey, { action: 'ACCOUNT_BANNED' })) {
-          console.error('[age-review] Banned message for expired case was not confirmed as sent');
-        }
-      } catch (error) {
-        console.error('[age-review] Banned message for expired case failed:', error);
-      }
-    }
-  }
+  // it was. Started after every case's bans and auto-delete, so a message that
+  // hangs holds up none of them: a closed case is never picked up again by a
+  // later tick. Not awaited here: the retry passes below, and with a keepAlive
+  // the cron's later jobs (the timed-suspension lifts among them), run alongside
+  // it. Never rejects: a failed message never stops the tick.
+  const delivery = sendCaseNotice
+    ? deliverDeadlineBanNotices(env, sendCaseNotice, bannedToTell)
+    : Promise.resolve();
+  keepAlive?.(delivery);
 
   // A terminal denial is itself the durable retry source if the subject update
   // failed before it could create a projection job.
@@ -3632,6 +3646,35 @@ export async function checkAgeReviewDeadlines(
           `UPDATE age_review_cases SET last_alerted_at = datetime('now') WHERE id = ?`
         ).bind(row.id).run();
       }
+    }
+  }
+
+  if (!keepAlive) await delivery;
+}
+
+// Sends ACCOUNT_BANNED to each account the deadline job closed and newly
+// banned, one at a time. A moderator can unban a closed case's account before
+// its message goes, so each is sent only while the ban list still shows the
+// account banned; an unreadable list sends nothing. Each read is bounded
+// (noticeRead) and the live sender gives up after TICK_NOTICE_TIMEOUT_MS, so
+// the whole run is bounded by the batch (AUTO_CLOSE_BATCH_LIMIT). Never rejects.
+async function deliverDeadlineBanNotices(env: AgeReviewEnv, send: SendCaseNotice, pubkeys: string[]): Promise<void> {
+  for (const pubkey of pubkeys) {
+    try {
+      const banned = await noticeRead('Ban-list read', () => readPubkeyBan(pubkey, env));
+      if (banned === 'unknown') {
+        console.error('[age-review] Ban list unreadable before an expired case\'s banned message; not sent');
+        continue;
+      }
+      if (!banned) {
+        console.log('[age-review] Expired case\'s account no longer banned; no banned message');
+        continue;
+      }
+      if (!await send(pubkey, { action: 'ACCOUNT_BANNED' })) {
+        console.error('[age-review] Banned message for expired case was not confirmed as sent');
+      }
+    } catch (error) {
+      console.error('[age-review] Banned message for expired case failed:', error);
     }
   }
 }

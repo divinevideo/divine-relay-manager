@@ -5336,10 +5336,21 @@ describe('restricting a case', () => {
 });
 
 describe('the deadline close tells the person', () => {
+  // The stubbed relay's ban list: a pubkey is on it once the stubbed banpubkey
+  // has run for it.
+  let relayBans: Set<string>;
+  beforeEach(() => {
+    relayBans = new Set();
+    vi.mocked(banPubkey).mockImplementation(async (pubkey: string) => { relayBans.add(pubkey); return { success: true }; });
+    vi.mocked(readPubkeyBan).mockImplementation(async (pubkey: string) => relayBans.has(pubkey));
+  });
+
   const expiredUnder13 = () => makeCase({ state: 'restricted_pending_user_response', suspected_age_band: 'under_13', deadline_at: new Date(Date.now() - 1000).toISOString() });
   const deadlineDb = (expiredCase: AgeReviewCase) => ({
     prepare: vi.fn().mockImplementation((sql: string) => ({
       first: vi.fn().mockResolvedValue(null),
+      // The retry passes' unbound reads: nothing pending.
+      all: vi.fn().mockResolvedValue({ results: [] }),
       bind: vi.fn().mockReturnValue({
         all: vi.fn().mockResolvedValue({ results: sql.includes('+2 days') ? [] : [expiredCase] }),
         first: vi.fn().mockResolvedValue(null),
@@ -5370,6 +5381,7 @@ describe('the deadline close tells the person', () => {
   const twoCaseDb = (cases: AgeReviewCase[]) => ({
     prepare: vi.fn().mockImplementation((sql: string) => ({
       first: vi.fn().mockResolvedValue(null),
+      all: vi.fn().mockResolvedValue({ results: [] }),
       bind: vi.fn().mockReturnValue({
         all: vi.fn().mockResolvedValue({ results: sql.includes('+2 days') ? [] : cases }),
         first: vi.fn().mockResolvedValue(null),
@@ -5400,6 +5412,80 @@ describe('the deadline close tells the person', () => {
     expect(banPubkey).toHaveBeenCalledWith(b.pubkey, 'age_review_expired', expect.anything());
     expect(runBulkModeration).toHaveBeenCalledWith(expect.anything(), a.pubkey, 'delete-all', expect.any(String));
     expect(runBulkModeration).toHaveBeenCalledWith(expect.anything(), b.pubkey, 'delete-all', expect.any(String));
+  });
+
+  // As on a moderator's deny: banpubkey answers ok for an account already on the
+  // ban list, such as one Reports banned and messaged while the case was open.
+  it('sends no second ban message to an account banned before its deadline, and still bans it', async () => {
+    const expiredCase = expiredUnder13();
+    relayBans.add(expiredCase.pubkey);
+    vi.mocked(banPubkey).mockClear();
+    const send = vi.fn().mockResolvedValue(true);
+    await checkAgeReviewDeadlines(makeEnv(deadlineDb(expiredCase)), send);
+    expect(banPubkey).toHaveBeenCalledWith(expiredCase.pubkey, 'age_review_expired', expect.anything());
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  // The case is closed, so a moderator can unban the account before its message
+  // goes; it is not banned then, so it is not told it is.
+  it('sends no ban message to an account unbanned before the message went', async () => {
+    const expiredCase = expiredUnder13();
+    vi.mocked(runBulkModeration).mockImplementationOnce(async () => {
+      relayBans.delete(expiredCase.pubkey);
+      return { success: true, eventsProcessed: 0, mediaProcessed: 0, mediaSkipped: 0, failures: [], notes: [] } as never;
+    });
+    const send = vi.fn().mockResolvedValue(true);
+    await checkAgeReviewDeadlines(makeEnv(deadlineDb(expiredCase)), send);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('sends no ban message when the ban list cannot be read before it', async () => {
+    vi.mocked(readPubkeyBan).mockResolvedValueOnce(false).mockResolvedValueOnce('unknown');
+    const send = vi.fn().mockResolvedValue(true);
+    await checkAgeReviewDeadlines(makeEnv(deadlineDb(expiredUnder13())), send);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  // Delivery is not part of the job's repairs: with a keepAlive (the cron's
+  // waitUntil), the messages go alongside the rest of the job and after it, so a
+  // stalled one holds up no retry, and the cron's later jobs run too.
+  it('runs the protected-minor projection retries while a message is stalled, and keeps the delivery alive', async () => {
+    const expiredCase = expiredUnder13();
+    const jobPubkey = 'c'.repeat(64);
+    vi.mocked(clearVerifiedMinor).mockClear();
+    const db = {
+      prepare: vi.fn().mockImplementation((sql: string) => ({
+        first: vi.fn().mockResolvedValue(null),
+        all: vi.fn().mockResolvedValue({ results: sql.includes('FROM protected_minor_projection_jobs j')
+          ? [{ subject_id: 'subject-1', pubkey: jobPubkey, reason: 'age_review_denied', classification: 'cleared', superseded: 0 }]
+          : [] }),
+        bind: vi.fn().mockReturnValue({
+          all: vi.fn().mockResolvedValue({ results: sql.includes('+2 days') ? [] : [expiredCase] }),
+          first: vi.fn().mockResolvedValue(null),
+          run: vi.fn().mockResolvedValue({ meta: { changes: 1 } }),
+        }),
+      })),
+    };
+    const send = vi.fn().mockReturnValue(new Promise<boolean>(() => {}));
+    const keepAlive = vi.fn();
+    await checkAgeReviewDeadlines(makeEnv(db), send, keepAlive);
+    expect(clearVerifiedMinor).toHaveBeenCalledWith(jobPubkey, undefined, 'age_review_denied', expect.anything());
+    expect(keepAlive).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(send).toHaveBeenCalledWith(expiredCase.pubkey, { action: 'ACCOUNT_BANNED' }));
+  });
+
+  // Each closed case can take a message (and its reads) of up to ~20s, so a tick
+  // closes a bounded batch; the rest stay restricted, and the next tick closes them.
+  it('closes at most a batch of under-13 cases in one tick', async () => {
+    const cases = Array.from({ length: 12 }, (_, i) => makeCase({
+      id: `case-${i}`, pubkey: i.toString(16).padStart(64, '0'), state: 'restricted_pending_user_response',
+      suspected_age_band: 'under_13', deadline_at: new Date(Date.now() - 1000).toISOString(),
+    }));
+    vi.mocked(banPubkey).mockClear();
+    const send = vi.fn().mockResolvedValue(true);
+    await checkAgeReviewDeadlines(makeEnv(twoCaseDb(cases)), send);
+    expect(banPubkey).toHaveBeenCalledTimes(10);
+    expect(send).toHaveBeenCalledTimes(10);
   });
 
   // A close whose write threw but that the re-read finds landed may be another,

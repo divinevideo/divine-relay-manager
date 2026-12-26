@@ -1589,7 +1589,10 @@ export default {
       // close expired under-13 cases
       try {
         await ensureSchemaOnce(env.DB);
-        await checkAgeReviewDeadlines(env, caseNoticeSender(env, 'timer', pending => ctx.waitUntil(pending), { timeoutMs: TICK_NOTICE_TIMEOUT_MS }));
+        // The banned messages go under waitUntil, so the jobs below (the timed-suspension lifts
+        // among them) do not wait for them.
+        await checkAgeReviewDeadlines(env, caseNoticeSender(env, 'timer', pending => ctx.waitUntil(pending), { timeoutMs: TICK_NOTICE_TIMEOUT_MS }),
+          pending => ctx.waitUntil(pending));
       } catch (error) {
         console.error('[scheduled] Age review deadline check failed:', error);
       }

@@ -3478,7 +3478,24 @@ describe('scheduled cron — timed-suspension tick', () => {
 
     await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, cronEnv(recordingDb().db), ctx);
 
-    expect(check).toHaveBeenCalledWith(expect.anything(), expect.any(Function));
+    expect(check).toHaveBeenCalledWith(expect.anything(), expect.any(Function), expect.any(Function));
+  });
+
+  // The deadline job's messages are handed to waitUntil, so a stalled one holds up
+  // none of the cron's later jobs, such as a due timed-suspension lift.
+  it('runs the timed-suspension tick while the deadline messages are still sending', async () => {
+    const stalled = new Promise<void>(() => {});
+    vi.spyOn(ageReview, 'checkAgeReviewDeadlines').mockImplementation(async (_env, _send, keepAlive) => {
+      keepAlive?.(stalled);
+    });
+    const tick = vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+    const waitUntil = vi.fn();
+
+    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, cronEnv(recordingDb().db),
+      { ...ctx, waitUntil } as unknown as ExecutionContext);
+
+    expect(waitUntil).toHaveBeenCalledWith(stalled);
+    expect(tick).toHaveBeenCalledOnce();
   });
 
   it('runs the tick even when the age-review deadline check throws', async () => {
