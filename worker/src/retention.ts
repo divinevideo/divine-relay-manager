@@ -220,8 +220,9 @@ export async function runRetentionDisposal(env: RetentionEnv): Promise<Retention
         WHERE closed_at IS NOT NULL AND redacted_at IS NULL
           AND datetime(closed_at) <= datetime('now', '-${RETENTION_DAYS.ageReviewDetail} days')
           AND ${noHold('age_review_case', 'age_review_cases.id', 'redaction')}
-        LIMIT ${BATCH_LIMIT})`).run();
-    result.casesRedacted = redacted.meta.changes;
+        LIMIT ${BATCH_LIMIT}) RETURNING id`).all();
+    // D1's change count includes the activity rows removed by the trigger.
+    result.casesRedacted = redacted.results.length;
   });
 
   await runStage('projection-delete', async () => {

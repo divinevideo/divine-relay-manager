@@ -92,6 +92,9 @@ describe('protected-record retention on real D1', () => {
         'Synthetic Name', 'synthetic@example.test', 'synthetic-user', ?, datetime('now', '-31 days')),
        ('case-delete', ?, NULL, 'cleared', NULL, NULL, NULL, NULL, NULL, NULL, NULL, datetime('now', '-366 days'))`)
       .bind(PUBKEY_A, PUBKEY_B, RECENT, PUBKEY_B).run();
+    await DB.prepare(`INSERT INTO age_review_activity (case_id, kind, actor, created_at)
+      VALUES ('case-redact', 'appealed', 'service', CURRENT_TIMESTAMP),
+             ('case-redact', 'undo', 'moderator', CURRENT_TIMESTAMP)`).run();
 
     const result = await runRetentionDisposal({ DB, PROTECTED_MINOR_TOMBSTONE_KEY: KEY });
     // An already-finally-expired row is minimized before deletion in the same

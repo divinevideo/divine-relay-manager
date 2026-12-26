@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS age_review_activity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     case_id TEXT NOT NULL REFERENCES age_review_cases(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('appealed', 'note', 'undo')),
+    undo_version INTEGER,
     actor TEXT NOT NULL,
     content TEXT,
     created_at TEXT NOT NULL

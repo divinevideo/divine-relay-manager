@@ -311,7 +311,7 @@ describe('age review agent', () => {
     expect((await second()).status).toBe(results[1].status);
   });
 
-  it.each(['mark', 'undo'])('checks for %s during restriction before sending the notice', async action => {
+  it.each(['mark', 'undo', 'mark then undo'])('checks for %s during restriction before sending the notice', async action => {
     await insert('a', 'under_13', { state: 'open_reported' });
     if (action === 'undo') await mark();
     const notify = vi.fn(async () => true);
@@ -320,14 +320,15 @@ describe('age review agent', () => {
     }), 'a', env, {}, undefined, notify);
     let interveningStatus;
     vi.mocked(runBulkModeration).mockImplementationOnce(async () => {
-      interveningStatus = (action === 'undo' ? await change({ undo_appeal: true, expected_version: 4 }) : await mark()).status;
+      if (action === 'mark then undo') await mark();
+      interveningStatus = (action === 'mark' ? await mark() : await change({ undo_appeal: true, expected_version: 4 })).status;
       return { success: true, eventsProcessed: 0, mediaProcessed: 0, mediaSkipped: 0, failures: [], notes: [] };
     });
     await change({ state: 'restricted_pending_support_email' });
     expect(interveningStatus).toBe(200);
     expect(notify).toHaveBeenCalledTimes(1);
     expect(notify).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
-      note: expect.stringContaining(action === 'undo' ? 'contact Divine support' : 'received your appeal'),
+      note: expect.stringContaining(action === 'mark' ? 'received your appeal' : 'contact Divine support'),
     }));
   });
 

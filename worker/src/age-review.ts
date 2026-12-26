@@ -810,8 +810,8 @@ export async function handleUpdateAgeReviewCase(
     }
   } else if (undoAppeal) {
     const results = await env.DB.batch([
-      env.DB.prepare(`INSERT INTO age_review_activity (case_id, kind, actor, created_at)
-        SELECT id, 'undo', ?, ? FROM age_review_cases WHERE id = ? AND version = ?`)
+      env.DB.prepare(`INSERT INTO age_review_activity (case_id, kind, actor, created_at, undo_version)
+        SELECT id, 'undo', ?, ?, version + 1 FROM age_review_cases WHERE id = ? AND version = ?`)
         .bind(moderator ?? 'moderator', new Date().toISOString(), caseId, existing.version),
       casStatement,
     ]);
@@ -1136,19 +1136,22 @@ export async function handleUpdateAgeReviewCase(
     try {
       // Enforcement can outlast an appeal or undo. An undo restoring the
       // deadline sends its own notice. Never follow it with the older one.
-      const subject = await env.DB.prepare('SELECT * FROM age_review_cases WHERE id = ?')
-        .bind(caseId).first<AgeReviewCase>();
-      const superseded = enteredRestrictedState && (existing.appeal_deadline_at || updated?.appeal_deadline_at)
-        && !subject?.appeal_deadline_at && !subject?.clock_paused;
-      if (subject && isAccountRestrictedAgeReviewState(subject.state) && !superseded
-        && (!restarted || (!subject.clock_paused && subject.deadline_at === responseDeadline))) {
-        const deadline = subject.clock_paused ? null : subject.deadline_at;
-        const sent = await sendRestrictionNotice(existing.pubkey,
-          ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline, !!subject.appeal_deadline_at));
-        notice = sent ? 'ok' : 'failed';
-        if (!sent) console.error('[age-review] Restriction message was not confirmed as sent');
+      const latest = await env.DB.prepare(`SELECT *, EXISTS (
+        SELECT 1 FROM age_review_activity WHERE case_id = age_review_cases.id AND undo_version > ?
+      ) AS later_undo FROM age_review_cases WHERE id = ?`)
+        .bind(existing.version + 1, caseId).first<AgeReviewCase & { later_undo: number }>();
+      if (latest) {
+        const { later_undo, ...subject } = latest;
+        updated = subject;
+        if (isAccountRestrictedAgeReviewState(subject.state) && (!later_undo || subject.clock_paused)
+          && (!restarted || (!subject.clock_paused && subject.deadline_at === responseDeadline))) {
+          const deadline = subject.clock_paused ? null : subject.deadline_at;
+          const sent = await sendRestrictionNotice(existing.pubkey,
+            ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline, !!subject.appeal_deadline_at));
+          notice = sent ? 'ok' : 'failed';
+          if (!sent) console.error('[age-review] Restriction message was not confirmed as sent');
+        }
       }
-      updated = subject;
     } catch (error) {
       notice = 'failed';
       console.error('[age-review] Restriction message failed:', error);
