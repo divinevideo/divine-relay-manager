@@ -162,6 +162,9 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
         : enforcement?.notice === 'failed'
           ? 'The message to the person was not confirmed; check the account history before contacting them another way.'
           : null;
+      if (updates.undo_appeal && noticeLine) {
+        toast({ title: 'Appeal undone', description: noticeLine });
+      }
       // An approval is only real once the worker reports it recorded the
       // protected subject. A worker that predates approvals (Pages deployed
       // before it) clears the case and never mentions subjectActivate, so absent

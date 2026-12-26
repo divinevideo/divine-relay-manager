@@ -326,7 +326,19 @@ describe('age review agent', () => {
     const ticket = JSON.parse(String(send.mock.calls[0][1]?.body)).ticket;
     expect(ticket.comment.body).toContain('Appeal deadline ' + due);
     expect(ticket.custom_fields).toContainEqual({ id: 123, value: due });
-    expect(await row('a')).toMatchObject({ clock_paused: 1, remaining_days_when_paused: 15 });
+    const restricted = (await row('a'))!;
+    expect(restricted).toMatchObject({ clock_paused: 1, remaining_days_when_paused: 15 });
+    notify.mockResolvedValueOnce(false);
+    const undo = await handleUpdateAgeReviewCase(new Request('https://api.test/case', { method: 'PATCH',
+      body: JSON.stringify({ undo_appeal: true, expected_version: restricted.version }),
+    }), 'a', env, {}, undefined, notify);
+    expect(notify).toHaveBeenLastCalledWith(restricted.pubkey, expect.objectContaining({
+      note: expect.stringMatching(/contact Divine support.*UTC.*closed/),
+    }));
+    expect(await undo.json()).toMatchObject({ enforcement: { notice: 'failed' } });
+    await checkAgeReviewDeadlines(env);
+    expect(await row('a')).toMatchObject({ state: restricted.state, clock_paused: 0 });
+    expect(banUser).not.toHaveBeenCalled();
   });
 
   it('returns only matching active case metadata and stores inert notes separately', async () => {
@@ -429,6 +441,32 @@ describe('appeal deadlines', () => {
     expect(clearVerifiedMinor).not.toHaveBeenCalled();
   });
 
+  it('rejects a legacy restriction that would resume an expired report window on undo', async () => {
+    await insert('a', 'under_13', { state: 'open_reported' });
+    await mark();
+    await expect(DB.prepare(`UPDATE age_review_cases SET state = 'restricted_pending_user_response',
+      version = version + 1 WHERE id = 'a'`).run()).rejects.toThrow(/open appeal/);
+    await patch('a', { undo_appeal: true, expected_version: 3 });
+    await checkAgeReviewDeadlines(env);
+    expect(await row('a')).toMatchObject({ state: 'open_reported', appeal_deadline_at: null });
+    expect(banUser).not.toHaveBeenCalled();
+  });
+
+  it('preserves a legacy parent contact pause on undo', async () => {
+    await insert('a', 'age_16_plus_claimed');
+    await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '+4 days')").run();
+    await mark();
+    await DB.prepare(`UPDATE age_review_cases SET parent_contact_email = 'parent@example.com',
+      state = 'restricted_pending_support_email', version = version + 1 WHERE id = 'a'`).run();
+    const notify = vi.fn(async () => true);
+    await handleUpdateAgeReviewCase(new Request('https://api.test/case', { method: 'PATCH',
+      body: JSON.stringify({ undo_appeal: true, expected_version: 4 }),
+    }), 'a', env, {}, undefined, notify);
+    expect(await row('a')).toMatchObject({ clock_paused: 1, appeal_deadline_at: null });
+    expect((await row('a'))!.remaining_days_when_paused).toBeCloseTo(4, 3);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
   it('blocks legacy resume and close writes while the appeal stays open', async () => {
     await insert('a', 'under_13');
     await mark();
@@ -450,7 +488,9 @@ describe('appeal deadlines', () => {
     };
     expect((await list()).cases[0].id).toBe('a');
     await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '-1 day') WHERE id LIKE 'id_%'").run();
-    expect(await list()).toMatchObject({ urgent: 502, total: 502 });
+    const capped = await list();
+    expect(capped).toMatchObject({ urgent: 502, total: 502 });
+    expect(capped.cases[0].id).toBe('a');
   });
 
   it('uses the appeal deadline for the queue and throttled past-due alert even when already paused', async () => {

@@ -14,6 +14,7 @@ import {
   AGE_REVIEW_DECISION_ACTION,
   AGE_REVIEW_SUPPORT_EMAIL,
   DEADLINE_DAYS,
+  undoRestartsResponse,
   defaultResolutionForBand,
   CLEAR_RESOLUTIONS,
   isClearResolution,
@@ -1121,13 +1122,15 @@ export async function handleUpdateAgeReviewCase(
     }
   }
 
-  // Tell the person what happened and what to do, once, when the account first
-  // enters a restricted state. Non-critical: the account is restricted whatever
+  // Tell the person when first restricted or when a moderator undo restores
+  // a response deadline. Non-critical: the account is restricted whatever
   // becomes of the message, so the outcome is reported (notice) but never fails
   // the transition or counts towards enforcementComplete. Awaited, not
   // fire-and-forget, so the response says whether it was sent.
   let notice: EnforcementLegStatus = 'not_attempted';
-  if (enteredRestrictedState && sendRestrictionNotice) {
+  const restarted = undoAppeal && undoRestartsResponse(existing)
+    && updated?.state === existing.state && updated.deadline_at === responseDeadline && !updated.clock_paused;
+  if ((enteredRestrictedState || restarted) && sendRestrictionNotice) {
     const subject = updated ?? existing;
     try {
       // While the clock is paused the stored deadline is enforced by nothing (the

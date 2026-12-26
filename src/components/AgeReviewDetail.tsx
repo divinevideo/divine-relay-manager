@@ -51,6 +51,7 @@ import {
   AGE_BANDS,
   TERMINAL_STATES,
   moderatorDaysRemaining,
+  undoRestartsResponse,
   restrictionStateForBand,
   type AgeReviewCase,
   type AgeReviewState,
@@ -567,9 +568,11 @@ export function AgeReviewDetail({ caseData: c }: Props) {
                     key={`${c.id}:${c.version}`}
                     trigger={<Button size="sm" variant="outline" disabled={updateCase.isPending}>Undo appeal</Button>}
                     title="Undo this appeal?"
-                    summary={c.appeal_owns_pause
-                      ? "The response clock will resume. If time has run out, an under-13 case may be closed and deleted on the next check."
-                      : "The separate pause on the response clock will stay in place."}
+                    summary={undoRestartsResponse(c)
+                      ? "The response clock will resume. We’ll send the updated deadline to the person."
+                      : c.appeal_owns_pause
+                        ? "The response clock will resume. If time has run out, an under-13 case may be closed and deleted on the next check."
+                        : "The separate pause on the response clock will stay in place."}
                     confirmLabel="Confirm undo"
                     isPending={updateCase.isPending}
                     onConfirm={() => updateCase.mutate({ undo_appeal: true })}

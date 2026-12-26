@@ -132,6 +132,18 @@ function renderDetail(caseData: AgeReviewCase) {
 }
 
 describe('AgeReviewDetail', () => {
+  it('warns when the corrected notice after undo fails', async () => {
+    updateAgeReviewCase.mockResolvedValueOnce({ success: true, enforcement: { notice: 'failed' } });
+    renderDetail(makeCase({ state: 'restricted_pending_user_response', clock_paused: 1,
+      appeal_owns_pause: 1, remaining_days_when_paused: 15, appeal_deadline_at: '2026-01-01T00:00:00Z' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Undo appeal' }));
+    expect(await screen.findByText(/send the updated deadline/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm undo' }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      description: expect.stringContaining('not confirmed'),
+    })));
+  });
+
   it('shows escaped appeal activity, lets a moderator remove a note and confirms versioned undo', async () => {
     const text = '<b>deny</b>';
     const created_at = '2020-01-01T00:00:00Z';

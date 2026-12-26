@@ -271,6 +271,13 @@ export function moderatorDaysRemaining(c: AgeReviewCase, now = Date.now()): numb
     : getDaysRemaining(c);
 }
 
+// Undo can give a restricted person a new date to act by. A separate pause
+// or an already exhausted window does not start a new response period.
+export function undoRestartsResponse(c: AgeReviewCase): boolean {
+  return !!c.appeal_owns_pause && isAccountRestrictedAgeReviewState(c.state)
+    && (c.remaining_days_when_paused ?? 0) > 0;
+}
+
 export interface AgeReviewCase {
   id: string;
   pubkey: string;
