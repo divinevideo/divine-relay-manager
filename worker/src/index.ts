@@ -1453,6 +1453,16 @@ export default {
         if (env.DB) await ensureSchemaOnce(env.DB);
         return handleGetAgeReviewFunnel(request, env, corsHeaders);
       }
+      const note = /^\/api\/age-review\/activity\/([^/]+)\/(\d+)$/.exec(path);
+      if (note && request.method === 'DELETE') {
+        if (!env.DB) return jsonResponse({ success: false }, 503, corsHeaders);
+        await ensureSchemaOnce(env.DB);
+        const removed = await env.DB.prepare(
+          "DELETE FROM age_review_activity WHERE case_id = ? AND id = ? AND kind = 'note'"
+        ).bind(note[1], note[2]).run();
+        const success = removed.meta.changes === 1;
+        return jsonResponse({ success }, success ? 200 : 404, corsHeaders);
+      }
       if (path.startsWith('/api/age-review/activity/') && request.method === 'GET') {
         if (!env.DB) return jsonResponse({ success: false }, 503, corsHeaders);
         await ensureSchemaOnce(env.DB);
@@ -1460,7 +1470,7 @@ export default {
         const activity = await env.DB.prepare(
           'SELECT id, kind, actor, content, created_at FROM age_review_activity WHERE case_id = ? ORDER BY id DESC'
         ).bind(caseId).all();
-        return jsonResponse({ success: true, activity: activity.results }, 200, corsHeaders);
+        return Response.json({ success: true, activity: activity.results }, { headers: corsHeaders });
       }
       if (path === '/api/age-review/cases' && request.method === 'GET') {
         if (env.DB) await ensureSchemaOnce(env.DB);

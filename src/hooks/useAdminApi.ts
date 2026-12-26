@@ -174,6 +174,8 @@ function buildAttributionApi(apiUrl: string, loginToken?: string) {
       adminApi.confirmAutoHide(apiUrl, params, login),
 
     // Age review
+    removeAgeReviewNote: (caseId: string, id: number) =>
+      adminApi.removeAgeReviewNote(apiUrl, caseId, id, login),
     updateAgeReviewCase: (caseId: string, updates: Record<string, unknown>) =>
       adminApi.updateAgeReviewCase(apiUrl, caseId, updates, login),
     updateAgeReviewConfig: (config: Partial<adminApi.AgeReviewConfig>) =>
@@ -289,6 +291,8 @@ function buildReadApi(apiUrl: string, relayUrl: string) {
       adminApi.getAgeReviewCaseCounts(apiUrl, params),
     searchAgeReviewCases: (query: string) =>
       adminApi.searchAgeReviewCases(apiUrl, query),
+    getAgeReviewActivity: (caseId: string) =>
+      adminApi.getAgeReviewActivity(apiUrl, caseId),
     getAgeReviewCase: (caseId: string) =>
       adminApi.getAgeReviewCase(apiUrl, caseId),
     getActiveAgeReviewCase: (pubkey: string) =>

@@ -101,6 +101,17 @@ beforeEach(() => {
   getAgeReviewCase.mockResolvedValue({ success: true, case: null });
 });
 
+it('marks overdue appeals urgent even with a paused response clock', async () => {
+  getAgeReviewCases.mockResolvedValue({ success: true, cases: [makeCase({
+    clock_paused: 1, remaining_days_when_paused: 9, appeal_deadline_at: '2020-01-01T00:00:00Z',
+  })] });
+  renderPage('/age-review');
+  const badge = await screen.findByText('Appealed');
+  expect(badge.closest('button')).toHaveClass('border-l-red-500');
+  expect(badge.closest('button')).toHaveTextContent('Appeal overdue');
+  expect(screen.getByLabelText('Urgent cases')).toHaveTextContent('1');
+});
+
 describe('AgeReview report hand-off (?pubkey=)', () => {
   it('shows the resolving state while the lookup is in flight, never the generic prompt', async () => {
     const lookup = deferred<{ success: boolean; case: AgeReviewCase }>();

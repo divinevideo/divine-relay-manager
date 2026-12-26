@@ -2014,6 +2014,22 @@ export async function getAgeReviewCaseCounts(
     apiUrl, `/api/age-review/counts${qs ? `?${qs}` : ''}`, 'GET');
 }
 
+interface AgeReviewActivity {
+  id: number;
+  kind: 'appealed' | 'note' | 'undo';
+  actor: string;
+  content: string | null;
+  created_at: string;
+}
+
+export function getAgeReviewActivity(apiUrl: string, caseId: string) {
+  return apiRequest<{ activity: AgeReviewActivity[] }>(apiUrl, `/api/age-review/activity/${encodeURIComponent(caseId)}`, 'GET');
+}
+
+export function removeAgeReviewNote(apiUrl: string, caseId: string, id: number, opts: LoginOpts) {
+  return apiRequest<{ success: boolean }>(apiUrl, `/api/age-review/activity/${encodeURIComponent(caseId)}/${id}`, 'DELETE', undefined, opts);
+}
+
 export async function getAgeReviewCase(
   apiUrl: string,
   caseId: string,

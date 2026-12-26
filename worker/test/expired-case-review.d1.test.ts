@@ -292,6 +292,15 @@ describe('age review agent', () => {
     expect(await row('a')).toEqual(before);
     const activity = await request('/api/age-review/activity/a', 'GET', undefined, adminHeaders);
     expect(await activity.json()).toMatchObject({ activity: [{ kind: 'note', actor: 'intake', content: text }] });
+    const [note] = await history();
+    const path = '/api/age-review/activity/a/' + note.id;
+    expect((await request(path, 'DELETE')).status).toBe(401);
+    expect((await request(path, 'DELETE', undefined, adminHeaders)).status).toBe(200);
+    expect(await history()).toEqual([]);
+    expect((await mark()).status).toBe(200);
+    const [audit] = await history();
+    expect((await request('/api/age-review/activity/a/' + audit.id, 'DELETE', undefined, adminHeaders)).status).toBe(404);
+    expect(await history()).toHaveLength(1);
     await DB.prepare("UPDATE age_review_cases SET redacted_at = datetime('now') WHERE id = 'a'").run();
     expect(await history()).toEqual([]);
   });

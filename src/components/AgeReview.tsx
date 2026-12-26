@@ -28,7 +28,7 @@ import { Sheet, SheetContent } from "@/components/ui/sheet";
 import {
   AGE_BANDS,
   TERMINAL_STATES,
-  getDaysRemaining,
+  moderatorDaysRemaining,
   statesForTab,
   listStateParam,
   type AgeReviewState,
@@ -379,8 +379,8 @@ export function AgeReview() {
   const activeCounts = useMemo(() => {
     if (!activeData?.cases) return { total: 0, urgent: 0 };
     const urgent = activeData.cases.filter(c => {
-      const days = getDaysRemaining(c);
-      return days != null && days <= 2 && !c.clock_paused;
+      const days = moderatorDaysRemaining(c);
+      return days != null && days <= 2 && (!c.clock_paused || !!c.appeal_deadline_at);
     });
     return { total: activeData.cases.length, urgent: urgent.length };
   }, [activeData?.cases]);
@@ -398,7 +398,7 @@ export function AgeReview() {
                 <Badge variant="secondary" className="ml-1.5 text-xs">{activeCounts.total}</Badge>
               )}
               {activeCounts.urgent > 0 && (
-                <Badge variant="destructive" className="ml-1 text-xs gap-0.5">
+                <Badge aria-label="Urgent cases" variant="destructive" className="ml-1 text-xs gap-0.5">
                   <AlertTriangle className="h-2.5 w-2.5" />
                   {activeCounts.urgent}
                 </Badge>
@@ -563,8 +563,8 @@ export function AgeReview() {
         ) : (
           <div className="divide-y">
             {filteredCases.map((c) => {
-              const days = getDaysRemaining(c);
-              const isUrgent = days != null && days <= 2 && !c.clock_paused && !TERMINAL_STATES.includes(c.state);
+              const days = moderatorDaysRemaining(c);
+              const isUrgent = days != null && days <= 2 && (!c.clock_paused || !!c.appeal_deadline_at) && !TERMINAL_STATES.includes(c.state);
               const isSelected = selectedCaseId === c.id;
 
               return (
@@ -598,7 +598,9 @@ export function AgeReview() {
                         <Badge variant="outline" className="text-[10px] h-4 px-1">
                           {BAND_LABELS[c.suspected_age_band]}
                         </Badge>
-                        {c.clock_paused ? (
+                        {c.appeal_deadline_at ? (
+                          <Badge className="text-[10px] h-4 px-1">Appealed</Badge>
+                        ) : c.clock_paused ? (
                           <Badge variant="outline" className="text-[10px] h-4 px-1 gap-0.5">
                             ⏸ Paused
                           </Badge>
@@ -608,7 +610,7 @@ export function AgeReview() {
                     <div className="text-right shrink-0">
                       {days != null && !TERMINAL_STATES.includes(c.state) && (
                         <div className={`text-[10px] ${isUrgent ? 'text-red-600 font-medium' : 'text-muted-foreground'}`}>
-                          {days <= 0 ? 'Expired' : `${Math.ceil(days)}d`}
+                          {days <= 0 ? (c.appeal_deadline_at ? 'Appeal overdue' : 'Expired') : `${Math.ceil(days)}d`}
                         </div>
                       )}
                       <div className="text-[10px] text-muted-foreground">

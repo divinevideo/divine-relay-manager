@@ -264,6 +264,13 @@ export function getDaysRemaining(c: AgeReviewCase): number | null {
   return (new Date(c.deadline_at).getTime() - Date.now()) / (24 * 60 * 60 * 1000);
 }
 
+// An appeal pauses the person's response clock, never the moderator's.
+export function moderatorDaysRemaining(c: AgeReviewCase): number | null {
+  return c.appeal_deadline_at
+    ? (Date.parse(c.appeal_deadline_at) - Date.now()) / 86400000
+    : getDaysRemaining(c);
+}
+
 export interface AgeReviewCase {
   id: string;
   pubkey: string;

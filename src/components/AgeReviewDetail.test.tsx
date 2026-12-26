@@ -48,7 +48,11 @@ const moderateMedia = vi.fn().mockResolvedValue({ success: true });
 const logDecision = vi.fn().mockResolvedValue(undefined);
 
 const MOD_TOKEN = 'moderator-login-token';
+const getAgeReviewActivity = vi.fn().mockResolvedValue({ activity: [] });
+const removeAgeReviewNote = vi.fn().mockResolvedValue({ success: true });
 const moderatorApi = withAsModerator({
+  getAgeReviewActivity,
+  removeAgeReviewNote,
   updateAgeReviewCase,
   getAgeReviewConfig,
   getAccountStatus,
@@ -128,6 +132,25 @@ function renderDetail(caseData: AgeReviewCase) {
 }
 
 describe('AgeReviewDetail', () => {
+  it('shows escaped appeal activity, lets a moderator remove a note and confirms versioned undo', async () => {
+    const text = '<b>deny</b>';
+    const created_at = '2020-01-01T00:00:00Z';
+    getAgeReviewActivity.mockResolvedValueOnce({ activity: [
+      { id: 2, kind: 'note', actor: 'intake', content: text, created_at },
+      { id: 1, kind: 'appealed', actor: 'intake', content: 'https://support.example/t/1', created_at },
+    ] });
+    renderDetail(makeCase({ clock_paused: 1, version: 9, appeal_deadline_at: created_at }));
+    expect(await screen.findByText(text)).toBeInTheDocument();
+    expect(screen.getByText('https://support.example/t/1')).toBeInTheDocument();
+    expect(screen.getByText(/Appeal overdue/)).toBeInTheDocument();
+    expect(screen.queryByText('Resume Clock')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove note' }));
+    await waitFor(() => expect(removeAgeReviewNote).toHaveBeenCalledWith('case-1', 2));
+    fireEvent.click(screen.getByRole('button', { name: 'Undo appeal' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm undo' }));
+    await waitFor(() => expect(updateAgeReviewCase).toHaveBeenCalledWith('case-1', { undo_appeal: true, expected_version: 9 }));
+  });
+
   it.each(['greenlight_application', 'report'])('identifies the family consent request on a %s case', (created_via) => {
     renderDetail(makeCase({ created_via, greenlight_requested_at: '2026-10-01T00:00:00Z' }));
     expect(screen.getByText('Family requested Greenlight')).toBeInTheDocument();
