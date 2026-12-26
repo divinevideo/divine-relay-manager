@@ -144,6 +144,19 @@ describe('caseNoticeSender', () => {
     const req = fetchSpy.mock.calls[0][0] as Request;
     expect(await req.json()).toEqual({ recipientPubkey: 'a'.repeat(64), action, reason });
   });
+
+  // The deadline job's sender: a message that hangs gives up after its limit, and
+  // is recorded as the timer's, unconfirmed, since it may still have gone out.
+  it('gives up on a hung message after its time limit and records it as the timer\'s, unconfirmed', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => {}));
+    const binds: unknown[][] = [];
+    const DB = { prepare: () => ({ bind: (...b: unknown[]) => { binds.push(b); return { run: async () => ({}) }; } }) };
+    const send = caseNoticeSender({ ...env, DB } as never, 'timer', () => {}, 20);
+    await expect(send('a'.repeat(64), { action: 'ACCOUNT_BANNED' })).rejects.toMatchObject({ name: 'TimeoutError' });
+    expect(binds).toHaveLength(1);
+    expect(binds[0]).toEqual(['a'.repeat(64), 'ACCOUNT_BANNED', 'timer', null, 'unconfirmed', expect.any(String), expect.any(String)]);
+  });
 });
 
 function makeModerateMediaEnv(serviceApiToken: string | { get: () => Promise<string> }) {

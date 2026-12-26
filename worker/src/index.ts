@@ -105,7 +105,7 @@ import {
 } from './timed-suspensions';
 import { maybeRunReportCleanup } from './report-cleanup';
 import { liveCleanupIo } from './report-cleanup-io';
-import { awaitBestEffortWrite, liveSuspensionIo, MESSAGE_LOG_WRITE_TIMEOUT_MS, tickSuspensionIo } from './timed-suspensions-io';
+import { awaitBestEffortWrite, liveSuspensionIo, MESSAGE_LOG_WRITE_TIMEOUT_MS, TICK_NOTICE_TIMEOUT_MS, tickSuspensionIo, withTimeLimit } from './timed-suspensions-io';
 import {
   checkSuspensionDuration, DURATION_ERROR, isUnbanSuspensionChoice, SUSPENSION_ACTIONS, suspensionEndsAt,
   type SuspensionDuration, type UnbanSuspensionChoice, type UnbanSuspensionState,
@@ -503,10 +503,19 @@ export async function notifyAndRecord(
     // Count the send as sent only when moderation-service confirmed the suspension note: for a
     // message whose point is the note, a plain suspension notice is not the message.
     requireNote?: boolean;
+    // Stop waiting for the send after this long: recorded as unconfirmed (it may still have gone
+    // out), and its TimeoutError rethrown. Only a scheduled job passes one, as tickSuspensionIo
+    // does: a moderator's request waits, so a slow send that went out is recorded as sent.
+    timeoutMs?: number;
   },
 ): Promise<boolean> {
   const startedAt = new Date().toISOString();
-  const r = await attemptAccountNotice(env, pubkey, action, reason, { end: o.end, suspension: o.suspension });
+  const attempt = (signal?: AbortSignal) =>
+    attemptAccountNotice(env, pubkey, action, reason, { end: o.end, suspension: o.suspension, signal });
+  const r = o.timeoutMs === undefined
+    ? await attempt()
+    : await withTimeLimit(`${action} message`, o.timeoutMs, attempt)
+      .catch((error: unknown) => ({ state: 'unconfirmed' as const, action, error }));
   await awaitBestEffortWrite('[notifyAndRecord] message log write', MESSAGE_LOG_WRITE_TIMEOUT_MS,
     () => recordAccountNotice(env.DB, {
       pubkey, kind: r.action as AccountNoticeAction, source: o.source, state: r.state, startedAt,
@@ -525,14 +534,16 @@ const CASE_NOTICE_REASONS: Record<CaseNotice['action'], string> = {
  * Sends an age-review case's message through moderation-service and records it in the account's
  * message log. The restriction counts as sent only with its note confirmed (requireNote).
  * `source`: 'moderator' for a moderator's case decision, 'timer' for the deadline close.
+ * `timeoutMs`: the deadline close's limit on each send (notifyAndRecord).
  */
 export function caseNoticeSender(
   env: Env,
   source: AccountNoticeSource,
   keepAlive: (pending: Promise<unknown>) => void,
+  timeoutMs?: number,
 ): SendCaseNotice {
   return (pk, notice) => notifyAndRecord(env, pk, notice.action, CASE_NOTICE_REASONS[notice.action], {
-    source, keepAlive,
+    source, keepAlive, timeoutMs,
     ...(notice.action === 'ACCOUNT_SUSPENDED' && { suspension: notice.suspension, requireNote: true }),
   });
 }
@@ -1554,7 +1565,7 @@ export default {
       // close expired under-13 cases
       try {
         await ensureSchemaOnce(env.DB);
-        await checkAgeReviewDeadlines(env, caseNoticeSender(env, 'timer', pending => ctx.waitUntil(pending)));
+        await checkAgeReviewDeadlines(env, caseNoticeSender(env, 'timer', pending => ctx.waitUntil(pending), TICK_NOTICE_TIMEOUT_MS));
       } catch (error) {
         console.error('[scheduled] Age review deadline check failed:', error);
       }
