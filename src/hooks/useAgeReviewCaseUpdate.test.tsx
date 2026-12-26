@@ -8,6 +8,7 @@ import type { ReactNode } from 'react';
 import { withAsModerator } from '@/test/adminApiMock';
 import type { AgeReviewCase, AgeReviewEnforcement } from '../../shared/age-review';
 import { useAgeReviewCaseUpdate } from './useAgeReviewCaseUpdate';
+import { onAccountAction } from '@/lib/accountNoticeRefresh';
 
 const updateAgeReviewCase = vi.fn();
 const toast = vi.fn();
@@ -84,6 +85,117 @@ describe('useAgeReviewCaseUpdate', () => {
     expect(toast).toHaveBeenCalledWith(expect.objectContaining({
       description: expect.stringContaining('The message to the person was not confirmed'),
     }));
+  });
+
+  // A clear or deny now messages the person too (restored, banned), so the
+  // moderator hears whether it went, even when nothing else needs saying.
+  it.each([
+    ['cleared', { state: 'cleared', resolution: 'not_minor' }],
+    ['denied_closed', { state: 'denied_closed' }],
+  ] as const)('says whether the person was told when a case is %s', async (state, updates) => {
+    updateAgeReviewCase.mockResolvedValue({
+      success: true, enforcementComplete: true,
+      case: { ...reviewCase, state, version: 3 },
+      enforcement: { ...allOk, notice: 'failed' },
+    });
+    const { result } = renderHook(() => useAgeReviewCaseUpdate(reviewCase), { wrapper });
+    act(() => { result.current.mutate(updates); });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      description: expect.stringContaining('The message to the person was not confirmed'),
+    }));
+  });
+
+  // An approved minor's clear sends the restored message too, so the two
+  // approval toasts that replace the plain one must still say how it went.
+  it.each([
+    ['the protected-minor approval was not recorded', { subjectActivate: 'failed' }, 'Protected-minor approval not recorded'],
+    ['keycast refused the minor flag as unclaimed', { subjectActivate: 'ok', keycastMinorSet: 'failed', keycastMinorSetUnclaimed: true }, 'Approved, but keycast refused the minor flag'],
+  ] as const)('adds the message line when %s', async (_, legs, title) => {
+    updateAgeReviewCase.mockResolvedValue({
+      success: true, enforcementComplete: false,
+      case: { ...reviewCase, state: 'cleared', version: 3 },
+      enforcement: { ...allOk, ...legs, notice: 'failed' },
+    });
+    const { result } = renderHook(() => useAgeReviewCaseUpdate(reviewCase), { wrapper });
+    act(() => { result.current.mutate({ state: 'cleared', resolution: 'approved_minor' }); });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(toast).toHaveBeenCalledTimes(1);
+    const [{ title: shown, description }] = toast.mock.calls[0];
+    expect(shown).toBe(title);
+    expect(description).toContain('The message to the person was not confirmed');
+  });
+
+  // Restrict, clear and deny can each message the person, and the worker records
+  // the message as it goes, so an open account history must read again. Settled,
+  // not success: a lost response can follow a transition that did run.
+  it.each([
+    ['answered', () => updateAgeReviewCase.mockResolvedValue({
+      success: true, enforcementComplete: true, case: { ...reviewCase, state: 'cleared', version: 3 }, enforcement: { ...allOk, notice: 'ok' },
+    })],
+    ['lost', () => updateAgeReviewCase.mockRejectedValue(new Error('network'))],
+  ] as const)("refreshes the account's message history after a clear whose response was %s", async (_, answer) => {
+    answer();
+    const acted: string[] = [];
+    const stop = onAccountAction((pubkey) => acted.push(pubkey));
+    try {
+      const { result } = renderHook(() => useAgeReviewCaseUpdate(reviewCase), { wrapper });
+      act(() => { result.current.mutate({ state: 'cleared', resolution: 'not_minor' }); });
+      await waitFor(() => expect(acted).toEqual([reviewCase.pubkey]));
+    } finally {
+      stop();
+    }
+  });
+
+  // The worker says what became of the message (noticeOutcome), so the toast can
+  // tell a message that was not needed, or could not be checked, from one that
+  // may have arrived, rather than send the moderator to an empty history.
+  it.each([
+    ['skipped', 'No message was sent to the person.'],
+    ['unchecked', 'No message was sent to the person: the relay could not be read'],
+    ['pending', 'still sending; the account history shows whether it went'],
+  ] as const)('says what became of the message when its outcome is %s', async (noticeOutcome, line) => {
+    updateAgeReviewCase.mockResolvedValue({
+      success: true, enforcementComplete: true,
+      case: { ...reviewCase, state: 'cleared', version: 3 },
+      enforcement: { ...allOk, keycast: 'ok', notice: noticeOutcome === 'skipped' ? 'not_attempted' : 'failed', noticeOutcome },
+    });
+    const { result } = renderHook(() => useAgeReviewCaseUpdate(reviewCase), { wrapper });
+    act(() => { result.current.mutate({ state: 'cleared', resolution: 'not_minor' }); });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(toast).toHaveBeenCalledTimes(1);
+    const [{ description }] = toast.mock.calls[0];
+    expect(description).toContain(line);
+    expect(description).not.toContain('check the account history');
+  });
+
+  // A banned Divine login cannot decrypt messages, so a person who signs in only
+  // with it cannot read the ban message; the moderator has to know.
+  it('says a person with a banned Divine login may not be able to read the ban message', async () => {
+    updateAgeReviewCase.mockResolvedValue({
+      success: true, enforcementComplete: true,
+      case: { ...reviewCase, state: 'denied_closed', version: 3 },
+      enforcement: { ...allOk, keycast: 'ok', notice: 'ok', noticeOutcome: 'sent' },
+    });
+    const { result } = renderHook(() => useAgeReviewCaseUpdate(reviewCase), { wrapper });
+    act(() => { result.current.mutate({ state: 'denied_closed' }); });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    const [{ description }] = toast.mock.calls[0];
+    expect(description).toContain('Message sent to the person.');
+    expect(description).toContain('contact them another way');
+  });
+
+  it('says nothing about the login for a self-custody account', async () => {
+    updateAgeReviewCase.mockResolvedValue({
+      success: true, enforcementComplete: true,
+      case: { ...reviewCase, state: 'denied_closed', version: 3 },
+      enforcement: { ...allOk, keycast: 'not_applicable', notice: 'ok', noticeOutcome: 'sent' },
+    });
+    const { result } = renderHook(() => useAgeReviewCaseUpdate(reviewCase), { wrapper });
+    act(() => { result.current.mutate({ state: 'denied_closed' }); });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    const [{ description }] = toast.mock.calls[0];
+    expect(description).not.toContain('contact them another way');
   });
 
   it('adds the message line to the Keycast-not-applicable toast rather than replacing it', async () => {

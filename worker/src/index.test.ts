@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
-import worker, { buildModerationServiceHeaders, moderationNoticeOutcome, notifyAccountState, notifyModerationService } from './index';
+import worker, { buildModerationServiceHeaders, CASE_NOTICE_ANSWER_WITHIN_MS, caseNoticeSender, moderationNoticeOutcome, notifyAccountState, notifyModerationService } from './index';
 import { LABEL_PAGE_SIZE } from './resolution-labels';
 import { RELAY_WALK_PAGE_TIMEOUT_MS } from './relay-profile';
 import * as ageReview from './age-review';
@@ -116,7 +116,7 @@ describe('age-review update lifetime', () => {
     const send = update.mock.calls[0][5];
     expect(send).toBeTypeOf('function');
     const suspension = { reason: 'other' as const, note: 'We got a report that you may be under 16.' };
-    expect(await send!('a'.repeat(64), suspension)).toBe(true);
+    expect(await send!('a'.repeat(64), { action: 'ACCOUNT_SUSPENDED', suspension })).toBe(true);
     const req = notify.mock.calls[0][0];
     expect(req.url).toBe('https://moderation-api.divine.video/api/v1/notify');
     expect(await req.json()).toEqual({
@@ -125,6 +125,87 @@ describe('age-review update lifetime', () => {
       reason: 'Account restricted for age review',
       suspension,
     });
+  });
+
+  // A send still going after the moderator's budget must not cost them the
+  // decision's response: the sender answers 'pending' and keeps the send alive,
+  // which records it in the account's message history when it ends.
+  it("hands the update a sender that answers 'pending' for a send that stalls, and keeps it alive", async () => {
+    const update = vi.spyOn(ageReview, 'handleUpdateAgeReviewCase')
+      .mockResolvedValue(new Response(JSON.stringify({ success: true }), { status: 200 }));
+    const waitUntil = vi.fn();
+    await worker.fetch(new Request('https://worker.test/api/age-review/cases/test-case', {
+      method: 'PATCH',
+      headers: { 'X-Admin-Key': 'test-admin-key', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: 'cleared' }),
+    }), {
+      ALLOWED_ORIGINS: 'https://app.divine.video',
+      ADMIN_API_KEY: 'test-admin-key',
+      MODERATION_ADMIN_URL: 'https://moderation-api.divine.video',
+      SERVICE_API_TOKEN: 'test-token',
+      MODERATION_API: { fetch: () => new Promise<Response>(() => {}) },
+    } as never, { waitUntil } as unknown as ExecutionContext);
+    const send = update.mock.calls[0][5]!;
+    waitUntil.mockClear();
+    vi.useFakeTimers();
+    try {
+      const answer = send('a'.repeat(64), { action: 'ACCOUNT_RESTORED' });
+      await vi.advanceTimersByTimeAsync(CASE_NOTICE_ANSWER_WITHIN_MS);
+      expect(await answer).toBe('pending');
+      expect(waitUntil).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('caseNoticeSender', () => {
+  const env = { MODERATION_ADMIN_URL: 'https://moderation-api.divine.video', SERVICE_API_TOKEN: 'test-token' };
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    ['ACCOUNT_RESTORED', 'Age review cleared'],
+    ['ACCOUNT_BANNED', 'Age review denied'],
+  ] as const)('sends %s with no note, and counts it as sent', async (action, reason) => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ success: true, dm_sent: true }), { status: 200 }));
+    const send = caseNoticeSender(env as never, 'moderator', () => {});
+    expect(await send('a'.repeat(64), { action })).toBe(true);
+    const req = fetchSpy.mock.calls[0][0] as Request;
+    expect(await req.json()).toEqual({ recipientPubkey: 'a'.repeat(64), action, reason });
+  });
+
+  // The deadline job's sender: a message that hangs gives up after its limit, and
+  // is recorded as the timer's, unconfirmed, since it may still have gone out.
+  it('gives up on a hung message after its time limit and records it as the timer\'s, unconfirmed', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => {}));
+    const binds: unknown[][] = [];
+    const DB = { prepare: () => ({ bind: (...b: unknown[]) => { binds.push(b); return { run: async () => ({}) }; } }) };
+    const send = caseNoticeSender({ ...env, DB } as never, 'timer', () => {}, { timeoutMs: 20 });
+    await expect(send('a'.repeat(64), { action: 'ACCOUNT_BANNED' })).rejects.toMatchObject({ name: 'TimeoutError' });
+    expect(binds).toHaveLength(1);
+    expect(binds[0]).toEqual(['a'.repeat(64), 'ACCOUNT_BANNED', 'timer', null, 'unconfirmed', expect.any(String), expect.any(String)]);
+  });
+
+  // The moderator's sender: a send still going after its budget is left to finish
+  // on its own, kept alive, and recorded as it ends.
+  it("answers 'pending' for a send still going after its budget, then records it when it ends", async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    let answer!: (r: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>((resolve) => { answer = resolve; }));
+    const binds: unknown[][] = [];
+    const DB = { prepare: () => ({ bind: (...b: unknown[]) => { binds.push(b); return { run: async () => ({}) }; } }) };
+    const kept: Promise<unknown>[] = [];
+    const send = caseNoticeSender({ ...env, DB } as never, 'moderator', (p) => { kept.push(p); }, { answerWithinMs: 20 });
+    expect(await send('a'.repeat(64), { action: 'ACCOUNT_RESTORED' })).toBe('pending');
+    expect(kept).toHaveLength(1);
+    expect(binds).toHaveLength(0);
+    answer(new Response(JSON.stringify({ success: true, dm_sent: true }), { status: 200 }));
+    await kept[0];
+    expect(binds).toHaveLength(1);
+    expect(binds[0]).toEqual(['a'.repeat(64), 'ACCOUNT_RESTORED', 'moderator', null, 'sent', expect.any(String), expect.any(String)]);
   });
 });
 
@@ -3388,6 +3469,33 @@ describe('scheduled cron — timed-suspension tick', () => {
   });
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  // An under-13 account closed at its deadline is told it was banned.
+  it('hands the deadline check a sender for the banned message', async () => {
+    const check = vi.spyOn(ageReview, 'checkAgeReviewDeadlines').mockResolvedValue(undefined);
+    vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+
+    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, cronEnv(recordingDb().db), ctx);
+
+    expect(check).toHaveBeenCalledWith(expect.anything(), expect.any(Function), expect.any(Function));
+  });
+
+  // The deadline job's messages are handed to waitUntil, so a stalled one holds up
+  // none of the cron's later jobs, such as a due timed-suspension lift.
+  it('runs the timed-suspension tick while the deadline messages are still sending', async () => {
+    const stalled = new Promise<void>(() => {});
+    vi.spyOn(ageReview, 'checkAgeReviewDeadlines').mockImplementation(async (_env, _send, keepAlive) => {
+      keepAlive?.(stalled);
+    });
+    const tick = vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+    const waitUntil = vi.fn();
+
+    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, cronEnv(recordingDb().db),
+      { ...ctx, waitUntil } as unknown as ExecutionContext);
+
+    expect(waitUntil).toHaveBeenCalledWith(stalled);
+    expect(tick).toHaveBeenCalledOnce();
   });
 
   it('runs the tick even when the age-review deadline check throws', async () => {

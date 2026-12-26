@@ -105,14 +105,14 @@ import {
 } from './timed-suspensions';
 import { maybeRunReportCleanup } from './report-cleanup';
 import { liveCleanupIo } from './report-cleanup-io';
-import { awaitBestEffortWrite, liveSuspensionIo, MESSAGE_LOG_WRITE_TIMEOUT_MS, tickSuspensionIo } from './timed-suspensions-io';
+import { awaitBestEffortWrite, liveSuspensionIo, MESSAGE_LOG_WRITE_TIMEOUT_MS, TICK_NOTICE_TIMEOUT_MS, tickSuspensionIo, withTimeLimit } from './timed-suspensions-io';
 import {
   checkSuspensionDuration, DURATION_ERROR, isUnbanSuspensionChoice, SUSPENSION_ACTIONS, suspensionEndsAt,
   type SuspensionDuration, type UnbanSuspensionChoice, type UnbanSuspensionState,
 } from '../../shared/suspension';
 import { checkSuspensionMessage, describeSuspensionMessage, type SuspensionMessage } from '../../shared/suspension-message';
 import { suspendNotice, type SuspensionNotice } from './suspend-notice';
-import type { SendRestrictionNotice } from './age-review-notice';
+import type { CaseNotice, SendCaseNotice } from './age-review-notice';
 import { handleSuspensionMessagePreview, previewUnavailable } from './suspension-preview';
 
 const COORDINATED_AUTO_HIDE_ACTIONS = new Set<string>(AUTO_HIDE_STATE_ACTIONS);
@@ -503,16 +503,73 @@ export async function notifyAndRecord(
     // Count the send as sent only when moderation-service confirmed the suspension note: for a
     // message whose point is the note, a plain suspension notice is not the message.
     requireNote?: boolean;
+    // Stop waiting for the send after this long: recorded as unconfirmed (it may still have gone
+    // out), and its TimeoutError rethrown. Only a scheduled job passes one, as tickSuspensionIo
+    // does. A moderator's case update stops waiting instead (caseNoticeSender's answerWithinMs) and
+    // lets the send finish, so a slow send that went out is recorded as sent.
+    timeoutMs?: number;
   },
 ): Promise<boolean> {
   const startedAt = new Date().toISOString();
-  const r = await attemptAccountNotice(env, pubkey, action, reason, { end: o.end, suspension: o.suspension });
+  const attempt = (signal?: AbortSignal) =>
+    attemptAccountNotice(env, pubkey, action, reason, { end: o.end, suspension: o.suspension, signal });
+  const r = o.timeoutMs === undefined
+    ? await attempt()
+    : await withTimeLimit(`${action} message`, o.timeoutMs, attempt)
+      .catch((error: unknown) => ({ state: 'unconfirmed' as const, action, error }));
   await awaitBestEffortWrite('[notifyAndRecord] message log write', MESSAGE_LOG_WRITE_TIMEOUT_MS,
     () => recordAccountNotice(env.DB, {
       pubkey, kind: r.action as AccountNoticeAction, source: o.source, state: r.state, startedAt,
     }), o.keepAlive);
   if ('error' in r) throw r.error;
   return r.state === 'sent' && (!o.requireNote || r.noteConfirmed === true);
+}
+
+const CASE_NOTICE_REASONS: Record<CaseNotice['action'], string> = {
+  ACCOUNT_SUSPENDED: 'Account restricted for age review',
+  ACCOUNT_RESTORED: 'Age review cleared',
+  ACCOUNT_BANNED: 'Age review denied',
+};
+
+// How long a moderator's case update waits for its message before answering without it. The
+// browser gives the whole request 30s (API_TIMEOUT_MS in src/lib/adminApi.ts), the enforcement legs
+// before the message use much of that, and a decision whose response is lost cannot be retried (the
+// case is closed), so the message gets a short budget of its own.
+export const CASE_NOTICE_ANSWER_WITHIN_MS = 5_000;
+
+/**
+ * Sends an age-review case's message through moderation-service and records it in the account's
+ * message log. The restriction counts as sent only with its note confirmed (requireNote).
+ * `source`: 'moderator' for a moderator's case decision, 'timer' for the deadline close.
+ * `limits.timeoutMs`: give up on the send after this long (notifyAndRecord); the deadline close's.
+ * `limits.answerWithinMs`: answer 'pending' after this long and leave the send to finish, kept
+ * alive by `keepAlive`, which records it in the message log as it ends; a moderator's.
+ */
+export function caseNoticeSender(
+  env: Env,
+  source: AccountNoticeSource,
+  keepAlive: (pending: Promise<unknown>) => void,
+  limits: { timeoutMs?: number; answerWithinMs?: number } = {},
+): SendCaseNotice {
+  return async (pk, notice) => {
+    const sending = notifyAndRecord(env, pk, notice.action, CASE_NOTICE_REASONS[notice.action], {
+      source, keepAlive, timeoutMs: limits.timeoutMs,
+      ...(notice.action === 'ACCOUNT_SUSPENDED' && { suspension: notice.suspension, requireNote: true }),
+    });
+    if (limits.answerWithinMs === undefined) return sending;
+    let timer!: ReturnType<typeof setTimeout>;
+    const late = new Promise<'pending'>((resolve) => { timer = setTimeout(() => resolve('pending'), limits.answerWithinMs); });
+    try {
+      const first = await Promise.race([sending, late]);
+      if (first === 'pending') {
+        keepAlive(sending.catch((error: unknown) =>
+          console.error(`[caseNoticeSender] ${notice.action} message failed after the response:`, errorNameOnly(error))));
+      }
+      return first;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 }
 
 /**
@@ -1472,13 +1529,11 @@ export default {
         const caseId = path.replace('/api/age-review/cases/', '');
         // Deny also waits for ban confirmation before its remaining enforcement
         // legs. Keep those legs alive if the moderator disconnects mid-request.
-        // Entering a restricted state sends the person the restriction message, recorded in
-        // the account's message log like a moderator's suspend notice.
-        const sendRestrictionNotice: SendRestrictionNotice = (pk, suspension) =>
-          notifyAndRecord(env, pk, 'ACCOUNT_SUSPENDED', 'Account restricted for age review',
-            { suspension, source: 'moderator', requireNote: true, keepAlive: pending => ctx.waitUntil(pending) });
+        // The case's messages to the person (restricted, restored, banned), recorded in the
+        // account's message log like a moderator's account notices.
         return surviveDisconnect(
-          handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator, sendRestrictionNotice), ctx);
+          handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator,
+            caseNoticeSender(env, 'moderator', pending => ctx.waitUntil(pending), { answerWithinMs: CASE_NOTICE_ANSWER_WITHIN_MS })), ctx);
       }
       if (path === '/api/age-review/create-minor-account' && request.method === 'POST') {
         if (env.DB) await ensureSchemaOnce(env.DB);
@@ -1534,7 +1589,10 @@ export default {
       // close expired under-13 cases
       try {
         await ensureSchemaOnce(env.DB);
-        await checkAgeReviewDeadlines(env);
+        // The banned messages go under waitUntil, so the jobs below (the timed-suspension lifts
+        // among them) do not wait for them.
+        await checkAgeReviewDeadlines(env, caseNoticeSender(env, 'timer', pending => ctx.waitUntil(pending), { timeoutMs: TICK_NOTICE_TIMEOUT_MS }),
+          pending => ctx.waitUntil(pending));
       } catch (error) {
         console.error('[scheduled] Age review deadline check failed:', error);
       }

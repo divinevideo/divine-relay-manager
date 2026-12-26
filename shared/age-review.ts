@@ -326,6 +326,17 @@ export interface AgeReviewCase {
  */
 export type EnforcementLegStatus = 'not_attempted' | 'ok' | 'failed' | 'not_applicable';
 
+/**
+ * What became of a case's message to the person (AgeReviewEnforcement.noticeOutcome):
+ * - sent: moderation-service confirmed it was sent.
+ * - unconfirmed: it was sent for, but not confirmed; it may have gone out.
+ * - pending: still sending when the response went. The account history shows how it ended.
+ * - skipped: nothing was sent, because it would not have been true (the account is not
+ *   restored, or the deny made no new ban).
+ * - unchecked: nothing was sent, because the relay could not be read to tell which.
+ */
+export type CaseNoticeOutcome = 'sent' | 'unconfirmed' | 'pending' | 'skipped' | 'unchecked';
+
 // Per-leg outcome of the enforcement a case update triggers: relay suspend/ban,
 // bulk media/content action, and Keycast account status.
 export interface AgeReviewEnforcement {
@@ -343,10 +354,14 @@ export interface AgeReviewEnforcement {
   bulkFailures?: string[];
   keycast: EnforcementLegStatus;
   keycastError?: string;
-  /** The message telling the person their account is restricted and what to do. 'ok' only when
-   * moderation-service confirmed it was sent. Not an enforcement leg: it never makes
+  /** The message to the person about the case's outcome: restricted (and what to do), restored on a
+   * clear, or banned on a deny. 'ok' only when moderation-service confirmed it was sent. Not an enforcement leg: it never makes
    * enforcementComplete false. Optional so payloads from an older worker still type-check. */
   notice?: EnforcementLegStatus;
+  /** What became of that message, more precisely than `notice`, which a worker still sets for an
+   * older client. Sent only when a message was considered (a restrict, clear or deny with a
+   * sender), so an older worker's payload lacks it and the client falls back to `notice`. */
+  noticeOutcome?: CaseNoticeOutcome;
   /** The moderator decision row on the account (AGE_REVIEW_DECISION_ACTION) that lets the Reports
    * queue count the account's under-16 reports as handled. Not an enforcement leg. Optional so
    * payloads from an older worker still type-check. */

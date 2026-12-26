@@ -1,14 +1,21 @@
-// ABOUTME: The message a person gets when their account is restricted for age review: what happened,
-// ABOUTME: what to do and by when, sent as moderation-service's suspension notice with a note.
+// ABOUTME: The messages a person gets from their age-review case: restricted (what to do and by when,
+// ABOUTME: as moderation-service's suspension notice with a note), restored when cleared, banned when denied.
 
 import { AGE_REVIEW_SUPPORT_EMAIL, type AgeBand } from '../../shared/age-review';
 import type { SuspensionNotice } from './suspend-notice';
 
+/** A message from an age-review case, by moderation-service's account notice it is sent as. */
+export type CaseNotice =
+  | { action: 'ACCOUNT_SUSPENDED'; suspension: SuspensionNotice }
+  | { action: 'ACCOUNT_RESTORED' | 'ACCOUNT_BANNED' };
+
 /**
- * Sends the restriction message and resolves true only when moderation-service confirmed it was
- * sent. The live one records the attempt in the account's message log (notifyAndRecord in index.ts).
+ * Sends a case's message and resolves true only when moderation-service confirmed it was sent (for
+ * the restriction, with its note). The live one records the attempt in the account's message log
+ * (notifyAndRecord in index.ts). 'pending': the sender stopped waiting and the send carries on
+ * without the caller; the message log shows how it ended.
  */
-export type SendRestrictionNotice = (pubkey: string, suspension: SuspensionNotice) => Promise<boolean>;
+export type SendCaseNotice = (pubkey: string, notice: CaseNotice) => Promise<boolean | 'pending'>;
 
 // "9 January 2027 (UTC)": a date with no time, in UTC so it reads the same wherever the worker ran.
 // Null for a missing or unreadable deadline, so the message drops the date instead of stating a wrong one.

@@ -9,6 +9,7 @@ import { useAdminApi } from "@/hooks/useAdminApi";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useToast } from "@/hooks/useToast";
 import { invalidateAccountStatus } from "@/lib/accountStatusCache";
+import { noteAccountAction } from "@/lib/accountNoticeRefresh";
 import { invalidateDecisionReads } from "@/lib/queueInvalidation";
 import { ApiError, type BulkNote } from "@/lib/adminApi";
 import { reconcileCaseIntoList, type AgeReviewListParams } from "@/lib/ageReviewCache";
@@ -18,6 +19,7 @@ import {
   isAccountRestrictedAgeReviewState,
   type AgeReviewCase,
   type AgeReviewState,
+  type CaseNoticeOutcome,
 } from "../../shared/age-review";
 
 // After a step that left results (#299): where to find them.
@@ -54,6 +56,17 @@ export interface AgeReviewCaseUpdateOptions {
  * updates with `expected_version: c.version`, so a case changed since it was read is
  * refused (409) and reloaded rather than overwritten.
  */
+// What the case update toast says about the person's message, by noticeOutcome.
+const NOTICE_LINES: Record<CaseNoticeOutcome, string> = {
+  sent: 'Message sent to the person.',
+  unconfirmed: 'The message to the person was not confirmed; check the account history before contacting them another way.',
+  pending: 'The message to the person was still sending; the account history shows whether it went.',
+  skipped: 'No message was sent to the person.',
+  unchecked: "No message was sent to the person: the relay could not be read to confirm the account's state.",
+};
+
+const BANNED_LOGIN_LINE = 'Their Divine login is banned too, and a banned login cannot decrypt messages: if they sign in only with it, they cannot read this one, so contact them another way if they need to know.';
+
 export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpdateOptions = {}) {
   const api = useAdminApi();
   const { getModeratorToken } = useCurrentUser();
@@ -149,15 +162,22 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
       if (enforcement?.subjectClear === 'failed') failed.push('protected-minor registry');
       if (enforcement?.keycastMinorClear === 'failed') failed.push('protected-minor account projection');
       if (enforcement?.keycastMinorSet === 'failed') failed.push('protected-minor account flag');
-      // The message telling a restricted person what to do. Not an enforcement
+      // The message to the person (restricted, restored or banned). Not an enforcement
       // step, so it never makes a toast destructive, but a message that may not
       // have arrived must be said: the moderator would otherwise assume the
       // person knows. A worker that predates it sends no notice, and says nothing.
-      const noticeLine = enforcement?.notice === 'ok'
-        ? 'Message sent to the person.'
-        : enforcement?.notice === 'failed'
-          ? 'The message to the person was not confirmed; check the account history before contacting them another way.'
-          : null;
+      // noticeOutcome says what became of it; a worker that predates that field
+      // sends only notice, read as sent or unconfirmed.
+      const noticeOutcome: CaseNoticeOutcome | undefined = enforcement?.noticeOutcome
+        ?? (enforcement?.notice === 'ok' ? 'sent' : enforcement?.notice === 'failed' ? 'unconfirmed' : undefined);
+      let noticeLine = noticeOutcome ? NOTICE_LINES[noticeOutcome] : null;
+      // A banned Divine login cannot decrypt messages, so a person who signs in
+      // only with it cannot read the ban message. keycast 'ok' on a deny means
+      // the account has a Divine login and Keycast banned it.
+      if (requestedState === 'denied_closed' && enforcement?.keycast === 'ok'
+        && (noticeOutcome === 'sent' || noticeOutcome === 'pending' || noticeOutcome === 'unconfirmed')) {
+        noticeLine = `${noticeLine} ${BANNED_LOGIN_LINE}`;
+      }
       // An approval is only real once the worker reports it recorded the
       // protected subject. A worker that predates approvals (Pages deployed
       // before it) clears the case and never mentions subjectActivate, so absent
@@ -168,7 +188,7 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
         const others = failed.length > 0 ? ` Also did not apply: ${failed.join(', ')}.` : '';
         toast({
           title: 'Protected-minor approval not recorded',
-          description: 'The case is closed, but the account was NOT recorded as a protected minor, so it is restored without minor protections. Escalate now; it cannot be re-approved from this case.' + others + (pointer ? ` ${pointer}` : ''),
+          description: 'The case is closed, but the account was NOT recorded as a protected minor, so it is restored without minor protections. Escalate now; it cannot be re-approved from this case.' + others + (pointer ? ` ${pointer}` : '') + (noticeLine ? ` ${noticeLine}` : ''),
           variant: 'destructive',
         });
         return;
@@ -200,7 +220,7 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
             : '';
           toast({
             title: 'Approved, but keycast refused the minor flag',
-            description: 'Recorded as a protected minor, so future under-16 reports clear automatically. Keycast refused the minor flag because this account has no login credentials, so the app protections and key-export block do not apply yet. The flag is retried automatically and applies once the account is claimed.' + others + (pointer ? ` ${pointer}` : ''),
+            description: 'Recorded as a protected minor, so future under-16 reports clear automatically. Keycast refused the minor flag because this account has no login credentials, so the app protections and key-export block do not apply yet. The flag is retried automatically and applies once the account is claimed.' + others + (pointer ? ` ${pointer}` : '') + (noticeLine ? ` ${noticeLine}` : ''),
             variant: 'destructive',
           });
         } else if (data.enforcementComplete === false) {
@@ -233,6 +253,9 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
           toast({ title: 'Case updated', description: [pointer, noticeLine].filter(Boolean).join(' ') });
         } else if (noticeLine && requestedState.startsWith('restricted_')) {
           toast({ title: 'Account restricted', description: `Suspended and posts age-restricted. ${noticeLine}` });
+        } else if (noticeLine) {
+          // A clear or deny messages the person too (restored, banned).
+          toast({ title: 'Case updated', description: noticeLine });
         }
       }
     },
@@ -247,6 +270,9 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
       const conflict = error instanceof ApiError && error.code === 'version_conflict';
       if (updates.state === undefined && !conflict) return;
       void invalidateAccountStatus(queryClient, ctx.casePubkey);
+      // Restrict, clear and deny can each message the person, recorded as the
+      // message goes, so an open account history reads again for a while.
+      noteAccountAction(ctx.casePubkey);
       // Restrict, clear and deny write a decision row on the account, which
       // answers its under-16 reports in the Reports queue (reportHandling).
       void invalidateDecisionReads(queryClient);
