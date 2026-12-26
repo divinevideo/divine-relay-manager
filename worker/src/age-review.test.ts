@@ -5104,6 +5104,34 @@ describe('restricting a case', () => {
     expect(json.enforcement.notice).toBe('failed');
   });
 
+  // A Keycast account that stays suspended still cannot use its Divine login, so
+  // the account is not restored and must not be told it is.
+  it('does not tell the person their account is restored when Keycast refused to reactivate it', async () => {
+    vi.mocked(unsuspendUser).mockResolvedValueOnce({ success: false, error: 'HTTP 403' });
+    const { db } = recordingDb(makeCase({ state: 'restricted_pending_user_response' }));
+    const send = vi.fn().mockResolvedValue(true);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    const json = await res.json() as { enforcement: { relay?: string; keycast?: string; notice?: string } };
+    expect(json.enforcement.relay).toBe('ok');
+    expect(json.enforcement.keycast).toBe('failed');
+    expect(send).not.toHaveBeenCalled();
+    expect(json.enforcement.notice).toBe('not_attempted');
+  });
+
+  // A self-custody account has no Keycast login to reactivate: the relay lift is
+  // the whole restore.
+  it('tells a self-custody account it is restored when Keycast has no account for it', async () => {
+    vi.mocked(unsuspendUser).mockResolvedValueOnce({ success: false, notFound: true, error: 'not found' });
+    const reviewCase = makeCase({ state: 'restricted_pending_user_response' });
+    const { db } = recordingDb(reviewCase);
+    const send = vi.fn().mockResolvedValue(true);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    const json = await res.json() as { enforcement: { keycast?: string; notice?: string } };
+    expect(json.enforcement.keycast).toBe('not_applicable');
+    expect(send).toHaveBeenCalledExactlyOnceWith(reviewCase.pubkey, { action: 'ACCOUNT_RESTORED' });
+    expect(json.enforcement.notice).toBe('ok');
+  });
+
   it('says nothing about a restore when the relay unsuspend did not apply', async () => {
     vi.mocked(unsuspendPubkey).mockResolvedValueOnce({ success: false, error: 'relay down' });
     const { db } = recordingDb(makeCase({ state: 'restricted_pending_user_response' }));

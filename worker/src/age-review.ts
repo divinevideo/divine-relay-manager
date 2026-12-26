@@ -1104,7 +1104,8 @@ export async function handleUpdateAgeReviewCase(
   // account first enters a restricted state; that it is restored when a clear's
   // relay unsuspend actually lifted a suspension (confirmed by reading the
   // suspended list before unsuspendpubkey, which succeeds unconditionally) and
-  // the account is not banned; that it is banned when a denial's ban applied.
+  // the account is not banned, and Keycast reactivated its login or it has
+  // none; that it is banned when a denial's ban applied.
   // Only what the enforcement above did: a failed unsuspend or ban is not
   // announced. Non-critical: the outcome is reported (notice) but never fails
   // the transition or counts towards enforcementComplete. Awaited, not
@@ -1118,7 +1119,10 @@ export async function handleUpdateAgeReviewCase(
       // deadline job skips paused cases), so the message names no date.
       const deadline = subject.clock_paused ? null : subject.deadline_at;
       caseNotice = { action: 'ACCOUNT_SUSPENDED', suspension: ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline) };
-    } else if (clearedCase && relay === 'ok') {
+    } else if (clearedCase && relay === 'ok' && (keycast === 'ok' || keycast === 'not_applicable')) {
+      // Keycast too: an account whose Divine login stays suspended is not
+      // restored. not_applicable is a self-custody account, which has no
+      // Keycast login, so the relay lift is its whole restore.
       if (priorSuspension === 'unknown') {
         notice = 'failed';
         console.error('[age-review] Suspension list unreadable before a clear: no restored message sent');

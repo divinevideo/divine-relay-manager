@@ -1854,6 +1854,10 @@ describe('restored message on clear through the relay fake', () => {
       DB,
       RELAY_URL: 'wss://relay.test',
       NOSTR_NSEC: NSEC,
+      // The fake answers Keycast too: a pubkey with no Keycast status is a
+      // self-custody account (not_applicable), one with a status has a login.
+      KEYCAST_URL: 'https://keycast.test',
+      KEYCAST_SERVICE_TOKEN: 'test-token',
     });
   }
 
@@ -1910,6 +1914,64 @@ describe('restored message on clear through the relay fake', () => {
     const methods = fake.rpcCalls.map((c) => c.method);
     expect(methods.indexOf('listsuspendedpubkeys')).toBeGreaterThanOrEqual(0);
     expect(methods.indexOf('listsuspendedpubkeys')).toBeLessThan(methods.indexOf('unsuspendpubkey'));
+  });
+
+  // The account's Divine login stays suspended, so it is not restored.
+  it('sends no restored message when Keycast refuses to reactivate the account', async () => {
+    const state = emptyManagementState();
+    state.suspended.set(PK, suspension('age_review'));
+    state.keycast.set(PK, 'suspended');
+    state.fail = { keycast_put: true };
+    managementFake(state);
+    await seedCase('keycast-refused-clear', 'restricted_pending_user_response');
+    const send = vi.fn().mockResolvedValue(true);
+
+    const res = await handleUpdateAgeReviewCase(
+      new Request('https://api.test/api/age-review/cases/keycast-refused-clear', {
+        method: 'PATCH',
+        body: JSON.stringify({ state: 'cleared', resolution: 'not_minor' }),
+      }),
+      'keycast-refused-clear',
+      clearEnv(),
+      cors,
+      undefined,
+      send,
+    );
+    const json = await res.json() as { enforcement: { relay: string; keycast: string; notice: string } };
+
+    expect(res.status).toBe(207);
+    expect(json.enforcement.relay).toBe('ok');
+    expect(json.enforcement.keycast).toBe('failed');
+    expect(json.enforcement.notice).toBe('not_attempted');
+    expect(send).not.toHaveBeenCalled();
+    expect(state.keycast.get(PK)).toBe('suspended');
+  });
+
+  it('sends ACCOUNT_RESTORED when Keycast reactivated the account', async () => {
+    const state = emptyManagementState();
+    state.suspended.set(PK, suspension('age_review'));
+    state.keycast.set(PK, 'suspended');
+    managementFake(state);
+    await seedCase('keycast-ok-clear', 'restricted_pending_user_response');
+    const send = vi.fn().mockResolvedValue(true);
+
+    const res = await handleUpdateAgeReviewCase(
+      new Request('https://api.test/api/age-review/cases/keycast-ok-clear', {
+        method: 'PATCH',
+        body: JSON.stringify({ state: 'cleared', resolution: 'not_minor' }),
+      }),
+      'keycast-ok-clear',
+      clearEnv(),
+      cors,
+      undefined,
+      send,
+    );
+    const json = await res.json() as { enforcement: { keycast: string; notice: string } };
+
+    expect(json.enforcement.keycast).toBe('ok');
+    expect(json.enforcement.notice).toBe('ok');
+    expect(send).toHaveBeenCalledExactlyOnceWith(PK, { action: 'ACCOUNT_RESTORED' });
+    expect(state.keycast.get(PK)).toBe('active');
   });
 
   it('sends no restored message when the account is both suspended and banned', async () => {
