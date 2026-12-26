@@ -19,6 +19,7 @@ import {
   isAccountRestrictedAgeReviewState,
   type AgeReviewCase,
   type AgeReviewState,
+  type CaseNoticeOutcome,
 } from "../../shared/age-review";
 
 // After a step that left results (#299): where to find them.
@@ -55,6 +56,17 @@ export interface AgeReviewCaseUpdateOptions {
  * updates with `expected_version: c.version`, so a case changed since it was read is
  * refused (409) and reloaded rather than overwritten.
  */
+// What the case update toast says about the person's message, by noticeOutcome.
+const NOTICE_LINES: Record<CaseNoticeOutcome, string> = {
+  sent: 'Message sent to the person.',
+  unconfirmed: 'The message to the person was not confirmed; check the account history before contacting them another way.',
+  pending: 'The message to the person was still sending; the account history shows whether it went.',
+  skipped: 'No message was sent to the person.',
+  unchecked: "No message was sent to the person: the relay could not be read to confirm the account's state.",
+};
+
+const BANNED_LOGIN_LINE = 'Their Divine login is banned too, and a banned login cannot decrypt messages: if they sign in only with it, they cannot read this one, so contact them another way if they need to know.';
+
 export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpdateOptions = {}) {
   const api = useAdminApi();
   const { getModeratorToken } = useCurrentUser();
@@ -154,11 +166,18 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
       // step, so it never makes a toast destructive, but a message that may not
       // have arrived must be said: the moderator would otherwise assume the
       // person knows. A worker that predates it sends no notice, and says nothing.
-      const noticeLine = enforcement?.notice === 'ok'
-        ? 'Message sent to the person.'
-        : enforcement?.notice === 'failed'
-          ? 'The message to the person was not confirmed; check the account history before contacting them another way.'
-          : null;
+      // noticeOutcome says what became of it; a worker that predates that field
+      // sends only notice, read as sent or unconfirmed.
+      const noticeOutcome: CaseNoticeOutcome | undefined = enforcement?.noticeOutcome
+        ?? (enforcement?.notice === 'ok' ? 'sent' : enforcement?.notice === 'failed' ? 'unconfirmed' : undefined);
+      let noticeLine = noticeOutcome ? NOTICE_LINES[noticeOutcome] : null;
+      // A banned Divine login cannot decrypt messages, so a person who signs in
+      // only with it cannot read the ban message. keycast 'ok' on a deny means
+      // the account has a Divine login and Keycast banned it.
+      if (requestedState === 'denied_closed' && enforcement?.keycast === 'ok'
+        && (noticeOutcome === 'sent' || noticeOutcome === 'pending' || noticeOutcome === 'unconfirmed')) {
+        noticeLine = `${noticeLine} ${BANNED_LOGIN_LINE}`;
+      }
       // An approval is only real once the worker reports it recorded the
       // protected subject. A worker that predates approvals (Pages deployed
       // before it) clears the case and never mentions subjectActivate, so absent
