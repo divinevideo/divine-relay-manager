@@ -8,6 +8,7 @@ import type { ReactNode } from 'react';
 import { withAsModerator } from '@/test/adminApiMock';
 import type { AgeReviewCase, AgeReviewEnforcement } from '../../shared/age-review';
 import { useAgeReviewCaseUpdate } from './useAgeReviewCaseUpdate';
+import { onAccountAction } from '@/lib/accountNoticeRefresh';
 
 const updateAgeReviewCase = vi.fn();
 const toast = vi.fn();
@@ -123,6 +124,27 @@ describe('useAgeReviewCaseUpdate', () => {
     const [{ title: shown, description }] = toast.mock.calls[0];
     expect(shown).toBe(title);
     expect(description).toContain('The message to the person was not confirmed');
+  });
+
+  // Restrict, clear and deny can each message the person, and the worker records
+  // the message as it goes, so an open account history must read again. Settled,
+  // not success: a lost response can follow a transition that did run.
+  it.each([
+    ['answered', () => updateAgeReviewCase.mockResolvedValue({
+      success: true, enforcementComplete: true, case: { ...reviewCase, state: 'cleared', version: 3 }, enforcement: { ...allOk, notice: 'ok' },
+    })],
+    ['lost', () => updateAgeReviewCase.mockRejectedValue(new Error('network'))],
+  ] as const)("refreshes the account's message history after a clear whose response was %s", async (_, answer) => {
+    answer();
+    const acted: string[] = [];
+    const stop = onAccountAction((pubkey) => acted.push(pubkey));
+    try {
+      const { result } = renderHook(() => useAgeReviewCaseUpdate(reviewCase), { wrapper });
+      act(() => { result.current.mutate({ state: 'cleared', resolution: 'not_minor' }); });
+      await waitFor(() => expect(acted).toEqual([reviewCase.pubkey]));
+    } finally {
+      stop();
+    }
   });
 
   it('adds the message line to the Keycast-not-applicable toast rather than replacing it', async () => {

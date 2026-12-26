@@ -9,6 +9,7 @@ import { useAdminApi } from "@/hooks/useAdminApi";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useToast } from "@/hooks/useToast";
 import { invalidateAccountStatus } from "@/lib/accountStatusCache";
+import { noteAccountAction } from "@/lib/accountNoticeRefresh";
 import { invalidateDecisionReads } from "@/lib/queueInvalidation";
 import { ApiError, type BulkNote } from "@/lib/adminApi";
 import { reconcileCaseIntoList, type AgeReviewListParams } from "@/lib/ageReviewCache";
@@ -250,6 +251,9 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
       const conflict = error instanceof ApiError && error.code === 'version_conflict';
       if (updates.state === undefined && !conflict) return;
       void invalidateAccountStatus(queryClient, ctx.casePubkey);
+      // Restrict, clear and deny can each message the person, recorded as the
+      // message goes, so an open account history reads again for a while.
+      noteAccountAction(ctx.casePubkey);
       // Restrict, clear and deny write a decision row on the account, which
       // answers its under-16 reports in the Reports queue (reportHandling).
       void invalidateDecisionReads(queryClient);
