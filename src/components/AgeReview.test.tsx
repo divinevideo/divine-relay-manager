@@ -1,7 +1,7 @@
 // ABOUTME: Tests the AgeReview page's report hand-off states (#152/#179):
 // ABOUTME: ?pubkey= resolution must never show the generic prompt mid-hand-off
 
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
@@ -99,6 +99,40 @@ beforeEach(() => {
   // Case lists resolve empty by default (fresh case not yet in the 30s cache)
   getAgeReviewCases.mockResolvedValue({ success: true, cases: [] });
   getAgeReviewCase.mockResolvedValue({ success: true, case: null });
+});
+
+it('updates the urgent appeal count on a refresh with unchanged data', async () => {
+  const now = Date.now();
+  getAgeReviewCases.mockResolvedValue({ success: true, cases: [makeCase({
+    clock_paused: 1, appeal_deadline_at: new Date(now + 3 * 864e5).toISOString(),
+  })] });
+  renderPage('/age-review');
+  await screen.findByText('Appealed');
+  expect(screen.queryByLabelText('Urgent cases')).not.toBeInTheDocument();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 4 * 864e5);
+  try {
+    fireEvent.click(screen.getByLabelText('Refresh cases'));
+    await waitFor(() => expect(screen.getByLabelText('Urgent cases')).toHaveTextContent('1'));
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it('uses the full urgent count when the list is capped', async () => {
+  getAgeReviewCases.mockResolvedValue({ success: true, cases: [makeCase()], urgent: 501, total: 600 });
+  renderPage('/age-review');
+  expect(await screen.findByLabelText('Urgent cases')).toHaveTextContent('501');
+});
+
+it('marks overdue appeals urgent even with a paused response clock', async () => {
+  getAgeReviewCases.mockResolvedValue({ success: true, cases: [makeCase({
+    clock_paused: 1, remaining_days_when_paused: 9, appeal_deadline_at: '2020-01-01T00:00:00Z',
+  })] });
+  renderPage('/age-review');
+  const badge = await screen.findByText('Appealed');
+  expect(badge.closest('button')).toHaveClass('border-l-red-500');
+  expect(badge.closest('button')).toHaveTextContent('Appeal overdue');
+  expect(screen.getByLabelText('Urgent cases')).toHaveTextContent('1');
 });
 
 describe('AgeReview report hand-off (?pubkey=)', () => {

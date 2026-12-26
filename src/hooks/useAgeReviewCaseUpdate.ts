@@ -68,7 +68,11 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
     mutationFn: (updates: Record<string, unknown>) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       pendingStateRef.current = updates.state as string | undefined;
-      return act.updateAgeReviewCase(c.id, { ...updates, expected_version: c.version });
+      const deciding = TERMINAL_STATES.includes(updates.state as AgeReviewState);
+      return act.updateAgeReviewCase(c.id, {
+        ...updates, expected_version: c.version,
+        ...(deciding && c.appeal_deadline_at ? { expected_appeal_deadline_at: c.appeal_deadline_at } : {}),
+      });
     },
     // Capture the mutated case's identity at mutate time: onSuccess/onError
     // fire with the LATEST render's closure, so after a mid-flight case
@@ -158,6 +162,9 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
         : enforcement?.notice === 'failed'
           ? 'The message to the person was not confirmed; check the account history before contacting them another way.'
           : null;
+      if (updates.undo_appeal && noticeLine) {
+        toast({ title: 'Appeal undone', description: noticeLine });
+      }
       // An approval is only real once the worker reports it recorded the
       // protected subject. A worker that predates approvals (Pages deployed
       // before it) clears the case and never mentions subjectActivate, so absent

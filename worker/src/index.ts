@@ -72,13 +72,15 @@ import { listAddressValue, parseListAddress } from '../../shared/list-report';
 import { getAutoHideStates, getHandlingRows } from './resolution-state';
 import { isHex64, isLowerHex64 } from './hex';
 import { resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
-import { runRetentionDisposal } from './retention';
+import { AGE_REVIEW_NOTE_DISPOSABLE, runRetentionDisposal } from './retention';
 import { errorNameOnly } from './error-name';
 import { noticeStateOf, readAccountNotices, recordAccountNotice, type AccountNoticeSource, type AccountNoticeState } from './account-notices';
 import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
 import { greenlightRetiredResponse, isClaimed16PlusCase, isRetiredGreenlightIntakePath, parentContactCaseId } from './greenlight-retired';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
+import { appealWritesEnabled, publishAppealDecisions, type AppealQueueEnv } from './appeal-queue';
+import { handleAgeReviewAgent, AGE_AGENT_PREFIX } from './age-review-agent';
 import { secretsMatch } from './secret-compare';
 import {
   isResolutionLabel as isResolutionLabelEvent, labelIndexReadsActive, labelIndexSyncEnabled, maybeRunLabelReconcile, readLabelTargets,
@@ -130,7 +132,8 @@ export { ReportWatcher } from './ReportWatcher';
 // PrivateReportEnv adds the Coop handoff settings for private reports:
 // COOP_URL, COOP_API_KEY, the optional dedicated COOP_ACCESS_CLIENT_ID /
 // COOP_ACCESS_CLIENT_SECRET pair, and COOP_USER_TYPE_ID.
-interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLoginEnv {
+interface Env extends AppealQueueEnv, KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLoginEnv {
+  AGE_REVIEW_AGENT_KEYS?: string | SecretStoreSecret;
   NOSTR_NSEC: string | SecretStoreSecret;
   RELAY_URL: string;
   // 'true' reads resolution labels from D1 instead of the relay, once labels_certified_at is set
@@ -297,6 +300,11 @@ async function getCfAccessCredentials(env: Env): Promise<{ clientId: string; cli
   return { clientId, clientSecret };
 }
 
+type NoticeOptions = {
+  sha256?: string; eventId?: string; end?: NoticeEnd; signal?: AbortSignal; suspension?: SuspensionNotice;
+  preparedHeaders?: Record<string, string> | null;
+};
+
 // The moderation-service notify request, shared by notifyModerationService and
 // moderationNoticeOutcome. Null when no credentials are configured (nothing to send with).
 // Throws, before anything is sent, when the token resolves empty, MODERATION_ADMIN_URL is unset,
@@ -306,9 +314,9 @@ async function buildNotifyRequest(
   recipientPubkey: string,
   action: string,
   reason: string,
-  o: { sha256?: string; eventId?: string; end?: NoticeEnd; signal?: AbortSignal; suspension?: SuspensionNotice },
+  o: NoticeOptions,
 ): Promise<Request | null> {
-  const headers = await buildModerationServiceHeaders(env);
+  const headers = o.preparedHeaders === undefined ? await buildModerationServiceHeaders(env) : o.preparedHeaders;
   if (!headers) {
     console.warn('[notifyModerationService] No auth credentials configured, skipping DM');
     return null;
@@ -418,7 +426,7 @@ export async function attemptAccountNotice(
   recipientPubkey: string,
   action: string,
   reason: string,
-  o: { sha256?: string; eventId?: string; end?: NoticeEnd; signal?: AbortSignal; suspension?: SuspensionNotice } = {},
+  o: NoticeOptions = {},
 ): Promise<{ state: AccountNoticeState; action: string; error?: unknown; noteConfirmed?: boolean }> {
   const { sha256, eventId, end, signal, suspension } = o;
   let notifyRequest: Request | null;
@@ -503,10 +511,13 @@ export async function notifyAndRecord(
     // Count the send as sent only when moderation-service confirmed the suspension note: for a
     // message whose point is the note, a plain suspension notice is not the message.
     requireNote?: boolean;
+    preparedHeaders?: Record<string, string> | null;
   },
 ): Promise<boolean> {
   const startedAt = new Date().toISOString();
-  const r = await attemptAccountNotice(env, pubkey, action, reason, { end: o.end, suspension: o.suspension });
+  const r = await attemptAccountNotice(env, pubkey, action, reason, {
+    end: o.end, suspension: o.suspension, preparedHeaders: o.preparedHeaders,
+  });
   await awaitBestEffortWrite('[notifyAndRecord] message log write', MESSAGE_LOG_WRITE_TIMEOUT_MS,
     () => recordAccountNotice(env.DB, {
       pubkey, kind: r.action as AccountNoticeAction, source: o.source, state: r.state, startedAt,
@@ -885,6 +896,12 @@ export default {
       // Zendesk endpoints have their own auth (HMAC, NIP-98, JWT) — skip admin gate
       if (path.startsWith('/api/zendesk/')) {
         return handleZendeskRoutes(request, path, env, corsHeaders);
+      }
+
+      // A separate service credential, never accepted by verifyAdminAccess.
+      if (path.startsWith(AGE_AGENT_PREFIX)) {
+        return await handleAgeReviewAgent(request, path.slice(AGE_AGENT_PREFIX.length),
+          await resolveSecret(env.AGE_REVIEW_AGENT_KEYS), env.DB, ensureSchemaOnce, () => appealWritesEnabled(env));
       }
 
       // Dedicated service boundary: moderator/browser credentials must never
@@ -1445,6 +1462,29 @@ export default {
         if (env.DB) await ensureSchemaOnce(env.DB);
         return handleGetAgeReviewFunnel(request, env, corsHeaders);
       }
+      const note = /^\/api\/age-review\/activity\/([^/]+)\/(\d+)$/.exec(path);
+      if (note && request.method === 'DELETE') {
+        if (!env.DB) return jsonResponse({ success: false }, 503, corsHeaders);
+        await ensureSchemaOnce(env.DB);
+        const target = "case_id = ? AND id = ? AND kind = 'note'";
+        const removed = await env.DB.prepare(`DELETE FROM age_review_activity
+          WHERE ${target} AND ${AGE_REVIEW_NOTE_DISPOSABLE}`).bind(note[1], note[2]).run();
+        if (removed.meta.changes === 1) return jsonResponse({ success: true }, 200, corsHeaders);
+        const held = await env.DB.prepare(`SELECT 1 FROM age_review_activity WHERE ${target}`)
+          .bind(note[1], note[2]).first();
+        return held
+          ? jsonResponse({ success: false, error: 'A retention hold prevents removing this note' }, 409, corsHeaders)
+          : jsonResponse({ success: false, error: 'Note not found' }, 404, corsHeaders);
+      }
+      if (path.startsWith('/api/age-review/activity/') && request.method === 'GET') {
+        if (!env.DB) return jsonResponse({ success: false }, 503, corsHeaders);
+        await ensureSchemaOnce(env.DB);
+        const caseId = path.slice('/api/age-review/activity/'.length);
+        const activity = await env.DB.prepare(
+          'SELECT id, kind, actor, content, created_at FROM age_review_activity WHERE case_id = ? ORDER BY id DESC'
+        ).bind(caseId).all();
+        return Response.json({ success: true, activity: activity.results }, { headers: corsHeaders });
+      }
       if (path === '/api/age-review/cases' && request.method === 'GET') {
         if (env.DB) await ensureSchemaOnce(env.DB);
         return handleGetAgeReviewCases(request, env, corsHeaders);
@@ -1474,11 +1514,15 @@ export default {
         // legs. Keep those legs alive if the moderator disconnects mid-request.
         // Entering a restricted state sends the person the restriction message, recorded in
         // the account's message log like a moderator's suspend notice.
-        const sendRestrictionNotice: SendRestrictionNotice = (pk, suspension) =>
-          notifyAndRecord(env, pk, 'ACCOUNT_SUSPENDED', 'Account restricted for age review',
-            { suspension, source: 'moderator', requireNote: true, keepAlive: pending => ctx.waitUntil(pending) });
+        const prepareRestrictionNotice = async (): Promise<SendRestrictionNotice> => {
+          // Resolve the binding before the final case read. A mark or undo
+          // while it loads can change the message or supersede it entirely.
+          const preparedHeaders = await buildModerationServiceHeaders(env).catch(() => null);
+          return (pk, suspension) => notifyAndRecord(env, pk, 'ACCOUNT_SUSPENDED', 'Account restricted for age review',
+            { suspension, preparedHeaders, source: 'moderator', requireNote: true, keepAlive: pending => ctx.waitUntil(pending) });
+        };
         return surviveDisconnect(
-          handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator, sendRestrictionNotice), ctx);
+          handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator, prepareRestrictionNotice), ctx);
       }
       if (path === '/api/age-review/create-minor-account' && request.method === 'POST') {
         if (env.DB) await ensureSchemaOnce(env.DB);
@@ -1537,6 +1581,13 @@ export default {
         await checkAgeReviewDeadlines(env);
       } catch (error) {
         console.error('[scheduled] Age review deadline check failed:', error);
+      }
+
+      // Deliver the committed appeal changes independently of Slack and enforcement.
+      if (env.OPS_AGENT_WRITES_ENABLED === 'true') {
+        ctx.waitUntil(publishAppealDecisions(env).catch(() => {
+          console.error('[age-review] Appeal queue delivery unavailable');
+        }));
       }
 
       // The worker cron runs every five minutes for ReportWatcher health. The

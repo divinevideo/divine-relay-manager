@@ -23,7 +23,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import {
   DEADLINE_DAYS,
-  getDaysRemaining,
+  moderatorDaysRemaining,
   isAccountRestrictedAgeReviewState,
   restrictionStateForBand,
   type AgeBand,
@@ -95,7 +95,7 @@ export function UnderageRestrictPanel({ pubkey, displayName, disabled = false, o
     </Button>
   );
 
-  if (!RESTRICTABLE_STATES.includes(c.state)) {
+  if (c.appeal_deadline_at || !RESTRICTABLE_STATES.includes(c.state)) {
     return (
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm text-muted-foreground">{caseStatusLine(c)}</span>
@@ -123,7 +123,13 @@ export function UnderageRestrictPanel({ pubkey, displayName, disabled = false, o
 
 // What a case that is past Restrict is waiting for, with its deadline.
 function caseStatusLine(c: AgeReviewCase): string {
-  const days = getDaysRemaining(c);
+  const days = moderatorDaysRemaining(c);
+  if (c.appeal_deadline_at) {
+    const due = new Date(c.appeal_deadline_at).toLocaleString();
+    return days != null && days <= 0
+      ? `Appeal overdue · moderator review was due ${due}`
+      : `Appealed · moderator review due ${due}`;
+  }
   const left = days == null ? null
     : days <= 0 ? 'deadline passed'
     : `${Math.ceil(days)} day${Math.ceil(days) === 1 ? '' : 's'} left${c.clock_paused ? ' (clock paused)' : ''}`;

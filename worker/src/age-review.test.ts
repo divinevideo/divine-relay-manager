@@ -2741,7 +2741,7 @@ describe('checkAgeReviewDeadlines', () => {
     expect(mockFetch.mock.calls[0][0]).toBe('https://hooks.slack.com/test');
 
     const stampCalls = db.prepare.mock.calls.filter(
-      (c: string[]) => c[0]?.includes('UPDATE') && c[0]?.includes('last_alerted_at')
+      (c: string[]) => c[0]?.includes('SET last_alerted_at') && c[0]?.includes('WHERE id = ? AND version = ?')
     );
     expect(stampCalls.length).toBe(1);
 
@@ -2772,7 +2772,7 @@ describe('checkAgeReviewDeadlines', () => {
     }));
 
     const stampCalls = db.prepare.mock.calls.filter(
-      (c: string[]) => c[0]?.includes('UPDATE') && c[0]?.includes('last_alerted_at')
+      (c: string[]) => c[0]?.includes('SET last_alerted_at') && c[0]?.includes('WHERE id = ? AND version = ?')
     );
     expect(stampCalls.length).toBe(0);
 
@@ -4832,6 +4832,7 @@ describe('restricting a case', () => {
   // A database holding one case that records each statement's SQL and binds,
   // so a test can read what the transition's compare-and-swap wrote.
   function recordingDb(reviewCase: AgeReviewCase, failRun: (sql: string) => boolean = () => false) {
+    let stored = reviewCase;
     const statements: { sql: string; binds: unknown[] }[] = [];
     const db = {
       prepare: vi.fn().mockImplementation((sql: string) => ({
@@ -4839,10 +4840,15 @@ describe('restricting a case', () => {
           statements.push({ sql, binds });
           return {
             all: vi.fn().mockResolvedValue({ results: [reviewCase] }),
-            first: vi.fn().mockResolvedValue(sql.includes('WHERE id = ?') ? reviewCase : null),
+            first: vi.fn().mockResolvedValue(sql.includes('WHERE id = ?') ? stored : null),
             run: failRun(sql)
               ? vi.fn().mockRejectedValue(new Error('D1 write failed'))
-              : vi.fn().mockResolvedValue({ meta: { changes: 1 } }),
+              : vi.fn(async () => {
+                if (sql.startsWith('UPDATE age_review_cases SET state = ?')) {
+                  stored = { ...stored, state: binds[0] as AgeReviewCase['state'] };
+                }
+                return { meta: { changes: 1 } };
+              }),
           };
         }),
       })),
@@ -4937,7 +4943,7 @@ describe('restricting a case', () => {
     const reviewCase = makeCase({ state: 'open_reported' });
     const { db } = recordingDb(reviewCase);
     const send = vi.fn().mockResolvedValue(true);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined, async () => send);
     const body = await res.json() as { success: boolean; enforcement: { notice?: string } };
     expect(res.status).toBe(200);
     expect(send).toHaveBeenCalledOnce();
@@ -4948,7 +4954,7 @@ describe('restricting a case', () => {
   it('reports a notice that throws as failed without failing the restriction', async () => {
     const { db } = recordingDb(makeCase({ state: 'open_reported' }));
     const send = vi.fn().mockRejectedValue(new Error('moderation-service down'));
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined, async () => send);
     const body = await res.json() as { success: boolean; enforcementComplete: boolean; enforcement: { notice?: string } };
     expect(res.status).toBe(200);
     expect(body.success).toBe(true);
@@ -4959,7 +4965,7 @@ describe('restricting a case', () => {
   it('reports an unconfirmed notice as failed without failing the restriction', async () => {
     const { db } = recordingDb(makeCase({ state: 'open_reported' }));
     const send = vi.fn().mockResolvedValue(false);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined, async () => send);
     const body = await res.json() as { success: boolean; enforcement: { notice?: string } };
     expect(res.status).toBe(200);
     expect(body.enforcement.notice).toBe('failed');
@@ -4976,7 +4982,7 @@ describe('restricting a case', () => {
       remaining_days_when_paused: 10,
     }));
     const send = vi.fn().mockResolvedValue(true);
-    await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+    await handleUpdateAgeReviewCase(patch({ state: 'restricted_pending_user_response' }), 'case-1', makeEnv(db), corsHeaders, undefined, async () => send);
     expect(send).toHaveBeenCalledOnce();
     const [, suspension] = send.mock.calls[0] as [string, { note: string }];
     expect(suspension.note).not.toMatch(/ by \d/);
@@ -5032,7 +5038,7 @@ describe('restricting a case', () => {
     for (const [state, body] of cases) {
       const { db } = recordingDb(makeCase({ state }));
       const send = vi.fn().mockResolvedValue(true);
-      const res = await handleUpdateAgeReviewCase(patch(body), 'case-1', makeEnv(db), corsHeaders, undefined, send);
+      const res = await handleUpdateAgeReviewCase(patch(body), 'case-1', makeEnv(db), corsHeaders, undefined, async () => send);
       const json = await res.json() as { enforcement?: { notice?: string } };
       expect(send).not.toHaveBeenCalled();
       expect(json.enforcement?.notice).toBe('not_attempted');

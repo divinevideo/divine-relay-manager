@@ -5,7 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools';
 import type { AgeReviewCase, ModerationStatusResponse } from '../../shared/age-review';
 import { ensureSchema } from '../src/db';
-import { checkAgeReviewDeadlines, type AgeReviewEnv } from '../src/age-review';
+import { checkAgeReviewDeadlines, handleUpdateAgeReviewCase, type AgeReviewEnv } from '../src/age-review';
 import { partialEnv } from '../src/test-helpers/partial-env';
 import worker from '../src/index';
 
@@ -44,13 +44,13 @@ async function restrictedCase(band: 'age_13_15' | 'age_16_plus_claimed', resolut
   return id;
 }
 
-function contact(caseId: string, email = 'me@example.com') {
+function contact(caseId: string, email = 'me@example.com', overrides = {}) {
   const url = `${HOST}/v1/minor-review-cases/${caseId}/parent-contact`;
   return worker.fetch(new Request(url, {
     method: 'POST',
     headers: { Authorization: signed(url, 'POST'), 'Content-Type': 'application/json' },
     body: JSON.stringify({ email }),
-  }), env() as never, ctx);
+  }), { ...env(), ...overrides } as never, ctx);
 }
 
 const row = (id: string) => DB.prepare('SELECT * FROM age_review_cases WHERE id = ?').bind(id).first<AgeReviewCase>();
@@ -72,6 +72,40 @@ describe('a 16+ claim through parent-contact on a claimed 16+ case', () => {
     expect(after?.remaining_days_when_paused).toBeGreaterThan(4);
     // The existing ticket (42) is updated with the contact address.
     expect(fetchSpy.mock.calls.some(([input]) => String(input).includes('/tickets/42'))).toBe(true);
+  });
+
+  it.each([
+    { ticket: 42, late: false }, { ticket: null, late: false },
+    { ticket: 42, late: true }, { ticket: null, late: true },
+  ])('omits the reply deadline during an appeal (ticket $ticket, late mark $late)', async ({ ticket, late }) => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ ticket: { id: 42 } }));
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+    await DB.prepare('UPDATE age_review_cases SET zendesk_ticket_id = ?').bind(ticket).run();
+    const mark = () => DB.prepare(`UPDATE age_review_cases SET clock_paused = 1, version = version + 1,
+      appeal_deadline_at = datetime('now', '+2 days') WHERE id = ?`).bind(id).run();
+    if (!late) await mark();
+    const token = { get: async () => {
+      if (late) await mark();
+      return 'token';
+    } };
+    expect((await contact(id, 'me@example.com', { ZENDESK_API_TOKEN: token })).status).toBe(200);
+    const outreach = fetchSpy.mock.calls.map(([, init]) => JSON.parse(String(init?.body ?? '{}')).ticket?.comment)
+      .find(comment => comment?.public);
+    expect(outreach.html_body).not.toContain('15 days');
+    expect(outreach.html_body).toContain('A moderator will review the account');
+    expect(outreach.html_body).not.toContain('appeal');
+  });
+
+  it('keeps the contact pause when a moderator undoes an earlier appeal', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}'));
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+    await DB.prepare(`UPDATE age_review_cases SET clock_paused = 1, appeal_pause_from = state,
+      remaining_days_when_paused = 4, appeal_deadline_at = datetime('now', '+2 days')`).run();
+    expect((await contact(id)).status).toBe(200);
+    const undo = new Request('https://api.test/case', { method: 'PATCH',
+      body: JSON.stringify({ undo_appeal: true, expected_version: (await row(id))!.version }) });
+    expect((await handleUpdateAgeReviewCase(undo, id, partialEnv<AgeReviewEnv>({ DB }), {}, undefined)).status).toBe(200);
+    expect(await row(id)).toMatchObject({ clock_paused: 1, appeal_deadline_at: null, remaining_days_when_paused: 4 });
   });
 
   it('is left alone by the deadline cron once paused, while an unpaused expired case goes to a moderator', async () => {

@@ -1,6 +1,7 @@
 // ABOUTME: An expired restricted age-review case goes to a moderator instead of
 // ABOUTME: being closed (2026-12-16); only an under-13 case still closes itself.
 import { Miniflare } from 'miniflare';
+import worker from '../src/index';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgeReviewCase, ModerationStatusResponse } from '../../shared/age-review';
 import { ensureSchema } from '../src/db';
@@ -14,6 +15,8 @@ import { banUser, clearVerifiedMinor } from '../src/keycast-client';
 import { banPubkey } from '../src/nip86';
 import { partialEnv } from '../src/test-helpers/partial-env';
 
+// The real two-switch boundary is covered in appeal-queue.d1.test.ts.
+vi.mock('../src/appeal-queue', () => ({ appealWritesEnabled: async () => true }));
 vi.mock('../src/bulk-moderate', () => ({ runBulkModeration: vi.fn() }));
 vi.mock('../src/keycast-client', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/keycast-client')>(),
@@ -198,6 +201,25 @@ describe('the under-13 expiry Slack alert', () => {
     slack.mock.calls.map(([, init]) => String((init as RequestInit).body))
       .filter(b => b.includes('under-13 age review case(s) expired'));
 
+  it.each([false, true])('alerts once when the under-13 close repeatedly fails (recent warning: %s)', async warned => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
+    await insert('u13', 'under_13');
+    await DB.prepare(`UPDATE age_review_cases SET deadline_at = datetime('now', '-1 minute'),
+      last_alerted_at = CASE WHEN ? THEN datetime('now', '-5 minutes') END`).bind(warned ? 1 : 0).run();
+    await DB.prepare(`CREATE TRIGGER fail_expiry BEFORE UPDATE OF state ON age_review_cases
+      WHEN NEW.state = 'denied_closed' BEGIN SELECT RAISE(ABORT, 'failed close'); END`).run();
+    try {
+      for (let i = 0; i < 2; i++) await checkAgeReviewDeadlines({ ...env, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
+      expect(slack).toHaveBeenCalledTimes(1);
+      expect(String(slack.mock.calls[0][1]?.body)).toContain('past deadline awaiting moderator action');
+      expect(await row('u13')).toMatchObject({ state: 'restricted_pending_user_response' });
+      expect(banUser).not.toHaveBeenCalled();
+    } finally {
+      await DB.prepare('DROP TRIGGER fail_expiry').run();
+    }
+  });
+
   it('lists only the under-13 cases, and does not claim they were closed', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok', { status: 200 }));
@@ -221,5 +243,434 @@ describe('the under-13 expiry Slack alert', () => {
     await checkAgeReviewDeadlines({ ...env, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
 
     expect(sentBodies(slack)).toHaveLength(0);
+  });
+});
+
+// Exercise the agent through the Worker, including its credential boundary.
+const agentHeaders = { Authorization: 'Bearer test-agent-key' };
+const adminHeaders = { 'X-Admin-Key': 'test-admin-key' };
+const source = 'https://support.example/tickets/123';
+const prefix = '/api/internal/age-review/';
+function request(path: string, method: string, body?: unknown, headers: HeadersInit = agentHeaders, db = DB) {
+  return worker.fetch(new Request('https://worker.test' + path, {
+    method, headers, body: JSON.stringify(body),
+  }), partialEnv<Parameters<typeof worker.fetch>[1]>({
+    DB: db, AGE_REVIEW_AGENT_KEYS: JSON.stringify({ intake: 'test-agent-key' }), ADMIN_API_KEY: 'test-admin-key',
+  }), {} as ExecutionContext);
+}
+const mark = (db = DB) => request(prefix + 'mark_appealed', 'POST', { case_id: 'a', source_link: source }, agentHeaders, db);
+const history = async () => (await DB.prepare('SELECT * FROM age_review_activity ORDER BY id').all()).results;
+
+describe('age review agent', () => {
+  it('opens one audited appeal, freezes remaining time and lets a moderator undo it', async () => {
+    await insert('a', 'under_13');
+    await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '+4 days')").run();
+    const first = await mark();
+    expect(first.status).toBe(200);
+    const opened = await row('a');
+    expect(opened).toMatchObject({ clock_paused: 1, version: 3, last_alerted_at: null });
+    expect(opened?.remaining_days_when_paused).toBeCloseTo(4, 3);
+    expect(Date.parse(opened!.appeal_deadline_at!) - Date.parse(opened!.clock_paused_at!)).toBe(7 * 864e5);
+    expect((await mark()).status).toBe(200);
+    expect(await row('a')).toEqual(opened);
+    expect(await history()).toMatchObject([{ kind: 'appealed', actor: 'intake', content: source, created_at: opened!.clock_paused_at }]);
+    expect((await patch('a', { clock_paused: false })).status).toBe(409);
+    expect((await patch('a', { undo_appeal: true, expected_version: 2 })).status).toBe(409);
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 864e5);
+    expect((await patch('a', { undo_appeal: true, expected_version: 3 })).status).toBe(200);
+    const undone = await row('a');
+    expect(undone).toMatchObject({ clock_paused: 0, appeal_deadline_at: null, version: 4 });
+    expect((Date.parse(undone!.deadline_at!) - Date.now()) / 864e5).toBeCloseTo(4, 3);
+    expect(await history()).toMatchObject([{ kind: 'appealed' }, { kind: 'undo', actor: 'f'.repeat(64) }]);
+    expect(banUser).not.toHaveBeenCalled();
+  });
+
+  it('leaves a separate pause intact, and a human decision ends the appeal', async () => {
+    await insert('a', 'age_16_plus_claimed', { paused: true });
+    await DB.prepare('UPDATE age_review_cases SET remaining_days_when_paused = 6').run();
+    expect((await mark()).status).toBe(200);
+    expect((await patch('a', { undo_appeal: true, expected_version: 3 })).status).toBe(200);
+    expect(await row('a')).toMatchObject({ clock_paused: 1, remaining_days_when_paused: 6 });
+    // A retry of the same message must not reverse a human undo.
+    expect((await mark()).status).toBe(409);
+    expect(await row('a')).toMatchObject({ appeal_deadline_at: null, version: 4 });
+    const next = await request(prefix + 'mark_appealed', 'POST', { case_id: 'a', source_link: source + '#reply-2' });
+    expect(next.status).toBe(200);
+    const decision = { state: 'cleared', resolution: 'not_minor', expected_version: 5 };
+    expect((await patch('a', decision)).status).toBe(409);
+    expect([200, 207]).toContain((await patch('a', { ...decision, expected_appeal_deadline_at: (await row('a'))!.appeal_deadline_at })).status);
+    expect(await row('a')).toMatchObject({ state: 'cleared', appeal_deadline_at: null });
+    expect((await mark()).status).toBe(409);
+  });
+
+  it('asks stale moderators to reload after intake marks an appeal', async () => {
+    await insert('a', 'under_13');
+    await mark();
+    for (const change of [{ state: 'denied_closed' }, { state: 'cleared' }, { clock_paused: true }]) {
+      const res = await patch('a', { ...change, expected_version: 2 });
+      expect(await res.json()).toMatchObject({ code: 'version_conflict', current_version: 3 });
+    }
+  });
+
+  it('does not accept a decision from a client that cannot acknowledge the appeal', async () => {
+    await insert('a', 'under_13');
+    await mark();
+    expect((await patch('a', { state: 'denied_closed', expected_version: 3 })).status).toBe(409);
+    expect(banPubkey).not.toHaveBeenCalled();
+    expect(runBulkModeration).not.toHaveBeenCalled();
+  });
+
+  it('acknowledges only the recorded permalink for sequential and concurrent deliveries', async () => {
+    await insert('a', 'under_13');
+    const second = () => request(prefix + 'mark_appealed', 'POST', { case_id: 'a', source_link: source + '#other' });
+    const results = await Promise.all([mark(), second()]);
+    expect(results.map(r => r.status).sort()).toEqual([200, 409]);
+    expect(await history()).toHaveLength(1);
+    expect((await mark()).status).toBe(results[0].status);
+    expect((await second()).status).toBe(results[1].status);
+  });
+
+  it.each(['mark', 'undo', 'mark then undo'])('checks for %s during restriction before sending the notice', async action => {
+    await insert('a', 'under_13', { state: 'open_reported' });
+    if (action === 'undo') await mark();
+    const notify = vi.fn(async () => true);
+    const change = (body: object) => handleUpdateAgeReviewCase(new Request('https://api.test/case', {
+      method: 'PATCH', body: JSON.stringify(body),
+    }), 'a', env, {}, undefined, async () => notify);
+    let interveningStatus;
+    vi.mocked(runBulkModeration).mockImplementationOnce(async () => {
+      if (action === 'mark then undo') await mark();
+      interveningStatus = (action === 'mark' ? await mark() : await change({ undo_appeal: true, expected_version: 4 })).status;
+      return { success: true, eventsProcessed: 0, mediaProcessed: 0, mediaSkipped: 0, failures: [], notes: [] };
+    });
+    await change({ state: 'restricted_pending_support_email' });
+    expect(interveningStatus).toBe(200);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      note: expect.stringContaining(action === 'mark' ? 'received your appeal' : 'contact Divine support'),
+    }));
+  });
+
+  it.each(['mark', 'undo'])('checks for %s while notification credentials resolve', async action => {
+    await insert('a', 'under_13', { state: 'open_reported' });
+    if (action === 'undo') await mark();
+    vi.mocked(runBulkModeration).mockResolvedValueOnce({
+      success: true, eventsProcessed: 0, mediaProcessed: 0, mediaSkipped: 0, failures: [], notes: [],
+    });
+    const notes: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async req => {
+      const data = await (req as Request).json<{ suspension: { note: string } }>();
+      notes.push(data.suspension.note);
+      return Response.json({ dm_sent: true, suspension_message: true });
+    });
+    let during: number | undefined;
+    const change = (body: object, token: string | { get: () => Promise<string> }) => worker.fetch(
+      new Request('https://worker.test/api/age-review/cases/a', {
+        method: 'PATCH', headers: adminHeaders, body: JSON.stringify(body),
+      }), partialEnv<Parameters<typeof worker.fetch>[1]>({
+        DB, ADMIN_API_KEY: 'test-admin-key', MODERATION_ADMIN_URL: 'https://notify.test', SERVICE_API_TOKEN: token,
+      }), { waitUntil() {} } as unknown as ExecutionContext);
+    await change({ state: 'restricted_pending_support_email' }, { get: async () => {
+      during = (action === 'mark' ? await mark() : await change({ undo_appeal: true, expected_version: 4 }, 'test')).status;
+      return 'test';
+    } });
+    expect(during).toBe(200);
+    expect(notes).toEqual([expect.stringContaining(action === 'mark' ? 'received your appeal' : 'contact Divine support')]);
+  });
+
+  it('puts the appeal deadline on a new internal restriction ticket', async () => {
+    await insert('a', 'under_13', { state: 'open_reported' });
+    await mark();
+    await DB.prepare("UPDATE age_review_cases SET parent_contact_email = 'saved@example.test'").run();
+    const due = (await row('a'))!.appeal_deadline_at!.split('T')[0];
+    const send = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ticket: { id: 42 } }));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const notify = vi.fn(async () => true);
+    await handleUpdateAgeReviewCase(new Request('https://api.test/case', { method: 'PATCH',
+      body: JSON.stringify({ state: 'restricted_pending_support_email', expected_version: 3 }),
+    }), 'a', { ...env, ZENDESK_SUBDOMAIN: 'test', ZENDESK_EMAIL: 'agent@example.com', ZENDESK_API_TOKEN: 'test',
+      ZENDESK_FIELD_AGE_REVIEW_DEADLINE: '123' }, {}, undefined, async () => notify);
+    expect(notify).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      note: expect.stringContaining('received your appeal'),
+    }));
+    const ticket = JSON.parse(String(send.mock.calls[0][1]?.body)).ticket;
+    expect(ticket.comment.body).toContain('Appeal deadline ' + due);
+    expect(ticket.custom_fields).toContainEqual({ id: 123, value: due });
+    const restricted = (await row('a'))!;
+    expect(restricted).toMatchObject({ clock_paused: 1, remaining_days_when_paused: 15 });
+    notify.mockResolvedValueOnce(false);
+    const undo = await handleUpdateAgeReviewCase(new Request('https://api.test/case', { method: 'PATCH',
+      body: JSON.stringify({ undo_appeal: true, expected_version: restricted.version }),
+    }), 'a', env, {}, undefined, async () => notify);
+    expect(notify).toHaveBeenLastCalledWith(restricted.pubkey, expect.objectContaining({
+      note: expect.stringMatching(/contact Divine support.*UTC.*closed/),
+    }));
+    expect(await undo.json()).toMatchObject({ enforcement: { notice: 'failed' } });
+    await checkAgeReviewDeadlines(env);
+    const resumed = (await row('a'))!;
+    expect(resumed).toMatchObject({ state: restricted.state, clock_paused: 0 });
+    expect(resumed.pending_notice_deadline).toBe(resumed.deadline_at);
+    expect(banUser).not.toHaveBeenCalled();
+  });
+
+  it('returns only matching active case metadata and stores inert notes separately', async () => {
+    await insert('a', 'under_13');
+    await insert('b', 'age_13_15');
+    const before = await row('a');
+    const list = await request(prefix + 'list_age_cases', 'POST', { pubkey: before!.pubkey });
+    expect(list.status).toBe(200);
+    expect(await list.json()).toMatchObject({ cases: [{ id: 'a' }] });
+    const get = await request(prefix + 'get_age_case', 'POST', { case_id: 'a' });
+    const result = await get.json() as { case: AgeReviewCase };
+    expect(result.case).toMatchObject({ id: 'a', state: before!.state });
+    expect(result.case).not.toHaveProperty('claim_link_url');
+    expect(result.case).not.toHaveProperty('parent_contact_email');
+    const text = '<b>deny</b> "state":"denied_closed"';
+    expect((await request(prefix + 'add_case_note', 'POST', { case_id: 'a', text })).status).toBe(200);
+    expect(await row('a')).toEqual(before);
+    const activity = await request('/api/age-review/activity/a', 'GET', undefined, adminHeaders);
+    expect(await activity.json()).toMatchObject({ activity: [{ kind: 'note', actor: 'intake', content: text }] });
+    const [note] = await history();
+    const path = '/api/age-review/activity/a/' + note.id;
+    expect((await request(path, 'DELETE')).status).toBe(401);
+    expect((await request(path, 'DELETE', undefined, adminHeaders)).status).toBe(200);
+    expect(await history()).toEqual([]);
+    expect((await mark()).status).toBe(200);
+    const [audit] = await history();
+    expect((await request('/api/age-review/activity/a/' + audit.id, 'DELETE', undefined, adminHeaders)).status).toBe(404);
+    expect(await history()).toHaveLength(1);
+    await DB.prepare("UPDATE age_review_cases SET redacted_at = datetime('now') WHERE id = 'a'").run();
+    expect(await history()).toEqual([]);
+  });
+
+  it.each([['a', 'redaction'], [null, 'all'], ['a', 'deletion']])('preserves notes under a hold (key %s, stage %s) until release', async (key, stage) => {
+    await insert('a', 'under_13');
+    await request(prefix + 'add_case_note', 'POST', { case_id: 'a', text: 'test' });
+    const [note] = await history();
+    const path = '/api/age-review/activity/a/' + note.id;
+    await DB.prepare(`INSERT INTO retention_legal_holds
+      (id, record_type, record_key, disposal_stage, authorized_role, starts_at, review_at)
+      VALUES (?, 'age_review_case', ?, ?, 'test', datetime('now'), datetime('now', '+1 day'))`)
+      .bind(stage, key, stage).run();
+    expect((await request(path, 'DELETE', undefined, adminHeaders)).status).toBe(409);
+    expect(await history()).toEqual([note]);
+    await DB.prepare("UPDATE retention_legal_holds SET released_at = datetime('now')").run();
+    expect((await request(path, 'DELETE', undefined, adminHeaders)).status).toBe(200);
+    expect(await history()).toEqual([]);
+  });
+
+  it('does not log or apply a mark if a moderator closes the case before the batch', async () => {
+    const db = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'batch') return async (statements: D1PreparedStatement[]) => {
+          await DB.prepare("UPDATE age_review_cases SET state = 'cleared', version = version + 1").run();
+          return target.batch(statements);
+        };
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    await insert('a', 'under_13');
+    expect((await mark(db)).status).toBe(409);
+    expect(await row('a')).toMatchObject({ state: 'cleared', clock_paused: 0, appeal_deadline_at: null });
+    expect(await history()).toEqual([]);
+  });
+
+  it('isolates credentials, rejects unknown actions, extra fields and unsafe links', async () => {
+    await insert('a', 'under_13');
+    for (const path of ['cases/a', 'config', 'activity/a']) {
+      expect((await request('/api/age-review/' + path, 'PATCH', { state: 'denied_closed' })).status).toBe(401);
+    }
+    for (const path of ['moderate', 'relay-rpc', 'internal/private-reports', 'bulk-moderate']) {
+      expect((await request('/api/' + path, 'POST', {})).status).toBe(401);
+    }
+    expect((await request(prefix + 'list_age_cases', 'POST', {}, adminHeaders)).status).toBe(401);
+    expect((await request(prefix + 'resolve_appeal', 'POST', {})).status).toBe(404);
+    for (const args of [{ source_link: 'javascript:alert(1)' }, { source_link: source, state: 'cleared' }]) {
+      expect((await request(prefix + 'mark_appealed', 'POST', { case_id: 'a', ...args })).status).toBe(400);
+    }
+    expect(await history()).toEqual([]);
+  });
+});
+
+describe('appeal deadlines', () => {
+  it.each(['under_13', 'age_13_15', 'age_16_plus_claimed'])('%s: even a stale running clock cannot expire an appealed case', async band => {
+    await insert('a', band);
+    expect((await mark()).status).toBe(200);
+    // Exercise the cron guard independently of the rollback protection.
+    await DB.prepare('DROP TRIGGER guard_open_age_appeal').run();
+    try {
+      await DB.prepare('UPDATE age_review_cases SET clock_paused = 0').run();
+      const before = await row('a');
+      await checkAgeReviewDeadlines(env);
+      expect(await row('a')).toEqual(before);
+    } finally {
+      await ensureSchema(DB);
+    }
+    expect(banUser).not.toHaveBeenCalled();
+    expect(banPubkey).not.toHaveBeenCalled();
+    expect(runBulkModeration).not.toHaveBeenCalled();
+    expect(clearVerifiedMinor).not.toHaveBeenCalled();
+  });
+
+  it('rejects legacy Begin Review and lets a current moderator preserve the appeal through undo', async () => {
+    await insert('a', 'under_13', { state: 'open_reported' });
+    await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '+4 days')").run();
+    await mark();
+    await expect(DB.prepare(`UPDATE age_review_cases SET state = 'under_moderator_review',
+      version = version + 1 WHERE id = 'a'`).run()).rejects.toThrow(/open appeal/);
+    expect((await patch('a', { state: 'under_moderator_review', expected_version: 3 })).status).toBe(200);
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 864e5);
+    expect((await patch('a', { undo_appeal: true, expected_version: 4 })).status).toBe(200);
+    const current = (await row('a'))!;
+    expect(current).toMatchObject({ clock_paused: 0, appeal_deadline_at: null });
+    expect((Date.parse(current.deadline_at!) - Date.now()) / 864e5).toBeCloseTo(4, 3);
+  });
+
+  it('rejects a legacy restriction that would resume an expired report window on undo', async () => {
+    await insert('a', 'under_13', { state: 'open_reported' });
+    await mark();
+    await expect(DB.prepare(`UPDATE age_review_cases SET state = 'restricted_pending_user_response',
+      version = version + 1 WHERE id = 'a'`).run()).rejects.toThrow(/open appeal/);
+    await patch('a', { undo_appeal: true, expected_version: 3 });
+    await checkAgeReviewDeadlines(env);
+    expect(await row('a')).toMatchObject({ state: 'open_reported', appeal_deadline_at: null });
+    expect(banUser).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('preserves a legacy reply through Re-review, restrict again = %s', async restrict => {
+    await insert('a', 'under_13');
+    await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '+4 days')").run();
+    await mark();
+    await DB.prepare(`UPDATE age_review_cases SET state = 'submitted_for_review', clock_paused = 1,
+      clock_paused_at = datetime('now'), version = version + 1`).run();
+    await patch('a', { state: 'under_moderator_review' });
+    if (restrict) await patch('a', { state: 'restricted_pending_support_email' });
+    await patch('a', { undo_appeal: true, expected_version: (await row('a'))!.version });
+    expect(await row('a')).toMatchObject({ clock_paused: 1, appeal_deadline_at: null,
+      state: restrict ? 'restricted_pending_support_email' : 'under_moderator_review' });
+    expect((await row('a'))!.remaining_days_when_paused).toBeCloseTo(4, 3);
+  });
+
+  it('preserves a legacy parent contact pause on undo', async () => {
+    await insert('a', 'age_16_plus_claimed');
+    await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '+4 days')").run();
+    await mark();
+    const saved = await DB.prepare(`UPDATE age_review_cases SET parent_contact_email = 'parent@example.com',
+      state = 'restricted_pending_support_email', version = version + 1 WHERE id = 'a'`).run();
+    expect(saved.meta.changes).toBe(1); // Older contact handlers check this before outreach.
+    const notify = vi.fn(async () => true);
+    await handleUpdateAgeReviewCase(new Request('https://api.test/case', { method: 'PATCH',
+      body: JSON.stringify({ undo_appeal: true, expected_version: 4 }),
+    }), 'a', env, {}, undefined, async () => notify);
+    expect(await row('a')).toMatchObject({ clock_paused: 1, appeal_deadline_at: null });
+    expect((await row('a'))!.remaining_days_when_paused).toBeCloseTo(4, 3);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('blocks legacy resume and close writes while the appeal stays open', async () => {
+    await insert('a', 'under_13');
+    await mark();
+    for (const change of ['clock_paused = 0', "state = 'denied_closed'", "state = 'cleared'"]) {
+      await expect(DB.prepare(`UPDATE age_review_cases SET ${change}, version = version + 1`).run()).rejects.toThrow(/open appeal/);
+    }
+    expect(await row('a')).toMatchObject({ version: 3, clock_paused: 1, state: 'restricted_pending_user_response' });
+  });
+
+  it('prioritizes an approaching appeal ahead of undated cases and counts beyond the cap', async () => {
+    await insert('a', 'under_13');
+    await mark();
+    await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = datetime('now', '+1 day')").run();
+    await DB.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 501)
+      INSERT INTO age_review_cases (id, pubkey) SELECT 'id_' || n, 'pk_' || n FROM seq`).run();
+    const list = async () => {
+      const res = await handleGetAgeReviewCases(new Request('https://api.test/cases?state=active'), env, {});
+      return await res.json() as { cases: AgeReviewCase[]; urgent: number; total: number };
+    };
+    expect((await list()).cases[0].id).toBe('a');
+    await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '-1 day') WHERE id LIKE 'id_%'").run();
+    const capped = await list();
+    expect(capped).toMatchObject({ urgent: 502, total: 502 });
+    expect(capped.cases[0].id).toBe('a');
+    // A fresh Buzz item should be visible before ordinary, nonurgent cases.
+    await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = datetime('now', '+7 days') WHERE id = 'a'").run();
+    await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '+4 days') WHERE id LIKE 'id_%'").run();
+    expect((await list()).cases[0].id).toBe('a');
+  });
+
+  it('uses the appeal deadline for the queue and throttled past-due alert even when already paused', async () => {
+    const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
+    await insert('a', 'under_13', { paused: true });
+    await insert('b', 'age_13_15', { state: 'open_reported' });
+    expect((await mark()).status).toBe(200);
+    const list = async () => {
+      const res = await handleGetAgeReviewCases(new Request('https://api.test/cases?state=active'), env, {});
+      return (await res.json() as { cases: AgeReviewCase[] }).cases.map(c => c.id);
+    };
+    expect(await list()).toEqual(['b', 'a']);
+    await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = '2019-01-01T00:00:00Z' WHERE id = 'a'").run();
+    for (let i = 0; i < 2; i++) await checkAgeReviewDeadlines({ ...env, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
+    expect(await list()).toEqual(['a', 'b']);
+    expect(slack).toHaveBeenCalledTimes(1);
+    const body = String(slack.mock.calls[0][1]?.body);
+    expect(body).toContain('past deadline awaiting moderator action');
+    expect(body).toContain('appeal');
+    expect(body).toContain('2019-01-01');
+    expect(body).not.toContain(source);
+    expect(await row('a')).toMatchObject({ state: 'restricted_pending_user_response', clock_paused: 1, version: 3 });
+    expect(banPubkey).not.toHaveBeenCalled();
+    expect(banUser).not.toHaveBeenCalled();
+    expect(runBulkModeration).not.toHaveBeenCalled();
+  });
+
+  it('retries a past-due alert after a tick stops before delivery', async () => {
+    await insert('a', 'under_13');
+    await mark();
+    const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
+    await DB.prepare(`UPDATE age_review_cases SET appeal_deadline_at = datetime('now', '-1 day'),
+      alert_claimed_at = datetime('now', '-6 minutes')`).run();
+    await checkAgeReviewDeadlines({ ...env, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
+    expect(slack).toHaveBeenCalledTimes(1);
+    expect((await row('a'))!.last_alerted_at).not.toBeNull();
+  });
+
+  it.each(['overlap', 'edit', 'retry'])('claims only one past-due alert during %s', async scenario => {
+    await insert('a', 'under_13');
+    await mark();
+    await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = datetime('now', '-1 day')").run();
+    const tick = () => checkAgeReviewDeadlines({ ...env, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
+    const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok')).mockImplementationOnce(async () => {
+      if (scenario === 'overlap') await tick();
+      if (scenario === 'edit') await DB.prepare('UPDATE age_review_cases SET version = version + 1').run();
+      return new Response(null, { status: scenario === 'retry' ? 503 : 200 });
+    });
+    await tick();
+    await tick();
+    expect(slack).toHaveBeenCalledTimes(scenario === 'retry' ? 2 : 1);
+  });
+
+  it('skips enforcement and the under-13 expiry alert if a mark lands after selection', async () => {
+    await insert('a', 'under_13');
+    const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
+    let marked: number | undefined;
+    const db = new Proxy(DB, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop);
+        if (prop !== 'prepare') return typeof value === 'function' ? value.bind(target) : value;
+        return (sql: string) => sql.includes("SET state = 'denied_closed'")
+          ? { bind: (...args: unknown[]) => ({ run: async () => {
+            marked = (await mark()).status;
+            return target.prepare(sql).bind(...args).run();
+          } }) }
+          : target.prepare(sql);
+      },
+    });
+    await checkAgeReviewDeadlines({ ...env, DB: db, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
+    expect(marked).toBe(200);
+    expect(await row('a')).toMatchObject({ state: 'restricted_pending_user_response', clock_paused: 1, version: 3 });
+    expect(banPubkey).not.toHaveBeenCalled();
+    expect(banUser).not.toHaveBeenCalled();
+    expect(runBulkModeration).not.toHaveBeenCalled();
+    expect(slack).not.toHaveBeenCalled();
   });
 });

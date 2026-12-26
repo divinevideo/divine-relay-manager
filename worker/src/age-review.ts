@@ -14,6 +14,8 @@ import {
   AGE_REVIEW_DECISION_ACTION,
   AGE_REVIEW_SUPPORT_EMAIL,
   DEADLINE_DAYS,
+  appealOwnsPause,
+  undoRestartsResponse,
   defaultResolutionForBand,
   CLEAR_RESOLUTIONS,
   isClearResolution,
@@ -103,7 +105,7 @@ async function convergeAfterProjection(
  */
 type AgeReviewCaseIdentity = Pick<
   Partial<AgeReviewCase>,
-  'account_name' | 'account_nip05' | 'account_vine_username'
+  'account_name' | 'account_nip05' | 'account_vine_username' | 'appeal_deadline_at'
 >;
 
 export interface AgeReviewEnv extends BulkModerateEnv, KeycastEnv, ConsentVideoEnv {
@@ -148,7 +150,6 @@ export async function handleGetAgeReviewCases(
   const stateFilter = url.searchParams.get('state');
   const bandFilter = url.searchParams.get('age_band');
 
-  let query = 'SELECT * FROM age_review_cases';
   const conditions: string[] = [];
   const binds: string[] = [];
 
@@ -168,13 +169,19 @@ export async function handleGetAgeReviewCases(
     binds.push(bandFilter);
   }
 
-  if (conditions.length > 0) {
-    query += ' WHERE ' + conditions.join(' AND ');
-  }
-  query += ' ORDER BY deadline_at ASC LIMIT 500';
-
-  const result = await env.DB.prepare(query).bind(...binds).all<AgeReviewCase>();
-  return json({ success: true, cases: result.results }, 200, corsHeaders);
+  const where = conditions.length ? ' WHERE ' + conditions.join(' AND ') : '';
+  const due = 'datetime(COALESCE(appeal_deadline_at, CASE WHEN clock_paused = 0 THEN deadline_at END))';
+  // Keep urgent cases first. Within each group show appeals before
+  // ordinary cases so the generic Buzz link works even at the list cap.
+  const result = await env.DB.prepare(`SELECT * FROM age_review_cases${where}
+    ORDER BY (${due} <= datetime('now', '+2 days')) IS TRUE DESC,
+      appeal_deadline_at IS NOT NULL DESC, ${due} IS NULL, ${due} ASC LIMIT 500`).bind(...binds).all<AgeReviewCase>();
+  const counts = stateFilter === 'active' && result.results.length === 500
+    ? await env.DB.prepare(`SELECT COUNT(*) AS total,
+        COUNT(CASE WHEN ${due} <= datetime('now', '+2 days') THEN 1 END) AS urgent
+        FROM age_review_cases${where}`).bind(...binds).first()
+    : null;
+  return json({ success: true, cases: result.results, ...counts }, 200, corsHeaders);
 }
 
 /**
@@ -583,7 +590,7 @@ export async function handleUpdateAgeReviewCase(
   moderator: string | undefined,
   // Sends the person the restriction message (age-review-notice.ts). Without one, no message is
   // sent and the response reports the notice as not attempted.
-  sendRestrictionNotice?: SendRestrictionNotice,
+  prepareRestrictionNotice?: () => Promise<SendRestrictionNotice>,
 ): Promise<Response> {
   if (!env.DB) return json({ success: false, error: 'Database not configured' }, 500, corsHeaders);
 
@@ -603,6 +610,41 @@ export async function handleUpdateAgeReviewCase(
   const binds: unknown[] = [];
   let responseDeadline = existing.deadline_at;
 
+  // optimistic locking. Validate expected_version's type like every other
+  // field (a bad type is a 400, not a conflict), then reject a stale client
+  // write up front; the server-read CAS below is the real guard.
+  const versionConflict = (currentVersion: number = existing.version) => json({
+    success: false,
+    error: 'Case was modified by another request',
+    code: 'version_conflict',
+    current_version: currentVersion,
+  }, 409, corsHeaders);
+
+  if (body.expected_version !== undefined && typeof body.expected_version !== 'number') {
+    return json({ success: false, error: 'expected_version must be a number' }, 400, corsHeaders);
+  }
+  if (body.expected_version !== undefined && body.expected_version !== existing.version) {
+    return versionConflict();
+  }
+
+  const undoAppeal = body.undo_appeal === true;
+  if (undoAppeal && (!existing.appeal_deadline_at || body.expected_version === undefined
+    || Object.keys(body).some(key => key !== 'undo_appeal' && key !== 'expected_version'))) {
+    return json({ success: false, error: 'Undo requires the current appeal version and no other changes' }, 409, corsHeaders);
+  }
+  if (existing.appeal_deadline_at && body.clock_paused !== undefined) {
+    return json({ success: false, error: 'The response clock is paused during an appeal' }, 409, corsHeaders);
+  }
+  if (undoAppeal) {
+    updates.push('appeal_deadline_at = NULL', 'appeal_pause_from = NULL', 'last_alerted_at = NULL', 'alert_claimed_at = NULL');
+    if (appealOwnsPause(existing)) {
+      updates.push('clock_paused = 0', 'clock_paused_at = NULL', 'remaining_days_when_paused = NULL');
+      if (existing.remaining_days_when_paused != null) {
+        responseDeadline = new Date(Date.now() + existing.remaining_days_when_paused * 86400000).toISOString();
+      }
+    }
+  }
+
   // State transition
   if (body.state && typeof body.state === 'string') {
     if (!AGE_REVIEW_STATES.includes(body.state as AgeReviewState)) {
@@ -617,6 +659,12 @@ export async function handleUpdateAgeReviewCase(
     }
     updates.push('state = ?');
     binds.push(body.state);
+    // Carry only an appeal-owned pause forward. A mismatched marker records
+    // an older Worker advancing the case independently during a rollback.
+    if (existing.appeal_deadline_at && !TERMINAL_STATES.includes(body.state as AgeReviewState)) {
+      updates.push('appeal_pause_from = ?');
+      binds.push(appealOwnsPause(existing) ? body.state : null);
+    }
     updates.push("moderation_started_at = COALESCE(moderation_started_at, datetime('now'))");
     // The response clock starts when the person is asked (#215): entering a
     // restricted state from outside one gives them the full DEADLINE_DAYS from
@@ -627,11 +675,23 @@ export async function handleUpdateAgeReviewCase(
     if (
       isAccountRestrictedAgeReviewState(body.state as AgeReviewState)
       && !isAccountRestrictedAgeReviewState(existing.state as AgeReviewState)
-      && !existing.clock_paused
+      && (!existing.clock_paused || appealOwnsPause(existing))
     ) {
       responseDeadline = new Date(Date.now() + DEADLINE_DAYS * 24 * 60 * 60 * 1000).toISOString();
+      // An appeal received before restriction freezes the new full window.
+      if (appealOwnsPause(existing)) {
+        updates.push('remaining_days_when_paused = ?');
+        binds.push(DEADLINE_DAYS);
+      }
     }
     if (TERMINAL_STATES.includes(body.state as AgeReviewState)) {
+      if (existing.appeal_deadline_at) {
+        // An older tab can poll the latest version without displaying appeals.
+        if (body.expected_version === undefined || body.expected_appeal_deadline_at !== existing.appeal_deadline_at) {
+          return json({ success: false, error: 'Reload and review the appeal before deciding' }, 409, corsHeaders);
+        }
+        updates.push('appeal_deadline_at = NULL', 'appeal_pause_from = NULL');
+      }
       updates.push("closed_at = COALESCE(closed_at, datetime('now'))", 'claim_link_url = NULL');
     }
   }
@@ -693,6 +753,12 @@ export async function handleUpdateAgeReviewCase(
     responseDeadline = newDeadline;
   }
 
+  // Keep the moderator follow-up visible even if the request stops between
+  // committing undo and sending its corrected notice.
+  if (undoAppeal && undoRestartsResponse(existing)) {
+    updates.push('pending_notice_deadline = ?');
+    binds.push(responseDeadline);
+  }
   if (responseDeadline !== existing.deadline_at) {
     updates.push('deadline_at = ?');
     binds.push(responseDeadline);
@@ -719,23 +785,6 @@ export async function handleUpdateAgeReviewCase(
 
   if (updates.length === 0) {
     return json({ success: false, error: 'No valid fields to update' }, 400, corsHeaders);
-  }
-
-  // optimistic locking. Validate expected_version's type like every other
-  // field (a bad type is a 400, not a conflict), then reject a stale client
-  // write up front; the server-read CAS below is the real guard.
-  const versionConflict = (currentVersion: number = existing.version) => json({
-    success: false,
-    error: 'Case was modified by another request',
-    code: 'version_conflict',
-    current_version: currentVersion,
-  }, 409, corsHeaders);
-
-  if (body.expected_version !== undefined && typeof body.expected_version !== 'number') {
-    return json({ success: false, error: 'expected_version must be a number' }, 400, corsHeaders);
-  }
-  if (body.expected_version !== undefined && body.expected_version !== existing.version) {
-    return versionConflict();
   }
 
   updates.push("updated_at = datetime('now')");
@@ -773,11 +822,21 @@ export async function handleUpdateAgeReviewCase(
       console.error('[age-review] Approval batch failed; nothing was written:', error);
       return json({ success: false, error: 'Approval may not have been recorded. Reload the case before retrying.' }, 500, corsHeaders);
     }
+  } else if (undoAppeal) {
+    const results = await env.DB.batch([
+      env.DB.prepare(`INSERT INTO age_review_activity (case_id, kind, actor, created_at, undo_version)
+        SELECT id, 'undo', ?, ?, version + 1 FROM age_review_cases WHERE id = ? AND version = ?`)
+        .bind(moderator ?? 'moderator', new Date().toISOString(), caseId, existing.version),
+      casStatement,
+    ]);
+    updateResult = results[1];
   } else {
     updateResult = await casStatement.run();
   }
 
-  if (updateResult.meta?.changes !== 1) {
+  // The primary key limits this write to one case. D1 also counts any
+  // queue trigger writes, so ending an appeal can report multiple changes.
+  if (!updateResult.meta?.changes) {
     // A concurrent writer bumped the version between our read and this write, so
     // existing.version is now stale. Re-read the row to report the TRUE current
     // version. (The up-front check above can safely return existing.version
@@ -824,7 +883,7 @@ export async function handleUpdateAgeReviewCase(
         caseId,
         existing.pubkey,
         (updated?.suspected_age_band ?? existing.suspected_age_band) as AgeBand,
-        updated?.deadline_at ?? existing.deadline_at,
+        (updated ?? existing).appeal_deadline_at ?? (updated ?? existing).deadline_at,
         env,
         updated ?? existing,
       );
@@ -1079,22 +1138,41 @@ export async function handleUpdateAgeReviewCase(
     }
   }
 
-  // Tell the person what happened and what to do, once, when the account first
-  // enters a restricted state. Non-critical: the account is restricted whatever
+  // Tell the person when first restricted or when a moderator undo restores
+  // a response deadline. Non-critical: the account is restricted whatever
   // becomes of the message, so the outcome is reported (notice) but never fails
   // the transition or counts towards enforcementComplete. Awaited, not
   // fire-and-forget, so the response says whether it was sent.
   let notice: EnforcementLegStatus = 'not_attempted';
-  if (enteredRestrictedState && sendRestrictionNotice) {
-    const subject = updated ?? existing;
+  const restarted = undoAppeal && undoRestartsResponse(existing)
+    && updated?.state === existing.state && updated.deadline_at === responseDeadline && !updated.clock_paused;
+  if ((enteredRestrictedState || restarted) && prepareRestrictionNotice) {
     try {
-      // While the clock is paused the stored deadline is enforced by nothing (the
-      // deadline job skips paused cases), so the message names no date.
-      const deadline = subject.clock_paused ? null : subject.deadline_at;
-      const sent = await sendRestrictionNotice(existing.pubkey,
-        ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline));
-      notice = sent ? 'ok' : 'failed';
-      if (!sent) console.error('[age-review] Restriction message was not confirmed as sent');
+      const sendRestrictionNotice = await prepareRestrictionNotice();
+      // Enforcement can outlast an appeal or undo. An undo restoring the
+      // deadline sends its own notice. Never follow it with the older one.
+      const latest = await env.DB.prepare(`SELECT *, EXISTS (
+        SELECT 1 FROM age_review_activity WHERE case_id = age_review_cases.id AND undo_version > ?
+      ) AS later_undo FROM age_review_cases WHERE id = ?`)
+        .bind(existing.version + 1, caseId).first<AgeReviewCase & { later_undo: number }>();
+      if (latest) {
+        const { later_undo, ...subject } = latest;
+        updated = subject;
+        if (isAccountRestrictedAgeReviewState(subject.state) && (!later_undo || subject.clock_paused)
+          && (!restarted || (!subject.clock_paused && subject.deadline_at === responseDeadline))) {
+          const deadline = subject.clock_paused ? null : subject.deadline_at;
+          const sent = await sendRestrictionNotice(existing.pubkey,
+            ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline, !!subject.appeal_deadline_at));
+          notice = sent ? 'ok' : 'failed';
+          if (sent && restarted) {
+            await env.DB.prepare(`UPDATE age_review_cases SET pending_notice_deadline = NULL
+              WHERE id = ? AND pending_notice_deadline = ? AND deadline_at = ? AND clock_paused = 0`)
+              .bind(caseId, deadline, deadline).run();
+            updated.pending_notice_deadline = null;
+          }
+          if (!sent) console.error('[age-review] Restriction message was not confirmed as sent');
+        }
+      }
     } catch (error) {
       notice = 'failed';
       console.error('[age-review] Restriction message failed:', error);
@@ -1689,7 +1767,7 @@ export async function handleParentContact(
   // restriction. On a miss, re-read once and re-check, like the consent and
   // parent-reply paths, so an unrelated bump does not fail the submission.
   let current: AgeReviewCase | null = activeCase;
-  let written: AgeReviewCase | null = null;
+  let written = false;
   for (let attempt = 0; attempt < 2 && current; attempt++) {
     // Closed, or in a state that cannot take the contact: nothing to retry,
     // as on the consent path. A closed case has no transitions.
@@ -1699,11 +1777,11 @@ export async function handleParentContact(
 
     let result: D1Result;
     if (current.clock_paused) {
-      // Clock already paused -- update email and state only, preserve existing remaining time
+      // Contact owns its own pause, even if an earlier appeal is undone.
       result = await env.DB.prepare(`
         UPDATE age_review_cases
         SET parent_contact_email = ?,
-            state = 'restricted_pending_support_email',
+            state = 'restricted_pending_support_email', appeal_pause_from = NULL,
             updated_at = datetime('now'), version = version + 1
         WHERE id = ? AND version = ?
       `).bind(body.email, caseId, current.version).run();
@@ -1726,7 +1804,7 @@ export async function handleParentContact(
       `).bind(body.email, now.toISOString(), remainingDays, caseId, current.version).run();
     }
     if (result.meta?.changes === 1) {
-      written = current;
+      written = true;
       break;
     }
     // Only the first miss re-reads: after the second there is no attempt left.
@@ -1745,28 +1823,24 @@ export async function handleParentContact(
     return json({ success: false, error: 'Case changed during submission; retry' }, 409, corsHeaders);
   }
 
-  // Non-critical: Zendesk ticket handling
-  // If an internal ticket already exists (from moderator restriction), update it
-  // to add the parent as requester and send them the outreach email.
-  // Otherwise create a new ticket from scratch.
-  if (written.zendesk_ticket_id) {
-    try {
-      await updateTicketWithParentContact(
-        written.zendesk_ticket_id,
-        body.email,
-        written.suspected_age_band as AgeBand,
-        env,
-        written,
-      );
-    } catch (error) {
-      console.error('[age-review] Failed to update Zendesk ticket with parent contact:', error);
+  // The contact is saved. Resolve credentials before the last read so an
+  // intervening appeal changes both kinds of outreach before dispatch.
+  try {
+    const zendesk = await getZendeskClientConfig(env);
+    if (zendesk) {
+      const latest = await env.DB.prepare(`SELECT * FROM age_review_cases WHERE id = ? AND pubkey = ?
+        AND parent_contact_email = ? AND state = 'restricted_pending_support_email'
+        AND suspected_age_band = 'age_16_plus_claimed'`).bind(caseId, userPubkey, body.email).first<AgeReviewCase>();
+      if (latest?.zendesk_ticket_id) {
+        await updateTicketWithParentContact(latest.zendesk_ticket_id, body.email, latest.suspected_age_band as AgeBand,
+          env, zendesk, latest);
+      } else if (latest) {
+        await createAgeReviewTicket(caseId, body.email, latest.suspected_age_band as AgeBand,
+          latest.appeal_deadline_at ?? latest.deadline_at, env, zendesk, latest);
+      }
     }
-  } else {
-    try {
-      await createAgeReviewTicket(caseId, body.email, written.suspected_age_band as AgeBand, written.deadline_at, env, written);
-    } catch (error) {
-      console.error('[age-review] Failed to create Zendesk ticket:', error);
-    }
+  } catch (error) {
+    console.error('[age-review] Failed to sync parent contact to Zendesk:', error);
   }
 
   return json({ success: true }, 200, corsHeaders);
@@ -2135,7 +2209,7 @@ export async function handleParentConsent(
             submission.ticket_attempt_at = nowSeconds;
           }
           const ticketId = await createAgeReviewTicket(caseId, email, current.suspected_age_band as AgeBand,
-            current.deadline_at, env, current, undefined, reviewUrl);
+            current.deadline_at, env, zendesk, current, undefined, reviewUrl);
           if (!ticketId) throw new Error('Zendesk ticket was not linked');
           linkedTicketId = ticketId;
           await env.DB.prepare(`UPDATE age_review_parent_consent_submissions SET ticket_id = ? WHERE case_id = ?`)
@@ -2176,7 +2250,7 @@ export async function handleParentConsent(
       : deadline ? Math.max(0, (deadline.getTime() - now.getTime()) / (24 * 60 * 60 * 1000)) : DEADLINE_DAYS;
     const result = await env.DB.prepare(`
       UPDATE age_review_cases SET parent_contact_email = ?, state = 'submitted_for_review',
-        clock_paused = 1, clock_paused_at = ?, remaining_days_when_paused = ?,
+        clock_paused = 1, clock_paused_at = ?, remaining_days_when_paused = ?, appeal_pause_from = NULL,
         updated_at = datetime('now'), version = version + 1
       WHERE id = ? AND pubkey = ? AND version = ?
         AND EXISTS (SELECT 1 FROM age_review_parent_consent_submissions
@@ -2439,10 +2513,16 @@ export function buildParentOutreachBody(
     '<p>If the account holder is 16 or older, reply to this email and tell us. ' +
       'We will take another look.</p>',
     '',
-    '<p>If the account holder is under 16, the account will be deleted. ' +
-      'A parent or guardian can hold their own Divine account and use it with their family.</p>',
-    '',
-    '<p>Please reply within 15 days. If we do not hear back by then, Divine&#39;s team will review the account and decide what happens to it.</p>',
+    // The contact address is unverified. Don't disclose an appeal or give
+    // the family a response deadline while a moderator owes the next step.
+    ...(identity.appeal_deadline_at ? [
+      '<p>A moderator will review the account. There is no reply deadline at this time.</p>',
+    ] : [
+      '<p>If the account holder is under 16, the account will be deleted. ' +
+        'A parent or guardian can hold their own Divine account and use it with their family.</p>',
+      '',
+      '<p>Please reply within 15 days. If we do not hear back by then, Divine&#39;s team will review the account and decide what happens to it.</p>',
+    ]),
     '',
     '<p><strong>Please do not send government IDs, payment details, school or medical records, ' +
       'or passwords.</strong></p>',
@@ -2592,15 +2672,11 @@ async function createAgeReviewTicket(
   ageBand: AgeBand,
   deadlineAt: string | null,
   env: AgeReviewEnv,
+  zendesk: ZendeskClientConfig,
   identity: AgeReviewCaseIdentity & { pubkey?: string } = {},
   uploadToken?: string,
   consentReviewUrl?: string,
 ): Promise<number | null> {
-  const zendesk = await getZendeskClientConfig(env);
-  if (!zendesk) {
-    console.warn('[age-review] Missing Zendesk credentials, skipping ticket creation');
-    return null;
-  }
   if (!env.DB) return null;
 
   const subject = `Age review: account may belong to someone under 16 [${caseId}]`;
@@ -2714,6 +2790,7 @@ async function attachIdentityToParentContact(args: {
         accountNip05: identity.account_nip05,
         accountVineUsername: identity.account_vine_username,
         originTicketId,
+        appeal: !!identity.appeal_deadline_at,
         deadlineAt: deadlineAt ? deadlineAt.split('T')[0] : null,
       }),
       zendesk,
@@ -2728,11 +2805,9 @@ async function updateTicketWithParentContact(
   parentEmail: string,
   ageBand: AgeBand,
   env: AgeReviewEnv,
+  zendesk: ZendeskClientConfig,
   identity: AgeReviewCaseIdentity & { pubkey?: string; id?: string; deadline_at?: string | null } = {},
 ): Promise<void> {
-  const zendesk = await getZendeskClientConfig(env);
-  if (!zendesk) return;
-
   const outreachBody = buildParentOutreachBody(identity, env.NIP05_DOMAIN);
 
   const res = await fetch(`${zendesk.baseUrl}/tickets/${ticketId}`, {
@@ -2766,7 +2841,7 @@ async function updateTicketWithParentContact(
     parentEmail,
     caseId: identity.id ?? '',
     ageBand,
-    deadlineAt: identity.deadline_at ?? null,
+    deadlineAt: identity.appeal_deadline_at ?? identity.deadline_at ?? null,
     originTicketId: ticketId,
     identity,
     zendesk,
@@ -2811,6 +2886,7 @@ async function createAgeReviewInternalTicket(
       accountName: identity.account_name,
       accountNip05: identity.account_nip05,
       accountVineUsername: identity.account_vine_username,
+      appeal: !!identity.appeal_deadline_at,
       deadlineAt: deadlineAt ? deadlineAt.split('T')[0] : null,
     }),
     '',
@@ -3052,7 +3128,7 @@ export async function handleAgeReviewReplyWebhook(
     const result = await env.DB.prepare(`
       UPDATE age_review_cases
       SET state = 'submitted_for_review',
-          clock_paused = 1,
+          clock_paused = 1, appeal_pause_from = NULL,
           clock_paused_at = ?,
           remaining_days_when_paused = ?,
           updated_at = datetime('now'),
@@ -3135,6 +3211,7 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     SELECT * FROM age_review_cases
     WHERE state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')})
       AND clock_paused = 0
+      AND appeal_deadline_at IS NULL
       AND deadline_at IS NOT NULL
       AND datetime(deadline_at) < datetime('now', '+2 days')
       AND datetime(deadline_at) > datetime('now')
@@ -3147,8 +3224,9 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     if (sent) {
       for (const row of approaching.results) {
         await env.DB.prepare(
-          `UPDATE age_review_cases SET last_alerted_at = datetime('now') WHERE id = ?`
-        ).bind(row.id).run();
+          `UPDATE age_review_cases SET last_alerted_at = datetime('now') WHERE id = ? AND version = ?
+            AND datetime(deadline_at) > datetime('now')`
+        ).bind(row.id, row.version).run();
       }
     }
   }
@@ -3169,20 +3247,14 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     SELECT * FROM age_review_cases
     WHERE state IN (${ACCOUNT_RESTRICTED_AGE_REVIEW_STATES.map(() => '?').join(',')})
       AND clock_paused = 0
+      AND appeal_deadline_at IS NULL
       AND deadline_at IS NOT NULL
       AND datetime(deadline_at) < datetime('now')
   `).bind(...ACCOUNT_RESTRICTED_AGE_REVIEW_STATES).all<AgeReviewCase>();
 
-  // A deadline passing is not evidence of age: a 16+ account holder may have
-  // appealed through support, which does not pause the clock. So since
-  // 2026-12-16 an expired 13-15 or claimed 16+ case is not closed, banned or
-  // deleted. It moves to needs_follow_up, which keeps the account suspended
-  // (only a clear lifts it) and leaves its protection state alone, and the
-  // moderator decides through the usual deny or clear. Its deadline stays in
-  // the past, so the queue lists it first as Expired, and the needs-action
-  // alert below fires this tick. Under-13 cases keep the automatic close:
-  // Divine's published policy commits to closing an under-13 account and
-  // deleting its data within 15 days of learning the holder's age.
+  // An open appeal always wins, even if another writer reset clock_paused.
+  // Marking also bumps version, so both CAS writes below skip a case appealed
+  // after selection. Of the rest, only under-13 expires automatically.
   const autoClosing: AgeReviewCase[] = [];
   for (const row of expired.results) {
     if (row.suspected_age_band === 'under_13') {
@@ -3451,37 +3523,39 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     }
   }
 
-  if (autoClosing.length > 0 && env.SLACK_WEBHOOK_URL) {
-    await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired', autoClosing);
+  if (closedRows.length > 0 && env.SLACK_WEBHOOK_URL) {
+    await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired', closedRows);
   }
 
-  // Expired but NOT auto-closable: non-terminal cases the cron deliberately does
-  // not auto-close (never restricted, e.g. open_reported / under_moderator_review,
-  // the user already responded, e.g. submitted_for_review, or an expired case
-  // the pass above just sent to a moderator as needs_follow_up).
-  // Without this they would silently sit past deadline -- out of the approaching
-  // window and out of the auto-close set -- so alert (throttled to 12h) to keep a
-  // human in the loop.
+  // Alert on everything still past due after this tick, including restricted
+  // cases whose close or move failed. Recheck the live clock here so a
+  // concurrent appeal replaces the response deadline with its own deadline.
+  if (!env.SLACK_WEBHOOK_URL) return;
+  // Lease for a single tick. Only confirmed delivery starts the 12-hour
+  // throttle. Another tick can retry if this one stops before dispatch.
   const expiredNeedsAction = await env.DB.prepare(`
-    SELECT * FROM age_review_cases
+    UPDATE age_review_cases SET alert_claimed_at = datetime('now')
     WHERE state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')})
-      AND state NOT IN (${ACCOUNT_RESTRICTED_AGE_REVIEW_STATES.map(() => '?').join(',')})
-      AND clock_paused = 0
-      AND deadline_at IS NOT NULL
-      AND datetime(deadline_at) < datetime('now')
-      AND (last_alerted_at IS NULL OR last_alerted_at < datetime('now', '-12 hours'))
-    ORDER BY deadline_at ASC
-  `).bind(...TERMINAL_STATES, ...ACCOUNT_RESTRICTED_AGE_REVIEW_STATES).all<AgeReviewCase>();
+      AND (
+        datetime(appeal_deadline_at) <= datetime('now')
+        OR (appeal_deadline_at IS NULL AND clock_paused = 0
+          AND datetime(deadline_at) < datetime('now'))
+      )
+      -- A warning before the deadline must not throttle the first overdue alert.
+      AND (last_alerted_at IS NULL OR last_alerted_at < datetime('now', '-12 hours')
+        OR datetime(last_alerted_at) < datetime(coalesce(appeal_deadline_at, deadline_at)))
+      AND (alert_claimed_at IS NULL OR alert_claimed_at <= datetime('now', '-5 minutes'))
+    RETURNING *
+  `).bind(...TERMINAL_STATES).all<AgeReviewCase & { alert_claimed_at: string }>();
 
-  if (expiredNeedsAction.results.length > 0 && env.SLACK_WEBHOOK_URL) {
-    const sent = await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired_needs_action', expiredNeedsAction.results);
-    if (sent) {
-      for (const row of expiredNeedsAction.results) {
-        await env.DB.prepare(
-          `UPDATE age_review_cases SET last_alerted_at = datetime('now') WHERE id = ?`
-        ).bind(row.id).run();
-      }
-    }
+  const claimed = expiredNeedsAction.results;
+  if (!claimed.length) return;
+  const sent = await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired_needs_action', claimed);
+  for (const row of claimed) {
+    await env.DB.prepare(`UPDATE age_review_cases SET alert_claimed_at = NULL,
+      last_alerted_at = CASE WHEN ? THEN datetime('now') ELSE last_alerted_at END
+      WHERE id = ? AND alert_claimed_at = ? AND appeal_deadline_at IS ?`)
+      .bind(sent ? 1 : 0, row.id, row.alert_claimed_at, row.appeal_deadline_at).run();
   }
 }
 
@@ -3498,8 +3572,9 @@ async function sendSlackAlert(
       : `${emoji} ${cases.length} age review case(s) past deadline awaiting moderator action`;
 
   const lines = cases.map(c => {
-    const deadline = c.deadline_at ? new Date(c.deadline_at).toISOString().split('T')[0] : 'no deadline';
-    return `• ${c.suspected_age_band} — deadline: ${deadline} — state: ${c.state}`;
+    const due = c.appeal_deadline_at ?? c.deadline_at;
+    const deadline = due ? new Date(due).toISOString().split('T')[0] : 'no deadline';
+    return `• ${c.suspected_age_band} — ${c.appeal_deadline_at ? 'appeal ' : ''}deadline: ${deadline} — state: ${c.state}`;
   });
 
   try {

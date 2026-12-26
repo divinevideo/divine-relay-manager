@@ -92,6 +92,9 @@ describe('protected-record retention on real D1', () => {
         'Synthetic Name', 'synthetic@example.test', 'synthetic-user', ?, datetime('now', '-31 days')),
        ('case-delete', ?, NULL, 'cleared', NULL, NULL, NULL, NULL, NULL, NULL, NULL, datetime('now', '-366 days'))`)
       .bind(PUBKEY_A, PUBKEY_B, RECENT, PUBKEY_B).run();
+    await DB.prepare(`INSERT INTO age_review_activity (case_id, kind, actor, created_at)
+      VALUES ('case-redact', 'appealed', 'service', CURRENT_TIMESTAMP),
+             ('case-redact', 'undo', 'moderator', CURRENT_TIMESTAMP)`).run();
 
     const result = await runRetentionDisposal({ DB, PROTECTED_MINOR_TOMBSTONE_KEY: KEY });
     // An already-finally-expired row is minimized before deletion in the same
@@ -489,6 +492,22 @@ describe('protected-record retention on real D1', () => {
     const result = await runRetentionDisposal({ DB, PROTECTED_MINOR_TOMBSTONE_KEY: KEY });
     expect(result.casesDeleted).toBe(1);
     expect(await DB.prepare("SELECT 1 FROM age_review_cases WHERE id = 'legacy_case'").first()).toBeNull();
+  });
+
+  it('counts a deleted case once when its activity also cascades', async () => {
+    await DB.prepare(`INSERT INTO age_review_cases (id, pubkey, state, closed_at)
+      VALUES ('cascade-test', ?, 'cleared', datetime('now', '-366 days'))`).bind(PUBKEY_A).run();
+    await DB.prepare(`INSERT INTO age_review_activity (case_id, kind, actor, created_at)
+      VALUES ('cascade-test', 'note', 'service', CURRENT_TIMESTAMP)`).run();
+    // Simulate an interrupted redaction stage.
+    await DB.prepare(`CREATE TRIGGER interrupt_redaction BEFORE UPDATE OF redacted_at ON age_review_cases
+      WHEN OLD.id = 'cascade-test' BEGIN SELECT RAISE(IGNORE); END`).run();
+    try {
+      const result = await runRetentionDisposal({ DB, PROTECTED_MINOR_TOMBSTONE_KEY: KEY });
+      expect(result.casesDeleted).toBe(1);
+    } finally {
+      await DB.prepare('DROP TRIGGER interrupt_redaction').run();
+    }
   });
 
   // The stage deletes from bulk_job_notes in the same batch as the cases, so on
