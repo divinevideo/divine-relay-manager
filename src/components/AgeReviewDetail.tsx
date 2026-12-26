@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
-import { useApiUrl, useAdminApi } from "@/hooks/useAdminApi";
+import { useAdminApi } from "@/hooks/useAdminApi";
 import { useAccountStatus } from "@/hooks/useAccountStatus";
 import { useAgeReviewCaseUpdate } from "@/hooks/useAgeReviewCaseUpdate";
 import { deriveProtectedMinorView } from "@/lib/protectedMinorView";
@@ -140,7 +140,7 @@ export function AgeReviewDetail({ caseData: c }: Props) {
   const daysRemaining = moderatorDaysRemaining(c);
   const { getModeratorToken } = useCurrentUser();
   const activity = useQuery({
-    queryKey: ['age-review-activity', useApiUrl(), c.id, c.version],
+    queryKey: ['age-review-activity', api.apiUrl, c.id, c.version],
     queryFn: () => api.getAgeReviewActivity(c.id),
     refetchInterval: 30_000,
   });

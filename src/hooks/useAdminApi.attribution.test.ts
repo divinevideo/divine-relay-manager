@@ -47,6 +47,7 @@ const ATTRIBUTION_CALLS: Array<[string, (api: ModeratorApi) => Promise<unknown>]
   ['logDecision', (a) => a.logDecision({ targetType: 'event', targetId: 'e1', action: 'x' })],
   ['closeTicket', (a) => a.closeTicket(55)],
   ['confirmAutoHide', (a) => a.confirmAutoHide({ eventId: 'e1' })],
+  ['removeAgeReviewNote', (a) => a.removeAgeReviewNote('case-1', 1)],
   ['updateAgeReviewCase', (a) => a.updateAgeReviewCase('case-1', { state: 'x', expected_version: 1 })],
   ['bulkModerate', (a) => a.bulkModerate(PK, 'delete-all', 'r')],
   ['decideSexualQuarantine', (a) => a.decideSexualQuarantine('e1', { revision: 1, decision: 'restore', reason: 'r' })],
@@ -357,6 +358,8 @@ export function plainApiHasNoAttributionCalls(api: PlainAdminApi): void {
   void api.confirmAutoHide;
   // @ts-expect-error attribution calls go through asModerator(token)
   void api.updateAgeReviewCase;
+  // @ts-expect-error writes go through asModerator(token)
+  void api.removeAgeReviewNote;
   // @ts-expect-error attribution calls go through asModerator(token)
   void api.bulkModerate;
   // @ts-expect-error attribution calls go through asModerator(token)

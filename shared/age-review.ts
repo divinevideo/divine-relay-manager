@@ -265,9 +265,9 @@ export function getDaysRemaining(c: AgeReviewCase): number | null {
 }
 
 // An appeal pauses the person's response clock, never the moderator's.
-export function moderatorDaysRemaining(c: AgeReviewCase): number | null {
+export function moderatorDaysRemaining(c: AgeReviewCase, now = Date.now()): number | null {
   return c.appeal_deadline_at
-    ? (Date.parse(c.appeal_deadline_at) - Date.now()) / 86400000
+    ? (Date.parse(c.appeal_deadline_at) - now) / 86400000
     : getDaysRemaining(c);
 }
 

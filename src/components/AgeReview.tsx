@@ -288,7 +288,7 @@ export function AgeReview() {
     queryClient.setQueryData(['age-review-case', inFilteredList.id], { success: true, case: inFilteredList }, { updatedAt: 0 });
   }, [inFilteredList, queryClient]);
 
-  const { data: activeData } = useQuery({
+  const { data: activeData, dataUpdatedAt: refreshedAt } = useQuery({
     queryKey: ['age-review-cases', { state: 'active' }],
     queryFn: () => api.getAgeReviewCases({ state: 'active' }),
     staleTime: 30_000,
@@ -376,14 +376,15 @@ export function AgeReview() {
   // so the frame between resolution and the ?case= URL rewrite stays covered.
   const pubkeyResolving = !!pubkeyParam && !pubkeyUnresolved && !pubkeyLookupFailed && !selectedCase;
 
+  // The appeal can become urgent between polls even if every row is unchanged.
   const activeCounts = useMemo(() => {
     if (!activeData?.cases) return { total: 0, urgent: 0 };
     const urgent = activeData.cases.filter(c => {
-      const days = moderatorDaysRemaining(c);
+      const days = moderatorDaysRemaining(c, refreshedAt);
       return days != null && days <= 2 && (!c.clock_paused || !!c.appeal_deadline_at);
     });
     return { total: activeData.cases.length, urgent: urgent.length };
-  }, [activeData?.cases]);
+  }, [activeData?.cases, refreshedAt]);
 
   const listContent = (
     <div className="flex flex-col h-full">
