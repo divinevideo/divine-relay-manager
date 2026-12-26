@@ -12,9 +12,10 @@ export type CaseNotice =
 /**
  * Sends a case's message and resolves true only when moderation-service confirmed it was sent (for
  * the restriction, with its note). The live one records the attempt in the account's message log
- * (notifyAndRecord in index.ts).
+ * (notifyAndRecord in index.ts). 'pending': the sender stopped waiting and the send carries on
+ * without the caller; the message log shows how it ended.
  */
-export type SendCaseNotice = (pubkey: string, notice: CaseNotice) => Promise<boolean>;
+export type SendCaseNotice = (pubkey: string, notice: CaseNotice) => Promise<boolean | 'pending'>;
 
 // "9 January 2027 (UTC)": a date with no time, in UTC so it reads the same wherever the worker ran.
 // Null for a missing or unreadable deadline, so the message drops the date instead of stating a wrong one.

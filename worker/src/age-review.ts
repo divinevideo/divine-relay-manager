@@ -18,6 +18,7 @@ import {
   CLEAR_RESOLUTIONS,
   isClearResolution,
   type ClearResolution,
+  type CaseNoticeOutcome,
   type EnforcementLegStatus,
   type AgeReviewEnforcement,
   type AgeReviewCaseResponse,
@@ -37,6 +38,7 @@ import { suspendUser, unsuspendUser, banUser, clearVerifiedMinor, setVerifiedMin
 import { suspendPubkey, unsuspendPubkey, banPubkey, readPubkeyBan, type BanPubkeyResult, type SecretStoreSecret } from './nip86';
 import { readSuspensionEntry, type SuspensionEntry } from './suspended-content';
 import { ageReviewRestrictionNotice, type CaseNotice, type SendCaseNotice } from './age-review-notice';
+import { withTimeLimit } from './timed-suspensions-io';
 import { markHumanReviewed } from './human-decision';
 import { buildAgeReviewIdentityBlock, buildClaimedParentName, toNpub } from './report-note';
 import {
@@ -91,6 +93,25 @@ const BAN_APPLIED_PREFIX = 'Ban applied;';
 // banned either way.
 function banApplied(succeeded: boolean, error: string | undefined): boolean {
   return succeeded || (error?.startsWith(BAN_APPLIED_PREFIX) ?? false);
+}
+
+// How long a relay read that only decides a case's message may take, as a
+// whole. callNip86Rpc awaits the signing key (a Secrets Store lookup in
+// production) before its own 5s fetch timeout starts, so without this a stalled
+// lookup would hold up the enforcement legs after the read. 1s over that fetch
+// timeout, for the key.
+const NOTICE_READ_TIMEOUT_MS = 6_000;
+
+// A relay read for a case's message, bounded by NOTICE_READ_TIMEOUT_MS. A read
+// that throws or takes longer answers 'unknown', so no message is sent and
+// enforcement carries on.
+async function noticeRead<T>(what: string, read: () => Promise<T>): Promise<T | 'unknown'> {
+  try {
+    return await withTimeLimit(what, NOTICE_READ_TIMEOUT_MS, () => read());
+  } catch (error) {
+    console.error(`[age-review] ${what} for the case message failed:`, errorNameOnly(error));
+    return 'unknown';
+  }
 }
 
 
@@ -860,6 +881,7 @@ export async function handleUpdateAgeReviewCase(
   let relay: EnforcementLegStatus = 'not_attempted';
   let relayError: string | undefined;
   let priorSuspension: SuspensionEntry | 'unknown' | null = null;
+  let priorBan: boolean | 'unknown' | null = null;
   let keycast: EnforcementLegStatus = 'not_attempted';
   let keycastError: string | undefined;
   let keycastMinorClear: EnforcementLegStatus = 'not_attempted';
@@ -906,7 +928,14 @@ export async function handleUpdateAgeReviewCase(
     // so a clear only sends ACCOUNT_RESTORED when a suspension was actually in
     // place.
     if (clearedCase && sendCaseNotice) {
-      priorSuspension = await readSuspensionEntry(existing.pubkey, env).catch(() => 'unknown' as const);
+      priorSuspension = await noticeRead('Suspended-list read', () => readSuspensionEntry(existing.pubkey, env));
+    }
+    // banpubkey answers ok for an account already on the ban list, such as one
+    // Reports banned (which sends its own ACCOUNT_BANNED) while this case was
+    // open. Read the ban list before banning so a deny only sends ACCOUNT_BANNED
+    // for a ban it made.
+    if (deniedCase && sendCaseNotice) {
+      priorBan = await noticeRead('Ban-list read', () => readPubkeyBan(existing.pubkey, env));
     }
 
     // Relay-level pubkey enforcement: suspendpubkey (reversible) hides the user's
@@ -1106,12 +1135,16 @@ export async function handleUpdateAgeReviewCase(
   // suspended list before unsuspendpubkey, which succeeds unconditionally), the
   // account is still unsuspended and not banned when the message goes, and
   // Keycast reactivated its login or it has none; that it is banned when a
-  // denial's ban applied.
+  // denial's ban applied, the account was not banned before it (read before
+  // banpubkey, which succeeds for a repeat ban), and is still banned when the
+  // message goes (a moderator can unban a closed case meanwhile).
   // Only what the enforcement above did: a failed unsuspend or ban is not
-  // announced. Non-critical: the outcome is reported (notice) but never fails
-  // the transition or counts towards enforcementComplete. Awaited, not
-  // fire-and-forget, so the response says whether it was sent.
+  // announced. Non-critical: the outcome is reported (notice, noticeOutcome)
+  // but never fails the transition or counts towards enforcementComplete.
+  // Awaited, not fire-and-forget, so the response says whether it was sent;
+  // the live sender stops waiting after a while and answers 'pending'.
   let notice: EnforcementLegStatus = 'not_attempted';
+  let noticeOutcome: CaseNoticeOutcome | undefined;
   if (sendCaseNotice) {
     const subject = updated ?? existing;
     let caseNotice: CaseNotice | null = null;
@@ -1120,14 +1153,18 @@ export async function handleUpdateAgeReviewCase(
       // deadline job skips paused cases), so the message names no date.
       const deadline = subject.clock_paused ? null : subject.deadline_at;
       caseNotice = { action: 'ACCOUNT_SUSPENDED', suspension: ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline) };
-    } else if (clearedCase && relay === 'ok' && (keycast === 'ok' || keycast === 'not_applicable')) {
-      // Keycast too: an account whose Divine login stays suspended is not
-      // restored. not_applicable is a self-custody account, which has no
-      // Keycast login, so the relay lift is its whole restore.
-      if (priorSuspension === 'unknown') {
-        notice = 'failed';
+    } else if (clearedCase) {
+      if (relay !== 'ok' || (keycast !== 'ok' && keycast !== 'not_applicable')) {
+        // Keycast too: an account whose Divine login stays suspended is not
+        // restored. not_applicable is a self-custody account, which has no
+        // Keycast login, so the relay lift is its whole restore.
+        noticeOutcome = 'skipped';
+      } else if (priorSuspension === 'unknown') {
+        noticeOutcome = 'unchecked';
         console.error('[age-review] Suspension list unreadable before a clear: no restored message sent');
-      } else if (priorSuspension?.suspended) {
+      } else if (!priorSuspension?.suspended) {
+        noticeOutcome = 'skipped';
+      } else {
         // A banned account can still be on the suspended list, so a lifted
         // suspension does not make it restored: as a manual Unsuspend does
         // (restoreAfterManualUnsuspend), send it only on a confirmed "not banned".
@@ -1137,30 +1174,51 @@ export async function handleUpdateAgeReviewCase(
         // re-suspended account gets nothing; an unreadable list sends nothing
         // and reports the message not sent.
         const [ban, current] = await Promise.all([
-          readPubkeyBan(existing.pubkey, env).catch(() => 'unknown' as const),
-          readSuspensionEntry(existing.pubkey, env).catch(() => 'unknown' as const),
+          noticeRead('Ban-list read', () => readPubkeyBan(existing.pubkey, env)),
+          noticeRead('Suspended-list read', () => readSuspensionEntry(existing.pubkey, env)),
         ]);
         if (ban === true || (current !== 'unknown' && current.suspended)) {
-          // Not restored: nothing to say.
+          noticeOutcome = 'skipped';
         } else if (ban === 'unknown' || current === 'unknown') {
-          notice = 'failed';
+          noticeOutcome = 'unchecked';
           console.error('[age-review] Ban or suspension list unreadable after a clear: no restored message sent');
         } else {
           caseNotice = { action: 'ACCOUNT_RESTORED' };
         }
       }
-    } else if (deniedCase && banApplied(relay === 'ok', relayError)) {
-      caseNotice = { action: 'ACCOUNT_BANNED' };
+    } else if (deniedCase) {
+      if (!banApplied(relay === 'ok', relayError) || priorBan === true) {
+        noticeOutcome = 'skipped';
+      } else if (priorBan === 'unknown') {
+        noticeOutcome = 'unchecked';
+        console.error('[age-review] Ban list unreadable before a denial: no banned message sent');
+      } else {
+        const current = await noticeRead('Ban-list read', () => readPubkeyBan(existing.pubkey, env));
+        if (current === 'unknown') {
+          noticeOutcome = 'unchecked';
+          console.error('[age-review] Ban list unreadable after a denial: no banned message sent');
+        } else if (current) {
+          caseNotice = { action: 'ACCOUNT_BANNED' };
+        } else {
+          noticeOutcome = 'skipped';
+        }
+      }
     }
     if (caseNotice) {
       try {
         const sent = await sendCaseNotice(existing.pubkey, caseNotice);
-        notice = sent ? 'ok' : 'failed';
-        if (!sent) console.error(`[age-review] ${caseNotice.action} message was not confirmed as sent`);
+        noticeOutcome = sent === 'pending' ? 'pending' : sent ? 'sent' : 'unconfirmed';
+        if (sent === 'pending') console.log(`[age-review] ${caseNotice.action} message still sending; answered without it`);
+        else if (!sent) console.error(`[age-review] ${caseNotice.action} message was not confirmed as sent`);
       } catch (error) {
-        notice = 'failed';
+        noticeOutcome = 'unconfirmed';
         console.error(`[age-review] ${caseNotice.action} message failed:`, error);
       }
+    }
+    // `notice` as an older client reads it: 'failed' tells the moderator the
+    // person may not know, which holds for every outcome but sent and skipped.
+    if (noticeOutcome !== undefined) {
+      notice = noticeOutcome === 'sent' ? 'ok' : noticeOutcome === 'skipped' ? 'not_attempted' : 'failed';
     }
   }
 
@@ -1176,6 +1234,7 @@ export async function handleUpdateAgeReviewCase(
   }
   const enforcement: AgeReviewEnforcement = {
     relay, relayError, bulk, bulkError, keycast, keycastError, notice, decision,
+    ...(noticeOutcome ? { noticeOutcome } : {}),
     keycastMinorClear, keycastMinorClearError, subjectClear, subjectClearError,
     subjectActivate, subjectActivateError, keycastMinorSet, keycastMinorSetError,
     ...(keycastMinorSetUnclaimed ? { keycastMinorSetUnclaimed: true } : {}),
