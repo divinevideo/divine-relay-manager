@@ -3528,13 +3528,9 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired', closedRows);
   }
 
-  // Expired but NOT auto-closable: non-terminal cases the cron deliberately does
-  // not auto-close (never restricted, e.g. open_reported / under_moderator_review,
-  // the user already responded, e.g. submitted_for_review, or an expired case
-  // the pass above just sent to a moderator as needs_follow_up).
-  // Without this they would silently sit past deadline -- out of the approaching
-  // window and out of the auto-close set -- so alert (throttled to 12h) to keep a
-  // human in the loop.
+  // Alert on everything still past due after this tick, including restricted
+  // cases whose close or move failed. Recheck the live clock here so a
+  // concurrent appeal replaces the response deadline with its own deadline.
   if (!env.SLACK_WEBHOOK_URL) return;
   // Lease for a single tick. Only confirmed delivery starts the 12-hour
   // throttle. Another tick can retry if this one stops before dispatch.
@@ -3544,13 +3540,12 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
       AND (
         datetime(appeal_deadline_at) <= datetime('now')
         OR (appeal_deadline_at IS NULL AND clock_paused = 0
-          AND state NOT IN (${ACCOUNT_RESTRICTED_AGE_REVIEW_STATES.map(() => '?').join(',')})
           AND datetime(deadline_at) < datetime('now'))
       )
       AND (last_alerted_at IS NULL OR last_alerted_at < datetime('now', '-12 hours'))
       AND (alert_claimed_at IS NULL OR alert_claimed_at <= datetime('now', '-5 minutes'))
     RETURNING *
-  `).bind(...TERMINAL_STATES, ...ACCOUNT_RESTRICTED_AGE_REVIEW_STATES).all<AgeReviewCase & { alert_claimed_at: string }>();
+  `).bind(...TERMINAL_STATES).all<AgeReviewCase & { alert_claimed_at: string }>();
 
   const claimed = expiredNeedsAction.results;
   if (!claimed.length) return;

@@ -201,6 +201,24 @@ describe('the under-13 expiry Slack alert', () => {
     slack.mock.calls.map(([, init]) => String((init as RequestInit).body))
       .filter(b => b.includes('under-13 age review case(s) expired'));
 
+  it('alerts a moderator once when the expired under-13 close repeatedly fails', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
+    await insert('u13', 'under_13');
+    await DB.prepare('UPDATE age_review_cases SET last_alerted_at = NULL').run();
+    await DB.prepare(`CREATE TRIGGER fail_expiry BEFORE UPDATE OF state ON age_review_cases
+      WHEN NEW.state = 'denied_closed' BEGIN SELECT RAISE(ABORT, 'failed close'); END`).run();
+    try {
+      for (let i = 0; i < 2; i++) await checkAgeReviewDeadlines({ ...env, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
+      expect(slack).toHaveBeenCalledTimes(1);
+      expect(String(slack.mock.calls[0][1]?.body)).toContain('past deadline awaiting moderator action');
+      expect(await row('u13')).toMatchObject({ state: 'restricted_pending_user_response' });
+      expect(banUser).not.toHaveBeenCalled();
+    } finally {
+      await DB.prepare('DROP TRIGGER fail_expiry').run();
+    }
+  });
+
   it('lists only the under-13 cases, and does not claim they were closed', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok', { status: 200 }));
