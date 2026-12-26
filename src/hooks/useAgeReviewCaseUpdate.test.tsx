@@ -105,6 +105,26 @@ describe('useAgeReviewCaseUpdate', () => {
     }));
   });
 
+  // An approved minor's clear sends the restored message too, so the two
+  // approval toasts that replace the plain one must still say how it went.
+  it.each([
+    ['the protected-minor approval was not recorded', { subjectActivate: 'failed' }, 'Protected-minor approval not recorded'],
+    ['keycast refused the minor flag as unclaimed', { subjectActivate: 'ok', keycastMinorSet: 'failed', keycastMinorSetUnclaimed: true }, 'Approved, but keycast refused the minor flag'],
+  ] as const)('adds the message line when %s', async (_, legs, title) => {
+    updateAgeReviewCase.mockResolvedValue({
+      success: true, enforcementComplete: false,
+      case: { ...reviewCase, state: 'cleared', version: 3 },
+      enforcement: { ...allOk, ...legs, notice: 'failed' },
+    });
+    const { result } = renderHook(() => useAgeReviewCaseUpdate(reviewCase), { wrapper });
+    act(() => { result.current.mutate({ state: 'cleared', resolution: 'approved_minor' }); });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(toast).toHaveBeenCalledTimes(1);
+    const [{ title: shown, description }] = toast.mock.calls[0];
+    expect(shown).toBe(title);
+    expect(description).toContain('The message to the person was not confirmed');
+  });
+
   it('adds the message line to the Keycast-not-applicable toast rather than replacing it', async () => {
     await restrictWith({ ...allOk, keycast: 'not_applicable', notice: 'failed' });
     expect(toast).toHaveBeenCalledTimes(1);

@@ -168,7 +168,7 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
         const others = failed.length > 0 ? ` Also did not apply: ${failed.join(', ')}.` : '';
         toast({
           title: 'Protected-minor approval not recorded',
-          description: 'The case is closed, but the account was NOT recorded as a protected minor, so it is restored without minor protections. Escalate now; it cannot be re-approved from this case.' + others + (pointer ? ` ${pointer}` : ''),
+          description: 'The case is closed, but the account was NOT recorded as a protected minor, so it is restored without minor protections. Escalate now; it cannot be re-approved from this case.' + others + (pointer ? ` ${pointer}` : '') + (noticeLine ? ` ${noticeLine}` : ''),
           variant: 'destructive',
         });
         return;
@@ -200,7 +200,7 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
             : '';
           toast({
             title: 'Approved, but keycast refused the minor flag',
-            description: 'Recorded as a protected minor, so future under-16 reports clear automatically. Keycast refused the minor flag because this account has no login credentials, so the app protections and key-export block do not apply yet. The flag is retried automatically and applies once the account is claimed.' + others + (pointer ? ` ${pointer}` : ''),
+            description: 'Recorded as a protected minor, so future under-16 reports clear automatically. Keycast refused the minor flag because this account has no login credentials, so the app protections and key-export block do not apply yet. The flag is retried automatically and applies once the account is claimed.' + others + (pointer ? ` ${pointer}` : '') + (noticeLine ? ` ${noticeLine}` : ''),
             variant: 'destructive',
           });
         } else if (data.enforcementComplete === false) {
