@@ -2741,7 +2741,7 @@ describe('checkAgeReviewDeadlines', () => {
     expect(mockFetch.mock.calls[0][0]).toBe('https://hooks.slack.com/test');
 
     const stampCalls = db.prepare.mock.calls.filter(
-      (c: string[]) => c[0]?.includes('UPDATE') && c[0]?.includes('last_alerted_at')
+      (c: string[]) => c[0]?.includes('SET last_alerted_at') && c[0]?.includes('WHERE id = ? AND version = ?')
     );
     expect(stampCalls.length).toBe(1);
 
@@ -2772,7 +2772,7 @@ describe('checkAgeReviewDeadlines', () => {
     }));
 
     const stampCalls = db.prepare.mock.calls.filter(
-      (c: string[]) => c[0]?.includes('UPDATE') && c[0]?.includes('last_alerted_at')
+      (c: string[]) => c[0]?.includes('SET last_alerted_at') && c[0]?.includes('WHERE id = ? AND version = ?')
     );
     expect(stampCalls.length).toBe(0);
 

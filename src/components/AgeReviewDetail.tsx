@@ -142,6 +142,7 @@ export function AgeReviewDetail({ caseData: c }: Props) {
   const activity = useQuery({
     queryKey: ['age-review-activity', api.apiUrl, c.id, c.version],
     queryFn: () => api.getAgeReviewActivity(c.id),
+    gcTime: 0,
     refetchInterval: 30_000,
   });
   const claimLinkExpired = c.claim_link_expires_at != null && new Date(c.claim_link_expires_at).getTime() < Date.now();

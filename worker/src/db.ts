@@ -218,6 +218,10 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     created_at TEXT NOT NULL
   )`).run();
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_age_review_activity_case ON age_review_activity(case_id, id)`).run();
+  // Even an older Worker must not resume or close a case with an open appeal.
+  await db.prepare(`CREATE TRIGGER IF NOT EXISTS guard_open_age_appeal BEFORE UPDATE OF state, clock_paused ON age_review_cases
+    WHEN NEW.appeal_deadline_at IS NOT NULL AND (NEW.clock_paused IS NOT 1 OR NEW.state IN ('cleared', 'denied_closed'))
+    BEGIN SELECT RAISE(ABORT, 'open appeal requires a paused active case'); END`).run();
   await db.prepare(`CREATE TRIGGER IF NOT EXISTS redact_age_review_activity AFTER UPDATE OF redacted_at ON age_review_cases
     WHEN NEW.redacted_at IS NOT NULL
     BEGIN DELETE FROM age_review_activity WHERE case_id = NEW.id; END`).run();

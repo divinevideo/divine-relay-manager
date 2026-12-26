@@ -255,6 +255,7 @@ describe('age review agent', () => {
     expect(await history()).toMatchObject([{ kind: 'appealed', actor: 'intake', content: source, created_at: opened!.clock_paused_at }]);
     expect((await patch('a', { clock_paused: false })).status).toBe(409);
     expect((await patch('a', { undo_appeal: true, expected_version: 2 })).status).toBe(409);
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 864e5);
     expect((await patch('a', { undo_appeal: true, expected_version: 3 })).status).toBe(200);
     const undone = await row('a');
     expect(undone).toMatchObject({ clock_paused: 0, appeal_deadline_at: null, version: 4 });
@@ -281,6 +282,15 @@ describe('age review agent', () => {
     expect((await mark()).status).toBe(409);
   });
 
+  it('asks stale moderators to reload after intake marks an appeal', async () => {
+    await insert('a', 'under_13');
+    await mark();
+    for (const change of [{ state: 'denied_closed' }, { state: 'cleared' }, { clock_paused: true }]) {
+      const res = await patch('a', { ...change, expected_version: 2 });
+      expect(await res.json()).toMatchObject({ code: 'version_conflict', current_version: 3 });
+    }
+  });
+
   it('does not accept a decision from a client that cannot acknowledge the appeal', async () => {
     await insert('a', 'under_13');
     await mark();
@@ -305,10 +315,14 @@ describe('age review agent', () => {
     const due = (await row('a'))!.appeal_deadline_at!.split('T')[0];
     const send = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ticket: { id: 42 } }));
     vi.spyOn(console, 'error').mockImplementation(() => {});
+    const notify = vi.fn(async () => true);
     await handleUpdateAgeReviewCase(new Request('https://api.test/case', { method: 'PATCH',
       body: JSON.stringify({ state: 'restricted_pending_support_email', expected_version: 3 }),
     }), 'a', { ...env, ZENDESK_SUBDOMAIN: 'test', ZENDESK_EMAIL: 'agent@example.com', ZENDESK_API_TOKEN: 'test',
-      ZENDESK_FIELD_AGE_REVIEW_DEADLINE: '123' }, {}, undefined);
+      ZENDESK_FIELD_AGE_REVIEW_DEADLINE: '123' }, {}, undefined, notify);
+    expect(notify).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      note: expect.stringContaining('received your appeal'),
+    }));
     const ticket = JSON.parse(String(send.mock.calls[0][1]?.body)).ticket;
     expect(ticket.comment.body).toContain('Appeal deadline ' + due);
     expect(ticket.custom_fields).toContainEqual({ id: 123, value: due });
@@ -399,15 +413,44 @@ describe('appeal deadlines', () => {
   it.each(['under_13', 'age_13_15', 'age_16_plus_claimed'])('%s: even a stale running clock cannot expire an appealed case', async band => {
     await insert('a', band);
     expect((await mark()).status).toBe(200);
-    // Simulate a writer resetting the ordinary pause. The appeal is an independent guard.
-    await DB.prepare('UPDATE age_review_cases SET clock_paused = 0').run();
-    const before = await row('a');
-    await checkAgeReviewDeadlines(env);
-    expect(await row('a')).toEqual(before);
+    // Exercise the cron guard independently of the rollback protection.
+    await DB.prepare('DROP TRIGGER guard_open_age_appeal').run();
+    try {
+      await DB.prepare('UPDATE age_review_cases SET clock_paused = 0').run();
+      const before = await row('a');
+      await checkAgeReviewDeadlines(env);
+      expect(await row('a')).toEqual(before);
+    } finally {
+      await ensureSchema(DB);
+    }
     expect(banUser).not.toHaveBeenCalled();
     expect(banPubkey).not.toHaveBeenCalled();
     expect(runBulkModeration).not.toHaveBeenCalled();
     expect(clearVerifiedMinor).not.toHaveBeenCalled();
+  });
+
+  it('blocks legacy resume and close writes while the appeal stays open', async () => {
+    await insert('a', 'under_13');
+    await mark();
+    for (const change of ['clock_paused = 0', "state = 'denied_closed'", "state = 'cleared'"]) {
+      await expect(DB.prepare(`UPDATE age_review_cases SET ${change}, version = version + 1`).run()).rejects.toThrow(/open appeal/);
+    }
+    expect(await row('a')).toMatchObject({ version: 3, clock_paused: 1, state: 'restricted_pending_user_response' });
+  });
+
+  it('prioritizes an approaching appeal ahead of undated cases and counts beyond the cap', async () => {
+    await insert('a', 'under_13');
+    await mark();
+    await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = datetime('now', '+1 day')").run();
+    await DB.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 501)
+      INSERT INTO age_review_cases (id, pubkey) SELECT 'id_' || n, 'pk_' || n FROM seq`).run();
+    const list = async () => {
+      const res = await handleGetAgeReviewCases(new Request('https://api.test/cases?state=active'), env, {});
+      return await res.json() as { cases: AgeReviewCase[]; urgent: number; total: number };
+    };
+    expect((await list()).cases[0].id).toBe('a');
+    await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '-1 day') WHERE id LIKE 'id_%'").run();
+    expect(await list()).toMatchObject({ urgent: 502, total: 502 });
   });
 
   it('uses the appeal deadline for the queue and throttled past-due alert even when already paused', async () => {
@@ -433,6 +476,21 @@ describe('appeal deadlines', () => {
     expect(banPubkey).not.toHaveBeenCalled();
     expect(banUser).not.toHaveBeenCalled();
     expect(runBulkModeration).not.toHaveBeenCalled();
+  });
+
+  it.each(['overlap', 'edit', 'retry'])('claims only one past-due alert during %s', async scenario => {
+    await insert('a', 'under_13');
+    await mark();
+    await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = datetime('now', '-1 day')").run();
+    const tick = () => checkAgeReviewDeadlines({ ...env, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
+    const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok')).mockImplementationOnce(async () => {
+      if (scenario === 'overlap') await tick();
+      if (scenario === 'edit') await DB.prepare('UPDATE age_review_cases SET version = version + 1').run();
+      return new Response(null, { status: scenario === 'retry' ? 503 : 200 });
+    });
+    await tick();
+    await tick();
+    expect(slack).toHaveBeenCalledTimes(scenario === 'retry' ? 2 : 1);
   });
 
   it('skips enforcement and the under-13 expiry alert if a mark lands after selection', async () => {

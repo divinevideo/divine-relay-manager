@@ -118,6 +118,12 @@ it('updates the urgent appeal count on a refresh with unchanged data', async () 
   }
 });
 
+it('uses the full urgent count when the list is capped', async () => {
+  getAgeReviewCases.mockResolvedValue({ success: true, cases: [makeCase()], urgent: 501, total: 600 });
+  renderPage('/age-review');
+  expect(await screen.findByLabelText('Urgent cases')).toHaveTextContent('501');
+});
+
 it('marks overdue appeals urgent even with a paused response clock', async () => {
   getAgeReviewCases.mockResolvedValue({ success: true, cases: [makeCase({
     clock_paused: 1, remaining_days_when_paused: 9, appeal_deadline_at: '2020-01-01T00:00:00Z',

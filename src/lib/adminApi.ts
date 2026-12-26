@@ -1975,6 +1975,8 @@ export type {
 } from '../../shared/age-review';
 
 interface AgeReviewCasesResponse {
+  total?: number;
+  urgent?: number;
   success: boolean;
   cases: import('../../shared/age-review').AgeReviewCase[];
 }

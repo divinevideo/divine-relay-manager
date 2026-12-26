@@ -379,12 +379,15 @@ export function AgeReview() {
   // The appeal can become urgent between polls even if every row is unchanged.
   const activeCounts = useMemo(() => {
     if (!activeData?.cases) return { total: 0, urgent: 0 };
+    if (activeData.total != null && activeData.urgent != null) {
+      return { total: activeData.total, urgent: activeData.urgent };
+    }
     const urgent = activeData.cases.filter(c => {
       const days = moderatorDaysRemaining(c, refreshedAt);
       return days != null && days <= 2 && (!c.clock_paused || !!c.appeal_deadline_at);
     });
     return { total: activeData.cases.length, urgent: urgent.length };
-  }, [activeData?.cases, refreshedAt]);
+  }, [activeData, refreshedAt]);
 
   const listContent = (
     <div className="flex flex-col h-full">

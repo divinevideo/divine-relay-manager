@@ -148,7 +148,6 @@ export async function handleGetAgeReviewCases(
   const stateFilter = url.searchParams.get('state');
   const bandFilter = url.searchParams.get('age_band');
 
-  let query = 'SELECT * FROM age_review_cases';
   const conditions: string[] = [];
   const binds: string[] = [];
 
@@ -168,15 +167,18 @@ export async function handleGetAgeReviewCases(
     binds.push(bandFilter);
   }
 
-  if (conditions.length > 0) {
-    query += ' WHERE ' + conditions.join(' AND ');
-  }
-  // Sort before the cap, so past-due appeals cannot hide behind undated cases.
-  query += ` ORDER BY (datetime(appeal_deadline_at) <= datetime('now')) IS TRUE DESC,
-    datetime(COALESCE(appeal_deadline_at, deadline_at)) ASC LIMIT 500`;
-
-  const result = await env.DB.prepare(query).bind(...binds).all<AgeReviewCase>();
-  return json({ success: true, cases: result.results }, 200, corsHeaders);
+  const where = conditions.length ? ' WHERE ' + conditions.join(' AND ') : '';
+  const due = 'datetime(COALESCE(appeal_deadline_at, CASE WHEN clock_paused = 0 THEN deadline_at END))';
+  // Promote urgent appeals before the list cap and put undated cases last.
+  const result = await env.DB.prepare(`SELECT * FROM age_review_cases${where}
+    ORDER BY (datetime(appeal_deadline_at) <= datetime('now', '+2 days')) IS TRUE DESC,
+      ${due} IS NULL, ${due} ASC LIMIT 500`).bind(...binds).all<AgeReviewCase>();
+  const counts = stateFilter === 'active' && result.results.length === 500
+    ? await env.DB.prepare(`SELECT COUNT(*) AS total,
+        COUNT(CASE WHEN ${due} <= datetime('now', '+2 days') THEN 1 END) AS urgent
+        FROM age_review_cases${where}`).bind(...binds).first()
+    : null;
+  return json({ success: true, cases: result.results, ...counts }, 200, corsHeaders);
 }
 
 /**
@@ -605,6 +607,23 @@ export async function handleUpdateAgeReviewCase(
   const binds: unknown[] = [];
   let responseDeadline = existing.deadline_at;
 
+  // optimistic locking. Validate expected_version's type like every other
+  // field (a bad type is a 400, not a conflict), then reject a stale client
+  // write up front; the server-read CAS below is the real guard.
+  const versionConflict = (currentVersion: number = existing.version) => json({
+    success: false,
+    error: 'Case was modified by another request',
+    code: 'version_conflict',
+    current_version: currentVersion,
+  }, 409, corsHeaders);
+
+  if (body.expected_version !== undefined && typeof body.expected_version !== 'number') {
+    return json({ success: false, error: 'expected_version must be a number' }, 400, corsHeaders);
+  }
+  if (body.expected_version !== undefined && body.expected_version !== existing.version) {
+    return versionConflict();
+  }
+
   const undoAppeal = body.undo_appeal === true;
   if (undoAppeal && (!existing.appeal_deadline_at || body.expected_version === undefined
     || Object.keys(body).some(key => key !== 'undo_appeal' && key !== 'expected_version'))) {
@@ -751,23 +770,6 @@ export async function handleUpdateAgeReviewCase(
 
   if (updates.length === 0) {
     return json({ success: false, error: 'No valid fields to update' }, 400, corsHeaders);
-  }
-
-  // optimistic locking. Validate expected_version's type like every other
-  // field (a bad type is a 400, not a conflict), then reject a stale client
-  // write up front; the server-read CAS below is the real guard.
-  const versionConflict = (currentVersion: number = existing.version) => json({
-    success: false,
-    error: 'Case was modified by another request',
-    code: 'version_conflict',
-    current_version: currentVersion,
-  }, 409, corsHeaders);
-
-  if (body.expected_version !== undefined && typeof body.expected_version !== 'number') {
-    return json({ success: false, error: 'expected_version must be a number' }, 400, corsHeaders);
-  }
-  if (body.expected_version !== undefined && body.expected_version !== existing.version) {
-    return versionConflict();
   }
 
   updates.push("updated_at = datetime('now')");
@@ -1132,7 +1134,7 @@ export async function handleUpdateAgeReviewCase(
       // deadline job skips paused cases), so the message names no date.
       const deadline = subject.clock_paused ? null : subject.deadline_at;
       const sent = await sendRestrictionNotice(existing.pubkey,
-        ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline));
+        ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline, !!subject.appeal_deadline_at));
       notice = sent ? 'ok' : 'failed';
       if (!sent) console.error('[age-review] Restriction message was not confirmed as sent');
     } catch (error) {
@@ -3499,8 +3501,11 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
   // Without this they would silently sit past deadline -- out of the approaching
   // window and out of the auto-close set -- so alert (throttled to 12h) to keep a
   // human in the loop.
+  if (!env.SLACK_WEBHOOK_URL) return;
+  // Claim before delivery so overlapping ticks and unrelated edits cannot
+  // duplicate the alert. A new appeal or undo resets last_alerted_at.
   const expiredNeedsAction = await env.DB.prepare(`
-    SELECT * FROM age_review_cases
+    UPDATE age_review_cases SET last_alerted_at = datetime('now')
     WHERE state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')})
       AND (
         datetime(appeal_deadline_at) <= datetime('now')
@@ -3509,17 +3514,15 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
           AND datetime(deadline_at) < datetime('now'))
       )
       AND (last_alerted_at IS NULL OR last_alerted_at < datetime('now', '-12 hours'))
-    ORDER BY datetime(COALESCE(appeal_deadline_at, deadline_at)) ASC
+    RETURNING *
   `).bind(...TERMINAL_STATES, ...ACCOUNT_RESTRICTED_AGE_REVIEW_STATES).all<AgeReviewCase>();
 
-  if (expiredNeedsAction.results.length > 0 && env.SLACK_WEBHOOK_URL) {
-    const sent = await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired_needs_action', expiredNeedsAction.results);
-    if (sent) {
-      for (const row of expiredNeedsAction.results) {
-        await env.DB.prepare(
-          `UPDATE age_review_cases SET last_alerted_at = datetime('now') WHERE id = ? AND version = ?`
-        ).bind(row.id, row.version).run();
-      }
+  const claimed = expiredNeedsAction.results;
+  if (claimed.length && !await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired_needs_action', claimed)) {
+    for (const row of claimed) {
+      await env.DB.prepare(`UPDATE age_review_cases SET last_alerted_at = NULL
+        WHERE id = ? AND last_alerted_at = ? AND appeal_deadline_at IS ?`)
+        .bind(row.id, row.last_alerted_at, row.appeal_deadline_at).run();
     }
   }
 }
