@@ -565,6 +565,10 @@ describe('appeal deadlines', () => {
     const capped = await list();
     expect(capped).toMatchObject({ urgent: 502, total: 502 });
     expect(capped.cases[0].id).toBe('a');
+    // A fresh Buzz item should be visible before ordinary, nonurgent cases.
+    await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = datetime('now', '+7 days') WHERE id = 'a'").run();
+    await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '+4 days') WHERE id LIKE 'id_%'").run();
+    expect((await list()).cases[0].id).toBe('a');
   });
 
   it('uses the appeal deadline for the queue and throttled past-due alert even when already paused', async () => {

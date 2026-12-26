@@ -171,10 +171,11 @@ export async function handleGetAgeReviewCases(
 
   const where = conditions.length ? ' WHERE ' + conditions.join(' AND ') : '';
   const due = 'datetime(COALESCE(appeal_deadline_at, CASE WHEN clock_paused = 0 THEN deadline_at END))';
-  // Promote urgent appeals before the list cap and put undated cases last.
+  // Keep urgent cases first. Within each group show appeals before
+  // ordinary cases so the generic Buzz link works even at the list cap.
   const result = await env.DB.prepare(`SELECT * FROM age_review_cases${where}
-    ORDER BY (datetime(appeal_deadline_at) <= datetime('now', '+2 days')) IS TRUE DESC,
-      ${due} IS NULL, ${due} ASC LIMIT 500`).bind(...binds).all<AgeReviewCase>();
+    ORDER BY (${due} <= datetime('now', '+2 days')) IS TRUE DESC,
+      appeal_deadline_at IS NOT NULL DESC, ${due} IS NULL, ${due} ASC LIMIT 500`).bind(...binds).all<AgeReviewCase>();
   const counts = stateFilter === 'active' && result.results.length === 500
     ? await env.DB.prepare(`SELECT COUNT(*) AS total,
         COUNT(CASE WHEN ${due} <= datetime('now', '+2 days') THEN 1 END) AS urgent
