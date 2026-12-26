@@ -1103,9 +1103,10 @@ export async function handleUpdateAgeReviewCase(
   // Tell the person what happened: what to do and by when, once, when the
   // account first enters a restricted state; that it is restored when a clear's
   // relay unsuspend actually lifted a suspension (confirmed by reading the
-  // suspended list before unsuspendpubkey, which succeeds unconditionally) and
-  // the account is not banned, and Keycast reactivated its login or it has
-  // none; that it is banned when a denial's ban applied.
+  // suspended list before unsuspendpubkey, which succeeds unconditionally), the
+  // account is still unsuspended and not banned when the message goes, and
+  // Keycast reactivated its login or it has none; that it is banned when a
+  // denial's ban applied.
   // Only what the enforcement above did: a failed unsuspend or ban is not
   // announced. Non-critical: the outcome is reported (notice) but never fails
   // the transition or counts towards enforcementComplete. Awaited, not
@@ -1130,12 +1131,22 @@ export async function handleUpdateAgeReviewCase(
         // A banned account can still be on the suspended list, so a lifted
         // suspension does not make it restored: as a manual Unsuspend does
         // (restoreAfterManualUnsuspend), send it only on a confirmed "not banned".
-        // An unreadable list sends nothing and reports the message not sent.
-        const ban = await readPubkeyBan(existing.pubkey, env).catch(() => 'unknown' as const);
-        if (ban === false) caseNotice = { action: 'ACCOUNT_RESTORED' };
-        else if (ban === 'unknown') {
+        // And only while it is still unsuspended: another moderator can suspend
+        // it again while the legs above run, and the relay's unsuspend deletes
+        // synchronously, so a fresh read answers for now. A banned or
+        // re-suspended account gets nothing; an unreadable list sends nothing
+        // and reports the message not sent.
+        const [ban, current] = await Promise.all([
+          readPubkeyBan(existing.pubkey, env).catch(() => 'unknown' as const),
+          readSuspensionEntry(existing.pubkey, env).catch(() => 'unknown' as const),
+        ]);
+        if (ban === true || (current !== 'unknown' && current.suspended)) {
+          // Not restored: nothing to say.
+        } else if (ban === 'unknown' || current === 'unknown') {
           notice = 'failed';
-          console.error('[age-review] Ban list unreadable after a clear: no restored message sent');
+          console.error('[age-review] Ban or suspension list unreadable after a clear: no restored message sent');
+        } else {
+          caseNotice = { action: 'ACCOUNT_RESTORED' };
         }
       }
     } else if (deniedCase && banApplied(relay === 'ok', relayError)) {
