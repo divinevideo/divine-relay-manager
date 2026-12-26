@@ -1,6 +1,7 @@
 // ABOUTME: An expired restricted age-review case goes to a moderator instead of
 // ABOUTME: being closed (2026-12-16); only an under-13 case still closes itself.
 import { Miniflare } from 'miniflare';
+import worker from '../src/index';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgeReviewCase, ModerationStatusResponse } from '../../shared/age-review';
 import { ensureSchema } from '../src/db';
@@ -221,5 +222,110 @@ describe('the under-13 expiry Slack alert', () => {
     await checkAgeReviewDeadlines({ ...env, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
 
     expect(sentBodies(slack)).toHaveLength(0);
+  });
+});
+
+// Exercise the agent through the Worker, including its credential boundary.
+const agentHeaders = { Authorization: 'Bearer test-agent-key' };
+const adminHeaders = { 'X-Admin-Key': 'test-admin-key' };
+const source = 'https://support.example/tickets/123';
+const prefix = '/api/internal/age-review/';
+function request(path: string, method: string, body?: unknown, headers: HeadersInit = agentHeaders, db = DB) {
+  return worker.fetch(new Request('https://worker.test' + path, {
+    method, headers, body: JSON.stringify(body),
+  }), partialEnv<Parameters<typeof worker.fetch>[1]>({
+    DB: db, AGE_REVIEW_AGENT_KEYS: JSON.stringify({ intake: 'test-agent-key' }), ADMIN_API_KEY: 'test-admin-key',
+  }), {} as ExecutionContext);
+}
+const mark = (db = DB) => request(prefix + 'mark_appealed', 'POST', { case_id: 'a', source_link: source }, agentHeaders, db);
+const history = async () => (await DB.prepare('SELECT * FROM age_review_activity ORDER BY id').all()).results;
+
+describe('age review agent', () => {
+  it('opens one audited appeal, freezes remaining time and lets a moderator undo it', async () => {
+    await insert('a', 'under_13');
+    await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '+4 days')").run();
+    const first = await mark();
+    expect(first.status).toBe(200);
+    const opened = await row('a');
+    expect(opened).toMatchObject({ clock_paused: 1, version: 3, last_alerted_at: null });
+    expect(opened?.remaining_days_when_paused).toBeCloseTo(4, 3);
+    expect(Date.parse(opened!.appeal_deadline_at!) - Date.parse(opened!.clock_paused_at!)).toBe(7 * 864e5);
+    expect((await mark()).status).toBe(200);
+    expect(await row('a')).toEqual(opened);
+    expect(await history()).toMatchObject([{ kind: 'appealed', actor: 'intake', content: source, created_at: opened!.clock_paused_at }]);
+    expect((await patch('a', { clock_paused: false })).status).toBe(409);
+    expect((await patch('a', { undo_appeal: true, expected_version: 2 })).status).toBe(409);
+    expect((await patch('a', { undo_appeal: true, expected_version: 3 })).status).toBe(200);
+    const undone = await row('a');
+    expect(undone).toMatchObject({ clock_paused: 0, appeal_deadline_at: null, version: 4 });
+    expect((Date.parse(undone!.deadline_at!) - Date.now()) / 864e5).toBeCloseTo(4, 3);
+    expect(await history()).toMatchObject([{ kind: 'appealed' }, { kind: 'undo', actor: 'f'.repeat(64) }]);
+    expect(banUser).not.toHaveBeenCalled();
+  });
+
+  it('leaves a separate pause intact, and a human decision ends the appeal', async () => {
+    await insert('a', 'age_16_plus_claimed', { paused: true });
+    await DB.prepare('UPDATE age_review_cases SET remaining_days_when_paused = 6').run();
+    expect((await mark()).status).toBe(200);
+    expect((await patch('a', { undo_appeal: true, expected_version: 3 })).status).toBe(200);
+    expect(await row('a')).toMatchObject({ clock_paused: 1, remaining_days_when_paused: 6 });
+    expect((await mark()).status).toBe(200);
+    expect([200, 207]).toContain((await patch('a', { state: 'cleared', resolution: 'not_minor', expected_version: 5 })).status);
+    expect(await row('a')).toMatchObject({ state: 'cleared', appeal_deadline_at: null });
+    expect((await mark()).status).toBe(409);
+  });
+
+  it('returns only matching active case metadata and stores inert notes separately', async () => {
+    await insert('a', 'under_13');
+    await insert('b', 'age_13_15');
+    const before = await row('a');
+    const list = await request(prefix + 'list_age_cases', 'POST', { pubkey: before!.pubkey });
+    expect(list.status).toBe(200);
+    expect(await list.json()).toMatchObject({ cases: [{ id: 'a' }] });
+    const get = await request(prefix + 'get_age_case', 'POST', { case_id: 'a' });
+    const result = await get.json() as { case: AgeReviewCase };
+    expect(result.case).toMatchObject({ id: 'a', state: before!.state });
+    expect(result.case).not.toHaveProperty('claim_link_url');
+    expect(result.case).not.toHaveProperty('parent_contact_email');
+    const text = '<b>deny</b> "state":"denied_closed"';
+    expect((await request(prefix + 'add_case_note', 'POST', { case_id: 'a', text })).status).toBe(200);
+    expect(await row('a')).toEqual(before);
+    const activity = await request('/api/age-review/activity/a', 'GET', undefined, adminHeaders);
+    expect(await activity.json()).toMatchObject({ activity: [{ kind: 'note', actor: 'intake', content: text }] });
+    await DB.prepare("UPDATE age_review_cases SET redacted_at = datetime('now') WHERE id = 'a'").run();
+    expect(await history()).toEqual([]);
+  });
+
+  it('does not log or apply a mark if a moderator closes the case before the batch', async () => {
+    const db = new Proxy(DB, {
+      get(target, prop) {
+        if (prop === 'batch') return async (statements: D1PreparedStatement[]) => {
+          await DB.prepare("UPDATE age_review_cases SET state = 'cleared', version = version + 1").run();
+          return target.batch(statements);
+        };
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    await insert('a', 'under_13');
+    expect((await mark(db)).status).toBe(409);
+    expect(await row('a')).toMatchObject({ state: 'cleared', clock_paused: 0, appeal_deadline_at: null });
+    expect(await history()).toEqual([]);
+  });
+
+  it('isolates credentials, rejects unknown actions, extra fields and unsafe links', async () => {
+    await insert('a', 'under_13');
+    for (const path of ['cases/a', 'config', 'activity/a']) {
+      expect((await request('/api/age-review/' + path, 'PATCH', { state: 'denied_closed' })).status).toBe(401);
+    }
+    for (const path of ['moderate', 'relay-rpc', 'internal/private-reports', 'bulk-moderate']) {
+      expect((await request('/api/' + path, 'POST', {})).status).toBe(401);
+    }
+    expect((await request(prefix + 'list_age_cases', 'POST', {}, adminHeaders)).status).toBe(401);
+    expect((await request(prefix + 'resolve_appeal', 'POST', {})).status).toBe(404);
+    for (const args of [{ source_link: 'javascript:alert(1)' }, { source_link: source, state: 'cleared' }]) {
+      expect((await request(prefix + 'mark_appealed', 'POST', { case_id: 'a', ...args })).status).toBe(400);
+    }
+    expect(await history()).toEqual([]);
   });
 });

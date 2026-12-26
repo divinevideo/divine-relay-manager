@@ -196,6 +196,8 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   for (const column of [
     `closed_at TEXT`,
     `redacted_at TEXT`,
+    `appeal_deadline_at TEXT`,
+    `appeal_owns_pause INTEGER NOT NULL DEFAULT 0`,
     `clear_resolution TEXT CHECK (clear_resolution IN ('approved_minor', 'not_minor'))`,
   ]) {
     try {
@@ -206,6 +208,19 @@ export async function ensureSchema(db: D1Database): Promise<void> {
       if (!String(error).includes('duplicate column name')) throw error;
     }
   }
+  // Appeal history follows case redaction, holds and deletion (0030).
+  await db.prepare(`CREATE TABLE IF NOT EXISTS age_review_activity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id TEXT NOT NULL REFERENCES age_review_cases(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('appealed', 'note', 'undo')),
+    actor TEXT NOT NULL,
+    content TEXT,
+    created_at TEXT NOT NULL
+  )`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_age_review_activity_case ON age_review_activity(case_id, id)`).run();
+  await db.prepare(`CREATE TRIGGER IF NOT EXISTS redact_age_review_activity AFTER UPDATE OF redacted_at ON age_review_cases
+    WHEN NEW.redacted_at IS NOT NULL
+    BEGIN DELETE FROM age_review_activity WHERE case_id = NEW.id; END`).run();
   await db.prepare(`UPDATE age_review_cases SET closed_at = updated_at
     WHERE state IN ('cleared', 'denied_closed') AND closed_at IS NULL`).run();
 

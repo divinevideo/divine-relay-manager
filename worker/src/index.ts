@@ -79,6 +79,7 @@ import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
 import { greenlightRetiredResponse, isClaimed16PlusCase, isRetiredGreenlightIntakePath, parentContactCaseId } from './greenlight-retired';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
+import { handleAgeReviewAgent, AGE_AGENT_PREFIX } from './age-review-agent';
 import { secretsMatch } from './secret-compare';
 import {
   isResolutionLabel as isResolutionLabelEvent, labelIndexReadsActive, labelIndexSyncEnabled, maybeRunLabelReconcile, readLabelTargets,
@@ -131,6 +132,7 @@ export { ReportWatcher } from './ReportWatcher';
 // COOP_URL, COOP_API_KEY, the optional dedicated COOP_ACCESS_CLIENT_ID /
 // COOP_ACCESS_CLIENT_SECRET pair, and COOP_USER_TYPE_ID.
 interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLoginEnv {
+  AGE_REVIEW_AGENT_KEYS?: string | SecretStoreSecret;
   NOSTR_NSEC: string | SecretStoreSecret;
   RELAY_URL: string;
   // 'true' reads resolution labels from D1 instead of the relay, once labels_certified_at is set
@@ -887,6 +889,12 @@ export default {
         return handleZendeskRoutes(request, path, env, corsHeaders);
       }
 
+      // A separate service credential, never accepted by verifyAdminAccess.
+      if (path.startsWith(AGE_AGENT_PREFIX)) {
+        return await handleAgeReviewAgent(request, path.slice(AGE_AGENT_PREFIX.length),
+          await resolveSecret(env.AGE_REVIEW_AGENT_KEYS), env.DB, ensureSchemaOnce);
+      }
+
       // Dedicated service boundary: moderator/browser credentials must never
       // authorize protected-subject lifecycle calls.
       if (path.startsWith('/api/internal/protected-minors/')) {
@@ -1444,6 +1452,15 @@ export default {
       if (path === '/api/age-review/funnel' && request.method === 'GET') {
         if (env.DB) await ensureSchemaOnce(env.DB);
         return handleGetAgeReviewFunnel(request, env, corsHeaders);
+      }
+      if (path.startsWith('/api/age-review/activity/') && request.method === 'GET') {
+        if (!env.DB) return jsonResponse({ success: false }, 503, corsHeaders);
+        await ensureSchemaOnce(env.DB);
+        const caseId = path.slice('/api/age-review/activity/'.length);
+        const activity = await env.DB.prepare(
+          'SELECT id, kind, actor, content, created_at FROM age_review_activity WHERE case_id = ? ORDER BY id DESC'
+        ).bind(caseId).all();
+        return jsonResponse({ success: true, activity: activity.results }, 200, corsHeaders);
       }
       if (path === '/api/age-review/cases' && request.method === 'GET') {
         if (env.DB) await ensureSchemaOnce(env.DB);

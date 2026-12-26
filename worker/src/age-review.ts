@@ -603,6 +603,24 @@ export async function handleUpdateAgeReviewCase(
   const binds: unknown[] = [];
   let responseDeadline = existing.deadline_at;
 
+  const undoAppeal = body.undo_appeal === true;
+  if (undoAppeal && (!existing.appeal_deadline_at || body.expected_version === undefined
+    || Object.keys(body).some(key => key !== 'undo_appeal' && key !== 'expected_version'))) {
+    return json({ success: false, error: 'Undo requires the current appeal version and no other changes' }, 409, corsHeaders);
+  }
+  if (existing.appeal_deadline_at && body.clock_paused !== undefined) {
+    return json({ success: false, error: 'The response clock is paused during an appeal' }, 409, corsHeaders);
+  }
+  if (undoAppeal) {
+    updates.push('appeal_deadline_at = NULL', 'appeal_owns_pause = 0', 'last_alerted_at = NULL');
+    if (existing.appeal_owns_pause) {
+      updates.push('clock_paused = 0', 'clock_paused_at = NULL', 'remaining_days_when_paused = NULL');
+      if (existing.remaining_days_when_paused != null) {
+        responseDeadline = new Date(Date.now() + existing.remaining_days_when_paused * 86400000).toISOString();
+      }
+    }
+  }
+
   // State transition
   if (body.state && typeof body.state === 'string') {
     if (!AGE_REVIEW_STATES.includes(body.state as AgeReviewState)) {
@@ -627,11 +645,22 @@ export async function handleUpdateAgeReviewCase(
     if (
       isAccountRestrictedAgeReviewState(body.state as AgeReviewState)
       && !isAccountRestrictedAgeReviewState(existing.state as AgeReviewState)
-      && !existing.clock_paused
+      && (!existing.clock_paused || existing.appeal_owns_pause)
     ) {
       responseDeadline = new Date(Date.now() + DEADLINE_DAYS * 24 * 60 * 60 * 1000).toISOString();
+      // An appeal received before restriction freezes the new full window.
+      if (existing.appeal_owns_pause) {
+        updates.push('remaining_days_when_paused = ?');
+        binds.push(DEADLINE_DAYS);
+      }
     }
     if (TERMINAL_STATES.includes(body.state as AgeReviewState)) {
+      if (existing.appeal_deadline_at) {
+        if (body.expected_version === undefined) {
+          return json({ success: false, error: 'Reload the appealed case before deciding' }, 409, corsHeaders);
+        }
+        updates.push('appeal_deadline_at = NULL', 'appeal_owns_pause = 0');
+      }
       updates.push("closed_at = COALESCE(closed_at, datetime('now'))", 'claim_link_url = NULL');
     }
   }
@@ -773,6 +802,14 @@ export async function handleUpdateAgeReviewCase(
       console.error('[age-review] Approval batch failed; nothing was written:', error);
       return json({ success: false, error: 'Approval may not have been recorded. Reload the case before retrying.' }, 500, corsHeaders);
     }
+  } else if (undoAppeal) {
+    const results = await env.DB.batch([
+      env.DB.prepare(`INSERT INTO age_review_activity (case_id, kind, actor, created_at)
+        SELECT id, 'undo', ?, ? FROM age_review_cases WHERE id = ? AND version = ?`)
+        .bind(moderator ?? 'moderator', new Date().toISOString(), caseId, existing.version),
+      casStatement,
+    ]);
+    updateResult = results[1];
   } else {
     updateResult = await casStatement.run();
   }
@@ -1699,11 +1736,11 @@ export async function handleParentContact(
 
     let result: D1Result;
     if (current.clock_paused) {
-      // Clock already paused -- update email and state only, preserve existing remaining time
+      // Contact owns its own pause, even if an earlier appeal is undone.
       result = await env.DB.prepare(`
         UPDATE age_review_cases
         SET parent_contact_email = ?,
-            state = 'restricted_pending_support_email',
+            state = 'restricted_pending_support_email', appeal_owns_pause = 0,
             updated_at = datetime('now'), version = version + 1
         WHERE id = ? AND version = ?
       `).bind(body.email, caseId, current.version).run();
@@ -2176,7 +2213,7 @@ export async function handleParentConsent(
       : deadline ? Math.max(0, (deadline.getTime() - now.getTime()) / (24 * 60 * 60 * 1000)) : DEADLINE_DAYS;
     const result = await env.DB.prepare(`
       UPDATE age_review_cases SET parent_contact_email = ?, state = 'submitted_for_review',
-        clock_paused = 1, clock_paused_at = ?, remaining_days_when_paused = ?,
+        clock_paused = 1, clock_paused_at = ?, remaining_days_when_paused = ?, appeal_owns_pause = 0,
         updated_at = datetime('now'), version = version + 1
       WHERE id = ? AND pubkey = ? AND version = ?
         AND EXISTS (SELECT 1 FROM age_review_parent_consent_submissions
@@ -3052,7 +3089,7 @@ export async function handleAgeReviewReplyWebhook(
     const result = await env.DB.prepare(`
       UPDATE age_review_cases
       SET state = 'submitted_for_review',
-          clock_paused = 1,
+          clock_paused = 1, appeal_owns_pause = 0,
           clock_paused_at = ?,
           remaining_days_when_paused = ?,
           updated_at = datetime('now'),

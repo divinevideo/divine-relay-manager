@@ -274,6 +274,8 @@ export interface AgeReviewCase {
   allowed_resolution: ResolutionType;
   parent_contact_email: string | null;
   deadline_at: string | null;
+  appeal_deadline_at?: string | null;
+  appeal_owns_pause?: number;
   clock_paused: number;
   clock_paused_at: string | null;
   remaining_days_when_paused: number | null;
