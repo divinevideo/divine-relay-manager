@@ -54,3 +54,9 @@ Buzz displays these items for awareness only. No approval is possible.
 Only fixed text, timing, status, the opaque key and the general moderator
 queue link leave Relay Manager. No case IDs, account data, support links or
 notes are included.
+
+Before activation, provision dedicated Cloudflare Access service authorization
+for this producer for **both GET and POST** at the agreed endpoint. For example,
+trusted egress can supply the Access headers for that exact destination.
+The queue bearer alone does not grant Access. Never reuse moderator or shared
+Access credentials. Leave writes disabled until both layers are configured.
