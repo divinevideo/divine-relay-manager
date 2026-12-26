@@ -53,7 +53,9 @@ or human decision resolves that item. A new appeal gets a new random key.
 Buzz displays these items for awareness only. No approval is possible.
 Only fixed text, timing, status, the opaque key and the general moderator
 queue link leave Relay Manager. No case IDs, account data, support links or
-notes are included.
+notes are included. The shared link is for Production. Keep this producer
+disabled in other environments. If a different environment is selected,
+choose Production in Relay Manager before looking for a Buzz alert.
 
 Before activation, provision dedicated Cloudflare Access service authorization
 for this producer for **both GET and POST** at the agreed endpoint. Set

@@ -319,7 +319,7 @@ export function AgeReviewDetail({ caseData: c }: Props) {
 
           {needsDeadlineNotice(c) && (
             <p role="alert" className="text-sm text-destructive">
-              Delivery of the restored deadline is unconfirmed. Check the message history and contact the person through support if needed.
+              Delivery of the restored deadline is unconfirmed. Confirm the corrected date with the person through support. A sent suspension message may omit the date.
             </p>
           )}
 

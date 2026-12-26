@@ -74,6 +74,19 @@ describe('a 16+ claim through parent-contact on a claimed 16+ case', () => {
     expect(fetchSpy.mock.calls.some(([input]) => String(input).includes('/tickets/42'))).toBe(true);
   });
 
+  it.each([42, null])('omits the reply deadline during an appeal (ticket %s)', async ticket => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ ticket: { id: 42 } }));
+    const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
+    await DB.prepare(`UPDATE age_review_cases SET clock_paused = 1, appeal_pause_from = state,
+      zendesk_ticket_id = ?, appeal_deadline_at = datetime('now', '+2 days')`).bind(ticket).run();
+    expect((await contact(id)).status).toBe(200);
+    const outreach = fetchSpy.mock.calls.map(([, init]) => JSON.parse(String(init?.body ?? '{}')).ticket?.comment)
+      .find(comment => comment?.public);
+    expect(outreach.html_body).not.toContain('15 days');
+    expect(outreach.html_body).toContain('A moderator will review the account');
+    expect(outreach.html_body).not.toContain('appeal');
+  });
+
   it('keeps the contact pause when a moderator undoes an earlier appeal', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}'));
     const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
