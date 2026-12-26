@@ -1835,7 +1835,7 @@ describe('the verified moderator on the age-review PATCH', () => {
   });
 });
 
-describe('restored message on clear through the relay fake', () => {
+describe('case messages through the relay fake', () => {
   const PK = 'e'.repeat(64);
   const NSEC = nip19.nsecEncode(generateSecretKey());
 
@@ -1997,6 +1997,74 @@ describe('restored message on clear through the relay fake', () => {
 
     expect(json.enforcement.relay).toBe('ok');
     expect(json.enforcement.notice).toBe('not_attempted');
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  // Reports can ban an account, and send ACCOUNT_BANNED, while its age case is
+  // open; the relay fake, like funnelcake, answers ok to banning it again.
+  it('sends no second ban message when Reports had banned the account before the deny', async () => {
+    const state = emptyManagementState();
+    state.banned.add(PK);
+    const fake = managementFake(state);
+    await seedCase('prebanned-deny', 'under_moderator_review');
+    const send = vi.fn().mockResolvedValue(true);
+
+    const res = await handleUpdateAgeReviewCase(
+      new Request('https://api.test/api/age-review/cases/prebanned-deny', {
+        method: 'PATCH',
+        body: JSON.stringify({ state: 'denied_closed' }),
+      }),
+      'prebanned-deny',
+      clearEnv(),
+      cors,
+      undefined,
+      send,
+    );
+    const json = await res.json() as { enforcement: { relay: string; noticeOutcome?: string } };
+
+    expect(fake.rpcCalls.map((c) => c.method)).toContain('banpubkey');
+    expect(json.enforcement.relay).toBe('ok');
+    expect(json.enforcement.noticeOutcome).toBe('skipped');
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('sends ACCOUNT_BANNED when the deny made the ban', async () => {
+    managementFake(emptyManagementState());
+    await seedCase('new-ban-deny', 'under_moderator_review');
+    const send = vi.fn().mockResolvedValue(true);
+
+    const res = await handleUpdateAgeReviewCase(
+      new Request('https://api.test/api/age-review/cases/new-ban-deny', {
+        method: 'PATCH',
+        body: JSON.stringify({ state: 'denied_closed' }),
+      }),
+      'new-ban-deny',
+      clearEnv(),
+      cors,
+      undefined,
+      send,
+    );
+    const json = await res.json() as { enforcement: { noticeOutcome?: string } };
+
+    expect(json.enforcement.noticeOutcome).toBe('sent');
+    expect(send).toHaveBeenCalledExactlyOnceWith(PK, { action: 'ACCOUNT_BANNED' });
+  });
+
+  it('sends no second ban message when Reports had banned an under-13 account before its deadline close', async () => {
+    const state = emptyManagementState();
+    state.banned.add(PK);
+    const fake = managementFake(state);
+    await DB.prepare(
+      `INSERT INTO age_review_cases (id, pubkey, state, suspected_age_band, allowed_resolution, deadline_at, clock_paused, version)
+       VALUES ('prebanned-expiry', ?, 'restricted_pending_user_response', 'under_13', 'parent_video_or_email', ?, 0, 0)`,
+    ).bind(PK, new Date(Date.now() - 60_000).toISOString()).run();
+    const send = vi.fn().mockResolvedValue(true);
+
+    await checkAgeReviewDeadlines(clearEnv(), send);
+
+    const closed = await DB.prepare(`SELECT state FROM age_review_cases WHERE id = 'prebanned-expiry'`).first<{ state: string }>();
+    expect(closed?.state).toBe('denied_closed');
+    expect(fake.rpcCalls.map((c) => c.method)).toContain('banpubkey');
     expect(send).not.toHaveBeenCalled();
   });
 
