@@ -27,3 +27,26 @@ CREATE TRIGGER IF NOT EXISTS keep_age_contact_pause AFTER UPDATE OF parent_conta
 CREATE TRIGGER IF NOT EXISTS redact_age_review_activity AFTER UPDATE OF redacted_at ON age_review_cases
     WHEN NEW.redacted_at IS NOT NULL
     BEGIN DELETE FROM age_review_activity WHERE case_id = NEW.id; END;
+
+-- Durable, per-appeal delivery. Disconnect the case when resolving so a new
+-- appeal cannot overwrite a pending resolution for the previous one.
+CREATE TABLE IF NOT EXISTS age_review_appeal_queue (
+    key TEXT PRIMARY KEY,
+    case_id TEXT UNIQUE REFERENCES age_review_cases(id) ON DELETE CASCADE,
+    deadline TEXT,
+    observed_at TEXT NOT NULL,
+    tier TEXT NOT NULL DEFAULT 'today',
+    retry_at TEXT DEFAULT CURRENT_TIMESTAMP
+  );
+CREATE TRIGGER IF NOT EXISTS queue_age_appeal AFTER UPDATE OF appeal_deadline_at ON age_review_cases
+    WHEN NEW.appeal_deadline_at IS NOT OLD.appeal_deadline_at
+    BEGIN
+      UPDATE age_review_appeal_queue SET deadline = NEW.appeal_deadline_at,
+        case_id = CASE WHEN NEW.appeal_deadline_at IS NOT NULL THEN NEW.id END,
+        tier = 'today', retry_at = CURRENT_TIMESTAMP,
+        observed_at = max(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', observed_at, '+0.001 seconds'))
+        WHERE case_id = NEW.id;
+      INSERT INTO age_review_appeal_queue (key, case_id, deadline, observed_at)
+        SELECT 'appeals:' || lower(hex(randomblob(16))), NEW.id, NEW.appeal_deadline_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE OLD.appeal_deadline_at IS NULL AND NEW.appeal_deadline_at IS NOT NULL;
+    END;

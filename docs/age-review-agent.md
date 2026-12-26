@@ -33,3 +33,24 @@ Moderators can undo a mark and remove notes unless a retention hold bars removal
 A non-null `appeal_deadline_at` means the appeal is open, even after that
 deadline. A 409 means the case changed or closed. Reload and send conflicts
 to a person. A closed case cannot be protected retroactively by this API.
+
+## Write controls and queue delivery
+
+Both agent writes require `OPS_AGENT_WRITES_ENABLED=true` on this Worker and
+a fresh, authenticated positive check of the central Brain switch. Missing
+settings, a disabled switch, timeout or an invalid check return 503. Reads and
+human moderation remain available. A 503 does **not** mean an appeal is on file.
+Escalate to a moderator promptly. Disabling writes never resumes an open appeal.
+
+Use a separate `OPS_APPEALS_QUEUE_TOKEN` for the producer. Only the agreed Brain
+decision endpoint is accepted in `OPS_DECISION_QUEUE_URL`. The Worker checks
+enablement by GET and sends observations by POST without following redirects.
+The local queue records changes in the same transaction as the appeal. The
+five-minute job sends the latest status per appeal, retries unacknowledged
+changes and escalates overdue items from today to interrupt_now. An undo
+or human decision resolves that item. A new appeal gets a new random key.
+
+Buzz displays these items for awareness only. No approval is possible.
+Only fixed text, timing, status, the opaque key and the general moderator
+queue link leave Relay Manager. No case IDs, account data, support links or
+notes are included.

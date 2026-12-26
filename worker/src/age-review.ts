@@ -820,7 +820,9 @@ export async function handleUpdateAgeReviewCase(
     updateResult = await casStatement.run();
   }
 
-  if (updateResult.meta?.changes !== 1) {
+  // The primary key limits this write to one case. D1 also counts any
+  // queue trigger writes, so ending an appeal can report multiple changes.
+  if (!updateResult.meta?.changes) {
     // A concurrent writer bumped the version between our read and this write, so
     // existing.version is now stale. Re-read the row to report the TRUE current
     // version. (The up-front check above can safely return existing.version

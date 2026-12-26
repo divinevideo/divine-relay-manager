@@ -79,6 +79,7 @@ import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
 import { greenlightRetiredResponse, isClaimed16PlusCase, isRetiredGreenlightIntakePath, parentContactCaseId } from './greenlight-retired';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
+import { appealWritesEnabled, publishAppealDecisions, type AppealQueueEnv } from './appeal-queue';
 import { handleAgeReviewAgent, AGE_AGENT_PREFIX } from './age-review-agent';
 import { secretsMatch } from './secret-compare';
 import {
@@ -131,7 +132,7 @@ export { ReportWatcher } from './ReportWatcher';
 // PrivateReportEnv adds the Coop handoff settings for private reports:
 // COOP_URL, COOP_API_KEY, the optional dedicated COOP_ACCESS_CLIENT_ID /
 // COOP_ACCESS_CLIENT_SECRET pair, and COOP_USER_TYPE_ID.
-interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLoginEnv {
+interface Env extends AppealQueueEnv, KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLoginEnv {
   AGE_REVIEW_AGENT_KEYS?: string | SecretStoreSecret;
   NOSTR_NSEC: string | SecretStoreSecret;
   RELAY_URL: string;
@@ -892,7 +893,7 @@ export default {
       // A separate service credential, never accepted by verifyAdminAccess.
       if (path.startsWith(AGE_AGENT_PREFIX)) {
         return await handleAgeReviewAgent(request, path.slice(AGE_AGENT_PREFIX.length),
-          await resolveSecret(env.AGE_REVIEW_AGENT_KEYS), env.DB, ensureSchemaOnce);
+          await resolveSecret(env.AGE_REVIEW_AGENT_KEYS), env.DB, ensureSchemaOnce, () => appealWritesEnabled(env));
       }
 
       // Dedicated service boundary: moderator/browser credentials must never
@@ -1568,6 +1569,13 @@ export default {
         await checkAgeReviewDeadlines(env);
       } catch (error) {
         console.error('[scheduled] Age review deadline check failed:', error);
+      }
+
+      // Deliver the committed appeal changes independently of Slack and enforcement.
+      if (env.OPS_AGENT_WRITES_ENABLED === 'true') {
+        ctx.waitUntil(publishAppealDecisions(env).catch(() => {
+          console.error('[age-review] Appeal queue delivery unavailable');
+        }));
       }
 
       // The worker cron runs every five minutes for ReportWatcher health. The

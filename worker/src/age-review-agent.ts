@@ -35,6 +35,7 @@ function validSource(value: unknown): value is string {
 export async function handleAgeReviewAgent(
   request: Request, tool: string, keys: string | null, db: D1Database | undefined,
   ensureSchema: (db: D1Database) => Promise<void>,
+  writesEnabled: () => Promise<boolean>,
 ): Promise<Response> {
   const fail = (status: number, error: string) => Response.json({ success: false, error }, { status });
   const actor = agentIdentity(request, keys);
@@ -69,6 +70,7 @@ export async function handleAgeReviewAgent(
   }
   if (TERMINAL_STATES.includes(current.state)) return fail(409, 'Case closed');
 
+  if (!await writesEnabled()) return fail(503, 'Agent writes disabled');
   const now = new Date();
   // The insert and the case update check the same version in one D1 transaction.
   const activity = (kind: string, content: string) => db.prepare(`

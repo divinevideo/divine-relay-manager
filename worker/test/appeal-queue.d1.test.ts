@@ -1,0 +1,115 @@
+import { Miniflare } from 'miniflare';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import worker from '../src/index';
+import { publishAppealDecisions } from '../src/appeal-queue';
+import { ensureSchema } from '../src/db';
+import { partialEnv } from '../src/test-helpers/partial-env';
+
+const endpoint = 'https://brain.admin.divine.video/webhooks/ops/decisions';
+const settings = {
+  OPS_AGENT_WRITES_ENABLED: 'true', OPS_DECISION_QUEUE_URL: endpoint, OPS_APPEALS_QUEUE_TOKEN: 'producer-test',
+  AGE_REVIEW_AGENT_KEYS: JSON.stringify({ intake: 'intake-test' }),
+};
+let mf: Miniflare;
+let DB: D1Database;
+const calls: RequestInit[] = [];
+const start = () => worker.fetch(new Request('https://example.test/api/internal/age-review/mark_appealed', {
+  method: 'POST', headers: { Authorization: 'Bearer intake-test' },
+  body: JSON.stringify({ case_id: 'private-case', source_link: 'https://example.test/private-ticket' }),
+}), partialEnv<Parameters<typeof worker.fetch>[1]>({ ...settings, DB }), {} as ExecutionContext);
+const flush = () => publishAppealDecisions({ ...settings, DB });
+beforeAll(async () => {
+  mf = new Miniflare({ modules: true, script: 'export default {}', compatibilityDate: '2024-12-01', d1Databases: ['DB'] });
+  DB = await mf.getD1Database('DB') as unknown as D1Database;
+  await ensureSchema(DB);
+});
+afterAll(async () => { await mf.dispose(); });
+beforeEach(async () => {
+  calls.length = 0;
+  await DB.prepare('DELETE FROM age_review_appeal_queue').run();
+  await DB.prepare('DELETE FROM age_review_cases').run();
+  await DB.prepare("INSERT INTO age_review_cases (id, pubkey) VALUES ('private-case','private-pubkey')").run();
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    expect(url).toBe(endpoint);
+    expect(init?.redirect).toBe('error');
+    expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer producer-test');
+    if (init?.method === 'POST') calls.push(init);
+    return Response.json({ enabled: true });
+  });
+});
+afterEach(() => { vi.restoreAllMocks(); });
+
+it('refuses agent writes by default, for an untrusted destination or when Brain is disabled', async () => {
+  for (const overrides of [
+    { OPS_AGENT_WRITES_ENABLED: undefined }, { OPS_APPEALS_QUEUE_TOKEN: '' },
+    { OPS_DECISION_QUEUE_URL: endpoint + '?other' }, { OPS_DECISION_QUEUE_URL: 'https://example.test/webhooks/ops/decisions' },
+  ]) {
+    const res = await worker.fetch(new Request('https://example.test/api/internal/age-review/add_case_note', {
+      method: 'POST', headers: { Authorization: 'Bearer intake-test' },
+      body: JSON.stringify({ case_id: 'private-case', text: 'private-note' }),
+    }), partialEnv<Parameters<typeof worker.fetch>[1]>({ ...settings, ...overrides, DB }), {} as ExecutionContext);
+    expect(res.status).toBe(503);
+  }
+  expect(fetch).not.toHaveBeenCalled();
+  for (const response of [Response.json({ enabled: false }), new Response(null, { status: 302 }), new Response('bad')]) {
+    vi.mocked(fetch).mockResolvedValueOnce(response);
+    expect((await start()).status).toBe(503);
+  }
+  expect((await DB.prepare('SELECT * FROM age_review_activity').all()).results).toHaveLength(0);
+});
+
+it.each(['undo', 'cleared', 'denied_closed'])('publishes opaque open, overdue and resolved observations for %s', async state => {
+  expect((await start()).status).toBe(200);
+  await flush();
+  expect((await start()).status).toBe(200);
+  await flush();
+  expect(calls).toHaveLength(1);
+  const first = JSON.parse(String(calls[0].body));
+  const deadline = await DB.prepare('SELECT appeal_deadline_at FROM age_review_cases').first('appeal_deadline_at');
+  expect(first).toEqual({
+    key: expect.stringMatching(/^appeals:[a-f0-9]{32}$/), decision: 'Review an appeal in Relay Manager.',
+    consequence: 'Only a moderator can act in Relay Manager.', kind: 'prohibited',
+    source_url: 'https://relay.admin.divine.video/age-review', status: 'open', tier: 'today',
+    deadline, observed_at: expect.stringMatching(/Z$/),
+  });
+  await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = '2020-01-01T00:00:00.000Z'").run();
+  await flush();
+  const overdue = JSON.parse(String(calls[1].body));
+  expect(overdue).toMatchObject({ key: first.key, tier: 'interrupt_now', status: 'open' });
+  expect(overdue.observed_at > first.observed_at).toBe(true);
+  await DB.prepare('UPDATE age_review_cases SET state = ?, appeal_deadline_at = NULL, appeal_owns_pause = 0')
+    .bind(state === 'undo' ? 'open_reported' : state).run();
+  await flush();
+  const closed = JSON.parse(String(calls[2].body));
+  expect(closed).toMatchObject({ key: first.key, status: 'resolved', deadline: null, kind: 'prohibited' });
+  expect(closed.observed_at > overdue.observed_at).toBe(true);
+  await flush();
+  expect(calls).toHaveLength(3);
+});
+
+it('keeps a failed delivery for retry and never publishes while disabled', async () => {
+  await start();
+  await publishAppealDecisions({ ...settings, DB, OPS_AGENT_WRITES_ENABLED: 'false' });
+  expect(calls).toHaveLength(0);
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ enabled: true })).mockResolvedValueOnce(new Response(null, { status: 503 }));
+  await flush();
+  await DB.prepare("UPDATE age_review_appeal_queue SET retry_at = datetime('now')").run();
+  await flush();
+  expect(calls).toHaveLength(1);
+});
+
+it('a delayed ack cannot remove an undo or a new appeal', async () => {
+  await start();
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({ enabled: true })).mockImplementationOnce(async (_, init) => {
+    calls.push(init!);
+    await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = NULL, appeal_owns_pause = 0").run();
+    await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = '2099-01-01T00:00:00.000Z'").run();
+    return new Response(null, { status: 204 });
+  });
+  await flush();
+  await flush();
+  expect(calls).toHaveLength(3);
+  const [first, ...next] = calls.map(call => JSON.parse(String(call.body)));
+  expect(next).toContainEqual(expect.objectContaining({ key: first.key, status: 'resolved' }));
+  expect(next).toContainEqual(expect.objectContaining({ key: expect.not.stringMatching(first.key), status: 'open' }));
+});

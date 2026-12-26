@@ -15,6 +15,8 @@ import { banUser, clearVerifiedMinor } from '../src/keycast-client';
 import { banPubkey } from '../src/nip86';
 import { partialEnv } from '../src/test-helpers/partial-env';
 
+// The real two-switch boundary is covered in appeal-queue.d1.test.ts.
+vi.mock('../src/appeal-queue', () => ({ appealWritesEnabled: async () => true }));
 vi.mock('../src/bulk-moderate', () => ({ runBulkModeration: vi.fn() }));
 vi.mock('../src/keycast-client', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/keycast-client')>(),
