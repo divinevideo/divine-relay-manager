@@ -336,7 +336,7 @@ describe('age review agent', () => {
     const notify = vi.fn(async () => true);
     const change = (body: object) => handleUpdateAgeReviewCase(new Request('https://api.test/case', {
       method: 'PATCH', body: JSON.stringify(body),
-    }), 'a', env, {}, undefined, notify);
+    }), 'a', env, {}, undefined, async () => notify);
     let interveningStatus;
     vi.mocked(runBulkModeration).mockImplementationOnce(async () => {
       if (action === 'mark then undo') await mark();
@@ -351,6 +351,33 @@ describe('age review agent', () => {
     }));
   });
 
+  it.each(['mark', 'undo'])('checks for %s while notification credentials resolve', async action => {
+    await insert('a', 'under_13', { state: 'open_reported' });
+    if (action === 'undo') await mark();
+    vi.mocked(runBulkModeration).mockResolvedValueOnce({
+      success: true, eventsProcessed: 0, mediaProcessed: 0, mediaSkipped: 0, failures: [], notes: [],
+    });
+    const notes: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async req => {
+      const data = await (req as Request).json<{ suspension: { note: string } }>();
+      notes.push(data.suspension.note);
+      return Response.json({ dm_sent: true, suspension_message: true });
+    });
+    let during: number | undefined;
+    const change = (body: object, token: string | { get: () => Promise<string> }) => worker.fetch(
+      new Request('https://worker.test/api/age-review/cases/a', {
+        method: 'PATCH', headers: adminHeaders, body: JSON.stringify(body),
+      }), partialEnv<Parameters<typeof worker.fetch>[1]>({
+        DB, ADMIN_API_KEY: 'test-admin-key', MODERATION_ADMIN_URL: 'https://notify.test', SERVICE_API_TOKEN: token,
+      }), { waitUntil() {} } as unknown as ExecutionContext);
+    await change({ state: 'restricted_pending_support_email' }, { get: async () => {
+      during = (action === 'mark' ? await mark() : await change({ undo_appeal: true, expected_version: 4 }, 'test')).status;
+      return 'test';
+    } });
+    expect(during).toBe(200);
+    expect(notes).toEqual([expect.stringContaining(action === 'mark' ? 'received your appeal' : 'contact Divine support')]);
+  });
+
   it('puts the appeal deadline on a new internal restriction ticket', async () => {
     await insert('a', 'under_13', { state: 'open_reported' });
     await mark();
@@ -362,7 +389,7 @@ describe('age review agent', () => {
     await handleUpdateAgeReviewCase(new Request('https://api.test/case', { method: 'PATCH',
       body: JSON.stringify({ state: 'restricted_pending_support_email', expected_version: 3 }),
     }), 'a', { ...env, ZENDESK_SUBDOMAIN: 'test', ZENDESK_EMAIL: 'agent@example.com', ZENDESK_API_TOKEN: 'test',
-      ZENDESK_FIELD_AGE_REVIEW_DEADLINE: '123' }, {}, undefined, notify);
+      ZENDESK_FIELD_AGE_REVIEW_DEADLINE: '123' }, {}, undefined, async () => notify);
     expect(notify).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
       note: expect.stringContaining('received your appeal'),
     }));
@@ -374,7 +401,7 @@ describe('age review agent', () => {
     notify.mockResolvedValueOnce(false);
     const undo = await handleUpdateAgeReviewCase(new Request('https://api.test/case', { method: 'PATCH',
       body: JSON.stringify({ undo_appeal: true, expected_version: restricted.version }),
-    }), 'a', env, {}, undefined, notify);
+    }), 'a', env, {}, undefined, async () => notify);
     expect(notify).toHaveBeenLastCalledWith(restricted.pubkey, expect.objectContaining({
       note: expect.stringMatching(/contact Divine support.*UTC.*closed/),
     }));
@@ -535,7 +562,7 @@ describe('appeal deadlines', () => {
     const notify = vi.fn(async () => true);
     await handleUpdateAgeReviewCase(new Request('https://api.test/case', { method: 'PATCH',
       body: JSON.stringify({ undo_appeal: true, expected_version: 4 }),
-    }), 'a', env, {}, undefined, notify);
+    }), 'a', env, {}, undefined, async () => notify);
     expect(await row('a')).toMatchObject({ clock_paused: 1, appeal_deadline_at: null });
     expect((await row('a'))!.remaining_days_when_paused).toBeCloseTo(4, 3);
     expect(notify).not.toHaveBeenCalled();

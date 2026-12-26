@@ -590,7 +590,7 @@ export async function handleUpdateAgeReviewCase(
   moderator: string | undefined,
   // Sends the person the restriction message (age-review-notice.ts). Without one, no message is
   // sent and the response reports the notice as not attempted.
-  sendRestrictionNotice?: SendRestrictionNotice,
+  prepareRestrictionNotice?: () => Promise<SendRestrictionNotice>,
 ): Promise<Response> {
   if (!env.DB) return json({ success: false, error: 'Database not configured' }, 500, corsHeaders);
 
@@ -1146,8 +1146,9 @@ export async function handleUpdateAgeReviewCase(
   let notice: EnforcementLegStatus = 'not_attempted';
   const restarted = undoAppeal && undoRestartsResponse(existing)
     && updated?.state === existing.state && updated.deadline_at === responseDeadline && !updated.clock_paused;
-  if ((enteredRestrictedState || restarted) && sendRestrictionNotice) {
+  if ((enteredRestrictedState || restarted) && prepareRestrictionNotice) {
     try {
+      const sendRestrictionNotice = await prepareRestrictionNotice();
       // Enforcement can outlast an appeal or undo. An undo restoring the
       // deadline sends its own notice. Never follow it with the older one.
       const latest = await env.DB.prepare(`SELECT *, EXISTS (

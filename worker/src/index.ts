@@ -300,6 +300,11 @@ async function getCfAccessCredentials(env: Env): Promise<{ clientId: string; cli
   return { clientId, clientSecret };
 }
 
+type NoticeOptions = {
+  sha256?: string; eventId?: string; end?: NoticeEnd; signal?: AbortSignal; suspension?: SuspensionNotice;
+  preparedHeaders?: Record<string, string> | null;
+};
+
 // The moderation-service notify request, shared by notifyModerationService and
 // moderationNoticeOutcome. Null when no credentials are configured (nothing to send with).
 // Throws, before anything is sent, when the token resolves empty, MODERATION_ADMIN_URL is unset,
@@ -309,9 +314,9 @@ async function buildNotifyRequest(
   recipientPubkey: string,
   action: string,
   reason: string,
-  o: { sha256?: string; eventId?: string; end?: NoticeEnd; signal?: AbortSignal; suspension?: SuspensionNotice },
+  o: NoticeOptions,
 ): Promise<Request | null> {
-  const headers = await buildModerationServiceHeaders(env);
+  const headers = o.preparedHeaders === undefined ? await buildModerationServiceHeaders(env) : o.preparedHeaders;
   if (!headers) {
     console.warn('[notifyModerationService] No auth credentials configured, skipping DM');
     return null;
@@ -421,7 +426,7 @@ export async function attemptAccountNotice(
   recipientPubkey: string,
   action: string,
   reason: string,
-  o: { sha256?: string; eventId?: string; end?: NoticeEnd; signal?: AbortSignal; suspension?: SuspensionNotice } = {},
+  o: NoticeOptions = {},
 ): Promise<{ state: AccountNoticeState; action: string; error?: unknown; noteConfirmed?: boolean }> {
   const { sha256, eventId, end, signal, suspension } = o;
   let notifyRequest: Request | null;
@@ -506,10 +511,13 @@ export async function notifyAndRecord(
     // Count the send as sent only when moderation-service confirmed the suspension note: for a
     // message whose point is the note, a plain suspension notice is not the message.
     requireNote?: boolean;
+    preparedHeaders?: Record<string, string> | null;
   },
 ): Promise<boolean> {
   const startedAt = new Date().toISOString();
-  const r = await attemptAccountNotice(env, pubkey, action, reason, { end: o.end, suspension: o.suspension });
+  const r = await attemptAccountNotice(env, pubkey, action, reason, {
+    end: o.end, suspension: o.suspension, preparedHeaders: o.preparedHeaders,
+  });
   await awaitBestEffortWrite('[notifyAndRecord] message log write', MESSAGE_LOG_WRITE_TIMEOUT_MS,
     () => recordAccountNotice(env.DB, {
       pubkey, kind: r.action as AccountNoticeAction, source: o.source, state: r.state, startedAt,
@@ -1506,11 +1514,15 @@ export default {
         // legs. Keep those legs alive if the moderator disconnects mid-request.
         // Entering a restricted state sends the person the restriction message, recorded in
         // the account's message log like a moderator's suspend notice.
-        const sendRestrictionNotice: SendRestrictionNotice = (pk, suspension) =>
-          notifyAndRecord(env, pk, 'ACCOUNT_SUSPENDED', 'Account restricted for age review',
-            { suspension, source: 'moderator', requireNote: true, keepAlive: pending => ctx.waitUntil(pending) });
+        const prepareRestrictionNotice = async (): Promise<SendRestrictionNotice> => {
+          // Resolve the binding before the final case read. A mark or undo
+          // while it loads can change the message or supersede it entirely.
+          const preparedHeaders = await buildModerationServiceHeaders(env).catch(() => null);
+          return (pk, suspension) => notifyAndRecord(env, pk, 'ACCOUNT_SUSPENDED', 'Account restricted for age review',
+            { suspension, preparedHeaders, source: 'moderator', requireNote: true, keepAlive: pending => ctx.waitUntil(pending) });
+        };
         return surviveDisconnect(
-          handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator, sendRestrictionNotice), ctx);
+          handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator, prepareRestrictionNotice), ctx);
       }
       if (path === '/api/age-review/create-minor-account' && request.method === 'POST') {
         if (env.DB) await ensureSchemaOnce(env.DB);
