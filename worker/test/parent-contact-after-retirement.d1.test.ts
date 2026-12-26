@@ -44,13 +44,13 @@ async function restrictedCase(band: 'age_13_15' | 'age_16_plus_claimed', resolut
   return id;
 }
 
-function contact(caseId: string, email = 'me@example.com') {
+function contact(caseId: string, email = 'me@example.com', overrides = {}) {
   const url = `${HOST}/v1/minor-review-cases/${caseId}/parent-contact`;
   return worker.fetch(new Request(url, {
     method: 'POST',
     headers: { Authorization: signed(url, 'POST'), 'Content-Type': 'application/json' },
     body: JSON.stringify({ email }),
-  }), env() as never, ctx);
+  }), { ...env(), ...overrides } as never, ctx);
 }
 
 const row = (id: string) => DB.prepare('SELECT * FROM age_review_cases WHERE id = ?').bind(id).first<AgeReviewCase>();
@@ -74,12 +74,21 @@ describe('a 16+ claim through parent-contact on a claimed 16+ case', () => {
     expect(fetchSpy.mock.calls.some(([input]) => String(input).includes('/tickets/42'))).toBe(true);
   });
 
-  it.each([42, null])('omits the reply deadline during an appeal (ticket %s)', async ticket => {
+  it.each([
+    { ticket: 42, late: false }, { ticket: null, late: false },
+    { ticket: 42, late: true }, { ticket: null, late: true },
+  ])('omits the reply deadline during an appeal (ticket $ticket, late mark $late)', async ({ ticket, late }) => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ ticket: { id: 42 } }));
     const id = await restrictedCase('age_16_plus_claimed', 'support_review_only');
-    await DB.prepare(`UPDATE age_review_cases SET clock_paused = 1, appeal_pause_from = state,
-      zendesk_ticket_id = ?, appeal_deadline_at = datetime('now', '+2 days')`).bind(ticket).run();
-    expect((await contact(id)).status).toBe(200);
+    await DB.prepare('UPDATE age_review_cases SET zendesk_ticket_id = ?').bind(ticket).run();
+    const mark = () => DB.prepare(`UPDATE age_review_cases SET clock_paused = 1, version = version + 1,
+      appeal_deadline_at = datetime('now', '+2 days') WHERE id = ?`).bind(id).run();
+    if (!late) await mark();
+    const token = { get: async () => {
+      if (late) await mark();
+      return 'token';
+    } };
+    expect((await contact(id, 'me@example.com', { ZENDESK_API_TOKEN: token })).status).toBe(200);
     const outreach = fetchSpy.mock.calls.map(([, init]) => JSON.parse(String(init?.body ?? '{}')).ticket?.comment)
       .find(comment => comment?.public);
     expect(outreach.html_body).not.toContain('15 days');

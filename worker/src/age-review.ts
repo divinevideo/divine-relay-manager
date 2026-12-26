@@ -1765,7 +1765,7 @@ export async function handleParentContact(
   // restriction. On a miss, re-read once and re-check, like the consent and
   // parent-reply paths, so an unrelated bump does not fail the submission.
   let current: AgeReviewCase | null = activeCase;
-  let written: AgeReviewCase | null = null;
+  let written = false;
   for (let attempt = 0; attempt < 2 && current; attempt++) {
     // Closed, or in a state that cannot take the contact: nothing to retry,
     // as on the consent path. A closed case has no transitions.
@@ -1802,7 +1802,7 @@ export async function handleParentContact(
       `).bind(body.email, now.toISOString(), remainingDays, caseId, current.version).run();
     }
     if (result.meta?.changes === 1) {
-      written = current;
+      written = true;
       break;
     }
     // Only the first miss re-reads: after the second there is no attempt left.
@@ -1821,28 +1821,24 @@ export async function handleParentContact(
     return json({ success: false, error: 'Case changed during submission; retry' }, 409, corsHeaders);
   }
 
-  // Non-critical: Zendesk ticket handling
-  // If an internal ticket already exists (from moderator restriction), update it
-  // to add the parent as requester and send them the outreach email.
-  // Otherwise create a new ticket from scratch.
-  if (written.zendesk_ticket_id) {
-    try {
-      await updateTicketWithParentContact(
-        written.zendesk_ticket_id,
-        body.email,
-        written.suspected_age_band as AgeBand,
-        env,
-        written,
-      );
-    } catch (error) {
-      console.error('[age-review] Failed to update Zendesk ticket with parent contact:', error);
+  // The contact is saved. Resolve credentials before the last read so an
+  // intervening appeal changes both kinds of outreach before dispatch.
+  try {
+    const zendesk = await getZendeskClientConfig(env);
+    if (zendesk) {
+      const latest = await env.DB.prepare(`SELECT * FROM age_review_cases WHERE id = ? AND pubkey = ?
+        AND parent_contact_email = ? AND state = 'restricted_pending_support_email'
+        AND suspected_age_band = 'age_16_plus_claimed'`).bind(caseId, userPubkey, body.email).first<AgeReviewCase>();
+      if (latest?.zendesk_ticket_id) {
+        await updateTicketWithParentContact(latest.zendesk_ticket_id, body.email, latest.suspected_age_band as AgeBand,
+          env, zendesk, latest);
+      } else if (latest) {
+        await createAgeReviewTicket(caseId, body.email, latest.suspected_age_band as AgeBand,
+          latest.appeal_deadline_at ?? latest.deadline_at, env, zendesk, latest);
+      }
     }
-  } else {
-    try {
-      await createAgeReviewTicket(caseId, body.email, written.suspected_age_band as AgeBand, written.appeal_deadline_at ?? written.deadline_at, env, written);
-    } catch (error) {
-      console.error('[age-review] Failed to create Zendesk ticket:', error);
-    }
+  } catch (error) {
+    console.error('[age-review] Failed to sync parent contact to Zendesk:', error);
   }
 
   return json({ success: true }, 200, corsHeaders);
@@ -2211,7 +2207,7 @@ export async function handleParentConsent(
             submission.ticket_attempt_at = nowSeconds;
           }
           const ticketId = await createAgeReviewTicket(caseId, email, current.suspected_age_band as AgeBand,
-            current.deadline_at, env, current, undefined, reviewUrl);
+            current.deadline_at, env, zendesk, current, undefined, reviewUrl);
           if (!ticketId) throw new Error('Zendesk ticket was not linked');
           linkedTicketId = ticketId;
           await env.DB.prepare(`UPDATE age_review_parent_consent_submissions SET ticket_id = ? WHERE case_id = ?`)
@@ -2674,15 +2670,11 @@ async function createAgeReviewTicket(
   ageBand: AgeBand,
   deadlineAt: string | null,
   env: AgeReviewEnv,
+  zendesk: ZendeskClientConfig,
   identity: AgeReviewCaseIdentity & { pubkey?: string } = {},
   uploadToken?: string,
   consentReviewUrl?: string,
 ): Promise<number | null> {
-  const zendesk = await getZendeskClientConfig(env);
-  if (!zendesk) {
-    console.warn('[age-review] Missing Zendesk credentials, skipping ticket creation');
-    return null;
-  }
   if (!env.DB) return null;
 
   const subject = `Age review: account may belong to someone under 16 [${caseId}]`;
@@ -2811,11 +2803,9 @@ async function updateTicketWithParentContact(
   parentEmail: string,
   ageBand: AgeBand,
   env: AgeReviewEnv,
+  zendesk: ZendeskClientConfig,
   identity: AgeReviewCaseIdentity & { pubkey?: string; id?: string; deadline_at?: string | null } = {},
 ): Promise<void> {
-  const zendesk = await getZendeskClientConfig(env);
-  if (!zendesk) return;
-
   const outreachBody = buildParentOutreachBody(identity, env.NIP05_DOMAIN);
 
   const res = await fetch(`${zendesk.baseUrl}/tickets/${ticketId}`, {
