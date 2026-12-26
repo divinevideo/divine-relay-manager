@@ -329,3 +329,69 @@ describe('age review agent', () => {
     expect(await history()).toEqual([]);
   });
 });
+
+describe('appeal deadlines', () => {
+  it.each(['under_13', 'age_13_15', 'age_16_plus_claimed'])('%s: even a stale running clock cannot expire an appealed case', async band => {
+    await insert('a', band);
+    expect((await mark()).status).toBe(200);
+    // Simulate a writer resetting the ordinary pause. The appeal is an independent guard.
+    await DB.prepare('UPDATE age_review_cases SET clock_paused = 0').run();
+    const before = await row('a');
+    await checkAgeReviewDeadlines(env);
+    expect(await row('a')).toEqual(before);
+    expect(banUser).not.toHaveBeenCalled();
+    expect(banPubkey).not.toHaveBeenCalled();
+    expect(runBulkModeration).not.toHaveBeenCalled();
+    expect(clearVerifiedMinor).not.toHaveBeenCalled();
+  });
+
+  it('uses the appeal deadline for the queue and throttled past-due alert even when already paused', async () => {
+    const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
+    await insert('a', 'under_13', { paused: true });
+    await insert('b', 'age_13_15', { state: 'open_reported' });
+    expect((await mark()).status).toBe(200);
+    const list = async () => {
+      const res = await handleGetAgeReviewCases(new Request('https://api.test/cases?state=active'), env, {});
+      return (await res.json() as { cases: AgeReviewCase[] }).cases.map(c => c.id);
+    };
+    expect(await list()).toEqual(['b', 'a']);
+    await DB.prepare("UPDATE age_review_cases SET appeal_deadline_at = '2019-01-01T00:00:00Z' WHERE id = 'a'").run();
+    for (let i = 0; i < 2; i++) await checkAgeReviewDeadlines({ ...env, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
+    expect(await list()).toEqual(['a', 'b']);
+    expect(slack).toHaveBeenCalledTimes(1);
+    const body = String(slack.mock.calls[0][1]?.body);
+    expect(body).toContain('past deadline awaiting moderator action');
+    expect(body).toContain('appeal');
+    expect(body).toContain('2019-01-01');
+    expect(body).not.toContain(source);
+    expect(await row('a')).toMatchObject({ state: 'restricted_pending_user_response', clock_paused: 1, version: 3 });
+    expect(banPubkey).not.toHaveBeenCalled();
+    expect(banUser).not.toHaveBeenCalled();
+    expect(runBulkModeration).not.toHaveBeenCalled();
+  });
+
+  it('skips enforcement and the under-13 expiry alert if a mark lands after selection', async () => {
+    await insert('a', 'under_13');
+    const slack = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
+    let marked: number | undefined;
+    const db = new Proxy(DB, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop);
+        if (prop !== 'prepare') return typeof value === 'function' ? value.bind(target) : value;
+        return (sql: string) => sql.includes("SET state = 'denied_closed'")
+          ? { bind: (...args: unknown[]) => ({ run: async () => {
+            marked = (await mark()).status;
+            return target.prepare(sql).bind(...args).run();
+          } }) }
+          : target.prepare(sql);
+      },
+    });
+    await checkAgeReviewDeadlines({ ...env, DB: db, SLACK_WEBHOOK_URL: 'https://hooks.test/x' });
+    expect(marked).toBe(200);
+    expect(await row('a')).toMatchObject({ state: 'restricted_pending_user_response', clock_paused: 1, version: 3 });
+    expect(banPubkey).not.toHaveBeenCalled();
+    expect(banUser).not.toHaveBeenCalled();
+    expect(runBulkModeration).not.toHaveBeenCalled();
+    expect(slack).not.toHaveBeenCalled();
+  });
+});

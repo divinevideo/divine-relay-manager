@@ -171,7 +171,9 @@ export async function handleGetAgeReviewCases(
   if (conditions.length > 0) {
     query += ' WHERE ' + conditions.join(' AND ');
   }
-  query += ' ORDER BY deadline_at ASC LIMIT 500';
+  // Sort before the cap, so past-due appeals cannot hide behind undated cases.
+  query += ` ORDER BY (datetime(appeal_deadline_at) <= datetime('now')) IS TRUE DESC,
+    datetime(COALESCE(appeal_deadline_at, deadline_at)) ASC LIMIT 500`;
 
   const result = await env.DB.prepare(query).bind(...binds).all<AgeReviewCase>();
   return json({ success: true, cases: result.results }, 200, corsHeaders);
@@ -3172,6 +3174,7 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     SELECT * FROM age_review_cases
     WHERE state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')})
       AND clock_paused = 0
+      AND appeal_deadline_at IS NULL
       AND deadline_at IS NOT NULL
       AND datetime(deadline_at) < datetime('now', '+2 days')
       AND datetime(deadline_at) > datetime('now')
@@ -3184,8 +3187,8 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     if (sent) {
       for (const row of approaching.results) {
         await env.DB.prepare(
-          `UPDATE age_review_cases SET last_alerted_at = datetime('now') WHERE id = ?`
-        ).bind(row.id).run();
+          `UPDATE age_review_cases SET last_alerted_at = datetime('now') WHERE id = ? AND version = ?`
+        ).bind(row.id, row.version).run();
       }
     }
   }
@@ -3206,20 +3209,14 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     SELECT * FROM age_review_cases
     WHERE state IN (${ACCOUNT_RESTRICTED_AGE_REVIEW_STATES.map(() => '?').join(',')})
       AND clock_paused = 0
+      AND appeal_deadline_at IS NULL
       AND deadline_at IS NOT NULL
       AND datetime(deadline_at) < datetime('now')
   `).bind(...ACCOUNT_RESTRICTED_AGE_REVIEW_STATES).all<AgeReviewCase>();
 
-  // A deadline passing is not evidence of age: a 16+ account holder may have
-  // appealed through support, which does not pause the clock. So since
-  // 2026-12-16 an expired 13-15 or claimed 16+ case is not closed, banned or
-  // deleted. It moves to needs_follow_up, which keeps the account suspended
-  // (only a clear lifts it) and leaves its protection state alone, and the
-  // moderator decides through the usual deny or clear. Its deadline stays in
-  // the past, so the queue lists it first as Expired, and the needs-action
-  // alert below fires this tick. Under-13 cases keep the automatic close:
-  // Divine's published policy commits to closing an under-13 account and
-  // deleting its data within 15 days of learning the holder's age.
+  // An open appeal always wins, even if another writer reset clock_paused.
+  // Marking also bumps version, so both CAS writes below skip a case appealed
+  // after selection. Of the rest, only under-13 expires automatically.
   const autoClosing: AgeReviewCase[] = [];
   for (const row of expired.results) {
     if (row.suspected_age_band === 'under_13') {
@@ -3488,8 +3485,8 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     }
   }
 
-  if (autoClosing.length > 0 && env.SLACK_WEBHOOK_URL) {
-    await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired', autoClosing);
+  if (closedRows.length > 0 && env.SLACK_WEBHOOK_URL) {
+    await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired', closedRows);
   }
 
   // Expired but NOT auto-closable: non-terminal cases the cron deliberately does
@@ -3502,12 +3499,14 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
   const expiredNeedsAction = await env.DB.prepare(`
     SELECT * FROM age_review_cases
     WHERE state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')})
-      AND state NOT IN (${ACCOUNT_RESTRICTED_AGE_REVIEW_STATES.map(() => '?').join(',')})
-      AND clock_paused = 0
-      AND deadline_at IS NOT NULL
-      AND datetime(deadline_at) < datetime('now')
+      AND (
+        datetime(appeal_deadline_at) <= datetime('now')
+        OR (appeal_deadline_at IS NULL AND clock_paused = 0
+          AND state NOT IN (${ACCOUNT_RESTRICTED_AGE_REVIEW_STATES.map(() => '?').join(',')})
+          AND datetime(deadline_at) < datetime('now'))
+      )
       AND (last_alerted_at IS NULL OR last_alerted_at < datetime('now', '-12 hours'))
-    ORDER BY deadline_at ASC
+    ORDER BY datetime(COALESCE(appeal_deadline_at, deadline_at)) ASC
   `).bind(...TERMINAL_STATES, ...ACCOUNT_RESTRICTED_AGE_REVIEW_STATES).all<AgeReviewCase>();
 
   if (expiredNeedsAction.results.length > 0 && env.SLACK_WEBHOOK_URL) {
@@ -3515,8 +3514,8 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     if (sent) {
       for (const row of expiredNeedsAction.results) {
         await env.DB.prepare(
-          `UPDATE age_review_cases SET last_alerted_at = datetime('now') WHERE id = ?`
-        ).bind(row.id).run();
+          `UPDATE age_review_cases SET last_alerted_at = datetime('now') WHERE id = ? AND version = ?`
+        ).bind(row.id, row.version).run();
       }
     }
   }
@@ -3535,8 +3534,9 @@ async function sendSlackAlert(
       : `${emoji} ${cases.length} age review case(s) past deadline awaiting moderator action`;
 
   const lines = cases.map(c => {
-    const deadline = c.deadline_at ? new Date(c.deadline_at).toISOString().split('T')[0] : 'no deadline';
-    return `• ${c.suspected_age_band} — deadline: ${deadline} — state: ${c.state}`;
+    const due = c.appeal_deadline_at ?? c.deadline_at;
+    const deadline = due ? new Date(due).toISOString().split('T')[0] : 'no deadline';
+    return `• ${c.suspected_age_band} — ${c.appeal_deadline_at ? 'appeal ' : ''}deadline: ${deadline} — state: ${c.state}`;
   });
 
   try {
