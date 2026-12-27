@@ -143,7 +143,7 @@ Frontend (React/Vite)                  Worker (Cloudflare Workers)
 CF Pages                               CF Workers (staging + prod)
   |                                      |
   |-- CF Access (edge auth) ------------>|-- CF Access (edge auth)
-  |-- Service Token headers              |-- verifyAdminAccess() (defense-in-depth)
+  |-- Same-origin Access session         |-- verifyAdminAccess() (defense-in-depth)
   |                                      |
   |-- useThread, useAuthor, etc.         |-- handleModerate() --> relay RPC
   |   (direct relay WebSocket)           |-- syncZendeskAfterAction()
@@ -369,7 +369,7 @@ sudo mkcert -install          # one-time: trust the local CA
 
 ### One-time setup
 
-1. Copy `.env.example` to `.env.local` and set the CF Access credentials
+1. Copy `.env.example` to `.env.local`
 2. Add `VITE_ADMIN_API_KEY=osprey-local-dev-key` to `.env.local`
 3. Create `worker/.dev.vars` with:
    ```

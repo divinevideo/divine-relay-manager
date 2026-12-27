@@ -30,7 +30,7 @@ function extractJobBlock(jobName: string): string {
 // comment that introduces it.
 function extractStep(jobBlock: string, stepName: string): string {
   const lines = jobBlock.split('\n');
-  const start = lines.findIndex((line) => line.trim() === `- name: ${stepName}`);
+  const start = lines.findIndex((line) => [`- name: ${stepName}`, `name: ${stepName}`].includes(line.trim()));
   if (start === -1) throw new Error(`Step '${stepName}' not found`);
   let end = lines.length;
   for (let i = start + 1; i < lines.length; i++) {
@@ -174,14 +174,15 @@ describe('.github/workflows/deploy.yml', () => {
     expect(preflightBuildPos).toBeGreaterThan(-1);
     expect(preflightBundleCheckPos).toBeGreaterThan(preflightBuildPos);
 
-    expect(preflight).toContain('run: node scripts/check-bundle-for-shared-auth.ts dist');
+    const bundleCheckStep = extractStep(preflight, 'Verify bundle has no shared credentials');
+    expect(bundleCheckStep).toContain('run: node scripts/check-bundle-for-shared-auth.ts dist');
     for (const secretName of [
       'RELAY_ADMIN_UI_ACCESS_CLIENT_ID',
       'RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET',
       'CF_ACCESS_CLIENT_ID',
       'CF_ACCESS_CLIENT_SECRET',
     ]) {
-      expect(preflight).toContain(`${secretName}: \${{ secrets.${secretName} }}`);
+      expect(bundleCheckStep).toContain(`${secretName}: \${{ secrets.${secretName} }}`);
     }
 
     const pages = extractJobBlock('deploy-pages');
@@ -209,7 +210,8 @@ describe('.github/workflows/deploy.yml', () => {
       ['deploy-pages', 'Verify production Worker API access', 'VITE_PROD_API_URL'],
     ];
     for (const [job, stepName, envKey] of probes) {
-      const step = extractStep(extractJobBlock(job), stepName);
+      const jobBlock = extractJobBlock(job);
+      const step = extractStep(jobBlock, stepName);
       expect(step, `${job}: ${stepName}`).toContain(`API_ENV_KEY: ${envKey}`);
       expect(step, `${job}: ${stepName}`).toContain(
         'CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}',
@@ -220,6 +222,15 @@ describe('.github/workflows/deploy.yml', () => {
       expect(step, `${job}: ${stepName}`).toMatch(/run: [&*]probe-worker-api\b/);
       expect(ENV_PRODUCTION, `.env.production must define ${envKey}`).toMatch(new RegExp(`^${envKey}=https://\\S+$`, 'm'));
     }
+
+    const staging = extractJobBlock('deploy-staging');
+    expect(staging.indexOf('- name: Verify staging Worker API access')).toBeGreaterThan(
+      staging.indexOf('- name: Deploy staging Worker'),
+    );
+    const prod = extractJobBlock('deploy-production');
+    expect(prod.indexOf('- name: Verify production Worker API access')).toBeGreaterThan(
+      prod.indexOf('- name: Deploy production Worker'),
+    );
   });
 
   it('runs every Pages pre-upload check before the bundle is built and uploaded', () => {
