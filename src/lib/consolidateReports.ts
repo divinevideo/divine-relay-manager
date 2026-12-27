@@ -3,7 +3,7 @@
 
 import type { NostrEvent } from '@nostrify/nostrify';
 import { getReportCategory } from '@/lib/constants';
-import { getGroupTarget, getReportTargetIds, reportTargetKey, type ReportTarget } from '../../shared/report-target';
+import { getGroupTarget, agreedReportAuthor, reportTargetKey, type ReportTarget } from '../../shared/report-target';
 import { parseListAddress } from '../../shared/list-report';
 
 export interface ConsolidatedReport {
@@ -83,11 +83,7 @@ export function consolidateReports(reports: NostrEvent[]): ConsolidatedReport[] 
       consolidated.authorPubkey = parseListAddress(consolidated.target.value)?.pubkey;
       continue;
     }
-    const authors = consolidated.reports.map(r => getReportTargetIds(r).pubkey);
-    const uniqueAuthors = new Set(authors.filter((p): p is string => !!p).map(p => p.toLowerCase()));
-    consolidated.authorPubkey = authors.every((p): p is string => !!p) && uniqueAuthors.size === 1
-      ? [...uniqueAuthors][0]
-      : undefined;
+    consolidated.authorPubkey = agreedReportAuthor(consolidated.reports);
   }
 
   // Sort by number of reports (most reported first), then by latest report date

@@ -4,6 +4,10 @@
 import { AUTO_HIDE_ACTION, type AutoHideStateRowLike } from '../../shared/autohide';
 import { reportTargetKey, type ReportTarget } from '../../shared/report-target';
 import {
+  ageReviewDecisionTimes,
+  answeredByAgeReview,
+  isBanDecision,
+  isUnbanDecision,
   handlingByTarget,
   handlingKeyOf,
   isHumanHandling,
@@ -15,9 +19,7 @@ import {
   type HandlingRow,
   type ReportStatus,
 } from '../../shared/handling';
-import { AGE_REVIEW_DECISION_ACTIONS } from '../../shared/age-review';
-import { ageReviewCategory } from '../../shared/report-classification';
-import { UNDERAGE_REPORT_CATEGORY } from './constants';
+export { ageReviewDecisionTimes, isBanDecision } from '../../shared/handling';
 
 export interface ResolvableReport {
   target: ReportTarget;
@@ -95,29 +97,12 @@ export interface DatedReport extends ResolvableReport {
   tags?: unknown;
 }
 
-function isUnderageReport(report: DatedReport): boolean {
-  return report.tags !== undefined && ageReviewCategory({ tags: report.tags }) === UNDERAGE_REPORT_CATEGORY;
-}
-
-// An under-16 report is about the account, though it usually names a post: a
-// person's age-review decision on that account (an account report's target, or
-// a post report's author) after the report answers it. Only under-16 reports:
-// any other report on the account or its posts keeps its own handling
-// (isHumanHandling leaves these decisions out of every target's entry).
-function answeredByAgeReview(report: DatedReport, ctx: HandlingContext, time: number): boolean {
-  const account = report.target.type === 'pubkey' ? report.target.value
-    : report.target.type === 'event' ? report.authorPubkey : undefined;
-  if (!account || !isUnderageReport(report)) return false;
-  const decidedAt = ctx.ageReviewDecided?.get(account.toLowerCase());
-  return decidedAt !== undefined && decidedAt > time;
-}
-
 // Whether an age-review decision on a post's author keeps this report handled
 // whatever the post's own handling says: a Reopen of the post cannot bring it
 // back, so the pane does not offer one, as for an author ban (#432). Read apart
 // from the report's status, which its own handling may already settle.
 export function keptByAgeReview(report: DatedReport, ctx: HandlingContext): boolean {
-  return report.target.type === 'event' && answeredByAgeReview(report, ctx, reportTime(report, ctx.arrivals));
+  return report.target.type === 'event' && answeredByAgeReview(report, ctx.ageReviewDecided, reportTime(report, ctx.arrivals));
 }
 
 type AutoHideTimingRow = { target_type: string; target_id: string; action: string; at: number | null };
@@ -235,24 +220,13 @@ export interface HandledBeforeBan {
   since: number | null;
 }
 
-// The decision rows that record an account ban. UserActions, UserManagement
-// and DebugPanel log `ban_user`; `ban` is an older spelling. EventDetail and
-// Labels ban without a decision row (EventDetail logs only its `unban_user`),
-// and so do the relay call (`banpubkey`) and the moderate route's `ban_pubkey`.
-const BAN_DECISION_ACTIONS: readonly string[] = ['ban_user', 'ban'];
-const UNBAN_DECISION_ACTION = 'unban_user';
-
-export function isBanDecision(action: string): boolean {
-  return BAN_DECISION_ACTIONS.includes(action);
-}
-
 // History is newest first and undated last (shared/handling.ts), so the first
 // ban is the latest dated one, or undated only when no ban is dated. An unban
 // newer than it means the ban the relay lists now came later, by a path that
 // writes no row (see BAN_DECISION_ACTIONS), so its date is unknown.
 function latestBanAt(entry: HandlingEntry): number | null {
-  const latest = entry.history.find(h => isBanDecision(h.action) || h.action === UNBAN_DECISION_ACTION);
-  return latest && latest.action !== UNBAN_DECISION_ACTION ? latest.at : null;
+  const latest = entry.history.find(h => isBanDecision(h.action) || isUnbanDecision(h.action));
+  return latest && !isUnbanDecision(latest.action) ? latest.at : null;
 }
 
 // Spec decisions 3 and 5: a handled-before item on a banned account, or on a
@@ -311,7 +285,7 @@ export function reportHandling(report: DatedReport, ctx: HandlingContext): Handl
   if (own === 'handled') return { status: own };
   // An age-review decision on the account answers its under-16 reports, as an
   // author's ban does below (keptByAgeReview says when that holds on a post).
-  if (answeredByAgeReview(report, ctx, time)) return { status: 'handled' };
+  if (answeredByAgeReview(report, ctx.ageReviewDecided, time)) return { status: 'handled' };
   // 'handled_before' on its own comes only from an entry.
   const ownVerdict = (): HandlingVerdict => {
     if (own !== 'handled_before' || !entry) return { status: own };
@@ -404,28 +378,6 @@ export interface DatedHandling {
   logged: Set<string>;
   // ageReviewDecisionTimes.
   ageReviewDecided: Map<string, number>;
-}
-
-// When a person last decided each account's age-review case (restrict, clear or
-// deny), by the account's pubkey in lower case (reportHandling looks it up so),
-// unix seconds. Only a decision after
-// the account's latest dated reopen counts: a reopen ends what came before it,
-// as it does for every other handling. An undated row predates every dated one,
-// so an undated decision never counts and an undated reopen ends none.
-export function ageReviewDecisionTimes(rows: readonly HandlingRow[]): Map<string, number> {
-  const decided = new Map<string, number>();
-  const reopened = new Map<string, number>();
-  for (const row of rows) {
-    if (row.target_type !== 'pubkey' || row.at === null) continue;
-    const latest = row.action === REOPENED_ACTION ? reopened
-      : AGE_REVIEW_DECISION_ACTIONS.includes(row.action) ? decided : null;
-    const pubkey = row.target_id.toLowerCase();
-    if (latest) latest.set(pubkey, Math.max(latest.get(pubkey) ?? -Infinity, row.at));
-  }
-  for (const [pubkey, at] of decided) {
-    if (at <= (reopened.get(pubkey) ?? -Infinity)) decided.delete(pubkey);
-  }
-  return decided;
 }
 
 export function datedHandling(

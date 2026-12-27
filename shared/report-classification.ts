@@ -3,11 +3,16 @@
 
 import { getReportTag } from './report-target';
 
+// The exact report category that opens an age-review case (ReportWatcher gates
+// on this same literal). Distinct from HIGH_PRIORITY_CATEGORIES: CSAM /
+// child-safety are a separate, non-reversible path, not age review.
+export const UNDERAGE_REPORT_CATEGORY = 'NS-underageUser';
+
 // Categories where media should be hidden by default for moderator safety.
 export const HIGH_PRIORITY_CATEGORIES: readonly string[] = [
   'sexual_minors', 'csam', 'NS-csam',
   'nonconsensual_sexual_content', 'terrorism_extremism', 'credible_threats',
-  'NS-underageUser', 'NS-childSafety',
+  UNDERAGE_REPORT_CATEGORY, 'NS-childSafety',
 ];
 
 // Sorted between the high-priority categories and the rest in the queue.
@@ -84,7 +89,7 @@ function isCsamValue(value: unknown): boolean {
 // the earliest in that order within a tier. So no label or type a reporter
 // adds can outrank a higher-tier one, and a report never reads lower than any
 // value it carries.
-function categoryOf(tags: string[][]): string {
+function eligibleCategories(tags: string[][]): string[] {
   const candidates = [
     tags.find(t => t[0] === 'report')?.[1],
     ...tags.filter(t => t[0] === 'l' && t[2] === NOS_NAMESPACE).map(t => t[1]),
@@ -95,8 +100,20 @@ function categoryOf(tags: string[][]): string {
     .map(t => t?.[2])
     .filter(isReportType);
 
+  return [...candidates, ...types];
+}
+
+// A hold response only answers the sensitive signal. Retain other urgent
+// reasons from the same eligible tags the queue uses to select its label.
+export function hasPriorityReason(event: { tags?: unknown }, excludeSensitive: boolean, excludeAge = false): boolean {
+  return eligibleCategories(tagList(event)).some(reason =>
+    HIGH_PRIORITY_CATEGORIES.includes(reason) && !(excludeSensitive && isCsamValue(reason))
+    && !(excludeAge && reason === UNDERAGE_REPORT_CATEGORY));
+}
+
+function categoryOf(tags: string[][]): string {
   let pick: string | undefined;
-  for (const c of [...candidates, ...types]) {
+  for (const c of eligibleCategories(tags)) {
     if (pick === undefined || tierOf(c) < tierOf(pick)) pick = c;
   }
   return pick ?? 'other';
