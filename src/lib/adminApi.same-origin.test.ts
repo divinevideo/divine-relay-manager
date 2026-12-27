@@ -25,13 +25,19 @@ describe('getApiHeaders', () => {
     expect(getApiHeaders(`${SAME_ORIGIN}/staging-api`, '')).toEqual({});
   });
 
-  it('still sends them to another origin', () => {
+  it('never sends CF Access service-token headers even cross-origin, while keeping X-Admin-Key in dev', () => {
     stubCredentials();
     expect(getApiHeaders(CROSS_ORIGIN)).toEqual({
       'Content-Type': 'application/json',
-      'CF-Access-Client-Id': 'client-id.access',
-      'CF-Access-Client-Secret': 'client-secret',
       'X-Admin-Key': 'admin-key',
+    });
+  });
+
+  it('sends no X-Admin-Key in production builds even if VITE_ADMIN_API_KEY is set', () => {
+    stubCredentials();
+    vi.stubEnv('DEV', false);
+    expect(getApiHeaders(CROSS_ORIGIN)).toEqual({
+      'Content-Type': 'application/json',
     });
   });
 });
