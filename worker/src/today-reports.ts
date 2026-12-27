@@ -5,9 +5,10 @@ import { AGE_REVIEW_DECISION_ACTIONS } from '../../shared/age-review';
 import { AUTO_HIDE_ACTION, AUTO_HIDE_STATE_ACTIONS, pendingReviewTargetKeys } from '../../shared/autohide';
 import {
   ageReviewDecisionTimes, answeredByAgeReview, handlingByTarget, handlingKeyOf, isBanDecision, isHumanHandling,
-  reportStatus, REOPENED_ACTION, UNBAN_DECISION_ACTION,
+  isUnbanDecision, reportStatus, REOPENED_ACTION,
   versionedHandling, versionPairsOf, VERSION_DECISIONS_COUNT_BEFORE, type HandlingRow,
 } from '../../shared/handling';
+import { parseListAddress } from '../../shared/list-report';
 import { agreedReportAuthor, getGroupTarget, getVersionKey, isStringTag, reportTargetKey } from '../../shared/report-target';
 import { ageReviewCategory, classifyReport, hasPriorityReason, UNDERAGE_REPORT_CATEGORY } from '../../shared/report-classification';
 
@@ -45,17 +46,24 @@ function parseReport(row: Indexed) {
 
 type Parsed = ReturnType<typeof parseReport>;
 
-function postAuthors(events: Parsed[]) {
+function targetAuthors(events: Parsed[]) {
   const groups = new Map<string, Parsed[]>();
+  const authors = new Map<string, string>();
   for (const event of events) {
     const target = getGroupTarget(event);
-    if (target?.type !== 'event') continue;
+    if (!target) continue;
     const key = reportTargetKey(target);
+    // A list address names its author outright, matching consolidateReports.
+    if (target.type === 'address') {
+      const author = parseListAddress(target.value)?.pubkey;
+      if (author) authors.set(key, author);
+      continue;
+    }
+    if (target.type !== 'event') continue;
     const group = groups.get(key);
     if (group) group.push(event);
     else groups.set(key, [event]);
   }
-  const authors = new Map<string, string>();
   for (const [key, group] of groups) {
     const author = agreedReportAuthor(group);
     if (author) authors.set(key, author);
@@ -66,11 +74,12 @@ function postAuthors(events: Parsed[]) {
 function summarize(events: Parsed[], decisions: Decision[], authors: Map<string, string>): Inventory {
   const ageDecisions = ageReviewDecisionTimes(decisions);
   // The snapshot has no live ban list. Only a dated human ban can answer a
-  // post via its author. A later unban or reopen cancels it. Other account
-  // actions (including suspensions) cannot answer reports against a post.
+  // post or list via its author. A later unban, allow_user, or reopen cancels
+  // it. Other account actions (including suspensions) cannot answer reports
+  // against a post or list.
   const bans = handlingByTarget(decisions.flatMap(row => {
     if (row.target_type !== 'pubkey') return [];
-    if (row.action === REOPENED_ACTION || row.action === UNBAN_DECISION_ACTION) {
+    if (row.action === REOPENED_ACTION || isUnbanDecision(row.action)) {
       return [{ ...row, action: REOPENED_ACTION }];
     }
     return row.at !== null && isBanDecision(row.action) && isHumanHandling(row) ? [row] : [];
@@ -150,7 +159,8 @@ async function relevantDecisions(
     if (target) {
       const key = reportTargetKey(target);
       targets.set(key, [target.type, target.value]);
-      const account = target.type === 'pubkey' ? target.value : authors.get(key);
+      const account = target.type === 'pubkey' ? target.value
+        : target.type === 'event' ? authors.get(key) : undefined;
       if (account && ageReviewCategory(event) === UNDERAGE_REPORT_CATEGORY) ageAccounts.add(account.toLowerCase());
     }
     const version = getVersionKey(event);
@@ -248,7 +258,7 @@ export async function readTodayReports(env: { DB?: D1Database }, nowMs: number):
     const events = (reports.results as Indexed[]).map(parseReport);
     const through = (watermark.results[0] as { through_id: number }).through_id;
     if (!Number.isSafeInteger(through)) return UNKNOWN;
-    const authors = postAuthors(events);
+    const authors = targetAuthors(events);
     const decisions = await relevantDecisions(db, events, through, holds.results as Decision[], authors);
     if (!decisions) return UNKNOWN;
     const inventory = summarize(events, decisions, authors);

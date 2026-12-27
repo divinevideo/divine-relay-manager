@@ -71,9 +71,16 @@ export function isHumanHandling(row: { action: string; moderator_pubkey?: string
 // and so do the relay call (`banpubkey`) and the moderate route's `ban_pubkey`.
 const BAN_DECISION_ACTIONS: readonly string[] = ['ban_user', 'ban'];
 export const UNBAN_DECISION_ACTION = 'unban_user';
+// UserActions, EventDetail and DebugPanel log `unban_user`; UserManagement's
+// Allow action calls `unbanpubkey` and logs `allow_user`.
+const UNBAN_DECISION_ACTIONS: readonly string[] = [UNBAN_DECISION_ACTION, 'allow_user'];
 
 export function isBanDecision(action: string): boolean {
   return BAN_DECISION_ACTIONS.includes(action);
+}
+
+export function isUnbanDecision(action: string): boolean {
+  return UNBAN_DECISION_ACTIONS.includes(action);
 }
 
 // When a person last decided each account's age-review case (restrict, clear or

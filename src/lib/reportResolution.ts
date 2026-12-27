@@ -7,7 +7,7 @@ import {
   ageReviewDecisionTimes,
   answeredByAgeReview,
   isBanDecision,
-  UNBAN_DECISION_ACTION,
+  isUnbanDecision,
   handlingByTarget,
   handlingKeyOf,
   isHumanHandling,
@@ -225,8 +225,8 @@ export interface HandledBeforeBan {
 // newer than it means the ban the relay lists now came later, by a path that
 // writes no row (see BAN_DECISION_ACTIONS), so its date is unknown.
 function latestBanAt(entry: HandlingEntry): number | null {
-  const latest = entry.history.find(h => isBanDecision(h.action) || h.action === UNBAN_DECISION_ACTION);
-  return latest && latest.action !== UNBAN_DECISION_ACTION ? latest.at : null;
+  const latest = entry.history.find(h => isBanDecision(h.action) || isUnbanDecision(h.action));
+  return latest && !isUnbanDecision(latest.action) ? latest.at : null;
 }
 
 // Spec decisions 3 and 5: a handled-before item on a banned account, or on a

@@ -285,6 +285,28 @@ describe('Today indexed report candidates', () => {
     expect((await read()).reports).toEqual(empty);
   });
 
+  it('cancels an author ban on allow_user and applies dated author bans to list reports', async () => {
+    const address = '30005:' + B + ':curated';
+    await indexReports(DB, [
+      report(1, [['e', A, 'credible_threats'], ['p', B]], 80),
+      report(2, [['a', address], ['e', C], ['report', 'credible_threats']], 70),
+    ], 'live', NOW);
+    expect(await readTodayReports({ DB }, NOW * 1000)).toMatchObject({
+      metrics: { reports: metric(2, 80), urgent: metric(2, 80) },
+      page: { urgent: 2, sensitive: 0 },
+    });
+    await action(B, 'pubkey', 'ban_user', 50);
+    expect(await readTodayReports({ DB }, NOW * 1000)).toMatchObject({
+      metrics: { reports: empty, urgent: empty },
+      page: { urgent: 0, sensitive: 0 },
+    });
+    await action(B, 'pubkey', 'allow_user', 40);
+    expect(await readTodayReports({ DB }, NOW * 1000)).toMatchObject({
+      metrics: { reports: metric(2, 80), urgent: metric(2, 80) },
+      page: { urgent: 2, sensitive: 0 },
+    });
+  });
+
   it('refuses corrupt data and keeps new reports visible past 25,000 historical decisions', async () => {
     await indexReports(DB, [report(1, [['e', A]], 100)], 'live', NOW);
     await DB.exec("UPDATE report_index SET event_json = '{}'");
