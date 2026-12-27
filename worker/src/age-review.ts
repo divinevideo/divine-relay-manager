@@ -879,14 +879,7 @@ export async function handleUpdateAgeReviewCase(
     !updated?.zendesk_ticket_id
   ) {
     try {
-      const zendeskTicketId = await createAgeReviewInternalTicket(
-        caseId,
-        existing.pubkey,
-        (updated?.suspected_age_band ?? existing.suspected_age_band) as AgeBand,
-        (updated ?? existing).appeal_deadline_at ?? (updated ?? existing).deadline_at,
-        env,
-        updated ?? existing,
-      );
+      const zendeskTicketId = await createAgeReviewInternalTicket(caseId, env);
       if (updated && zendeskTicketId) {
         updated = { ...updated, zendesk_ticket_id: zendeskTicketId };
       }
@@ -2859,14 +2852,7 @@ function buildDeadlineCustomField(
   };
 }
 
-async function createAgeReviewInternalTicket(
-  caseId: string,
-  pubkey: string,
-  ageBand: AgeBand,
-  deadlineAt: string | null,
-  env: AgeReviewEnv,
-  identity: AgeReviewCaseIdentity = {},
-): Promise<number | null> {
+async function createAgeReviewInternalTicket(caseId: string, env: AgeReviewEnv): Promise<number | null> {
   const zendesk = await getZendeskClientConfig(env);
   if (!zendesk) {
     console.warn('[age-review] Missing Zendesk credentials, skipping internal ticket creation');
@@ -2874,6 +2860,11 @@ async function createAgeReviewInternalTicket(
   }
   if (!env.DB) return null;
 
+  // An appeal can open or end while credentials are being resolved.
+  const identity = await env.DB.prepare('SELECT * FROM age_review_cases WHERE id = ?').bind(caseId).first<AgeReviewCase>();
+  if (!identity || identity.zendesk_ticket_id || !isAccountRestrictedAgeReviewState(identity.state)) return null;
+  const { pubkey, suspected_age_band: ageBand } = identity;
+  const deadlineAt = identity.appeal_deadline_at ?? identity.deadline_at;
   const subject = `Age review: ${BAND_DISPLAY[ageBand]} account restricted [${caseId}]`;
   // Agent-only. The identity block leads so the first thing a moderator sees is
   // which account this is and a link that opens the case; the pubkey alone told

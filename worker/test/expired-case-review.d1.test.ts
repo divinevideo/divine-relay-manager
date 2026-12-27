@@ -378,6 +378,30 @@ describe('age review agent', () => {
     expect(notes).toEqual([expect.stringContaining(action === 'mark' ? 'received your appeal' : 'contact Divine support')]);
   });
 
+  it.each(['mark', 'undo'])('uses the current deadline after %s during internal ticket setup', async action => {
+    await insert('a', 'under_13', { state: 'open_reported' });
+    if (action === 'undo') await mark();
+    vi.mocked(runBulkModeration).mockResolvedValueOnce({
+      success: true, eventsProcessed: 0, mediaProcessed: 0, mediaSkipped: 0, failures: [], notes: [],
+    });
+    const send = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ticket: { id: 42 } }));
+    const token = { get: async () => {
+      if (action === 'mark') await mark();
+      else await patch('a', { undo_appeal: true, expected_version: 4 });
+      return 'test';
+    } };
+    await handleUpdateAgeReviewCase(new Request('https://api.test/case', { method: 'PATCH',
+      body: JSON.stringify({ state: 'restricted_pending_support_email' }),
+    }), 'a', { ...env, ZENDESK_SUBDOMAIN: 'test', ZENDESK_EMAIL: 'agent@example.test', ZENDESK_API_TOKEN: token,
+      ZENDESK_FIELD_AGE_REVIEW_DEADLINE: '123' }, {}, undefined);
+    const current = (await row('a'))!;
+    expect(!!current.appeal_deadline_at).toBe(action === 'mark');
+    const due = (current.appeal_deadline_at ?? current.deadline_at)!.split('T')[0];
+    const ticket = JSON.parse(String(send.mock.calls[0][1]?.body)).ticket;
+    expect(ticket.comment.body).toContain((action === 'mark' ? 'Appeal deadline ' : 'Deadline ') + due);
+    expect(ticket.custom_fields).toContainEqual({ id: 123, value: due });
+  });
+
   it('puts the appeal deadline on a new internal restriction ticket', async () => {
     await insert('a', 'under_13', { state: 'open_reported' });
     await mark();

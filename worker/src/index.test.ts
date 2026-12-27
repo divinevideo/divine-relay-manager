@@ -113,10 +113,11 @@ describe('age-review update lifetime', () => {
       MODERATION_API: { fetch: notify },
     } as never, { waitUntil: vi.fn() } as unknown as ExecutionContext);
 
-    const send = update.mock.calls[0][5];
-    expect(send).toBeTypeOf('function');
+    const prepare = update.mock.calls[0][5];
+    expect(prepare).toBeTypeOf('function');
+    const send = await prepare!();
     const suspension = { reason: 'other' as const, note: 'We got a report that you may be under 16.' };
-    expect(await send!('a'.repeat(64), suspension)).toBe(true);
+    expect(await send('a'.repeat(64), suspension)).toBe(true);
     const req = notify.mock.calls[0][0];
     expect(req.url).toBe('https://moderation-api.divine.video/api/v1/notify');
     expect(await req.json()).toEqual({
