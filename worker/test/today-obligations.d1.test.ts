@@ -2,6 +2,8 @@ import { Miniflare } from 'miniflare';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ensureBulkJobsTable } from '../src/bulk-moderate';
 import { ensureSchema } from '../src/db';
+import { collectToday } from '../src/today';
+import { listTodayAlerts } from '../src/today-alerts';
 import { readFollowUps, readObligations } from '../src/today-obligations';
 import { ensureZendeskTable } from '../src/zendesk-sync';
 
@@ -36,6 +38,30 @@ describe('Today follow-up inventory', () => {
     expect(await partial.prepare("SELECT count(*) FROM sqlite_master WHERE name='bulk_jobs'").first('count(*)')).toBe(0);
   });
 
+  it('keeps an age alert open when an appeal pauses an already due response', async () => {
+    // collectToday rejects stale scheduler passes, so date this case relative to the actual tick.
+    const tick = Date.now();
+    const at = new Date(tick).toISOString();
+    const deadline = new Date(tick + 3600000).toISOString();
+    await db.prepare(`INSERT INTO age_review_cases (id, pubkey, state, clock_paused, deadline_at, created_at)
+      VALUES ('appeal','appeal','restricted_pending_user_response',0,?,?)`).bind(deadline, at).run();
+    const due = async (time: number) => {
+      await collectToday({ DB: db }, null, time, time);
+      return (await listTodayAlerts(db)).find(alert => alert.signal === 'ageDue');
+    };
+    try {
+      const initial = await due(tick);
+      expect(initial?.count).toBe(1);
+      await db.prepare(`UPDATE age_review_cases SET clock_paused=1, clock_paused_at=?,
+        remaining_days_when_paused=1, appeal_deadline_at=? WHERE id='appeal'`).bind(at, deadline).run();
+      expect(await due(tick + 1)).toMatchObject({ count: 1, id: initial!.id });
+      await db.prepare("UPDATE age_review_cases SET appeal_deadline_at=NULL WHERE id='appeal'").run();
+      expect(await due(tick + 2)).toBeUndefined();
+    } finally {
+      await db.prepare("DELETE FROM age_review_cases WHERE id='appeal'").run();
+    }
+  });
+
   it('distinguishes active cases from unpaused deadlines through 48 hours, including overdue follow-up', async () => {
     await db.prepare(`INSERT INTO age_review_cases (id, pubkey, state, clock_paused, deadline_at, created_at) VALUES
       ('a','a','cleared',0,'2026-06-01','2026-05-01'),
@@ -48,6 +74,19 @@ describe('Today follow-up inventory', () => {
     const { ageReview, ageDue } = await readObligations(db, now);
     expect(ageReview).toEqual({ count: 5, oldestAt: Date.parse('2026-06-29T00:00:00Z') });
     expect(ageDue).toEqual({ count: 2, oldestAt: Date.parse('2026-07-07T16:00:00.123Z') });
+  });
+
+  it('counts moderator appeal deadlines even when the response clock is paused', async () => {
+    const before = (await readObligations(db, now)).ageDue!;
+    await db.prepare(`INSERT INTO age_review_cases
+      (id, pubkey, state, clock_paused, deadline_at, clock_paused_at, remaining_days_when_paused, appeal_deadline_at, created_at) VALUES
+      ('pa','pa','restricted_pending_user_response',1,'2026-07-12','2026-07-02',10,'2026-07-06 03:00:00','2026-07-01'),
+      ('pb','pb','restricted_pending_user_response',1,'2026-07-12','2026-07-02',10,'2026-07-10T12:00:00Z','2026-07-01'),
+      ('pc','pc','needs_follow_up',0,'2026-07-03',NULL,NULL,'2026-07-10T12:00:01Z','2026-07-01'),
+      ('pd','pd','cleared',0,NULL,NULL,NULL,'2026-07-03','2026-07-01')`).run();
+    expect((await readObligations(db, now)).ageDue).toEqual({
+      count: before.count + 2, oldestAt: Date.parse('2026-07-06T03:00:00Z'),
+    });
   });
 
   it('flags unknown restricted clocks alongside known deadlines without inventing a due time', async () => {

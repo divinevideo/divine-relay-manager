@@ -71,6 +71,73 @@ describe('Today indexed report candidates', () => {
     });
   });
 
+  it('closes a priority post only for a later dated author ban that still stands', async () => {
+    await indexReports(DB, [
+      report(1, [['e', A, 'credible_threats'], ['p', B.toUpperCase()]], 90),
+      report(2, [['e', A], ['p', B]], 80),
+    ], 'live', NOW);
+    const inventory = () => readTodayReports({ DB }, NOW * 1000);
+    await action(B, 'pubkey', 'suspend_user', 70);
+    expect((await inventory()).page?.urgent).toBe(1);
+    await action(B, 'pubkey', 'ban_user', 60);
+    expect(await inventory()).toMatchObject({ page: { urgent: 0 }, metrics: { reports: empty, urgent: empty } });
+    await action(B, 'pubkey', 'unban_user', 50);
+    expect((await inventory()).page?.urgent).toBe(1);
+    await action(B, 'pubkey', 'ban', 40);
+    expect((await inventory()).page?.urgent).toBe(0);
+    await action(B, 'pubkey', 'reopened', 30);
+    expect((await inventory()).page?.urgent).toBe(1);
+    await action(B, 'pubkey', 'ban_user', 20);
+    await DB.prepare('INSERT INTO report_arrivals(report_id,first_seen_at) VALUES (?,?)')
+      .bind(report(1, [], 0).id, NOW - 20).run();
+    expect((await inventory()).metrics).toMatchObject({ urgent: metric(1, 20), later: metric(1, 20) });
+  });
+
+  it('requires a consistent post author and ignores automated or unrelated account actions', async () => {
+    await indexReports(DB, [
+      report(1, [['e', A, 'credible_threats'], ['p', B]], 90),
+      report(2, [['e', A], ['p', C]], 80),
+      report(3, [['e', B, 'NS-underageUser'], ['p', B]], 70),
+      report(4, [['e', B]], 60),
+      report(5, [['e', C, 'credible_threats'], ['p', C]], 50),
+    ], 'live', NOW);
+    await action(B, 'pubkey', 'ban_user', 30);
+    await action(B, 'pubkey', 'age_review_cleared', 20);
+    await action(C, 'pubkey', 'dismissed', 10);
+    await action(C, 'pubkey', 'ban_user', 9);
+    await DB.prepare("UPDATE moderation_decisions SET moderator_pubkey = 'auto' WHERE target_id = ? AND action = 'ban_user'").bind(C).run();
+    expect((await read()).urgent).toEqual(metric(3, 90));
+  });
+
+  it.each(['age_review_restricted', 'age_review_cleared', 'age_review_denied'])(
+    'uses %s for earlier underage reports only, respecting receipt time and reopen', async decision => {
+      await indexReports(DB, [
+        report(1, [['e', A], ['p', B], ['l', 'NS-underageUser', 'social.nos.ontology']], 100),
+        report(2, [['p', B], ['report', 'NS-underageUser']], 90),
+        report(3, [['e', C], ['p', B], ['report', 'csam']], 80),
+      ], 'live', NOW);
+      await action(B, 'pubkey', decision, 70);
+      expect(await readTodayReports({ DB }, NOW * 1000)).toMatchObject({
+        metrics: { urgent: metric(1, 80), reports: metric(1, 80), sensitive: metric(1, 80) },
+        page: { urgent: 1, sensitive: 1 },
+      });
+      await DB.prepare('INSERT INTO report_arrivals(report_id,first_seen_at) VALUES (?,?)')
+        .bind(report(1, [], 0).id, NOW - 70).run();
+      expect((await read()).urgent?.count).toBe(2);
+      await action(B.toUpperCase(), 'pubkey', 'reopened', 60);
+      expect((await read()).urgent?.count).toBe(3);
+    });
+
+  it('keeps mixed sensitive and independent priority reasons after a post age decision', async () => {
+    await indexReports(DB, [
+      report(1, [['e', A], ['p', B], ['report', 'NS-underageUser']], 90, 'Reason: csam'),
+      report(2, [['e', C, 'credible_threats'], ['p', B], ['report', 'NS-underageUser']], 80),
+      report(3, [['e', B], ['p', B], ['report', 'NS-underageUser']], 70),
+    ], 'live', NOW);
+    await action(B.toUpperCase(), 'pubkey', 'age_review_denied', 60);
+    expect(await readTodayReports({ DB }, NOW * 1000)).toMatchObject({ page: { urgent: 2, sensitive: 1 } });
+  });
+
   it('keeps pending holds without a report, respects same-second state ordering, restores and reopens', async () => {
     await indexReports(DB, [report(1, [['e', A], ['report', 'csam']], 100)], 'live', NOW);
     await action(A, 'event', 'auto_hidden', 60);

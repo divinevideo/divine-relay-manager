@@ -93,6 +93,18 @@ export function getReportTargetIds(event: { tags: string[][] }): { eventId?: str
   };
 }
 
+// Cross-resolution hides the whole post group. A missing or conflicting
+// author on even one report keeps that group in front of a moderator.
+export function agreedReportAuthor(reports: readonly { tags: string[][] }[]): string | undefined {
+  let author: string | undefined;
+  for (const report of reports) {
+    const pubkey = getReportTargetIds(report).pubkey?.toLowerCase();
+    if (!pubkey || (author && author !== pubkey)) return undefined;
+    author = pubkey;
+  }
+  return author;
+}
+
 // No case normalization: the client's keys are built the same way, and the two
 // halves must agree about which key a target has. getReportTarget has already
 // lowercased a report's hex id. A stored record (a decision, label, ban or

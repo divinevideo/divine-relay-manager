@@ -1,13 +1,15 @@
 // ABOUTME: A read-only snapshot of indexed report candidates for the five-minute Today check.
 // ABOUTME: No relay, label, ban or media requests. Only counts and oldest timestamps leave this module.
 
+import { AGE_REVIEW_DECISION_ACTIONS } from '../../shared/age-review';
 import { AUTO_HIDE_ACTION, AUTO_HIDE_STATE_ACTIONS, pendingReviewTargetKeys } from '../../shared/autohide';
 import {
-  handlingByTarget, handlingKeyOf, reportStatus, REOPENED_ACTION,
+  ageReviewDecisionTimes, answeredByAgeReview, handlingByTarget, handlingKeyOf, isBanDecision, isHumanHandling,
+  reportStatus, REOPENED_ACTION, UNBAN_DECISION_ACTION,
   versionedHandling, versionPairsOf, VERSION_DECISIONS_COUNT_BEFORE, type HandlingRow,
 } from '../../shared/handling';
-import { getGroupTarget, getVersionKey, isStringTag, reportTargetKey } from '../../shared/report-target';
-import { classifyReport, hasPriorityReason } from '../../shared/report-classification';
+import { agreedReportAuthor, getGroupTarget, getVersionKey, isStringTag, reportTargetKey } from '../../shared/report-target';
+import { ageReviewCategory, classifyReport, hasPriorityReason, UNDERAGE_REPORT_CATEGORY } from '../../shared/report-classification';
 
 type Metric = { count: number; oldestAt: number | null };
 type ReportMetrics = Record<'reports' | 'sensitive' | 'urgent' | 'later', Metric | null>;
@@ -43,7 +45,36 @@ function parseReport(row: Indexed) {
 
 type Parsed = ReturnType<typeof parseReport>;
 
-function summarize(events: Parsed[], decisions: Decision[]): Inventory {
+function postAuthors(events: Parsed[]) {
+  const groups = new Map<string, Parsed[]>();
+  for (const event of events) {
+    const target = getGroupTarget(event);
+    if (target?.type !== 'event') continue;
+    const key = reportTargetKey(target);
+    const group = groups.get(key);
+    if (group) group.push(event);
+    else groups.set(key, [event]);
+  }
+  const authors = new Map<string, string>();
+  for (const [key, group] of groups) {
+    const author = agreedReportAuthor(group);
+    if (author) authors.set(key, author);
+  }
+  return authors;
+}
+
+function summarize(events: Parsed[], decisions: Decision[], authors: Map<string, string>): Inventory {
+  const ageDecisions = ageReviewDecisionTimes(decisions);
+  // The snapshot has no live ban list. Only a dated human ban can answer a
+  // post via its author. A later unban or reopen cancels it. Other account
+  // actions (including suspensions) cannot answer reports against a post.
+  const bans = handlingByTarget(decisions.flatMap(row => {
+    if (row.target_type !== 'pubkey') return [];
+    if (row.action === REOPENED_ACTION || row.action === UNBAN_DECISION_ACTION) {
+      return [{ ...row, action: REOPENED_ACTION }];
+    }
+    return row.at !== null && isBanDecision(row.action) && isHumanHandling(row) ? [row] : [];
+  }), []);
   const handling = handlingByTarget(decisions, []);
   for (const [key, entry] of versionedHandling(decisions, [], versionPairsOf(events))) handling.set(key, entry);
 
@@ -74,17 +105,25 @@ function summarize(events: Parsed[], decisions: Decision[]): Inventory {
     const target = getGroupTarget(event);
     // Keep an unkeyed report visible as its own item, as the Reports feed does.
     const key = target ? reportTargetKey(target) : 'report:' + event.id;
-    const standing = reportStatus(event.at, handling.get(handlingKeyOf(event) ?? ''));
+    const authorPubkey = authors.get(key);
+    let standing = reportStatus(event.at, handling.get(handlingKeyOf(event) ?? ''));
+    if (standing !== 'handled' && authorPubkey) {
+      const ban = bans.get('pubkey:' + authorPubkey);
+      if (ban) standing = reportStatus(event.at, ban);
+    }
+    const { csamSignal } = classifyReport(event);
+    const ageAnswered = !!target && answeredByAgeReview({ target, authorPubkey, tags: event.tags }, ageDecisions, event.at);
+    // Age decisions never answer a separate priority reason or sensitive signal.
+    const priority = hasPriorityReason(event, csamSignal, ageAnswered);
+    if (ageAnswered && !csamSignal && !priority) standing = 'handled';
     if (standing === 'handled' && !pending.has(key)) continue;
     include(reports, key, event.at);
     if (standing === 'handled_before') include(later, key, event.at);
     if (standing === 'handled') continue;
-    const { csamSignal } = classifyReport(event);
     const unanswered = csamSignal && reportStatus(event.at, answers.get(key)) !== 'handled';
     if (unanswered) include(sensitive, key, event.at);
     // A hold response answers that sensitive signal only. Independent
     // priority categories still require their own handling in Reports.
-    const priority = hasPriorityReason(event, csamSignal);
     if (unanswered || priority) include(urgent, key, event.at);
   }
   // A report without a target has no handling path. Keep it in the
@@ -100,11 +139,20 @@ function summarize(events: Parsed[], decisions: Decision[]): Inventory {
 // Only read history for the targets in this snapshot. A list may also
 // inherit a decision on its reported version. Derive keys from the reports
 // themselves because older index rows can have obsolete target columns.
-async function relevantDecisions(db: D1Database, events: Parsed[], through: number, holds: Decision[]) {
+async function relevantDecisions(
+  db: D1Database, events: Parsed[], through: number, holds: Decision[], authors: Map<string, string>,
+) {
   const targets = new Map<string, [string, string]>();
+  const ageAccounts = new Set<string>();
+  for (const author of authors.values()) targets.set('pubkey:' + author, ['pubkey', author]);
   for (const event of events) {
     const target = getGroupTarget(event);
-    if (target) targets.set(reportTargetKey(target), [target.type, target.value]);
+    if (target) {
+      const key = reportTargetKey(target);
+      targets.set(key, [target.type, target.value]);
+      const account = target.type === 'pubkey' ? target.value : authors.get(key);
+      if (account && ageReviewCategory(event) === UNDERAGE_REPORT_CATEGORY) ageAccounts.add(account.toLowerCase());
+    }
     const version = getVersionKey(event);
     if (version) targets.set(version, ['event', version.slice('event:'.length)]);
   }
@@ -130,6 +178,21 @@ async function relevantDecisions(db: D1Database, events: Parsed[], through: numb
       .bind(VERSION_DECISIONS_COUNT_BEFORE, JSON.stringify(keys.slice(start, start + 500)), through,
         MAX_DECISIONS - rows.length + 1).all<Decision>();
     rows.push(...page.results);
+    if (rows.length > MAX_DECISIONS) return null;
+  }
+  // Age review also recognizes legacy mixed-case decisions and reopens.
+  // Read only those actions once, using the same high-water mark. Keep the
+  // original spelling so this cannot broaden ordinary handling or bans.
+  if (ageAccounts.size) {
+    const actions = [...AGE_REVIEW_DECISION_ACTIONS, REOPENED_ACTION];
+    const legacy = await db.prepare(`SELECT MAX(id) AS id, target_type, target_id, action, MAX(unixepoch(created_at)) AS at
+      FROM moderation_decisions
+      WHERE target_type = 'pubkey' AND action IN (${actions.map(() => '?').join(',')})
+        AND id <= ? AND target_id <> lower(target_id)
+        AND lower(target_id) IN (SELECT value FROM json_each(?))
+      GROUP BY target_id, action LIMIT ?`)
+      .bind(...actions, through, JSON.stringify([...ageAccounts]), MAX_DECISIONS - rows.length + 1).all<Decision>();
+    rows.push(...legacy.results);
     if (rows.length > MAX_DECISIONS) return null;
   }
   return rows;
@@ -185,9 +248,10 @@ export async function readTodayReports(env: { DB?: D1Database }, nowMs: number):
     const events = (reports.results as Indexed[]).map(parseReport);
     const through = (watermark.results[0] as { through_id: number }).through_id;
     if (!Number.isSafeInteger(through)) return UNKNOWN;
-    const decisions = await relevantDecisions(db, events, through, holds.results as Decision[]);
+    const authors = postAuthors(events);
+    const decisions = await relevantDecisions(db, events, through, holds.results as Decision[], authors);
     if (!decisions) return UNKNOWN;
-    const inventory = summarize(events, decisions);
+    const inventory = summarize(events, decisions, authors);
     return missing.results.length ? { metrics: UNKNOWN.metrics, page: inventory.page } : inventory;
   } catch {
     return UNKNOWN;

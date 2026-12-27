@@ -3,11 +3,16 @@
 
 import { getReportTag } from './report-target';
 
+// The exact report category that opens an age-review case (ReportWatcher gates
+// on this same literal). Distinct from HIGH_PRIORITY_CATEGORIES: CSAM /
+// child-safety are a separate, non-reversible path, not age review.
+export const UNDERAGE_REPORT_CATEGORY = 'NS-underageUser';
+
 // Categories where media should be hidden by default for moderator safety.
 export const HIGH_PRIORITY_CATEGORIES: readonly string[] = [
   'sexual_minors', 'csam', 'NS-csam',
   'nonconsensual_sexual_content', 'terrorism_extremism', 'credible_threats',
-  'NS-underageUser', 'NS-childSafety',
+  UNDERAGE_REPORT_CATEGORY, 'NS-childSafety',
 ];
 
 // Sorted between the high-priority categories and the rest in the queue.
@@ -100,9 +105,10 @@ function eligibleCategories(tags: string[][]): string[] {
 
 // A hold response only answers the sensitive signal. Retain other urgent
 // reasons from the same eligible tags the queue uses to select its label.
-export function hasPriorityReason(event: { tags?: unknown }, excludeSensitive: boolean): boolean {
+export function hasPriorityReason(event: { tags?: unknown }, excludeSensitive: boolean, excludeAge = false): boolean {
   return eligibleCategories(tagList(event)).some(reason =>
-    HIGH_PRIORITY_CATEGORIES.includes(reason) && !(excludeSensitive && isCsamValue(reason)));
+    HIGH_PRIORITY_CATEGORIES.includes(reason) && !(excludeSensitive && isCsamValue(reason))
+    && !(excludeAge && reason === UNDERAGE_REPORT_CATEGORY));
 }
 
 function categoryOf(tags: string[][]): string {

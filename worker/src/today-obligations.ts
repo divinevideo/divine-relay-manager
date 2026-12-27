@@ -109,22 +109,25 @@ export async function readObligations(db: D1Database, nowMs: number): Promise<To
       const now = new Date(nowMs);
       // Use the same clock contract as the case screen. An unreadable
       // restricted clock needs a check today, even when marked paused.
-      const { results } = await db.prepare(`SELECT state, deadline_at, clock_paused,
+      const { results } = await db.prepare(`SELECT state, deadline_at, appeal_deadline_at, clock_paused,
         clock_paused_at, remaining_days_when_paused FROM age_review_cases
         WHERE ${active} LIMIT 10001`).bind(...TERMINAL_STATES)
-        .all<Parameters<typeof deriveResponseClock>[0]>();
+        .all<Parameters<typeof deriveResponseClock>[0] & { appeal_deadline_at: string | null }>();
       if (results.length > 10_000) return null;
       let count = 0;
       let oldestAt: number | null = null;
       for (const row of results) {
+        // An appeal pauses the person's response clock, never the moderator's.
+        // Match the queue's deadline precedence, counting a case at most once.
+        const appeal = row.appeal_deadline_at !== null;
         const clock = deriveResponseClock(row, now);
-        if (clock.clock === 'unknown') {
+        const deadline = appeal ? toUtcIso(row.appeal_deadline_at)
+          : clock.clock === 'not_applicable' && row.clock_paused === 0
+            ? toUtcIso(row.deadline_at) : clock.deadlineAt;
+        if (appeal ? !deadline : clock.clock === 'unknown') {
           count++;
           continue;
         }
-        // Other open cases may have separate moderator follow-up deadlines.
-        const deadline = clock.clock === 'not_applicable' && row.clock_paused === 0
-          ? toUtcIso(row.deadline_at) : clock.deadlineAt;
         if (deadline && Date.parse(deadline) <= nowMs + 2 * DAY_MS) {
           count++;
           oldestAt = Math.min(oldestAt ?? Infinity, Date.parse(deadline));

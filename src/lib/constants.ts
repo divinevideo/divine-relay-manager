@@ -79,10 +79,7 @@ export type ResolutionStatus = typeof RESOLUTION_STATUSES[number];
 // classifier's priority tiers.
 export { HIGH_PRIORITY_CATEGORIES, MEDIUM_PRIORITY_CATEGORIES } from "../../shared/report-classification";
 
-// The exact report category that opens an age-review case (ReportWatcher gates
-// on this same literal). Distinct from HIGH_PRIORITY_CATEGORIES: CSAM /
-// child-safety are a separate, non-reversible path, not age review.
-export const UNDERAGE_REPORT_CATEGORY = 'NS-underageUser';
+export { UNDERAGE_REPORT_CATEGORY } from "../../shared/report-classification";
 
 // useUserStats' authored-content read is one capped page, not a walk, so a
 // count at this limit is a floor and the cards print it as one ("20+ events").
