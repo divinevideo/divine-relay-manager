@@ -12,9 +12,9 @@ import {
   type SignOutMessage,
 } from '@/lib/divineLogin';
 import { DivineRpcSigner } from '@/lib/divineSigner';
+import { isLowerHex64 } from '@/lib/constants';
 import { DivineSessionContext, type DivineSessionValue } from '@/contexts/DivineSessionContext';
 
-const HEX_64 = /^[0-9a-f]{64}$/;
 // Stable "no resolved identity" record, so clearing never allocates a new object
 // and re-runs the value memo for nothing.
 const NO_IDENTITY = { token: undefined, pubkey: undefined } as const;
@@ -236,7 +236,7 @@ export function DivineSessionProvider({ children }: { children: ReactNode }) {
         // non-canonical shapes (uppercase / whitespace) and warn on anything
         // still invalid rather than degrading silently.
         const normalized = pk.trim().toLowerCase();
-        if (HEX_64.test(normalized)) {
+        if (isLowerHex64(normalized)) {
           // Recorded against the token it came from, so it is handed out only
           // while that token is still the live one.
           setResolvedIdentity({ token: accessToken, pubkey: normalized });

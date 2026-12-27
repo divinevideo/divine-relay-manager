@@ -5,11 +5,15 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { getToasts, useToast } from '@/hooks/useToast';
 import type { toast as showToast } from '@/hooks/useToast';
 import { useAdminApi, type ModeratorApi } from '@/hooks/useAdminApi';
+import { listNotMarkedAloneToast, recordOnSeries } from '@/lib/seriesDecision';
+import { gapsAloneToast, withGaps } from '@/lib/auditGaps';
+import { showLateResult } from '@/lib/lateResultToast';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import type { ExpectedMediaState, ModerationAction } from '@/lib/adminApi';
 import { describeStateRefusal, expectedStateOf } from '@/lib/mediaState';
 import { DeleteConfirmDialog } from './DeleteConfirmDialog';
 import { invalidateResolutionState } from '@/lib/queueInvalidation';
+import { queueEventAudit } from '@/lib/eventAuditQueue';
 import { ApiError } from '@/lib/adminApi';
 import { ShieldX, Undo2, Video, ShieldAlert, Unlock, Trash2 } from 'lucide-react';
 
@@ -48,6 +52,28 @@ interface ShownToast {
   toast?: DoneToast;
   handle?: ReturnType<typeof showToast>;
   auditFailed?: boolean;
+  /** An earlier action's row on this post was not written (eventAuditQueue passes it on). */
+  earlierFailed?: boolean;
+  /**
+   * The posts this action has queued a row for. Only its first row on a post
+   * hears about earlier actions: its later rows queue behind its own, whose
+   * failure it reports as its own.
+   */
+  queuedFor?: Set<string>;
+  /** The list's report item was not marked handled (the address write failed). */
+  listNotMarked?: boolean;
+  /**
+   * An audit failure before the toast shows gets a toast of its own, as it does
+   * for an action with no holder, instead of going onto this one. Set by the
+   * actions whose toast is shown by their own handler.
+   */
+  auditSeparate?: boolean;
+  /**
+   * Inside a list's report item, every audit write the action started. They
+   * never reject. The toast waits for all of them, so it shows once and carries
+   * whatever failed, and the action reports done only after it.
+   */
+  writes?: Promise<void>[];
 }
 
 interface EventActionsProps {
@@ -78,7 +104,31 @@ interface EventActionsProps {
   onEventRestored?: (eventId: string) => void;
   /** The post was banned (Ban, Delete, or Delete & Media, even when its media then failed): the caller marks what it kept about it stale. */
   onEventBanned?: (eventId: string) => void;
+  /**
+   * The address of the list this post sits in, when the host pane is a list's
+   * report item. Every audit write is then also recorded on the address, so the
+   * item leaves the queue whatever was done inside it, except on a list version
+   * (listVersion). Omitted everywhere else.
+   */
+  seriesAddress?: string;
+  /**
+   * The post is one version of the list in `seriesAddress` (the report pane's own
+   * post actions in a list's item). Every action here then acts on that version
+   * alone (ruling F21): the relay serves the previous version, so the list stays
+   * up, and none of them records on the address, leaving the item open. That
+   * covers Ban, Delete, Delete & Media, Restore (the undo of an exempt action)
+   * and the media and thumbnail buttons. A note above the buttons says so,
+   * naming the list a series when it is one and a list otherwise.
+   */
+  listVersion?: 'series' | 'list';
 }
+
+// Shown above a list version's Ban Event and Delete Event (see listVersion).
+// The series wording is the one Matt approved; any other list says "list".
+const LIST_VERSION_ONLY_NOTE: Record<NonNullable<EventActionsProps['listVersion']>, string> = {
+  series: 'Acts on this version only. The relay will show the previous version, so the series stays up. The series item stays open until you dismiss it or act on the whole series or account.',
+  list: 'Acts on this version only. The relay will show the previous version, so the list stays up. The list item stays open until you dismiss it or act on the whole list or account.',
+};
 
 export function EventActions({
   eventId,
@@ -94,6 +144,8 @@ export function EventActions({
   onActionComplete,
   onEventRestored,
   onEventBanned,
+  seriesAddress,
+  listVersion,
 }: EventActionsProps) {
   const { toast } = useToast();
   const api = useAdminApi();
@@ -324,15 +376,23 @@ export function EventActions({
     })
     && filesToBlock.some((hash) => thumbnails.includes(hash));
 
-  // Audit logging is a non-critical side effect. Fire-and-forget so a slow, hung,
-  // or failing /api/decisions write can never make a relay/media action that already
-  // SUCCEEDED report failure (or leave a confirm dialog stuck open). The relay/media
-  // action is the source of truth. On a successful write, re-invalidate the decision
-  // log so the report converges without a manual refresh; on failure, surface a
-  // non-blocking toast. Mirrors UserActions.logAudit.
-  // Detached audit write. `act` is the api bound to the moderator's login when
-  // the action started, so a logout or switch mid-request can't retarget it;
-  // the action passes the same one to each of its writes. Never blocks the action.
+  // Audit logging is a non-critical side effect. It is awaited inside its own
+  // caught chain, never inside the action, so a slow, hung, or failing
+  // /api/decisions write can never make a relay/media action that already
+  // SUCCEEDED report failure (or leave a confirm dialog stuck open). The
+  // relay/media action is the source of truth. Once the writes have settled,
+  // re-invalidate the decision log and the queue so the report converges without
+  // a manual refresh; on failure, surface a non-blocking toast. Mirrors
+  // UserActions.logAudit.
+  // `act` is the api bound to the moderator's login when the action started, so
+  // a logout or switch mid-request can't retarget it; the action passes the same
+  // one to each of its writes. Never fails the action.
+  // Inside a list's report item (`seriesAddress`), the same action is then
+  // recorded on the list's address, after the event write settles whether or not
+  // it succeeded: the address write is what moves the item out of the queue, so
+  // a failed event audit must not skip it. It has a toast of its own for that
+  // reason. The queue is refreshed only once it has landed, or the refresh would
+  // read the item as still open.
   // One toast shows at a time and the write usually settles after the action's
   // own toast, so a failure toast of its own would replace a warning, the only
   // sign that a thumbnail was left open. While the warning is open, a failure is
@@ -340,44 +400,149 @@ export function EventActions({
   // usual toast, and an out-of-date warning never comes back. A failure before
   // the action's toast shows goes on that toast. The toasts are read from the
   // store when the write settles, so this holds after the panel unmounts too.
+  // The write waits for the post's earlier rows (eventAuditQueue), so another
+  // screen's queued row cannot land after it. An earlier row's failure is
+  // passed on to the post's next action, which reports it.
+  // `recordOnList: false` leaves the address write to a later write of the same
+  // click: Delete Event & Media logs the delete and then the whole action, and
+  // the list's item is marked handled once, by the whole action. On a list
+  // version there is no address write at all (listVersion).
+  // Inside a list's report item (not on a list version), the writes go on the
+  // holder (`writes`): the toast waits for them, so every failure lands on it
+  // before it shows, and the action reports done only after that (each write is
+  // bounded by the API timeout). An audit failure then joins the toast even for
+  // the actions that otherwise give it a toast of its own (auditSeparate).
   const logAudit = (
     act: ModeratorApi,
     params: Parameters<ModeratorApi['logDecision']>[0],
     shown?: ShownToast,
-  ) =>
+    { recordOnList = true }: { recordOnList?: boolean } = {},
+  ) => {
+    const inList = !!seriesAddress && !listVersion;
+    const listAddress = inList && recordOnList ? seriesAddress : undefined;
+    let eventLogged = false;
+    const firstOnPost = !shown?.queuedFor?.has(params.targetId);
+    if (shown) (shown.queuedFor ??= new Set()).add(params.targetId);
     // Started from a resolved promise so that even a synchronous throw lands in
-    // the catch below rather than failing the action.
-    void Promise.resolve().then(() => act.logDecision(params))
-      .then(() => {
-        queryClient.invalidateQueries({ queryKey: ['decisions'] });
-        invalidateResolutionState(queryClient);
+    // the handler below rather than failing the action.
+    const writes = queueEventAudit(queryClient, api.apiUrl, params.targetId, (earlierRecorded) =>
+      Promise.resolve().then(() => act.logDecision(params))
+        .then(() => true, (e) => {
+          console.warn('[EventActions] audit log failed', e);
+          return false;
+        })
+        .then((logged) => {
+          eventLogged = logged;
+          reportAuditGaps(shown, inList, params.targetId, !logged, firstOnPost && !earlierRecorded);
+          // Passed on even when said here: the next action repeats it rather
+          // than risk this toast being replaced before it was seen.
+          return earlierRecorded && logged;
+        }))
+      .then(async () => {
+        let addressRecorded = false;
+        // On a list version nothing here records on the address (listVersion).
+        if (listAddress) {
+          await recordOnSeries(
+            act,
+            listAddress,
+            { action: params.action, reason: params.reason, reportId: params.reportId },
+            {
+              onRecorded: () => { addressRecorded = true; },
+              onFailed: (e) => {
+                console.warn('[EventActions] list audit log failed', e);
+                reportListFailure(shown, !eventLogged);
+              },
+            },
+          );
+        }
+        if (eventLogged || addressRecorded) {
+          queryClient.invalidateQueries({ queryKey: ['decisions'] });
+          invalidateResolutionState(queryClient);
+        }
       })
-      .catch((e) => {
-        console.warn('[EventActions] audit log failed', e);
-        if (shown && !shown.handle) {
-          shown.auditFailed = true;
-          return;
-        }
-        const warning = shown?.toast?.variant === 'destructive' ? shown.toast : undefined;
-        const handle = shown?.handle;
-        if (warning && handle && getToasts().some((t) => t.id === handle.id && t.open)) {
-          handle.update({ ...withAuditNote(warning), id: handle.id });
-        } else {
-          toast({ title: 'Action applied; audit log not recorded' });
-        }
-      });
+      .catch((e) => console.warn('[EventActions] audit refresh failed', e));
+    if (inList && shown) (shown.writes ??= []).push(writes);
+  };
 
-  const withAuditNote = (done: DoneToast): DoneToast => ({
-    ...done,
-    description: done.description ? `${done.description}; audit log not recorded` : 'Audit log not recorded',
+  // The action's own row, or an earlier action's on the post, was not written.
+  // Said together, so one never replaces the other. Before the action's toast
+  // shows they go on it, except the action's own failure on an action that
+  // shows its toast itself, outside a list item (auditSeparate). While a red
+  // warning is open they are added to it in place; otherwise they give way to
+  // an open toast's Undo or show on their own (showLateResult).
+  const reportAuditGaps = (
+    shown: ShownToast | undefined,
+    inList: boolean,
+    eventId: string,
+    auditFailed: boolean,
+    earlierFailed: boolean,
+  ) => {
+    if (!auditFailed && !earlierFailed) return;
+    if (earlierFailed && shown) shown.earlierFailed = true;
+    if (shown && !shown.handle) {
+      if (!auditFailed) return;
+      if (!shown.auditSeparate || inList) {
+        shown.auditFailed = true;
+        return;
+      }
+    }
+    const warning = shown?.toast?.variant === 'destructive' ? shown.toast : undefined;
+    const handle = shown?.handle;
+    if (warning && handle && getToasts().some((t) => t.id === handle.id && t.open)) {
+      if (auditFailed) shown.auditFailed = true;
+      handle.update({ ...doneWithNotes(warning, shown), id: handle.id });
+    } else {
+      showLateResult(toast, eventId, gapsAloneToast({
+        auditFailed,
+        // Already on the coming toast when it has not shown yet.
+        earlierFailed: earlierFailed && !(shown && !shown.handle),
+        listNotMarked: false,
+      }), true);
+    }
+  };
+
+  // The address write failed. The app shows one toast at a time, so this joins
+  // what the action showed rather than replacing it: before the action's toast
+  // shows it goes on that toast; while it is open the toast is changed in place;
+  // otherwise it has a toast of its own. Where the audit write also failed, the
+  // one toast says both.
+  const reportListFailure = (shown: ShownToast | undefined, auditFailed: boolean) => {
+    if (shown && !shown.handle) {
+      shown.listNotMarked = true;
+      return;
+    }
+    const handle = shown?.handle;
+    if (shown?.toast && handle && getToasts().some((t) => t.id === handle.id && t.open)) {
+      handle.update({ ...withGaps(shown.toast, { auditFailed, earlierFailed: !!shown.earlierFailed, listNotMarked: true }), id: handle.id });
+    } else {
+      toast(listNotMarkedAloneToast(auditFailed));
+    }
+  };
+
+  // What an action's toast says, with whatever failed to be recorded before it
+  // showed. A list item that was not marked handled leads, and carries the rest.
+  const doneWithNotes = (done: DoneToast, shown: ShownToast): DoneToast => withGaps(done, {
+    auditFailed: !!shown.auditFailed,
+    earlierFailed: !!shown.earlierFailed,
+    listNotMarked: !!shown.listNotMarked,
   });
 
-  const showDone = (shown: ShownToast) => {
+  const showToastFor = (shown: ShownToast) => {
     if (shown.toast) {
-      shown.handle = toast(shown.auditFailed ? withAuditNote(shown.toast) : shown.toast);
-    } else if (shown.auditFailed) {
-      toast({ title: 'Action applied; audit log not recorded' });
+      shown.handle = toast(doneWithNotes(shown.toast, shown));
+    } else if (shown.listNotMarked || shown.auditFailed || shown.earlierFailed) {
+      toast(gapsAloneToast({
+        auditFailed: !!shown.auditFailed,
+        earlierFailed: !!shown.earlierFailed,
+        listNotMarked: !!shown.listNotMarked,
+      }));
     }
+  };
+
+  // Inside a list item, the toast and done wait for the action's writes.
+  const showDone = async (shown: ShownToast) => {
+    if (shown.writes) await Promise.all(shown.writes);
+    showToastFor(shown);
     onActionComplete?.();
   };
 
@@ -387,18 +552,24 @@ export function EventActions({
     mutationFn: async (bannedId: string) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       const result = await act.hideEvent(bannedId, 'Banned by moderator');
+      const shown: ShownToast = {
+        auditSeparate: true,
+        toast: result.recorded === true
+          ? { title: 'Event banned from relay' }
+          : { title: 'Event banned; review state not recorded', variant: 'destructive' },
+      };
       logAudit(act, {
         targetType: 'event',
         targetId: bannedId,
         action: 'ban_event',
         reason: 'Banned by moderator',
-      });
-      return result;
+      }, shown);
+      return shown;
     },
-    onSuccess: (result, bannedId) => {
-      toast(result.recorded === true
-        ? { title: 'Event banned from relay' }
-        : { title: 'Event banned; review state not recorded', variant: 'destructive' });
+    onSuccess: async (shown, bannedId) => {
+      // Inside a list item the toast waits for the writes, and carries a failure.
+      if (shown.writes) await Promise.all(shown.writes);
+      showToastFor(shown);
       onEventBanned?.(bannedId);
       onActionComplete?.();
     },
@@ -413,23 +584,28 @@ export function EventActions({
     mutationFn: async (restoredId: string) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       const result = await act.restoreEvent(restoredId, 'Restored by moderator');
+      const shown: ShownToast = {
+        auditSeparate: true,
+        toast: result.recorded === true && result.reconciled !== false
+          ? { title: 'Event restored' }
+          : {
+              title: result.recorded === true
+                ? 'Restore recorded; final relay state uncertain'
+                : 'Restore applied but not recorded',
+              variant: 'destructive',
+            },
+      };
       logAudit(act, {
         targetType: 'event',
         targetId: restoredId,
         action: 'restore_event',
         reason: 'Restored by moderator',
-      });
-      return result;
+      }, shown);
+      return shown;
     },
-    onSuccess: (result, restoredId) => {
-      toast(result.recorded === true && result.reconciled !== false
-        ? { title: 'Event restored' }
-        : {
-            title: result.recorded === true
-              ? 'Restore recorded; final relay state uncertain'
-              : 'Restore applied but not recorded',
-            variant: 'destructive',
-          });
+    onSuccess: async (shown, restoredId) => {
+      if (shown.writes) await Promise.all(shown.writes);
+      showToastFor(shown);
       onEventRestored?.(restoredId);
       onActionComplete?.();
     },
@@ -442,15 +618,21 @@ export function EventActions({
     mutationFn: async (bannedId: string) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       await act.deleteEvent(bannedId, 'Permanently deleted by moderator', pubkey);
+      const shown: ShownToast = {
+        auditSeparate: true,
+        toast: { title: 'Event permanently deleted', description: 'Banned from relay' },
+      };
       logAudit(act, {
         targetType: 'event',
         targetId: bannedId,
         action: 'delete_event_permanent',
         reason: 'Permanently deleted (banevent)',
-      });
+      }, shown);
+      return shown;
     },
-    onSuccess: (_, bannedId) => {
-      toast({ title: 'Event permanently deleted', description: 'Banned from relay' });
+    onSuccess: async (shown, bannedId) => {
+      if (shown.writes) await Promise.all(shown.writes);
+      showToastFor(shown);
       onEventBanned?.(bannedId);
       onActionComplete?.();
     },
@@ -487,11 +669,11 @@ export function EventActions({
   // ends through showDone, as the combined delete does on a partial: a failed
   // audit write joins its warning, and onActionComplete reads the media status
   // again. With nothing written, the status is read again here (see recheckMedia).
-  const actionFailed = (title: string) => (error: Error & { partial?: ShownToast }) => {
+  const actionFailed = (title: string) => async (error: Error & { partial?: ShownToast }) => {
     const failure: DoneToast = { title, description: error.message, variant: 'destructive' };
     if (error.partial) {
       error.partial.toast = { ...failure, duration: WARNING_DURATION_MS };
-      showDone(error.partial);
+      await showDone(error.partial);
     } else {
       recheckMedia();
       toast(failure);
@@ -549,13 +731,16 @@ export function EventActions({
     await liftEach(files, apiReason, act, audit);
     const left = leftGatedNote(gatedThumbnailCount(gated), state);
     const note = joinNotes(left, unreadNote);
+    // The holder, as for the forward media actions: a failed audit or address
+    // write joins this toast instead of replacing it.
+    const shown: ShownToast = { toast: note ? { title, description: sentence(note) } : { title } };
     logAudit(act, {
       targetType: 'event',
       targetId: eventId,
       action: audit.action,
       reason: withNote(audit.reason(files.length), left, unreadNote),
-    });
-    return { toast: note ? { title, description: sentence(note) } : { title } };
+    }, shown);
+    return shown;
   };
 
   // A person lifting a thumbnail's own gate. The thumbnail is the whole action
@@ -568,8 +753,9 @@ export function EventActions({
   ): Promise<ShownToast> => {
     const act = api.asModerator(getModeratorToken()); // take the login at the click
     await liftEach(hashes, apiReason, act, audit);
-    logAudit(act, { targetType: 'event', targetId: eventId, action: audit.action, reason: audit.reason(hashes.length) });
-    return { toast: { title: sentence(title(thumbnailWord(hashes.length))) } };
+    const shown: ShownToast = { toast: { title: sentence(title(thumbnailWord(hashes.length))) } };
+    logAudit(act, { targetType: 'event', targetId: eventId, action: audit.action, reason: audit.reason(hashes.length) }, shown);
+    return shown;
   };
 
   const unblockMediaMutation = useMutation({
@@ -627,7 +813,7 @@ export function EventActions({
       try {
         await act.deleteEvent(bannedId, 'Permanently deleted by moderator', pubkey);
         completed.push('event_deleted');
-        logAudit(act, { targetType: 'event', targetId: bannedId, action: 'delete_event', reason: 'Permanently deleted (combined)' }, shown);
+        logAudit(act, { targetType: 'event', targetId: bannedId, action: 'delete_event', reason: 'Permanently deleted (combined)' }, shown, { recordOnList: false });
 
         const result = await actOnFiles(allFiles, async (hash) => {
           await deleteFile(act, hash);
@@ -638,19 +824,19 @@ export function EventActions({
         return shown;
       } catch (error) {
         // Reached only when a real action (deleteEvent or a deleteMedia) failed —
-        // not the audit log, which is now fire-and-forget. So "media deletion failed"
-        // in onError is accurate.
+        // not the audit log, which runs in its own caught chain. So "media
+        // deletion failed" in onError is accurate.
         if (completed.length > 0) {
           logAudit(act, { targetType: 'event', targetId: bannedId, action: 'delete_event_and_media_partial', reason: `Partial delete (completed: ${completed.join(', ')}). Error: ${error instanceof Error ? error.message : 'unknown'}` }, shown);
         }
         throw Object.assign(error instanceof Error ? error : new Error('Unknown error'), { completed, partial: shown });
       }
     },
-    onSuccess: (shown, bannedId) => {
+    onSuccess: async (shown, bannedId) => {
       onEventBanned?.(bannedId);
-      showDone(shown);
+      await showDone(shown);
     },
-    onError: (error: Error & { completed?: string[]; partial?: ShownToast }, bannedId) => {
+    onError: async (error: Error & { completed?: string[]; partial?: ShownToast }, bannedId) => {
       const completed = error.completed ?? [];
       // The event is banned once deleteEvent went through, even if the media
       // deletion after it failed.
@@ -664,7 +850,7 @@ export function EventActions({
           variant: 'destructive',
           duration: WARNING_DURATION_MS,
         };
-        showDone(shown);
+        await showDone(shown);
       } else {
         toast({ title: 'Failed to delete', description: error.message, variant: 'destructive' });
       }
@@ -702,6 +888,11 @@ export function EventActions({
 
   return (
     <div className="flex flex-wrap gap-2">
+      {listVersion && (
+        <p role="note" className="basis-full text-xs text-amber-700 dark:text-amber-400">
+          {LIST_VERSION_ONLY_NOTE[listVersion]}
+        </p>
+      )}
       {banStatusUnknown && (
         <p role="status" className="basis-full text-xs text-muted-foreground">
           {statusPending ? 'Checking post status' : 'Post status could not be confirmed'}
@@ -741,7 +932,7 @@ export function EventActions({
           }
           title="Delete Event"
           summary="This will permanently ban the event from the relay. This cannot be undone."
-          onConfirm={() => deleteEventMutation.mutateAsync(eventId)}
+          onConfirm={async () => { await deleteEventMutation.mutateAsync(eventId); }}
           isPending={deleteEventMutation.isPending}
         />
       )}

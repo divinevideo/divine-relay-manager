@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { getReportedList, LIST_KIND } from './list-report';
+import { getReportedList, LIST_KIND, parseListAddress, listAddressValue, firstValuedD, isVersionOf } from './list-report';
 
 // Full-length 64-char hex pubkey, never truncated.
 const AUTHOR = 'a'.repeat(64);
@@ -46,6 +46,12 @@ describe('getReportedList', () => {
     expect(getReportedList({ tags: [['a', `30005:${AUTHOR}`]] })).toBeNull();
   });
 
+  it('ignores a coordinate with no d separator even when its last character could be dropped', () => {
+    // Without the missing-separator guard, slice(first + 1, -1) would trim this
+    // 65-character pubkey field down to a valid 64-hex pubkey and parse it.
+    expect(parseListAddress(`30005:${AUTHOR}a`)).toBeNull();
+  });
+
   it('finds the list coordinate among other a tags', () => {
     expect(getReportedList({
       tags: [['a', `34236:${AUTHOR}:clip`], ['a', `30000:${AUTHOR}:crew`]],
@@ -54,5 +60,53 @@ describe('getReportedList', () => {
 
   it('is null when the report carries no a tag', () => {
     expect(getReportedList({ tags: [['e', 'e'.repeat(64)], ['p', AUTHOR]] })).toBeNull();
+  });
+});
+
+describe('parseListAddress', () => {
+  it('parses a series coordinate and lowercases the pubkey', () => {
+    expect(parseListAddress(`30005:${'AB'.repeat(32)}:my:show`))
+      .toEqual({ kind: 30005, pubkey: 'ab'.repeat(32), d: 'my:show' });
+  });
+  it.each(['30001:' + 'a'.repeat(64) + ':x', '3e4:' + 'a'.repeat(64) + ':x', '30005:zz:x', '30005'])(
+    'rejects %s', c => expect(parseListAddress(c)).toBeNull());
+});
+
+it('listAddressValue round-trips a parsed coordinate', () => {
+  const c = `30000:${'c'.repeat(64)}:a/b?c#d %e`;
+  expect(listAddressValue(parseListAddress(c)!)).toBe(c);
+});
+
+// A relay's coordinate (funnelcake get_d_tag) reads the first d tag that has a
+// value, skipping a bare ["d"].
+describe('firstValuedD', () => {
+  it('reads the first d tag that has a value, raw', () => {
+    expect(firstValuedD([['title', 'x'], ['d', ' show '], ['d', 'other']])).toBe(' show ');
+  });
+  it('skips a d tag with no value', () => {
+    expect(firstValuedD([['d'], ['d', 'show']])).toBe('show');
+  });
+  it('keeps an empty value, which is a value', () => {
+    expect(firstValuedD([['d', ''], ['d', 'show']])).toBe('');
+  });
+  it('is undefined with no valued d tag, or no tags', () => {
+    expect(firstValuedD([['d'], ['title', 'x']])).toBeUndefined();
+    expect(firstValuedD(undefined)).toBeUndefined();
+    expect(firstValuedD([null, 'd', ['d']])).toBeUndefined();
+  });
+});
+
+describe('isVersionOf', () => {
+  const LIST = { kind: LIST_KIND.videos, pubkey: AUTHOR, d: 'show' };
+  const ev = (tags: unknown) => ({ kind: 30005, pubkey: AUTHOR, tags });
+  it('reads a list whose first d tag has no value by its first valued d', () => {
+    expect(isVersionOf(ev([['d'], ['d', 'show']]), LIST)).toBe(true);
+  });
+  it('rejects a different first valued d, whatever d follows', () => {
+    expect(isVersionOf(ev([['d', 'other'], ['d', 'show']]), LIST)).toBe(false);
+  });
+  it("reads a list with no valued d as d ''", () => {
+    expect(isVersionOf(ev([['d']]), { ...LIST, d: '' })).toBe(true);
+    expect(isVersionOf(ev([['d']]), LIST)).toBe(false);
   });
 });

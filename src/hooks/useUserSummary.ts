@@ -3,7 +3,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import type { NostrEvent } from "@nostrify/nostrify";
-import { getApiHeaders } from "@/lib/adminApi";
+import { fetchAdminApi, getApiHeaders } from "@/lib/adminApi";
 import { useApiUrl } from "@/hooks/useAdminApi";
 import { parseRepostForDisplay } from "@/lib/nip18";
 
@@ -40,9 +40,9 @@ export function useUserSummary(
         throw new Error('Missing required data');
       }
 
-      const response = await fetch(`${apiUrl}/api/summarize-user`, {
+      const response = await fetchAdminApi(`${apiUrl}/api/summarize-user`, {
         method: 'POST',
-        headers: getApiHeaders(),
+        headers: getApiHeaders(apiUrl),
         body: JSON.stringify({
           pubkey,
           recentPosts: recentPosts.slice(0, 10).map(e => {

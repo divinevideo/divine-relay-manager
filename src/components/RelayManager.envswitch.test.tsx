@@ -3,6 +3,7 @@
 import { act, render, screen } from '@testing-library/react';
 import { useLayoutEffect, useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
+import * as environments from '@/lib/environments';
 import TestApp from '@/test/TestApp';
 import { useAppContext } from '@/hooks/useAppContext';
 import { useDecisionLog } from '@/hooks/useDecisionLog';
@@ -53,7 +54,7 @@ vi.mock('@/components/UserManagement', () => ({
 vi.mock('@/components/Labels', () => ({ Labels: () => null }));
 vi.mock('@/components/DebugPanel', () => ({ DebugPanel: () => null }));
 vi.mock('@/components/SettingsDashboard', () => ({ SettingsDashboard: () => null }));
-vi.mock('@/components/AgeReview', () => ({ AgeReview: () => null }));
+vi.mock('@/components/AgeReview', () => ({ AgeReview: () => <div>Age cases</div> }));
 vi.mock('@/components/EnvironmentSelector', () => ({ EnvironmentSelector: () => null }));
 vi.mock('@/components/AdminBar', () => ({ default: () => null }));
 vi.mock('@/components/auth/DivineLoginButton', () => ({ DivineLoginButton: () => null }));
@@ -72,6 +73,24 @@ function renderManager(path = '/reports') {
 }
 
 describe('RelayManager environment switch', () => {
+  it('holds the Buzz landing page until the moderator switches from a saved staging queue', async () => {
+    const prod = { id: 'production', name: 'Production', relayUrl: 'wss://prod.example', apiUrl: otherApi };
+    const stage = { id: 'staging', name: 'Staging', relayUrl: 'wss://stage.example', apiUrl: 'https://stage.example' };
+    const lookup = vi.spyOn(environments, 'getCurrentEnvironment').mockImplementation((_, api) => api === otherApi ? prod : stage);
+    try {
+      renderManager('/age-review');
+      expect(screen.queryByText('Age cases')).not.toBeInTheDocument();
+      expect(screen.getByText(/select Production/i)).toBeInTheDocument();
+      await act(async () => { switchTo(prod.relayUrl, prod.apiUrl); });
+      expect(screen.getByText('Age cases')).toBeInTheDocument();
+      await act(async () => { switchTo(stage.relayUrl, stage.apiUrl); });
+      await act(async () => { screen.getByRole('button', { name: 'Continue in Staging' }).click(); });
+      expect(screen.getByText('Age cases')).toBeInTheDocument();
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
   it('remounts the Reports screen, so the open report is gone and nothing can act on it', async () => {
     renderManager();
     await act(async () => { screen.getByText('open a report').click(); });

@@ -41,6 +41,7 @@ import type {
   AIProviderResult,
 } from "@/lib/adminApi";
 import { CopyableId } from "@/components/CopyableId";
+import { extractSha256FromTags } from "@/lib/sha256FromTags";
 
 interface AIDetectionReportProps {
   sha256?: string;
@@ -49,42 +50,6 @@ interface AIDetectionReportProps {
   eventTags?: string[][];
   className?: string;
   compact?: boolean;
-}
-
-// Extract sha256 from event tags
-function extractSha256FromTags(tags: string[][]): string | null {
-  // Check for 'x' tag (file hash)
-  const xTag = tags.find(t => t[0] === 'x');
-  if (xTag?.[1] && /^[a-f0-9]{64}$/i.test(xTag[1])) {
-    return xTag[1].toLowerCase();
-  }
-
-  // Check imeta tags for sha256
-  for (const tag of tags) {
-    if (tag[0] === 'imeta') {
-      for (let i = 1; i < tag.length; i++) {
-        const part = tag[i];
-        if (part.startsWith('x ')) {
-          const hash = part.slice(2);
-          if (/^[a-f0-9]{64}$/i.test(hash)) {
-            return hash.toLowerCase();
-          }
-        }
-      }
-    }
-  }
-
-  // Check URLs for sha256 patterns
-  for (const tag of tags) {
-    if (tag[0] === 'url' || tag[0] === 'imeta') {
-      const urlMatch = tag.join(' ').match(/([a-f0-9]{64})/i);
-      if (urlMatch) {
-        return urlMatch[1].toLowerCase();
-      }
-    }
-  }
-
-  return null;
 }
 
 // Extract video URL from event tags

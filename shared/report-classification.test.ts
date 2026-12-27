@@ -238,6 +238,72 @@ describe('reportCategory', () => {
   });
 });
 
+// NIP-56 puts the report type on the target tag, and the target is the first
+// tag of its type holding a valid id (#160). A malformed tag before it must not
+// hide a high-priority type: the pane gates media on this category.
+describe('the report type on the target tag', () => {
+  it.each([
+    { name: 'a bare e before the target', tags: [['e'], ['e', E, 'sexual_minors'], ['p', P]], category: 'sexual_minors' },
+    { name: 'an empty e before the target', tags: [['e', ''], ['e', E, 'sexual_minors'], ['p', P]], category: 'sexual_minors' },
+    { name: 'a bare p before the target', tags: [['p'], ['p', P, 'NS-underageUser']], category: 'NS-underageUser' },
+    // The target's type wins over a type on a malformed tag before it.
+    { name: 'a typed malformed e before the target', tags: [['e', 'junk', 'spam'], ['e', E, 'sexual_minors'], ['p', P]], category: 'sexual_minors' },
+    // The first tag of that name is still read when the target's tag has no type.
+    { name: 'the type on a malformed first e', tags: [['e', 'junk', 'sexual_minors'], ['e', E]], category: 'sexual_minors' },
+    // Reading the target's tag never lowers a report below the first-tag
+    // reading: a high-priority type on any candidate tag wins.
+    { name: 'a high-priority first e and a spam target', tags: [['e', 'junk', 'sexual_minors'], ['e', E, 'spam'], ['p', P]], category: 'sexual_minors' },
+    { name: 'a high-priority first e and a blank target', tags: [['e', 'junk', 'sexual_minors'], ['e', E, '  '], ['p', P]], category: 'sexual_minors' },
+    { name: 'a high-priority p and a spam target e', tags: [['e'], ['e', E, 'spam'], ['p', P, 'sexual_minors']], category: 'sexual_minors' },
+    // With no high-priority type, the target's type comes before the first tag's.
+    { name: 'two ordinary types', tags: [['e', 'junk', 'spam'], ['e', E, 'nudity']], category: 'nudity' },
+    // A blank or whitespace-only value is not a type.
+    { name: 'a blank target type', tags: [['e', 'junk', 'spam'], ['e', E, '  ']], category: 'spam' },
+  ])('reads $category for $name', ({ tags, category }) => {
+    expect(reportCategory({ tags })).toBe(category);
+    expect(classifyReport({ tags, content: '' }).category).toBe(category);
+  });
+});
+
+// The category is the candidate with the highest priority tier (high, medium,
+// then the rest), keeping the precedence order within a tier (#160). So no
+// reporter-supplied label or type outranks a higher-tier one, and no report
+// reads lower than any value it carries.
+describe('the highest-priority candidate', () => {
+  const NOS = 'social.nos.ontology';
+  it.each([
+    { name: 'a Divine label over a high-priority target', tags: [['e', E, 'sexual_minors'], ['p', P], ['L', NOS], ['l', 'NS-spam', NOS]], category: 'sexual_minors' },
+    { name: 'a report tag over a high-priority target', tags: [['report', 'spam'], ['e', E, 'sexual_minors'], ['p', P]], category: 'sexual_minors' },
+    { name: 'another label over a high-priority target', tags: [['e', E, 'sexual_minors'], ['p', P], ['L', 'MOD'], ['l', 'spam', 'MOD']], category: 'sexual_minors' },
+    { name: 'a medium first e and a spam target', tags: [['e', 'junk', 'doxxing_pii'], ['e', E, 'spam'], ['p', P]], category: 'doxxing_pii' },
+    // Every label is ranked, not only the first of each kind.
+    { name: 'a high-priority label after another', tags: [['L', 'MOD'], ['l', 'spam', 'MOD'], ['l', 'credible_threats', 'MOD'], ['e', E], ['p', P]], category: 'credible_threats' },
+    // Position breaks a tie within a tier, Divine labels before other ones.
+    { name: 'two labels in the same tier', tags: [['L', 'MOD'], ['l', 'spam', 'MOD'], ['l', 'nudity', 'MOD'], ['e', E], ['p', P]], category: 'spam' },
+    { name: 'a Divine and another label in the same tier', tags: [['l', 'spam', 'MOD'], ['l', 'NS-spam', NOS], ['e', E], ['p', P]], category: 'NS-spam' },
+    // Within a tier the precedence order holds: the label still wins.
+    { name: 'a label and a type in the same tier', tags: [['e', E, 'nudity'], ['p', P], ['L', NOS], ['l', 'NS-spam', NOS]], category: 'NS-spam' },
+  ])('reads $category for $name', ({ tags, category }) => {
+    expect(reportCategory({ tags })).toBe(category);
+    expect(classifyReport({ tags, content: '' }).category).toBe(category);
+  });
+
+  // A blank or whitespace-only value is not a category, in any tag.
+  it.each([
+    { name: 'report', tags: [['report', '  '], ['e', E, 'spam'], ['p', P]] },
+    { name: 'Divine label', tags: [['L', NOS], ['l', '  ', NOS], ['e', E, 'spam'], ['p', P]] },
+    { name: 'other label', tags: [['L', 'MOD'], ['l', '  ', 'MOD'], ['e', E, 'spam'], ['p', P]] },
+    { name: 'other label before a typed one', tags: [['L', 'MOD'], ['l', '  ', 'MOD'], ['l', 'spam', 'MOD'], ['e', E], ['p', P]] },
+  ])('skips a whitespace-only $name value', ({ tags }) => {
+    expect(reportCategory({ tags })).toBe('spam');
+  });
+
+  // A relay hint in the type slot is not a type, whatever its case or spacing.
+  it.each(['WSS://relay.example', ' wss://relay.example', ' WS://relay.example '])('skips the relay hint %j', hint => {
+    expect(reportCategory({ tags: [['e', E, hint], ['p', P, 'spam']] })).toBe('spam');
+  });
+});
+
 describe('ageReviewCategory', () => {
   it('takes the first Divine label, in the worker order', () => {
     expect(ageReviewCategory({

@@ -1,9 +1,9 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
-  getReportsForTarget, handledBeforeByLastAction, isResolvedForReview, selectReportsNeedingAttention,
-  type RelayReport,
+  getReportsForTarget, handledBeforeByLastAction, handlingFor, isResolvedForReview, selectReportsNeedingAttention,
+  type RelayReport, type ResolutionKeys,
 } from './reports-needing-attention';
-import { handlingByTarget, type HandlingEntry, type HandlingRow } from '../../shared/handling';
+import { VERSION_DECISIONS_COUNT_BEFORE, handlingByTarget, type HandlingEntry, type HandlingRow } from '../../shared/handling';
 
 const report = (id: string, tags: string[][], createdAt = 1): RelayReport => ({ id, created_at: createdAt, tags });
 const E1 = '1'.repeat(64);
@@ -196,6 +196,12 @@ describe('isResolvedForReview', () => {
     // Handled but still pending review.
     expect(isResolvedForReview('handled', `event:${E2}`, pendingReview)).toBe(false);
   });
+
+  it("ignores a list report's own e tag: the reporter's word does not make a group pending", () => {
+    const pendingReview = new Set([`event:${E2}`]);
+    const ADDR_KEY = `address:30005:${'ab'.repeat(32)}:show`;
+    expect(isResolvedForReview('handled', ADDR_KEY, pendingReview)).toBe(true);
+  });
 });
 
 describe('handledBeforeByLastAction', () => {
@@ -313,5 +319,80 @@ describe('getReportsForTarget', () => {
     expect(status).toBe(200);
     expect((body.events as RelayReport[]).map(e => e.id)).toEqual([R1]);
     expect(body).not.toHaveProperty('report_arrivals');
+  });
+});
+
+describe('list reports (series)', () => {
+  const ADDR = `30005:${'ab'.repeat(32)}:show`;
+  const V1 = 'c1'.repeat(32);
+  const V2 = 'c2'.repeat(32);
+  const r = (id: string, created_at: number, v: string): RelayReport => ({
+    id, created_at, tags: [['e', v], ['p', 'ab'.repeat(32)], ['a', ADDR]],
+  });
+  const keysFrom = (rows: HandlingRow[]): ResolutionKeys => ({
+    handling: handlingByTarget(rows, []), handlingRows: rows, labelTargets: [],
+    pendingReview: new Set(), labelsTruncated: false,
+  });
+  const addressRow = (action: string, at: number): HandlingRow => ({
+    target_type: 'address', target_id: ADDR, action, moderator_pubkey: MOD, at,
+  });
+
+  it('counts reports on two versions as one target', () => {
+    const out = selectReportsNeedingAttention([r('1'.repeat(64), 10, V1), r('2'.repeat(64), 20, V2)], new Map(), new Set());
+    expect(out.counts.targets).toBe(1);
+  });
+
+  it('drops both versions once the address is handled after them', () => {
+    const keys = keysFrom([addressRow('reviewed', 100)]);
+    const reports = [r('1'.repeat(64), 10, V1), r('2'.repeat(64), 20, V2)];
+    expect(selectReportsNeedingAttention(reports, handlingFor(keys, reports), new Set()).events).toEqual([]);
+  });
+
+  // Option B: a version's own action, written once the address grouping
+  // began, leaves the list's item in the feed. Fails if the version merge
+  // counts it.
+  it.each([['ban_event'], ['delete_event_permanent'], ['delete_event', 'delete_event_and_media'], ['restore_event']])(
+    'keeps the item in the feed after %s on its version',
+    (...actions) => {
+      const at = VERSION_DECISIONS_COUNT_BEFORE + 100;
+      const keys = keysFrom(actions.map(action => ({ target_type: 'event', target_id: V1, action, moderator_pubkey: MOD, at })));
+      const reports = [r('1'.repeat(64), VERSION_DECISIONS_COUNT_BEFORE + 10, V1)];
+      expect(selectReportsNeedingAttention(reports, handlingFor(keys, reports), new Set()).events.map(e => e.id))
+        .toEqual(['1'.repeat(64)]);
+    },
+  );
+
+  it('drops only the report whose own version an old decision handled', () => {
+    const keys = keysFrom([{ target_type: 'event', target_id: V1, action: 'ban_event', moderator_pubkey: MOD, at: 100 }]);
+    const reports = [r('1'.repeat(64), 10, V1), r('2'.repeat(64), 20, V2)];
+    expect(selectReportsNeedingAttention(reports, handlingFor(keys, reports), new Set()).events.map(e => e.id))
+      .toEqual(['2'.repeat(64)]);
+  });
+
+  it('lists the address as handled before when a report arrives after the handling', () => {
+    const keys = keysFrom([addressRow('reviewed', 100)]);
+    const reports = [r('1'.repeat(64), 150, V1)];
+    const out = selectReportsNeedingAttention(reports, handlingFor(keys, reports), new Set());
+    expect(out.events).toHaveLength(1);
+    expect(out.handledBefore).toEqual([`address:${ADDR}`]);
+    expect(out.counts.handled_before).toBe(1);
+  });
+
+  it('lets a handled list leave the feed when a report names an unrelated auto-hidden event as its version', () => {
+    // The e tag is the reporter's word; nothing we hold confirms that event is a
+    // version of this list. Fails if a pending auto-hide on it holds the report.
+    const UNRELATED = 'f9'.repeat(32);
+    const keys = keysFrom([addressRow('reviewed', 100)]);
+    const reports = [r('1'.repeat(64), 10, UNRELATED), r('2'.repeat(64), 20, V2)];
+    const out = selectReportsNeedingAttention(reports, handlingFor(keys, reports), new Set([`event:${UNRELATED}`]));
+    expect(out.events.map(e => e.id)).toEqual([]);
+  });
+
+  it('keeps a report whose tags are malformed', () => {
+    const bad = { id: '3'.repeat(64), created_at: 5, tags: [null, ['a'], ['e', V1]] as unknown as string[][] };
+    const good = r('4'.repeat(64), 6, V2);
+    // The valid report after the bad one is kept too: the loop goes on past it.
+    expect(selectReportsNeedingAttention([bad, good], new Map(), new Set()).events.map(e => e.id))
+      .toEqual(['3'.repeat(64), '4'.repeat(64)]);
   });
 });

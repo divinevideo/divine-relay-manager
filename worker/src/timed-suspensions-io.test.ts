@@ -2,7 +2,7 @@
 // ABOUTME: the Keycast status timeout, the tick's time limits, the fail-closed age-review check, and the Slack alert.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
-  liveSuspensionIo, tickSuspensionIo, KEYCAST_STATUS_TIMEOUT_MS, TICK_KEYCAST_WRITE_TIMEOUT_MS, TICK_NOTICE_TIMEOUT_MS,
+  liveSuspensionIo, tickSuspensionIo, KEYCAST_STATUS_TIMEOUT_MS, TICK_KEYCAST_WRITE_TIMEOUT_MS, TICK_NOTICE_TIMEOUT_MS, MESSAGE_LOG_WRITE_TIMEOUT_MS,
   type SuspensionIoEnv,
 } from './timed-suspensions-io';
 import { RELAY_NOT_SUSPENDED, RELAY_SUSPENSION_CHANGED } from './nip86';
@@ -439,5 +439,91 @@ describe('tickSuspensionIo time limits', () => {
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect([keycast.now, notice.now]).toEqual(['waiting', 'waiting']);
     expect((spy.mock.calls[0][1] as RequestInit).signal).toBeUndefined();
+  });
+});
+
+describe('tickSuspensionIo records each message outcome', () => {
+  afterEach(() => { vi.useRealTimers(); });
+  const record = () => vi.fn(async (..._a: unknown[]) => {});
+
+  it('passes the pubkey, action, outcome and a start time taken before the send', async () => {
+    const rec = record();
+    const order: string[] = [];
+    const io = tickSuspensionIo(env(), async () => { order.push('send'); return 'sent' as const; }, undefined, async (...a) => {
+      order.push('record'); await rec(...a);
+    });
+    const before = Date.now();
+    expect(await io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r')).toBe('sent');
+    expect(order).toEqual(['send', 'record']);
+    expect(rec).toHaveBeenCalledWith(PK, 'ACCOUNT_RESTORED', 'sent', expect.any(String));
+    const startedAt = Date.parse(String(rec.mock.calls[0][3]));
+    expect(startedAt).toBeGreaterThanOrEqual(before);
+    expect(startedAt).toBeLessThanOrEqual(Date.now());
+  });
+
+  it('records timed_out once, with the start time taken before the send, even if the send answers late', async () => {
+    vi.useFakeTimers();
+    const rec = record();
+    const io = tickSuspensionIo(
+      env(),
+      () => new Promise<'sent'>(resolve => setTimeout(() => resolve('sent'), TICK_NOTICE_TIMEOUT_MS + 1000)),
+      undefined,
+      rec,
+    );
+    const startedBefore = new Date().toISOString();
+    const pending = io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r');
+    await vi.advanceTimersByTimeAsync(TICK_NOTICE_TIMEOUT_MS);
+    expect(await pending).toBe('timed_out');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(rec).toHaveBeenCalledTimes(1);
+    expect(rec).toHaveBeenCalledWith(PK, 'ACCOUNT_RESTORED', 'timed_out', startedBefore);
+  });
+
+  it('waits for the recorder before answering', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const io = tickSuspensionIo(env(), async () => 'sent' as const, undefined, () => gate);
+    let done = false;
+    const pending = io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r').then(v => { done = true; return v; });
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(done).toBe(false);
+    release();
+    expect(await pending).toBe('sent');
+  });
+
+  // The log write is a side effect: a stalled D1 insert must not hold the tick past its budget
+  // for the other accounts. Past the limit the tick answers and the write is kept alive instead.
+  it('stops waiting for a recorder that never settles, answers, and keeps the write alive', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const stalled = new Promise<void>(() => {});
+    const keepAlive = vi.fn();
+    const io = tickSuspensionIo(env(), async () => 'sent' as const, undefined, () => stalled, keepAlive);
+    let answer: string | undefined;
+    const pending = io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r').then(v => { answer = v; return v; });
+    await vi.advanceTimersByTimeAsync(MESSAGE_LOG_WRITE_TIMEOUT_MS - 1);
+    expect(answer).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toBe('sent');
+    expect(keepAlive).toHaveBeenCalledTimes(1);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('message log write'), 'TimeoutError');
+  });
+
+  it('does not keep alive a recorder that settled in time', async () => {
+    const keepAlive = vi.fn();
+    const io = tickSuspensionIo(env(), async () => 'sent' as const, undefined, async () => {}, keepAlive);
+    expect(await io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r')).toBe('sent');
+    expect(keepAlive).not.toHaveBeenCalled();
+  });
+
+  it.each([['rejects', async () => { throw new Error('boom'); }], ['throws', () => { throw new Error('boom'); }]] as const)(
+    'a recorder that %s does not change the outcome', async (_n, recorder) => {
+      const io = tickSuspensionIo(env(), async () => 'not_sent' as const, undefined, recorder as never);
+      expect(await io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r')).toBe('not_sent');
+    });
+
+  it('works without a recorder', async () => {
+    const io = tickSuspensionIo(env(), async () => 'unknown' as const);
+    expect(await io.notifyOutcome(PK, 'ACCOUNT_RESTORED', 'r')).toBe('unknown');
   });
 });

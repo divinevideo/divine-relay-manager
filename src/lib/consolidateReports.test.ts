@@ -123,4 +123,42 @@ describe('reportTargetKeys', () => {
   it('is empty for no reports', () => {
     expect(reportTargetKeys([])).toEqual(new Set());
   });
+
+  it('puts reports on two versions of one list in one group keyed by the address', () => {
+    const owner = hex(0xc);
+    const address = `30005:${owner}:series-one`;
+    const onVersion = (version: string, reporter: string, at: number): NostrEvent => ({
+      id: hex(++nextId, 'f'),
+      pubkey: reporter,
+      created_at: at,
+      kind: 1984,
+      tags: [['e', version], ['a', address], ['p', owner], ['report', 'spam']],
+      content: '',
+      sig: '',
+    });
+
+    const groups = consolidateReports([onVersion(EVENT_A, R1, 2), onVersion(EVENT_B, R2, 1)]);
+
+    expect(groups).toHaveLength(1);
+    expect(groups[0].target).toEqual({ type: 'address', value: address });
+    expect(groups[0].reports).toHaveLength(2);
+  });
+
+  it("takes a list group's author from its address, not from the reports' p tags", () => {
+    // Fails if an address group's author is derived from p tags: one report with no
+    // p and one naming another account would then leave it with no author.
+    const owner = hex(0xc);
+    const address = `30005:${owner}:series-one`;
+    const report = (tags: string[][], at: number): NostrEvent => ({
+      id: hex(++nextId, 'f'), pubkey: R1, created_at: at, kind: 1984, tags, content: '', sig: '',
+    });
+
+    const groups = consolidateReports([
+      report([['e', EVENT_A], ['a', address]], 2),
+      report([['e', EVENT_B], ['a', address], ['p', hex(0xd)]], 1),
+    ]);
+
+    expect(groups).toHaveLength(1);
+    expect(groups[0].authorPubkey).toBe(owner);
+  });
 });

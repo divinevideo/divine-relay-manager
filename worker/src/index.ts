@@ -68,15 +68,19 @@ import { AUTO_HIDE_STATE_ACTIONS } from '../../shared/autohide';
 import { isAccountRestrictedAgeReviewState, type AgeReviewState } from '../../shared/age-review';
 import { canonicalHex64 } from '../../shared/hex-id';
 import { REOPENED_ACTION } from '../../shared/handling';
+import { listAddressValue, parseListAddress } from '../../shared/list-report';
 import { getAutoHideStates, getHandlingRows } from './resolution-state';
 import { isHex64, isLowerHex64 } from './hex';
 import { resolveLabelSigner, SIGNER_UNAVAILABLE } from './resolution-labels';
-import { runRetentionDisposal } from './retention';
+import { AGE_REVIEW_NOTE_DISPOSABLE, runRetentionDisposal } from './retention';
 import { errorNameOnly } from './error-name';
+import { noticeStateOf, readAccountNotices, recordAccountNotice, type AccountNoticeSource, type AccountNoticeState } from './account-notices';
 import { handleConsentVideo, type ConsentVideoEnv } from './consent-video';
 import { greenlightRetiredResponse, isClaimed16PlusCase, isRetiredGreenlightIntakePath, parentContactCaseId } from './greenlight-retired';
 import { handlePrivateReport, type PrivateReportEnv } from './private-reports';
 import { verifyAccessJwt } from './access-jwt';
+import { appealWritesEnabled, publishAppealDecisions, type AppealQueueEnv } from './appeal-queue';
+import { handleAgeReviewAgent, AGE_AGENT_PREFIX } from './age-review-agent';
 import { secretsMatch } from './secret-compare';
 import {
   isResolutionLabel as isResolutionLabelEvent, labelIndexReadsActive, labelIndexSyncEnabled, maybeRunLabelReconcile, readLabelTargets,
@@ -103,13 +107,14 @@ import {
 } from './timed-suspensions';
 import { maybeRunReportCleanup } from './report-cleanup';
 import { liveCleanupIo } from './report-cleanup-io';
-import { liveSuspensionIo, tickSuspensionIo } from './timed-suspensions-io';
+import { awaitBestEffortWrite, liveSuspensionIo, MESSAGE_LOG_WRITE_TIMEOUT_MS, tickSuspensionIo } from './timed-suspensions-io';
 import {
   checkSuspensionDuration, DURATION_ERROR, isUnbanSuspensionChoice, SUSPENSION_ACTIONS, suspensionEndsAt,
   type SuspensionDuration, type UnbanSuspensionChoice, type UnbanSuspensionState,
 } from '../../shared/suspension';
 import { checkSuspensionMessage, describeSuspensionMessage, type SuspensionMessage } from '../../shared/suspension-message';
 import { suspendNotice, type SuspensionNotice } from './suspend-notice';
+import type { SendRestrictionNotice } from './age-review-notice';
 import { handleSuspensionMessagePreview, previewUnavailable } from './suspension-preview';
 
 const COORDINATED_AUTO_HIDE_ACTIONS = new Set<string>(AUTO_HIDE_STATE_ACTIONS);
@@ -127,7 +132,8 @@ export { ReportWatcher } from './ReportWatcher';
 // PrivateReportEnv adds the Coop handoff settings for private reports:
 // COOP_URL, COOP_API_KEY, the optional dedicated COOP_ACCESS_CLIENT_ID /
 // COOP_ACCESS_CLIENT_SECRET pair, and COOP_USER_TYPE_ID.
-interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLoginEnv {
+interface Env extends AppealQueueEnv, KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLoginEnv {
+  AGE_REVIEW_AGENT_KEYS?: string | SecretStoreSecret;
   NOSTR_NSEC: string | SecretStoreSecret;
   RELAY_URL: string;
   // 'true' reads resolution labels from D1 instead of the relay, once labels_certified_at is set
@@ -205,6 +211,15 @@ interface Env extends KeycastEnv, ConsentVideoEnv, PrivateReportEnv, ModeratorLo
   // verifyAdminAccess to accept a Cf-Access-Jwt-Assertion.
   ACCESS_TEAM_DOMAIN?: string;
   API_ACCESS_AUD?: string;
+  // The admin UI's own Access application (relay.admin.divine.video). When the
+  // UI calls this Worker on its own hostname, Access issues each moderator's
+  // token for that application, so its tag is accepted alongside API_ACCESS_AUD.
+  UI_ACCESS_AUD?: string;
+  // The admin UI's hostname, and the path prefix this Worker is routed under
+  // there (staging serves the UI at /staging-api). The prefix is dropped only on
+  // that hostname, before routing; unset, nothing is dropped.
+  UI_HOSTNAME?: string;
+  UI_API_PATH_PREFIX?: string;
   // Blossom admin bypass (for proxying blocked media to moderators)
   BLOSSOM_WEBHOOK_SECRET?: string | SecretStoreSecret;
   CDN_DOMAIN?: string;
@@ -285,6 +300,11 @@ async function getCfAccessCredentials(env: Env): Promise<{ clientId: string; cli
   return { clientId, clientSecret };
 }
 
+type NoticeOptions = {
+  sha256?: string; eventId?: string; end?: NoticeEnd; signal?: AbortSignal; suspension?: SuspensionNotice;
+  preparedHeaders?: Record<string, string> | null;
+};
+
 // The moderation-service notify request, shared by notifyModerationService and
 // moderationNoticeOutcome. Null when no credentials are configured (nothing to send with).
 // Throws, before anything is sent, when the token resolves empty, MODERATION_ADMIN_URL is unset,
@@ -294,9 +314,9 @@ async function buildNotifyRequest(
   recipientPubkey: string,
   action: string,
   reason: string,
-  o: { sha256?: string; eventId?: string; end?: NoticeEnd; signal?: AbortSignal; suspension?: SuspensionNotice },
+  o: NoticeOptions,
 ): Promise<Request | null> {
-  const headers = await buildModerationServiceHeaders(env);
+  const headers = o.preparedHeaders === undefined ? await buildModerationServiceHeaders(env) : o.preparedHeaders;
   if (!headers) {
     console.warn('[notifyModerationService] No auth credentials configured, skipping DM');
     return null;
@@ -388,8 +408,127 @@ export async function moderationNoticeOutcome(
 }
 
 /**
+ * Send one account message through moderation-service and report what became of it. Never
+ * throws. Sending is the whole job; recording the result is the caller's.
+ * `error` is the original thrown value when the request could not be built (state 'failed') or
+ * the fetch threw, an abort included (state 'unconfirmed'). Nothing is logged on those two paths:
+ * notifyModerationService rethrows it, and its caller logs, exactly as before this existed.
+ * - 'failed': nothing was dispatched (no credentials, a request that could not be built), a 400
+ *   with nothing to retry, or a 2xx with dm_sent false for one of DEFINITE_NOT_SENT_REASONS.
+ * - 'sent': a 2xx with dm_sent true.
+ * - 'unconfirmed': the message may have arrived: the fetch threw, any other non-2xx, a 2xx body
+ *   that is unreadable or not an object, or any other dm_sent false.
+ * `action` in the result is the action of the request whose answer decided the state: a 400 on a
+ * suspension is retried without the reason and note, and the retry may change the action.
+ */
+export async function attemptAccountNotice(
+  env: Env,
+  recipientPubkey: string,
+  action: string,
+  reason: string,
+  o: NoticeOptions = {},
+): Promise<{ state: AccountNoticeState; action: string; error?: unknown; noteConfirmed?: boolean }> {
+  const { sha256, eventId, end, signal, suspension } = o;
+  let notifyRequest: Request | null;
+  try {
+    notifyRequest = await buildNotifyRequest(env, recipientPubkey, action, reason, o);
+  } catch (error) {
+    return { state: 'failed', action, error };
+  }
+  if (!notifyRequest) return { state: 'failed', action };
+
+  let response: Response;
+  try {
+    response = env.MODERATION_API
+      ? await env.MODERATION_API.fetch(notifyRequest)
+      : await fetch(notifyRequest);
+  } catch (error) {
+    return { state: 'unconfirmed', action, error };
+  }
+
+  // Log free-form response details only when the request carried no note.
+  const hasNote = suspension?.note !== undefined;
+
+  if (!response.ok) {
+    const detail = hasNote ? '' : ` - ${await response.text().catch(() => 'unreadable response body')}`;
+    console.error(`[notifyModerationService] Failed: ${response.status}${detail}`);
+    // A 400 means nothing was sent: an older moderation-service, or one whose rules have drifted
+    // from ours. The person is already suspended, so they get the notice they would have had
+    // without the message, rather than none. Any other failure may have sent it.
+    if (response.status === 400 && suspension) {
+      console.error(`[notifyModerationService] Sending ${recipientPubkey} the suspension notice without the reason and note`);
+      const plain = typeof end === 'object'
+        ? await attemptAccountNotice(env, recipientPubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, { sha256, eventId, end, signal })
+        : await attemptAccountNotice(env, recipientPubkey, action, reason, { sha256, eventId, end, signal });
+      return { ...plain, noteConfirmed: false };
+    }
+    return { state: response.status === 400 ? 'failed' : 'unconfirmed', action };
+  }
+  // Only an explicit dm_sent true counts as sent; a body we cannot read is not a send, and
+  // neither is valid JSON that is not an object (null, say).
+  let result: { dm_sent?: unknown; reason?: unknown; suspension_message?: unknown };
+  try {
+    const body: unknown = await response.json();
+    if (body === null || typeof body !== 'object') {
+      console.error('[notifyModerationService] Response body is not an object');
+      return { state: 'unconfirmed', action };
+    }
+    result = body;
+  } catch {
+    console.error('[notifyModerationService] Unreadable response body');
+    return { state: 'unconfirmed', action };
+  }
+  if (suspension && result.suspension_message !== true) {
+    console.error(`[notifyModerationService] moderation-service did not confirm the suspension reason and note for ${recipientPubkey}: `
+      + 'it may predate them and have sent the standard wording');
+  }
+  const sent = result.dm_sent === true;
+  const why = typeof result.reason === 'string' ? result.reason : null;
+  const detail = !hasNote && why ? ` (${why})` : '';
+  console.log(`[notifyModerationService] DM sent=${sent}${detail}`);
+  // noteConfirmed: whether a request that carried the reason and note was answered as sent with them.
+  if (sent) return { state: 'sent', action, ...(suspension && { noteConfirmed: result.suspension_message === true }) };
+  return { state: result.dm_sent === false && why !== null && DEFINITE_NOT_SENT_REASONS.has(why) ? 'failed' : 'unconfirmed', action };
+}
+
+/**
+ * Send one account message and record what became of it. Recording is a non-critical side effect
+ * (recordAccountNotice never throws), awaited for at most MESSAGE_LOG_WRITE_TIMEOUT_MS so a
+ * stalled insert cannot hold up the caller's follow-up bookkeeping; one still pending then is
+ * handed to `keepAlive` (the request's waitUntil) to finish on its own. The row is written even
+ * when the send threw, and that error is then rethrown so the caller's own catch and log line
+ * behave exactly as before. The recorded kind is the action that was actually sent: a 400 retry
+ * of a withdrawn-end suspension changes it.
+ */
+export async function notifyAndRecord(
+  env: Env,
+  pubkey: string,
+  action: AccountNoticeAction,
+  reason: string,
+  o: {
+    end?: NoticeEnd; suspension?: SuspensionNotice; source: AccountNoticeSource;
+    keepAlive?: (pending: Promise<unknown>) => void;
+    // Count the send as sent only when moderation-service confirmed the suspension note: for a
+    // message whose point is the note, a plain suspension notice is not the message.
+    requireNote?: boolean;
+    preparedHeaders?: Record<string, string> | null;
+  },
+): Promise<boolean> {
+  const startedAt = new Date().toISOString();
+  const r = await attemptAccountNotice(env, pubkey, action, reason, {
+    end: o.end, suspension: o.suspension, preparedHeaders: o.preparedHeaders,
+  });
+  await awaitBestEffortWrite('[notifyAndRecord] message log write', MESSAGE_LOG_WRITE_TIMEOUT_MS,
+    () => recordAccountNotice(env.DB, {
+      pubkey, kind: r.action as AccountNoticeAction, source: o.source, state: r.state, startedAt,
+    }), o.keepAlive);
+  if ('error' in r) throw r.error;
+  return r.state === 'sent' && (!o.requireNote || r.noteConfirmed === true);
+}
+
+/**
  * Notify moderation-service to send a DM to an affected user.
- * Non-critical side effect — caller must wrap in try/catch.
+ * Non-critical side effect: caller must wrap in try/catch.
  *
  * Uses Bearer auth when SERVICE_API_TOKEN is configured,
  * falls back to CF Access headers otherwise.
@@ -407,7 +546,7 @@ export async function notifyModerationService(
   // END_WITHDRAWN, sent as `endDateWithdrawn: true` on an ACCOUNT_SUSPENSION_CHANGED that takes
   // back a stated end. A moderation-service that predates endsAt ignores it on ACCOUNT_SUSPENDED
   // and sends today's wording. One that predates endDateWithdrawn answers a withdrawal with a
-  // 400 (it requires endsAt on ACCOUNT_SUSPENSION_CHANGED), logged below and returned as not sent.
+  // 400 (it requires endsAt on ACCOUNT_SUSPENSION_CHANGED), logged and returned as not sent.
   end?: NoticeEnd,
   // Only the scheduler tick passes one (tickSuspensionIo).
   signal?: AbortSignal,
@@ -415,52 +554,9 @@ export async function notifyModerationService(
   // except that it refuses a withdrawn end on ACCOUNT_SUSPENDED with a 400.
   suspension?: SuspensionNotice
 ): Promise<boolean> {
-  const notifyRequest = await buildNotifyRequest(env, recipientPubkey, action, reason, { sha256, eventId, end, signal, suspension });
-  if (!notifyRequest) return false;
-
-  const response = env.MODERATION_API
-    ? await env.MODERATION_API.fetch(notifyRequest)
-    : await fetch(notifyRequest);
-
-  // Log free-form response details only when the request carried no note.
-  const hasNote = suspension?.note !== undefined;
-
-  if (!response.ok) {
-    const detail = hasNote ? '' : ` - ${await response.text().catch(() => 'unreadable response body')}`;
-    console.error(`[notifyModerationService] Failed: ${response.status}${detail}`);
-    // A 400 means nothing was sent: an older moderation-service, or one whose rules have drifted
-    // from ours. The person is already suspended, so they get the notice they would have had
-    // without the message, rather than none. Any other failure may have sent it.
-    if (response.status === 400 && suspension) {
-      console.error(`[notifyModerationService] Sending ${recipientPubkey} the suspension notice without the reason and note`);
-      return typeof end === 'object'
-        ? notifyModerationService(env, recipientPubkey, 'ACCOUNT_SUSPENSION_CHANGED', WITHDRAWN_REASON, sha256, eventId, end, signal)
-        : notifyModerationService(env, recipientPubkey, action, reason, sha256, eventId, end, signal);
-    }
-    return false;
-  }
-  // Only an explicit dm_sent true counts as sent; a body we cannot read is not a send, and
-  // neither is valid JSON that is not an object (null, say).
-  let result: { dm_sent?: unknown; reason?: unknown; suspension_message?: unknown };
-  try {
-    const body: unknown = await response.json();
-    if (body === null || typeof body !== 'object') {
-      console.error('[notifyModerationService] Response body is not an object');
-      return false;
-    }
-    result = body;
-  } catch {
-    console.error('[notifyModerationService] Unreadable response body');
-    return false;
-  }
-  if (suspension && result.suspension_message !== true) {
-    console.error(`[notifyModerationService] moderation-service did not confirm the suspension reason and note for ${recipientPubkey}: `
-      + 'it may predate them and have sent the standard wording');
-  }
-  const sent = result.dm_sent === true;
-  const detail = !hasNote && typeof result.reason === 'string' && result.reason ? ` (${result.reason})` : '';
-  console.log(`[notifyModerationService] DM sent=${sent}${detail}`);
-  return sent;
+  const r = await attemptAccountNotice(env, recipientPubkey, action, reason, { sha256, eventId, end, signal, suspension });
+  if ('error' in r) throw r.error;
+  return r.state === 'sent';
 }
 
 /**
@@ -487,7 +583,9 @@ export function notifyAccountState(
     console.warn(`[notifyAccountState] No ExecutionContext; skipping ${action} DM for ${pubkey}`);
     return;
   }
-  const dmPromise = notifyModerationService(env, pubkey, action, reason, undefined, undefined, end, undefined, suspension)
+  const dmPromise = notifyAndRecord(env, pubkey, action, reason, {
+    end, suspension, source: 'moderator', keepAlive: pending => ctx.waitUntil(pending),
+  })
     .then(async sent => {
       if (!sent || !onSent) return;
       try {
@@ -674,18 +772,22 @@ const ACCESS_UNAVAILABLE = {
 //      is true for divine-moderation-service's calls to /api/relay-rpc (#170),
 //      /api/moderate-media/lift-check and /api/internal/private-reports
 //   3. A Cf-Access-Jwt-Assertion that verifies (signature, then issuer, audience, exp, nbf) for the
-//      main API's Access application (API_ACCESS_AUD on ACCESS_TEAM_DOMAIN). The
+//      main API's Access application (API_ACCESS_AUD on ACCESS_TEAM_DOMAIN), or for
+//      the admin UI's own application (UI_ACCESS_AUD) when the UI calls this Worker on
+//      its hostname. The
 //      header alone proves nothing: service bindings reach this Worker without
 //      passing through Access, and so would workers.dev or preview URLs.
 // The keys are checked first so server-to-server calls never fetch Access certs.
 // Returns which credential let the request in ('admin-key' for a matching key,
-// 'access' for a verified Access token), or the status and error to answer with.
-// The login gate keys off `via`: only 'access' requests are the admin UI.
+// 'access' for a verified Access token, with the application it was issued for),
+// or the status and error to answer with. The login gate keys off `via`: only
+// 'access' requests are the admin UI. The UI-session write guard keys off
+// `audience`: 'ui' is a moderator's own Access session on the UI hostname.
 async function verifyAdminAccess(
   request: Request,
   env: Env,
   options: { allowModRelayAdminKey?: boolean } = {}
-): Promise<{ status: 401 | 503; error: string; code?: string } | { via: 'admin-key' | 'access' }> {
+): Promise<{ status: 401 | 503; error: string; code?: string } | { via: 'admin-key' } | { via: 'access'; audience: 'ui' | 'api' }> {
   // Server-to-server callers use a shared API key, compared in constant time.
   const adminKey = request.headers.get('X-Admin-Key');
   if (adminKey) {
@@ -709,12 +811,13 @@ async function verifyAdminAccess(
 
   const accessJwt = request.headers.get('Cf-Access-Jwt-Assertion');
   if (!accessJwt) return UNAUTHORIZED_ADMIN;
-  const audience = env.API_ACCESS_AUD;
-  if (!env.ACCESS_TEAM_DOMAIN || !audience) {
+  // The UI audience first, so a token carrying both is held to the UI's rules.
+  const audience = [env.UI_ACCESS_AUD, env.API_ACCESS_AUD].filter((a): a is string => !!a);
+  if (!env.ACCESS_TEAM_DOMAIN || audience.length === 0) {
     // Fails closed: without both settings no Access token is accepted, so a
     // deploy missing them locks moderators out. Name every missing one in the
     // logs, so fixing one doesn't take a second deploy to find the other.
-    const missing = [!env.ACCESS_TEAM_DOMAIN && 'ACCESS_TEAM_DOMAIN', !audience && 'API_ACCESS_AUD'].filter(Boolean);
+    const missing = [!env.ACCESS_TEAM_DOMAIN && 'ACCESS_TEAM_DOMAIN', audience.length === 0 && 'API_ACCESS_AUD'].filter(Boolean);
     console.error(`[auth] Cf-Access-Jwt-Assertion refused: ${missing.join(' and ')} ${missing.length > 1 ? 'are' : 'is'} not set`);
     return UNAUTHORIZED_ADMIN;
   }
@@ -728,14 +831,47 @@ async function verifyAdminAccess(
       console.warn(`[auth] Cf-Access-Jwt-Assertion refused: ${reason}`);
     },
   });
-  // The claims aren't kept: the admin UI reaches this API with a shared
-  // Access service token, so they name that token, not a moderator.
-  if (claims) return { via: 'access' };
+  // The claims aren't kept. On the API hostname the admin UI still sends a
+  // shared Access service token, so they name that token, not a moderator; the
+  // moderator is identified by the Divine login instead.
+  if (claims) {
+    return { via: 'access', audience: claims.matchedAudience === env.UI_ACCESS_AUD ? 'ui' : 'api' };
+  }
   return unavailable ? ACCESS_UNAVAILABLE : UNAUTHORIZED_ADMIN;
+}
+
+// Writes authenticated by the UI session must come from the UI origin. The
+// moderator's UI session is a browser cookie, sent with any request to the UI
+// hostname, so a write it admits must also carry the UI's exact Origin and, when
+// the browser reports it, Sec-Fetch-Site: same-origin. Reads, and requests
+// admitted by any other credential, are not affected. Without UI_HOSTNAME no
+// UI-session write is accepted.
+const UI_SESSION_WRITE_REFUSED = 'This change must be made from the admin UI. Reload the page and try again.';
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+function uiSessionWriteFromUiOrigin(request: Request, env: Env): boolean {
+  if (SAFE_METHODS.has(request.method)) return true;
+  if (!env.UI_HOSTNAME || request.headers.get('Origin') !== `https://${env.UI_HOSTNAME}`) return false;
+  const site = request.headers.get('Sec-Fetch-Site');
+  return site === null || site === 'same-origin';
+}
+
+// On the admin UI's hostname the staging Worker is routed under a path prefix
+// (/staging-api), so the UI can reach both environments from its own origin.
+// Drop it there, before anything reads the URL, so routing and every handler
+// see the same paths as on the API hostname.
+function withoutUiPathPrefix(request: Request, env: Env): Request {
+  const prefix = env.UI_API_PATH_PREFIX;
+  if (!prefix || !env.UI_HOSTNAME) return request;
+  const url = new URL(request.url);
+  if (url.hostname !== env.UI_HOSTNAME || !url.pathname.startsWith(`${prefix}/`)) return request;
+  url.pathname = url.pathname.slice(prefix.length);
+  return new Request(url.toString(), request);
 }
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    request = withoutUiPathPrefix(request, env);
     // When this request arrived, for work that must answer the moderator before
     // the admin UI gives up on it (the Zendesk sync's deadline).
     const receivedAt = Date.now();
@@ -760,6 +896,12 @@ export default {
       // Zendesk endpoints have their own auth (HMAC, NIP-98, JWT) — skip admin gate
       if (path.startsWith('/api/zendesk/')) {
         return handleZendeskRoutes(request, path, env, corsHeaders);
+      }
+
+      // A separate service credential, never accepted by verifyAdminAccess.
+      if (path.startsWith(AGE_AGENT_PREFIX)) {
+        return await handleAgeReviewAgent(request, path.slice(AGE_AGENT_PREFIX.length),
+          await resolveSecret(env.AGE_REVIEW_AGENT_KEYS), env.DB, ensureSchemaOnce, () => appealWritesEnabled(env));
       }
 
       // Dedicated service boundary: moderator/browser credentials must never
@@ -834,6 +976,9 @@ export default {
       if (!('via' in adminAuth)) {
         const { status, error, code } = adminAuth;
         return jsonResponse({ success: false, error, ...(code ? { code } : {}) }, status, corsHeaders);
+      }
+      if (adminAuth.via === 'access' && adminAuth.audience === 'ui' && !uiSessionWriteFromUiOrigin(request, env)) {
+        return jsonResponse({ success: false, error: UI_SESSION_WRITE_REFUSED }, 403, corsHeaders);
       }
 
       // The moderator's verified pubkey, from their Divine login. Checked once
@@ -937,7 +1082,7 @@ export default {
           }
           if (isList) return handleListSuspensions(env, corsHeaders);
           const io = liveSuspensionIo(env, (pk, action, text, end) =>
-            notifyModerationService(env, pk, action, text, undefined, undefined, end));
+            notifyAndRecord(env, pk, action, text, { end, source: 'moderator', keepAlive: pending => ctx.waitUntil(pending) }));
           return handleChangeSuspensionEnd(request, env, corsHeaders, ctx, moderator, io);
         }
       }
@@ -1037,14 +1182,27 @@ export default {
       // A hex id in the path is canonicalized, the form decisions are now
       // written in: an older frontend can still ask with a report's uppercase
       // tag (#313, #315). The match itself stays exact.
-      if (path.startsWith('/api/decisions/') && request.method === 'GET') {
-        const rawId = path.replace('/api/decisions/', '');
-        return handleGetDecisions(canonicalHex64(rawId) ?? rawId, env, corsHeaders);
-      }
+      //
+      // The path is still percent-encoded here (url.pathname), and a list
+      // address's d tag is free text, so the id is decoded exactly once.
+      if (path.startsWith('/api/decisions/') && (request.method === 'GET' || request.method === 'DELETE')) {
+        const rawId = decodeDecisionPathId(path.replace('/api/decisions/', ''));
+        if (rawId === null) {
+          return jsonResponse({ success: false, error: 'Invalid target id' }, 400, corsHeaders);
+        }
 
-      if (path.startsWith('/api/decisions/') && request.method === 'DELETE') {
-        const rawId = path.replace('/api/decisions/', '');
-        const targetId = canonicalHex64(rawId) ?? rawId;
+        // An address is canonicalized as POST and DELETE do, so the read finds
+        // the rows a canonical write created. GET names a type only for an
+        // address; a hex id needs none.
+        if (request.method === 'GET') {
+          if (url.searchParams.get('targetType') === 'address') {
+            const address = canonicalListAddress(rawId);
+            if (address === null) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
+            return handleGetDecisions(address, env, corsHeaders, 'address');
+          }
+          return handleGetDecisions(canonicalHex64(rawId) ?? rawId, env, corsHeaders);
+        }
+
         // Reopen (#324): records a `reopened` row; the method and path are kept
         // for a Pages build that predates it. targetType is optional: an older
         // frontend omits it, and then both types are reopened. A
@@ -1052,11 +1210,26 @@ export default {
         // written as a type no reader matches, but that makes a client-side
         // typo invisible in production, so it is logged.
         const rawType = url.searchParams.get('targetType');
-        const targetType = rawType === 'event' || rawType === 'pubkey' ? rawType : undefined;
+        const targetType = rawType === 'event' || rawType === 'pubkey' || rawType === 'address' ? rawType : undefined;
         if (rawType !== null && targetType === undefined) {
           console.warn('[reopen] unrecognised targetType, reopening both types:', rawType);
         }
+        // An address is validated and canonicalized exactly as POST does, so a
+        // reopen written with a differently-cased pubkey still matches the
+        // decision it cancels.
+        let targetId = canonicalHex64(rawId) ?? rawId;
+        if (targetType === 'address') {
+          const address = canonicalListAddress(rawId);
+          if (address === null) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
+          targetId = address;
+        }
         return handleReopenTarget(targetId, env, corsHeaders, moderator, targetType);
+      }
+
+      // The messages sent to an account. A sibling of /api/decisions/, not part of it: the
+      // decision log feeds handled, deleted and auto-hide state, and message rows would change it.
+      if (path.startsWith('/api/account-notices/') && request.method === 'GET') {
+        return handleGetAccountNotices(path.slice('/api/account-notices/'.length), env, corsHeaders);
       }
 
       if (path.startsWith('/api/check-result/') && request.method === 'GET') {
@@ -1289,6 +1462,29 @@ export default {
         if (env.DB) await ensureSchemaOnce(env.DB);
         return handleGetAgeReviewFunnel(request, env, corsHeaders);
       }
+      const note = /^\/api\/age-review\/activity\/([^/]+)\/(\d+)$/.exec(path);
+      if (note && request.method === 'DELETE') {
+        if (!env.DB) return jsonResponse({ success: false }, 503, corsHeaders);
+        await ensureSchemaOnce(env.DB);
+        const target = "case_id = ? AND id = ? AND kind = 'note'";
+        const removed = await env.DB.prepare(`DELETE FROM age_review_activity
+          WHERE ${target} AND ${AGE_REVIEW_NOTE_DISPOSABLE}`).bind(note[1], note[2]).run();
+        if (removed.meta.changes === 1) return jsonResponse({ success: true }, 200, corsHeaders);
+        const held = await env.DB.prepare(`SELECT 1 FROM age_review_activity WHERE ${target}`)
+          .bind(note[1], note[2]).first();
+        return held
+          ? jsonResponse({ success: false, error: 'A retention hold prevents removing this note' }, 409, corsHeaders)
+          : jsonResponse({ success: false, error: 'Note not found' }, 404, corsHeaders);
+      }
+      if (path.startsWith('/api/age-review/activity/') && request.method === 'GET') {
+        if (!env.DB) return jsonResponse({ success: false }, 503, corsHeaders);
+        await ensureSchemaOnce(env.DB);
+        const caseId = path.slice('/api/age-review/activity/'.length);
+        const activity = await env.DB.prepare(
+          'SELECT id, kind, actor, content, created_at FROM age_review_activity WHERE case_id = ? ORDER BY id DESC'
+        ).bind(caseId).all();
+        return Response.json({ success: true, activity: activity.results }, { headers: corsHeaders });
+      }
       if (path === '/api/age-review/cases' && request.method === 'GET') {
         if (env.DB) await ensureSchemaOnce(env.DB);
         return handleGetAgeReviewCases(request, env, corsHeaders);
@@ -1316,7 +1512,17 @@ export default {
         const caseId = path.replace('/api/age-review/cases/', '');
         // Deny also waits for ban confirmation before its remaining enforcement
         // legs. Keep those legs alive if the moderator disconnects mid-request.
-        return surviveDisconnect(handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator), ctx);
+        // Entering a restricted state sends the person the restriction message, recorded in
+        // the account's message log like a moderator's suspend notice.
+        const prepareRestrictionNotice = async (): Promise<SendRestrictionNotice> => {
+          // Resolve the binding before the final case read. A mark or undo
+          // while it loads can change the message or supersede it entirely.
+          const preparedHeaders = await buildModerationServiceHeaders(env).catch(() => null);
+          return (pk, suspension) => notifyAndRecord(env, pk, 'ACCOUNT_SUSPENDED', 'Account restricted for age review',
+            { suspension, preparedHeaders, source: 'moderator', requireNote: true, keepAlive: pending => ctx.waitUntil(pending) });
+        };
+        return surviveDisconnect(
+          handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator, prepareRestrictionNotice), ctx);
       }
       if (path === '/api/age-review/create-minor-account' && request.method === 'POST') {
         if (env.DB) await ensureSchemaOnce(env.DB);
@@ -1339,7 +1545,7 @@ export default {
   // restores its relay connection on construction, and repairs a missing
   // case-recovery alarm, including on an already-resident DO with watching and
   // new admission disabled.
-  async scheduled(event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
+  async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
     if (env.REPORT_WATCHER) {
       try {
         const id = env.REPORT_WATCHER.idFromName('singleton');
@@ -1377,6 +1583,13 @@ export default {
         console.error('[scheduled] Age review deadline check failed:', error);
       }
 
+      // Deliver the committed appeal changes independently of Slack and enforcement.
+      if (env.OPS_AGENT_WRITES_ENABLED === 'true') {
+        ctx.waitUntil(publishAppealDecisions(env).catch(() => {
+          console.error('[age-review] Appeal queue delivery unavailable');
+        }));
+      }
+
       // The worker cron runs every five minutes for ReportWatcher health. The
       // retention scan only needs an hourly cadence; use the scheduled timestamp
       // so retries and delayed execution do not create an extra full scan.
@@ -1396,8 +1609,15 @@ export default {
       // and restart catch-up still run if the relay, notify or Keycast calls fail.
       try {
         await ensureSchemaOnce(env.DB);
-        const io = tickSuspensionIo(env, (signal, pk, action, text, end) =>
-          moderationNoticeOutcome(env, pk, action, text, end, signal));
+        const io = tickSuspensionIo(
+          env,
+          (signal, pk, action, text, end) => moderationNoticeOutcome(env, pk, action, text, end, signal),
+          undefined,
+          (pk, action, outcome, startedAt) => recordAccountNotice(env.DB, {
+            pubkey: pk, kind: action, source: 'timer', state: noticeStateOf(outcome), startedAt,
+          }),
+          pending => ctx.waitUntil(pending),
+        );
         const summary = await runTimedSuspensionTick({
           DB: env.DB, ENVIRONMENT: env.ENVIRONMENT, TIMED_SUSPENSION_AUTO_LIFT_ENABLED: env.TIMED_SUSPENSION_AUTO_LIFT_ENABLED,
         }, io);
@@ -2456,7 +2676,7 @@ async function runRelayRpc(
     const pubkey = String(body.params[0]);
     const reason = body.params[1] ? String(body.params[1]) : undefined;
     const io = liveSuspensionIo(env, (pk, action, text, end) =>
-      notifyModerationService(env, pk, action, text, undefined, undefined, end));
+      notifyAndRecord(env, pk, action, text, { end, source: 'moderator', keepAlive: ctx && (pending => ctx.waitUntil(pending)) }));
 
     // Mirror the resulting relay state into Keycast and send any applicable notice.
     // For unban, a remaining suspension determines the Keycast state and notice.
@@ -2824,6 +3044,26 @@ Respond with JSON only:
   }
 }
 
+// The canonical `<kind>:<pubkey>:<d>` of a list address (lowercase pubkey), or
+// null when the id is not a list coordinate. Every decision route that takes an
+// address goes through this, so a write and the read or reopen that must match
+// it cannot disagree on the spelling.
+function canonicalListAddress(id: unknown): string | null {
+  const list = typeof id === 'string' ? parseListAddress(id) : null;
+  return list ? listAddressValue(list) : null;
+}
+
+// The id in a /api/decisions/<id> path, decoded once, or null when its
+// percent-encoding is malformed. A hex id has no `%`, so decoding leaves it as is.
+function decodeDecisionPathId(encoded: string): string | null {
+  try {
+    return decodeURIComponent(encoded);
+  } catch (error) {
+    if (error instanceof URIError) return null;
+    throw error;
+  }
+}
+
 async function handleLogDecision(
   request: Request,
   env: Env,
@@ -2836,7 +3076,7 @@ async function handleLogDecision(
     }
 
     const body = await request.json() as {
-      targetType: 'event' | 'pubkey' | 'media';
+      targetType: 'event' | 'pubkey' | 'media' | 'address';
       targetId: string;
       action: string;
       reason?: string;
@@ -2874,7 +3114,14 @@ async function handleLogDecision(
     // assumes the app sends the ids its tickets store, which are lowercase.)
     // An older frontend can post a report's tag as written (#313, #315). Any
     // other value is kept as written.
-    const targetId = canonicalHex64(body.targetId) ?? body.targetId;
+    // A list address is stored in its canonical form, the one the reopen and
+    // the report's group key use, or 400 when it is not a list coordinate.
+    let targetId = canonicalHex64(body.targetId) ?? body.targetId;
+    if (body.targetType === 'address') {
+      const address = canonicalListAddress(body.targetId);
+      if (address === null) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
+      targetId = address;
+    }
     await env.DB.prepare(`
       INSERT INTO moderation_decisions (target_type, target_id, action, reason, moderator_pubkey, report_id)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -3087,7 +3334,8 @@ async function handleGetResolutionLabelTargets(
 async function handleGetDecisions(
   targetId: string,
   env: Env,
-  corsHeaders: Record<string, string>
+  corsHeaders: Record<string, string>,
+  targetType?: 'address',
 ): Promise<Response> {
   try {
     if (!env.DB) {
@@ -3104,7 +3352,7 @@ async function handleGetDecisions(
     // lowercase (#313). Widening it would also fold in a machine auto-hide row
     // written in uppercase before #315, which never hid the lowercase target
     // (see pendingReviewTargetStates).
-    const decisions = await readDecisionsWithMessages(env.DB, targetId);
+    const decisions = await readDecisionsWithMessages(env.DB, targetId, targetType);
 
     return new Response(JSON.stringify({
       success: true,
@@ -3120,6 +3368,31 @@ async function handleGetDecisions(
       500,
       corsHeaders
     );
+  }
+}
+
+async function handleGetAccountNotices(
+  rawId: string,
+  env: Env,
+  corsHeaders: Record<string, string>
+): Promise<Response> {
+  try {
+    if (!env.DB) {
+      return jsonResponse({ success: false, error: 'Database not configured' }, 500, corsHeaders);
+    }
+    const pubkey = canonicalHex64(rawId);
+    if (!pubkey) {
+      return jsonResponse({ success: false, error: 'Invalid pubkey' }, 400, corsHeaders);
+    }
+    await ensureSchemaOnce(env.DB);
+    const notices = await readAccountNotices(env.DB, pubkey);
+    return new Response(JSON.stringify({ success: true, notices }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json', ...corsHeaders, 'Cache-Control': 'private, no-store' },
+    });
+  } catch (error) {
+    console.error('Get account notices error:', errorNameOnly(error));
+    return jsonResponse({ success: false, error: 'Failed to read account notices' }, 500, corsHeaders);
   }
 }
 
@@ -3146,7 +3419,7 @@ async function handleReopenTarget(
   env: Env,
   corsHeaders: Record<string, string>,
   moderator: string | undefined,
-  targetType?: 'event' | 'pubkey'
+  targetType?: 'event' | 'pubkey' | 'address'
 ): Promise<Response> {
   try {
     if (!env.DB) {

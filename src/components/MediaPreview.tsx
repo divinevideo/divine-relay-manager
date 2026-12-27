@@ -9,7 +9,7 @@ import { Image, Video, Eye, EyeOff, AlertTriangle, ExternalLink, ImageOff } from
 import type { NostrEvent } from "@nostrify/nostrify";
 import { useApiUrl } from "@/hooks/useAdminApi";
 import { useMediaVisibility } from "@/hooks/useMediaVisibility";
-import { getApiHeaders } from "@/lib/adminApi";
+import { ApiError, fetchAdminApi, getApiHeaders, SESSION_EXPIRED_CODE } from "@/lib/adminApi";
 
 interface MediaItem {
   url: string;
@@ -138,6 +138,12 @@ function extractMediaItems(content: string, tags: string[][]): MediaItem[] {
   return Array.from(items.values());
 }
 
+// Why a media tile shows no media: the file is gone, the proxy fallback
+// failed, or the moderator's Access session ran out on the admin UI's origin.
+type FailReason = 'unavailable' | 'error' | 'expired';
+
+const isSessionExpired = (err: unknown) => err instanceof ApiError && err.code === SESSION_EXPIRED_CODE;
+
 function getHlsUrl(sha256?: string): string | null {
   if (!sha256) return null;
   const cdnDomain = import.meta.env.VITE_CDN_DOMAIN || 'media.divine.video';
@@ -213,7 +219,7 @@ export function MediaPreview({
   // The pane that renders this is reused across reports, so a new event
   // starts from its own default, not the last event's Show or Hide.
   const [showMedia, toggleShowMedia] = useMediaVisibility(showByDefault, event?.id);
-  const [failedUrls, setFailedUrls] = useState<Map<string, 'unavailable' | 'error'>>(new Map());
+  const [failedUrls, setFailedUrls] = useState<Map<string, FailReason>>(new Map());
   const [proxyUrls, setProxyUrls] = useState<Map<string, string>>(new Map());
   const proxyUrlsRef = useRef(proxyUrls);
   proxyUrlsRef.current = proxyUrls;
@@ -241,7 +247,7 @@ export function MediaPreview({
   const imageCount = mediaItems.filter(m => m.type === 'image').length;
   const videoCount = mediaItems.filter(m => m.type === 'video').length;
 
-  const markFailed = (url: string, reason: 'unavailable' | 'error') => {
+  const markFailed = (url: string, reason: FailReason) => {
     setFailedUrls(prev => new Map(prev).set(url, reason));
   };
 
@@ -249,7 +255,7 @@ export function MediaPreview({
     if (sha256 && !proxyUrls.has(url) && !failedUrls.has(url)) {
       try {
         const proxyUrl = `${apiUrl}/api/media-proxy/${sha256}`;
-        const resp = await fetch(proxyUrl, { headers: getApiHeaders('') });
+        const resp = await fetchAdminApi(proxyUrl, { headers: getApiHeaders(proxyUrl, '') });
         if (resp.status === 404) { markFailed(url, 'unavailable'); return; }
         if (!resp.ok) { markFailed(url, 'error'); return; }
         const ct = resp.headers.get('content-type') || '';
@@ -257,8 +263,8 @@ export function MediaPreview({
         const blob = new Blob([buf], { type: ct || 'application/octet-stream' });
         const blobUrl = URL.createObjectURL(blob);
         setProxyUrls(prev => new Map(prev).set(url, blobUrl));
-      } catch {
-        markFailed(url, 'error');
+      } catch (err) {
+        markFailed(url, isSessionExpired(err) ? 'expired' : 'error');
       }
     } else if (proxyUrls.has(url)) {
       setProxyUrls(prev => { const next = new Map(prev); next.delete(url); return next; });
@@ -321,6 +327,11 @@ export function MediaPreview({
                   <div className="aspect-video bg-muted rounded flex flex-col items-center justify-center text-muted-foreground gap-1">
                     <ImageOff className="h-6 w-6" />
                     <span className="text-xs">Content not available</span>
+                  </div>
+                ) : failReason === 'expired' ? (
+                  <div className="aspect-video bg-muted rounded flex flex-col items-center justify-center text-muted-foreground gap-1">
+                    <AlertTriangle className="h-6 w-6" />
+                    <span className="text-xs">Your sign-in expired. Reload to see this.</span>
                   </div>
                 ) : failReason === 'error' ? (
                   <div className="aspect-video bg-muted rounded flex flex-col items-center justify-center text-muted-foreground gap-1">
@@ -400,7 +411,7 @@ export function InlineMediaPreview({
   showByDefault?: boolean | null;
 }) {
   const [showMedia, toggleShowMedia] = useMediaVisibility(showByDefault);
-  const [failedUrls, setFailedUrls] = useState<Map<string, 'unavailable' | 'error'>>(new Map());
+  const [failedUrls, setFailedUrls] = useState<Map<string, FailReason>>(new Map());
   const [proxyUrls, setProxyUrls] = useState<Map<string, string>>(new Map());
   const proxyUrlsRef = useRef(proxyUrls);
   proxyUrlsRef.current = proxyUrls;
@@ -420,7 +431,7 @@ export function InlineMediaPreview({
     return null;
   }
 
-  const markFailed = (url: string, reason: 'unavailable' | 'error') => {
+  const markFailed = (url: string, reason: FailReason) => {
     setFailedUrls(prev => new Map(prev).set(url, reason));
   };
 
@@ -428,7 +439,7 @@ export function InlineMediaPreview({
     if (sha256 && !proxyUrls.has(url) && !failedUrls.has(url)) {
       try {
         const proxyUrl = `${apiUrl}/api/media-proxy/${sha256}`;
-        const resp = await fetch(proxyUrl, { headers: getApiHeaders('') });
+        const resp = await fetchAdminApi(proxyUrl, { headers: getApiHeaders(proxyUrl, '') });
         if (resp.status === 404) { markFailed(url, 'unavailable'); return; }
         if (!resp.ok) { markFailed(url, 'error'); return; }
         const ct = resp.headers.get('content-type') || '';
@@ -436,8 +447,8 @@ export function InlineMediaPreview({
         const blob = new Blob([buf], { type: ct || 'application/octet-stream' });
         const blobUrl = URL.createObjectURL(blob);
         setProxyUrls(prev => new Map(prev).set(url, blobUrl));
-      } catch {
-        markFailed(url, 'error');
+      } catch (err) {
+        markFailed(url, isSessionExpired(err) ? 'expired' : 'error');
       }
     } else if (proxyUrls.has(url)) {
       setProxyUrls(prev => { const next = new Map(prev); next.delete(url); return next; });
@@ -472,6 +483,11 @@ export function InlineMediaPreview({
                 <div className="aspect-video bg-muted rounded flex flex-col items-center justify-center gap-1">
                   <ImageOff className="h-4 w-4 text-muted-foreground" />
                   <span className="text-[10px] text-muted-foreground">Not available</span>
+                </div>
+              ) : failReason === 'expired' ? (
+                <div className="aspect-video bg-muted rounded flex flex-col items-center justify-center gap-1">
+                  <AlertTriangle className="h-4 w-4 text-muted-foreground" />
+                  <span className="text-[10px] text-muted-foreground">Sign-in expired. Reload.</span>
                 </div>
               ) : failReason === 'error' ? (
                 <div className="aspect-video bg-muted rounded flex items-center justify-center">

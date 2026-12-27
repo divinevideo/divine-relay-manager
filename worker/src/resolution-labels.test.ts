@@ -4,6 +4,7 @@
 import { describe, it, expect } from 'vitest';
 import { reduceLabelsToTargets, pageResolutionLabels } from './resolution-labels';
 import type { ResolutionLabelEvent } from './resolution-labels';
+import { VERSION_DECISIONS_COUNT_BEFORE } from '../../shared/handling';
 
 const SIGNER = 'a1'.repeat(32);
 
@@ -35,6 +36,42 @@ describe('reduceLabelsToTargets', () => {
     ], SIGNER);
 
     expect(targets).toEqual([{ type: 'event', value: 'a'.repeat(64), at: 300 }]);
+  });
+
+  // A list item's handling counts a version's labels only from before the
+  // cutoff (shared/handling.ts). Dating the target by its newest label alone
+  // would lose an older label that still handles the item, once a newer one
+  // lands after the cutoff.
+  describe('the newest label from before the cutoff', () => {
+    const CUT = VERSION_DECISIONS_COUNT_BEFORE;
+    it('keeps it as listAt when a newer label is at or after the cutoff', () => {
+      const targets = reduceLabelsToTargets([
+        label([['e', 'a'.repeat(64)]], CUT - 300),
+        label([['e', 'a'.repeat(64)]], CUT + 100),
+        label([['e', 'a'.repeat(64)]], CUT - 100),
+        label([['e', 'a'.repeat(64)]], CUT),
+      ], SIGNER);
+
+      expect(targets).toEqual([{ type: 'event', value: 'a'.repeat(64), at: CUT + 100, listAt: CUT - 100 }]);
+    });
+
+    it('adds no listAt when every label is from before the cutoff, since at is it', () => {
+      const targets = reduceLabelsToTargets([
+        label([['e', 'a'.repeat(64)]], CUT - 300),
+        label([['e', 'a'.repeat(64)]], CUT - 100),
+      ], SIGNER);
+
+      expect(targets).toEqual([{ type: 'event', value: 'a'.repeat(64), at: CUT - 100 }]);
+    });
+
+    it('adds no listAt when no label is from before the cutoff', () => {
+      const targets = reduceLabelsToTargets([
+        label([['p', 'b'.repeat(64)]], CUT),
+        label([['p', 'b'.repeat(64)]], CUT + 100),
+      ], SIGNER);
+
+      expect(targets).toEqual([{ type: 'pubkey', value: 'b'.repeat(64), at: CUT + 100 }]);
+    });
   });
 
   it('dates a label with no usable created_at at 0, so it covers no report', () => {

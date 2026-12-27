@@ -6,6 +6,8 @@ import {
   statesForTab,
   listStateParam,
   foldByState,
+  restrictionStateForBand,
+  VALID_TRANSITIONS,
 } from './age-review';
 
 describe('ACTIVE_AGE_REVIEW_STATES', () => {
@@ -70,5 +72,23 @@ describe('foldByState', () => {
   it('coerces string counts and is empty for no rows', () => {
     expect(foldByState([{ state: 'cleared', n: '7' as unknown as number }])).toEqual({ cleared: 7 });
     expect(foldByState([])).toEqual({});
+  });
+});
+
+describe('restrictionStateForBand', () => {
+  it('asks a 13-15 account to respond in the app', () => {
+    expect(restrictionStateForBand('age_13_15')).toBe('restricted_pending_user_response');
+  });
+
+  it('sends under-13 and claimed 16+ accounts to support', () => {
+    expect(restrictionStateForBand('under_13')).toBe('restricted_pending_support_email');
+    expect(restrictionStateForBand('age_16_plus_claimed')).toBe('restricted_pending_support_email');
+  });
+});
+
+describe('VALID_TRANSITIONS', () => {
+  it('lets a reported case be restricted without a separate review step', () => {
+    expect(VALID_TRANSITIONS.open_reported).toContain('restricted_pending_user_response');
+    expect(VALID_TRANSITIONS.open_reported).toContain('restricted_pending_support_email');
   });
 });

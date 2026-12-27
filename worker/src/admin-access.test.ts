@@ -122,6 +122,168 @@ describe('verifyAdminAccess: Cloudflare Access JWT', () => {
   });
 });
 
+// The admin UI reaches this Worker on its own hostname (relay.admin.divine.video),
+// where each moderator's own Access session yields a token for the UI's Access
+// application. That audience is accepted alongside the API's own.
+describe('verifyAdminAccess: the admin UI Access application', () => {
+  const UI_AUDIENCE = 'aud-admin-ui';
+  const uiEnv = { ...baseEnv, UI_ACCESS_AUD: UI_AUDIENCE };
+
+  it('authorizes a token issued for the admin UI application', async () => {
+    const signer = await makeAccessJwtSigner();
+    vi.stubGlobal('fetch', signer.fetchFn);
+    const token = await signer.sign({ payload: { aud: [UI_AUDIENCE] } });
+    expect(await status({ 'Cf-Access-Jwt-Assertion': token }, uiEnv)).toBe(404);
+  });
+
+  it('still authorizes a token for the API application', async () => {
+    const signer = await makeAccessJwtSigner();
+    vi.stubGlobal('fetch', signer.fetchFn);
+    expect(await status({ 'Cf-Access-Jwt-Assertion': await signer.sign() }, uiEnv)).toBe(404);
+  });
+
+  it('refuses a token for any other application', async () => {
+    const signer = await makeAccessJwtSigner();
+    vi.stubGlobal('fetch', signer.fetchFn);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const token = await signer.sign({ payload: { aud: ['aud-consent'] } });
+    expect(await status({ 'Cf-Access-Jwt-Assertion': token }, uiEnv)).toBe(401);
+    expect(warn).toHaveBeenCalledWith('[auth] Cf-Access-Jwt-Assertion refused: audience');
+  });
+
+  it('refuses a UI-application token when UI_ACCESS_AUD is unset', async () => {
+    const signer = await makeAccessJwtSigner();
+    vi.stubGlobal('fetch', signer.fetchFn);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const token = await signer.sign({ payload: { aud: [UI_AUDIENCE] } });
+    expect(await status({ 'Cf-Access-Jwt-Assertion': token })).toBe(401);
+  });
+});
+
+// Writes authenticated by the UI session must come from the UI origin. That
+// session rides on a browser cookie, so a write admitted by the UI audience
+// also has to name the UI's origin and must not be marked cross-origin.
+describe('writes authenticated by the UI session', () => {
+  const UI_AUDIENCE = 'aud-admin-ui';
+  const UI_ORIGIN = 'https://relay.admin.test';
+  const uiEnv = { ...baseEnv, UI_ACCESS_AUD: UI_AUDIENCE, UI_HOSTNAME: 'relay.admin.test' };
+  // An authorized empty RPC payload reaches /api/relay-rpc's validation (400).
+  const post = async (token: string, headers: Record<string, string>, env: Record<string, unknown> = uiEnv) =>
+    worker.fetch(new Request(`${UI_ORIGIN}/api/relay-rpc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain', 'Cf-Access-Jwt-Assertion': token, ...headers },
+      body: '{}',
+    }), env as never, ctx);
+  const uiToken = async () => {
+    const signer = await makeAccessJwtSigner();
+    vi.stubGlobal('fetch', signer.fetchFn);
+    return { signer, token: await signer.sign({ payload: { aud: [UI_AUDIENCE] } }) };
+  };
+
+  it('accepts a write from the UI origin', async () => {
+    const { token } = await uiToken();
+    expect((await post(token, { Origin: UI_ORIGIN, 'Sec-Fetch-Site': 'same-origin' })).status).toBe(400);
+    expect((await post(token, { Origin: UI_ORIGIN })).status).toBe(400);
+  });
+
+  it.each([
+    ['another site', { Origin: 'https://elsewhere.example' }],
+    ['a sibling Divine site', { Origin: 'https://app.divine.video' }],
+    ['no origin at all', {}],
+    ['the UI origin over plain http', { Origin: 'http://relay.admin.test' }],
+    ['the UI origin, marked same-site', { Origin: UI_ORIGIN, 'Sec-Fetch-Site': 'same-site' }],
+    ['the UI origin, marked cross-site', { Origin: UI_ORIGIN, 'Sec-Fetch-Site': 'cross-site' }],
+  ])('refuses a write from %s with 403', async (_from, headers: Record<string, string>) => {
+    const { token } = await uiToken();
+    const res = await post(token, headers);
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ success: false, error: expect.stringMatching(/admin UI/) });
+  });
+
+  // A token naming both applications is held to the stricter UI rule.
+  it('refuses a cross-site write on a token carrying both audiences', async () => {
+    const signer = await makeAccessJwtSigner();
+    vi.stubGlobal('fetch', signer.fetchFn);
+    const token = await signer.sign({ payload: { aud: [AUDIENCE, UI_AUDIENCE] } });
+    expect((await post(token, { Origin: 'https://elsewhere.example' })).status).toBe(403);
+  });
+
+  it('refuses every UI-session write when UI_HOSTNAME is unset', async () => {
+    const { token } = await uiToken();
+    const { UI_HOSTNAME: _unset, ...env } = uiEnv;
+    expect((await post(token, { Origin: UI_ORIGIN }, env)).status).toBe(403);
+  });
+
+  it('leaves reads alone', async () => {
+    const { token } = await uiToken();
+    const res = await worker.fetch(new Request(`${UI_ORIGIN}/api/no-such-route`, {
+      headers: { 'Cf-Access-Jwt-Assertion': token },
+    }), uiEnv as never, ctx);
+    expect(res.status).toBe(404);
+  });
+
+  it('leaves a write admitted by the API audience alone, with no origin', async () => {
+    const signer = await makeAccessJwtSigner();
+    vi.stubGlobal('fetch', signer.fetchFn);
+    expect((await post(await signer.sign(), {})).status).toBe(400);
+  });
+
+  it('leaves a write admitted by X-Admin-Key alone, with no origin', async () => {
+    const res = await worker.fetch(new Request(`${UI_ORIGIN}/api/relay-rpc`, {
+      method: 'POST', headers: { 'X-Admin-Key': 'admin-key' }, body: '{}',
+    }), uiEnv as never, ctx);
+    expect(res.status).toBe(400);
+  });
+});
+
+// The staging Worker serves the admin UI under /staging-api on the UI hostname,
+// so it drops that prefix there before routing. Nowhere else.
+describe('UI-hostname path prefix', () => {
+  const prefixEnv = { ...baseEnv, UI_HOSTNAME: 'relay.admin.test', UI_API_PATH_PREFIX: '/staging-api' };
+  // An authorized empty RPC payload reaches /api/relay-rpc's validation (400);
+  // any other path is an unknown route (404).
+  const rpc = async (url: string, env: Record<string, unknown> = prefixEnv) => (await worker.fetch(new Request(url, {
+    method: 'POST', headers: { 'X-Admin-Key': 'admin-key' }, body: '{}',
+  }), env as never, ctx)).status;
+
+  it('drops the prefix on the UI hostname, keeping the method, headers and body', async () => {
+    expect(await rpc('https://relay.admin.test/staging-api/api/relay-rpc')).toBe(400);
+  });
+
+  it('leaves the path alone on any other hostname', async () => {
+    expect(await rpc('https://api.test/staging-api/api/relay-rpc')).toBe(404);
+  });
+
+  // Only a whole path segment is the prefix. Dropping the prefix's letters from
+  // /staging-apiapi/relay-rpc would leave api/relay-rpc, which the URL reads as
+  // /api/relay-rpc, a real route.
+  it('leaves a path that only starts with the prefix\'s letters alone', async () => {
+    expect(await rpc('https://relay.admin.test/staging-apiapi/relay-rpc')).toBe(404);
+    expect(await rpc('https://relay.admin.test/staging-apix/api/relay-rpc')).toBe(404);
+  });
+
+  it('does nothing when no prefix is configured', async () => {
+    const env = { ...baseEnv, UI_HOSTNAME: 'relay.admin.test' };
+    expect(await rpc('https://relay.admin.test/staging-api/api/relay-rpc', env)).toBe(404);
+    expect(await rpc('https://relay.admin.test/api/relay-rpc', env)).toBe(400);
+  });
+
+  it('keeps the standalone media viewer proxy URL under the staging prefix', async () => {
+    const sha = 'a'.repeat(64);
+    const prefixedUrl = `https://relay.admin.test/staging-api/media/${sha}`;
+    const res = await worker.fetch(new Request(prefixedUrl, {
+      headers: { 'X-Admin-Key': 'admin-key' },
+    }), prefixEnv as never, ctx);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    const match = html.match(/var url = ("[^"]+");/);
+    expect(match).not.toBeNull();
+    const embeddedUrl = JSON.parse(match![1]) as string;
+    expect(new URL(embeddedUrl, prefixedUrl).pathname).toBe(`/staging-api/api/media-proxy/${sha}`);
+    expect(new URL(embeddedUrl, `https://relay.admin.test/media/${sha}`).pathname).toBe(`/api/media-proxy/${sha}`);
+  });
+});
+
 describe('consent-video route sits before the admin gate', () => {
   it('answers a consent-audience token in the consent handler, never with the gate\'s 401', async () => {
     // The consent route has its own Access application (CONSENT_ACCESS_AUD), so

@@ -405,6 +405,8 @@ describe('handling rows and reopened targets, against real D1', () => {
   const REOPENED_THEN_HANDLED = '44'.repeat(32);
   const REOPENED_THEN_AUTOMATED = '55'.repeat(32);
   const UNDATED = '66'.repeat(32);
+  // A d tag with characters that need encoding in a URL, stored as written.
+  const LIST_ADDRESS = `30005:${'77'.repeat(32)}:a/b?c#d %e`;
   const MAR_1 = 1_772_323_200; // 2026-03-01 00:00:00 UTC
 
   beforeAll(async () => {
@@ -438,6 +440,7 @@ describe('handling rows and reopened targets, against real D1', () => {
       stmt.bind('event', REOPENED_THEN_HANDLED, 'dismissed', MODERATOR, '2026-03-01 00:00:10'),
       stmt.bind('pubkey', REOPENED_THEN_AUTOMATED, 'age_review_case_created', 'auto', '2026-03-01 00:00:11'),
       stmt.bind('event', UNDATED, 'reviewed', null, null),
+      stmt.bind('address', LIST_ADDRESS, 'reviewed', MODERATOR, '2026-03-01 00:00:12'),
     ]);
   });
 
@@ -470,12 +473,20 @@ describe('handling rows and reopened targets, against real D1', () => {
     ]);
   });
 
+  it('sends a handling row recorded on a list address', async () => {
+    const rows = await getHandlingRows(rowsDB);
+
+    expect(rows.filter((r) => r.target_type === 'address')).toStrictEqual([
+      { target_type: 'address', target_id: LIST_ADDRESS, action: 'reviewed', moderator_pubkey: MODERATOR, at: MAR_1 + 12 },
+    ]);
+  });
+
   it('returns every row across chunk boundaries', async () => {
     const all = await getHandlingRows(rowsDB);
     const chunked = await getHandlingRows(rowsDB, { chunkSize: 1 });
 
-    // 13 rows seeded, less two auto-hide rows and one media row.
-    expect(all).toHaveLength(10);
+    // 14 rows seeded, less two auto-hide rows and one media row.
+    expect(all).toHaveLength(11);
     expect(chunked).toStrictEqual(all);
   });
 

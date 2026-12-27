@@ -239,6 +239,9 @@ function readUnderLock(
   // runs on the page's timers (and the tests' fake ones).
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), LOCK_WAIT_MS);
+  // lib.dom types request() as a promise of the callback's return value, so a
+  // callback returning a promise reads as a nested one. At runtime the lock's
+  // promise already resolves to read()'s value; the then() only flattens the type.
   const locked: Promise<StoredCredentials | null> = locks.request(
     SESSION_LOCK,
     { signal: controller.signal },
@@ -246,7 +249,7 @@ function readUnderLock(
       clearTimeout(timer);
       return read();
     },
-  );
+  ).then((credentials) => credentials);
   return locked.catch((err: unknown) => {
     // Only a wait that timed out falls back; a failure inside read() does not.
     if (controller.signal.aborted && err instanceof DOMException && err.name === 'AbortError') {

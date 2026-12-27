@@ -324,13 +324,17 @@ describe('a post whose author could not be read', () => {
     expect(shown()).toEqual([]);
   });
 
-  it('withholds the Age Review hand-off', async () => {
+  it('withholds the under-16 Restrict', async () => {
+    api.getActiveAgeReviewCase.mockResolvedValue({
+      success: true,
+      case: { id: 'case-1', pubkey: NAMED, state: 'open_reported', suspected_age_band: 'age_13_15', version: 1 },
+    });
     const underage = { ...REPORT, tags: [['e', POST_ID], ['p', NAMED], ['l', 'NS-underageUser', 'social.nos.ontology']] };
     open(underage);
     await screen.findByText(BANNER);
-    expect(screen.queryByRole('button', { name: 'Handle in Age Review' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Restrict: under 16' })).not.toBeInTheDocument();
     await confirmNamedAccount();
-    expect(screen.getByRole('button', { name: 'Handle in Age Review' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Restrict: under 16' })).toBeInTheDocument();
   });
 
   it.each([

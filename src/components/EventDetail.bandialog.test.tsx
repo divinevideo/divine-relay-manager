@@ -79,7 +79,7 @@ vi.mock('@/hooks/useUserStats', () => ({
 }));
 
 vi.mock('@/hooks/useAgeReviewGuardRedirect', () => ({
-  useAgeReviewGuardRedirect: () => ({ redirectIfGuarded: () => false }),
+  useAgeReviewGuardRedirect: () => () => false,
 }));
 
 vi.mock('@/hooks/useModerationStatus', () => ({

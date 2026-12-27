@@ -3,6 +3,7 @@ import { useLocalStorage } from '@/hooks/useLocalStorage';
 import { AppContext, type AppConfig, type AppContextType, type Theme } from '@/contexts/AppContext';
 import { parseStoredConfig } from '@/lib/appConfig';
 import { getEnvironmentById } from '@/lib/environments';
+import { resolveApiUrl } from '@/lib/sameOriginApi';
 
 interface AppProviderProps {
   children: ReactNode;
@@ -63,7 +64,10 @@ export function AppProvider(props: AppProviderProps) {
   };
 
   const appContextValue: AppContextType = {
-    config,
+    // On the admin UI hostname every request goes to the page's own origin,
+    // where the moderator's Access session authenticates it. The saved address
+    // stays as chosen, so the same settings work on any host.
+    config: { ...config, apiUrl: resolveApiUrl(config.apiUrl) },
     updateConfig,
     presetRelays,
   };

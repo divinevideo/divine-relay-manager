@@ -23,12 +23,14 @@ import {
 import type { AgeReviewCaseResponse, AgeReviewSearchResponse } from "../../shared/age-review";
 import { REOPENED_ACTION, type HandlingRow } from "../../shared/handling";
 import type { SexualCase } from "../../shared/sexual-quarantine";
+import { isStringTag } from "../../shared/report-target";
 import type {
   SuspensionDuration, TimedSuspensionList, TimedSuspensionView, UnbanSuspensionChoice, UnbanSuspensionState,
 } from "../../shared/suspension";
 import type { SuspensionMessage } from "../../shared/suspension-message";
 import { readPreviewFailure, type PreviewFailure, type SuspensionPreviewAnswer } from '../../shared/suspension-preview';
 import { handleLoginRefusal, isModeratorLoginRequired } from "./moderatorLoginRequired";
+import { isSameOriginApi } from "./sameOriginApi";
 import type {
   SuspendedAccountRequest,
   SuspendedAccountResponse,
@@ -82,13 +84,17 @@ export const viewSuspendedPost = (apiUrl: string, body: SuspendedEventRequest, o
 export const viewSuspendedAccount = (apiUrl: string, body: SuspendedAccountRequest, opts?: LoginOpts) =>
   apiRequest<SuspendedAccountResponse>(apiUrl, '/api/suspended-content/account', 'POST', body, { ...opts, prompt: false });
 
-// Build headers with CF Access service token for cross-origin API requests.
-// The service token authenticates the frontend to CF Access policies on api-relay-* domains.
-export function getApiHeaders(contentType = 'application/json'): Record<string, string> {
+// Headers for an admin API request to `apiUrl`. A cross-origin call carries the
+// CF Access service token, which authenticates the frontend to the Access
+// policies on the api-relay-* hostnames. A same-origin call, on the admin UI's
+// own hostname, is authenticated by the moderator's own Access session, so it
+// carries no shared credential at all.
+export function getApiHeaders(apiUrl: string, contentType = 'application/json'): Record<string, string> {
   const headers: Record<string, string> = {};
   if (contentType) {
     headers['Content-Type'] = contentType;
   }
+  if (isSameOriginApi(apiUrl)) return headers;
   if (import.meta.env.VITE_CF_ACCESS_CLIENT_ID) {
     headers['CF-Access-Client-Id'] = import.meta.env.VITE_CF_ACCESS_CLIENT_ID;
   }
@@ -239,6 +245,35 @@ async function readJsonBounded<T>(response: Response, label: string, mutates: bo
   }
 }
 
+/** ApiError code for a same-origin request whose Access session has expired. */
+export const SESSION_EXPIRED_CODE = 'access_session_expired';
+const SESSION_EXPIRED_MESSAGE = 'Your sign-in has expired. Reload the page to sign in again.';
+
+// On the UI's own origin, an expired Access session answers with a redirect to
+// the Access login, which fetch cannot follow cross-origin. Admin API requests
+// there stop at the redirect, and sameOriginSessionCheck says what happened.
+// Access refused the request before the Worker saw it, so nothing it asked
+// for was applied.
+function withSameOriginRedirect(url: string, init: RequestInit): RequestInit {
+  return isSameOriginApi(url) ? { ...init, redirect: 'manual' } : init;
+}
+
+function sameOriginSessionCheck(url: string, response: Response): Response {
+  if (isSameOriginApi(url) && response.type === 'opaqueredirect') {
+    throw new ApiError(SESSION_EXPIRED_MESSAGE, 401, response.statusText, SESSION_EXPIRED_CODE);
+  }
+  return response;
+}
+
+/**
+ * fetch for an admin API request made outside apiRequest. On the admin UI's
+ * own origin it does not follow redirects, and throws an ApiError with
+ * SESSION_EXPIRED_CODE when Access redirects the request to sign in.
+ */
+export async function fetchAdminApi(url: string, init: RequestInit = {}): Promise<Response> {
+  return sameOriginSessionCheck(url, await fetch(url, withSameOriginRedirect(url, init)));
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
@@ -246,11 +281,13 @@ async function fetchWithTimeout(
   opts: { mutates: boolean; timeoutMs?: number },
 ): Promise<Response> {
   const timeoutMs = opts.timeoutMs ?? API_TIMEOUT_MS;
+  let response: Response;
   try {
-    return await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    response = await fetch(url, withSameOriginRedirect(url, { ...init, signal: AbortSignal.timeout(timeoutMs) }));
   } catch (err) {
     throw asTimeoutApiError(err, label, opts.mutates, timeoutMs);
   }
+  return sameOriginSessionCheck(url, response);
 }
 
 async function apiRequest<T>(
@@ -272,7 +309,7 @@ async function apiRequest<T>(
   const timeoutMs = opts?.timeoutMs ?? API_TIMEOUT_MS;
   const response = await fetchWithTimeout(`${apiUrl}${endpoint}`, {
     method,
-    headers: { ...getApiHeaders(), ...loginHeader(opts?.loginToken) },
+    headers: { ...getApiHeaders(apiUrl), ...loginHeader(opts?.loginToken) },
     body: body ? JSON.stringify(body) : undefined,
   }, label, { mutates, timeoutMs });
 
@@ -381,7 +418,7 @@ async function postRelayRpc<T = unknown>(
   const timeoutMs = opts?.timeoutMs ?? API_TIMEOUT_MS;
   const response = await fetchWithTimeout(`${apiUrl}/api/relay-rpc`, {
     method: 'POST',
-    headers: { ...getApiHeaders(), ...loginHeader(opts?.loginToken) },
+    headers: { ...getApiHeaders(apiUrl), ...loginHeader(opts?.loginToken) },
     body: JSON.stringify(body),
   }, label, { mutates, timeoutMs });
 
@@ -733,7 +770,8 @@ export async function listSuspendedPubkeys(
 // parsing, the crash fallback) assumes `tags` is string[][]. Without this,
 // one malformed or hostile report crashes the whole reports list — a single
 // bad event hiding the entire moderation queue (#161 review). Same
-// element-level validation as parseRepostedEvent in lib/nip18.
+// element-level validation as parseRepostedEvent in lib/nip18. The predicate
+// is shared with the worker's report reader, so both skip the same tags.
 function sanitizeRelayEvents(events: unknown): NostrEvent[] {
   if (!Array.isArray(events)) return [];
   return events
@@ -741,7 +779,7 @@ function sanitizeRelayEvents(events: unknown): NostrEvent[] {
     .map(e => ({
       ...e,
       tags: Array.isArray(e.tags)
-        ? e.tags.filter((t): t is string[] => Array.isArray(t) && t.every(x => typeof x === 'string'))
+        ? e.tags.filter(isStringTag)
         : [],
     }));
 }
@@ -1054,7 +1092,8 @@ export async function fetchResolutionState(
 
 export interface ResolutionLabelTargetsResult {
   // `at` (#324): unix seconds of the newest label on the target.
-  targets: Array<{ type: 'event' | 'pubkey'; value: string; at: number }>;
+  // listAt: see HandlingLabel (shared/handling.ts).
+  targets: Array<{ type: 'event' | 'pubkey'; value: string; at: number; listAt?: number }>;
   truncated: boolean;
   oldestCovered: number | null;
 }
@@ -1081,7 +1120,8 @@ export async function fetchResolutionLabelTargets(
   // un-hide handled work (#221).
   const targets = data.targets;
   if (!Array.isArray(targets)) throw new ApiError('Resolution label targets response has no targets');
-  if (targets.some(t => typeof t.at !== 'number' || !Number.isFinite(t.at))) {
+  const isDate = (at: unknown) => typeof at === 'number' && Number.isFinite(at);
+  if (targets.some(t => !isDate(t.at) || (t.listAt !== undefined && !isDate(t.listAt)))) {
     throw new ApiError('Resolution label targets include one with no date');
   }
 
@@ -1235,7 +1275,7 @@ export async function moderateMedia(
 export async function readMediaStatus(apiUrl: string, sha256: string): Promise<MediaStatus | null> {
   const response = await fetchWithTimeout(`${apiUrl}/api/check-result/${sha256}`, {
     method: 'GET',
-    headers: getApiHeaders(),
+    headers: getApiHeaders(apiUrl),
   }, 'Media status check', { mutates: false });
 
   if (!response.ok) {
@@ -1266,7 +1306,7 @@ export async function unblockMedia(apiUrl: string, sha256: string, reason?: stri
 // Decision log types
 export interface ModerationDecision {
   id: number;
-  target_type: 'event' | 'pubkey' | 'media';
+  target_type: 'event' | 'pubkey' | 'media' | 'address';
   target_id: string;
   action: string;
   reason?: string;
@@ -1279,7 +1319,7 @@ export interface ModerationDecision {
 
 // Log a moderation decision
 export async function logDecision(apiUrl: string, params: {
-  targetType: 'event' | 'pubkey' | 'media';
+  targetType: 'event' | 'pubkey' | 'media' | 'address';
   targetId: string;
   action: string;
   reason?: string;
@@ -1323,13 +1363,42 @@ export async function confirmAutoHide(apiUrl: string, params: {
 }
 
 // Get decisions for a target
-export async function getDecisions(apiUrl: string, targetId: string): Promise<ModerationDecision[]> {
+// Pass targetType 'address' to canonicalize the list coordinate and scope
+// the history to address decisions.
+export async function getDecisions(
+  apiUrl: string,
+  targetId: string,
+  targetType?: 'event' | 'pubkey' | 'address',
+): Promise<ModerationDecision[]> {
+  const qs = targetType ? `?targetType=${targetType}` : '';
   const data = await apiRequest<{ success: boolean; decisions: ModerationDecision[] }>(
     apiUrl,
-    `/api/decisions/${targetId}`,
+    `/api/decisions/${encodeURIComponent(targetId)}${qs}`,
     'GET'
   );
   return data.decisions || [];
+}
+
+// A message sent to an account, as the worker's account-notices route returns it.
+// Redeclared here: the frontend does not import worker code. `state` may gain values
+// the UI has not seen, so the list renders an unknown one raw.
+export type AccountNotice = {
+  id: number;
+  kind: 'ACCOUNT_SUSPENDED' | 'ACCOUNT_SUSPENSION_CHANGED' | 'ACCOUNT_RESTORED' | 'ACCOUNT_BANNED';
+  source: 'moderator' | 'timer';
+  state: 'sent' | 'failed' | 'unconfirmed';
+  createdAt: string;
+  stateAt: string;
+};
+
+// Get the messages sent to an account, newest first
+export async function getAccountNotices(apiUrl: string, pubkey: string): Promise<AccountNotice[]> {
+  const data = await apiRequest<{ success: boolean; notices: AccountNotice[] }>(
+    apiUrl,
+    `/api/account-notices/${pubkey}`,
+    'GET'
+  );
+  return data.notices || [];
 }
 
 // Get all decisions (for building resolved targets list)
@@ -1368,13 +1437,13 @@ export async function getAllDecisions(
 export async function deleteDecisions(
   apiUrl: string,
   targetId: string,
-  targetType?: 'event' | 'pubkey',
+  targetType?: 'event' | 'pubkey' | 'address',
   opts?: LoginOpts,
 ): Promise<{ deleted: number }> {
   const qs = targetType ? `?targetType=${targetType}` : '';
   const data = await apiRequest<{ success: boolean; deleted: number }>(
     apiUrl,
-    `/api/decisions/${targetId}${qs}`,
+    `/api/decisions/${encodeURIComponent(targetId)}${qs}`,
     'DELETE',
     undefined,
     opts,
@@ -1586,7 +1655,7 @@ export async function getClassifierData(apiUrl: string, sha256: string): Promise
   try {
     const response = await fetchWithTimeout(`${apiUrl}/api/check-classifier/${sha256}`, {
       method: 'GET',
-      headers: getApiHeaders(),
+      headers: getApiHeaders(apiUrl),
     }, 'Classifier data', { mutates: false });
 
     if (!response.ok) {
@@ -1673,7 +1742,7 @@ export async function getAIDetectionResult(apiUrl: string, eventId: string): Pro
   try {
     const response = await fetchWithTimeout(`${apiUrl}/api/realness/jobs/${eventId}`, {
       method: 'GET',
-      headers: { ...getApiHeaders(''), 'Accept': 'application/json' },
+      headers: { ...getApiHeaders(apiUrl, ''), 'Accept': 'application/json' },
     }, 'AI detection result', { mutates: false });
 
     if (!response.ok) {
@@ -1702,7 +1771,7 @@ export async function submitAIDetection(
   try {
     const response = await fetchWithTimeout(`${apiUrl}/api/realness/analyze`, {
       method: 'POST',
-      headers: { ...getApiHeaders(), ...loginHeader(opts?.loginToken) },
+      headers: { ...getApiHeaders(apiUrl), ...loginHeader(opts?.loginToken) },
       body: JSON.stringify({
         videoUrl,
         mediaHash: sha256,
@@ -1906,6 +1975,8 @@ export type {
 } from '../../shared/age-review';
 
 interface AgeReviewCasesResponse {
+  total?: number;
+  urgent?: number;
   success: boolean;
   cases: import('../../shared/age-review').AgeReviewCase[];
 }
@@ -1943,6 +2014,22 @@ export async function getAgeReviewCaseCounts(
   const qs = query.toString();
   return apiRequest<import('../../shared/age-review').AgeReviewCountsResponse>(
     apiUrl, `/api/age-review/counts${qs ? `?${qs}` : ''}`, 'GET');
+}
+
+interface AgeReviewActivity {
+  id: number;
+  kind: 'appealed' | 'note' | 'undo';
+  actor: string;
+  content: string | null;
+  created_at: string;
+}
+
+export function getAgeReviewActivity(apiUrl: string, caseId: string) {
+  return apiRequest<{ activity: AgeReviewActivity[] }>(apiUrl, `/api/age-review/activity/${encodeURIComponent(caseId)}`, 'GET');
+}
+
+export function removeAgeReviewNote(apiUrl: string, caseId: string, id: number, opts: LoginOpts) {
+  return apiRequest<{ success: boolean }>(apiUrl, `/api/age-review/activity/${encodeURIComponent(caseId)}/${id}`, 'DELETE', undefined, opts);
 }
 
 export async function getAgeReviewCase(

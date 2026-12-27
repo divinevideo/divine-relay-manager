@@ -40,6 +40,10 @@ import { ReporterList } from "@/components/ReporterCard";
 import { ClaimedNip05 } from "@/components/ClaimedNip05";
 import { extractMediaHashes } from "@/lib/adminApi";
 import { banFailureToast, banSuccessNote, refreshAfterUnconfirmedBan } from "@/lib/banFeedback";
+import { withAuditNote } from "@/lib/auditNote";
+import { invalidateDecisionReads } from "@/lib/queueInvalidation";
+import { queueEventAudit } from "@/lib/eventAuditQueue";
+import { showLateResult } from "@/lib/lateResultToast";
 import { authoredContentStat, historyCount, historyStat } from "@/lib/historyCount";
 import { MediaPreview } from "@/components/MediaPreview";
 import { useMediaVisibility } from "@/hooks/useMediaVisibility";
@@ -575,19 +579,39 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       // read from before it describes the other state (lib/userStatsCache).
       // Here, around the relay call, rather than in onSuccess or onSettled:
       // onSuccess awaits the verification read, and TanStack runs onSettled
-      // only after it, so the reset would wait on it; and the unban below
-      // awaits an audit write that can fail after the relay call. Reset
-      // whatever the ban did: one that could not be confirmed may have landed.
+      // only after it, so the reset would wait on it; and this and the unban
+      // below await an audit write after the relay call, which would hold it
+      // up too. Reset whatever the ban did: one that could not be confirmed
+      // may have landed.
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       const env = restoreEnvironment; // the environment the action ran in
       const outcome = await runHidingAction(queryClient, pubkey, env, () => act.banPubkey(pubkey, reason));
-      return { pubkey, outcome };
+      // The ban has landed, so a failed audit write must not fail the mutation:
+      // that would read as a failed ban and invite a retry.
+      let auditRecorded = true;
+      try {
+        await act.logDecision({
+          targetType: 'pubkey',
+          targetId: pubkey,
+          action: 'ban_user',
+          reason,
+        });
+      } catch (error) {
+        auditRecorded = false;
+        console.warn('[EventDetail] ban audit log failed', error);
+      }
+      return { pubkey, outcome, auditRecorded };
     },
-    onSuccess: async ({ pubkey, outcome }) => {
+    onSuccess: async ({ pubkey, outcome, auditRecorded }) => {
+      void invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['banned-users'] });
       // Re-reads the account lists itself, from after the action.
       moderationStatus.recheckAfterAction();
-      toast({ title: "User banned", description: "Verifying..." });
+      // These results wait for the audit row: see showLateResult.
+      showLateResult(toast, null, {
+        title: withAuditNote("User banned", auditRecorded),
+        standaloneText: "Verifying...",
+      }, !auditRecorded);
       setConfirmBan(false);
 
       // Verify the ban worked
@@ -607,13 +631,14 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
         // A note means banPubkey already found this ban on the list, so it
         // outranks a second check that can wobble under the same slow relay.
         const note = banSuccessNote(outcome);
-        toast(note ? { title: "User banned", description: note } : {
-          title: verified ? "Ban Verified" : "Verification Warning",
+        // A note says part of the ban could not be confirmed: a warning too.
+        showLateResult(toast, null, note ? { title: withAuditNote("User banned", auditRecorded), description: note } : {
+          title: withAuditNote(verified ? "Ban Verified" : "Verification Warning", auditRecorded),
           description: verified
             ? "User is confirmed banned on relay"
             : "Could not confirm ban - check relay manually",
           variant: verified ? "default" : "destructive",
-        });
+        }, Boolean(note) || !(verified === true && auditRecorded));
       } catch {
         setVerificationResult({
           type: 'ban',
@@ -634,12 +659,40 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
     mutationFn: async ({ eventId, reason }: { eventId: string; reason: string }) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       await act.deleteEvent(eventId, reason);
-      return eventId;
+      // As for a ban, above: the delete stands even if the audit write fails.
+      // After the event's earlier rows (eventAuditQueue): the report pane may
+      // still be writing one.
+      let auditRecorded = true;
+      // Whether the event's earlier rows were written (eventAuditQueue carries a failure).
+      let earlierRowsRecorded = true;
+      await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+        earlierRowsRecorded = earlierRecorded;
+        try {
+          await act.logDecision({
+            targetType: 'event',
+            targetId: eventId,
+            action: 'delete_event',
+            reason,
+          });
+        } catch (error) {
+          auditRecorded = false;
+          console.warn('[EventDetail] delete audit log failed', error);
+        }
+        // Passed on even though this screen reports it: its toast can be
+        // replaced before it is seen, so a repeat beats a lost warning.
+        return earlierRecorded && auditRecorded;
+      });
+      return { eventId, auditRecorded, earlierRecorded: earlierRowsRecorded };
     },
-    onSuccess: async (eventId) => {
+    onSuccess: async ({ eventId, auditRecorded, earlierRecorded }) => {
+      void invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events'] });
       moderationStatus.recheckAfterContentAction();
-      toast({ title: "Event deleted", description: "Verifying..." });
+      // These results can wait on the queue: see showLateResult.
+      showLateResult(toast, eventId, {
+        title: withAuditNote("Event deleted", auditRecorded, earlierRecorded),
+        standaloneText: "Verifying...",
+      }, !(auditRecorded && earlierRecorded));
       setConfirmDelete(false);
 
       // Verify the deletion worked
@@ -656,13 +709,15 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
               ? 'Event deletion verified - no longer accessible on relay'
               : 'Warning: Event may still be accessible on relay',
         });
-        toast({
-          title: verified ? "Deletion Verified" : "Verification Warning",
+        // The first toast may be replaced before it is seen (one toast at a
+        // time), so the check repeats the audit notes rather than lose them.
+        showLateResult(toast, eventId, {
+          title: withAuditNote(verified ? "Deletion Verified" : "Verification Warning", auditRecorded, earlierRecorded),
           description: verified
             ? "Event is confirmed deleted from relay"
             : "Event may still be accessible - check relay manually",
           variant: verified ? "default" : "destructive",
-        });
+        }, !(verified === true && auditRecorded && earlierRecorded));
       } catch {
         setVerificationResult({
           type: 'delete',
@@ -690,19 +745,32 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
       // window: a ban usually purged the posts, so "posts can take a few
       // minutes to reappear" would mislead. Reset only.
       void resetAccountContentReads(queryClient, pubkey);
-      await act.logDecision({
-        targetType: 'pubkey',
-        targetId: pubkey,
-        action: 'unban_user',
-        reason: 'Unbanned from event viewer',
-      });
-      return pubkey;
+      // The unban has landed, so a failed audit write must not fail the
+      // mutation: that would read as a failed unban and invite a retry.
+      let auditRecorded = true;
+      try {
+        await act.logDecision({
+          targetType: 'pubkey',
+          targetId: pubkey,
+          action: 'unban_user',
+          reason: 'Unbanned from event viewer',
+        });
+      } catch (error) {
+        auditRecorded = false;
+        console.warn('[EventDetail] unban audit log failed', error);
+      }
+      return { pubkey, auditRecorded };
     },
-    onSuccess: async (pubkey) => {
+    onSuccess: async ({ pubkey, auditRecorded }) => {
+      void invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['banned-users'] });
       // Re-reads the account lists itself, from after the action.
       moderationStatus.recheckAfterAction();
-      toast({ title: "User unbanned", description: "Verifying..." });
+      // This result waits for the audit row: see showLateResult.
+      showLateResult(toast, null, {
+        title: withAuditNote("User unbanned", auditRecorded),
+        standaloneText: "Verifying...",
+      }, !auditRecorded);
 
       setIsVerifying(true);
       setVerificationResult(null);
@@ -741,37 +809,49 @@ export function EventDetail({ event, onSelectEvent, onSelectPubkey, onViewReport
     mutationFn: async ({ eventId }: { eventId: string }) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       const result = await act.restoreEvent(eventId, 'Restored from event viewer');
+      // After the event's earlier rows (eventAuditQueue), as for a delete.
       let auditRecorded = true;
-      try {
-        await act.logDecision({
-          targetType: 'event',
-          targetId: eventId,
-          action: 'restore_event',
-          reason: 'Restored from event viewer',
-        });
-      } catch (error) {
-        auditRecorded = false;
-        console.warn('[EventDetail] restore audit log failed', error);
-      }
+      // Whether the event's earlier rows were written (eventAuditQueue carries a failure).
+      let earlierRowsRecorded = true;
+      await queueEventAudit(queryClient, api.apiUrl, eventId, async (earlierRecorded) => {
+        earlierRowsRecorded = earlierRecorded;
+        try {
+          await act.logDecision({
+            targetType: 'event',
+            targetId: eventId,
+            action: 'restore_event',
+            reason: 'Restored from event viewer',
+          });
+        } catch (error) {
+          auditRecorded = false;
+          console.warn('[EventDetail] restore audit log failed', error);
+        }
+        // Passed on even though this screen reports it: its toast can be
+        // replaced before it is seen, so a repeat beats a lost warning.
+        return earlierRecorded && auditRecorded;
+      });
       return {
         eventId,
         recorded: result.recorded === true,
         reconciled: result.reconciled !== false,
         auditRecorded,
+        earlierRecorded: earlierRowsRecorded,
       };
     },
-    onSuccess: async ({ recorded, reconciled, auditRecorded }) => {
+    onSuccess: async ({ eventId, recorded, reconciled, auditRecorded, earlierRecorded }) => {
+      void invalidateDecisionReads(queryClient);
       queryClient.invalidateQueries({ queryKey: ['relay-events'] });
       moderationStatus.recheckAfterContentAction();
-      toast(recorded && reconciled
-        ? { title: auditRecorded ? "Event restored" : "Event restored; audit log not recorded" }
+      showLateResult(toast, eventId, recorded && reconciled
+        ? { title: withAuditNote("Event restored", auditRecorded, earlierRecorded) }
         : {
-            title: recorded ? "Restore recorded; final relay state uncertain" : "Restore applied but not recorded",
+            title: withAuditNote(recorded ? "Restore recorded; final relay state uncertain" : "Restore applied but not recorded",
+              auditRecorded, earlierRecorded),
             description: recorded
               ? "Verify the event state before retrying."
               : "ReportWatcher may reverse this decision.",
             variant: "destructive",
-          });
+          }, !(recorded && reconciled && auditRecorded && earlierRecorded));
     },
     onError: (error: Error) => {
       toast({

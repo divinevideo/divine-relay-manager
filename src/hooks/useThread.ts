@@ -40,8 +40,11 @@ async function fetchFromExternalRelay(
   relayUrl: string,
   eventId: string,
 ): Promise<NostrEvent | null> {
-  const relay = new NRelay1(relayUrl);
+  // Made inside the try: the hint is the reporter's text, and NRelay1 throws on
+  // a URL it cannot parse, which must end as a miss like any other failure.
+  let relay: NRelay1 | undefined;
   try {
+    relay = new NRelay1(relayUrl);
     const timeout = AbortSignal.timeout(5000);
     const events = await relay.query(
       [{ ids: [eventId], limit: 1 }],
@@ -51,7 +54,7 @@ async function fetchFromExternalRelay(
   } catch {
     return null;
   } finally {
-    relay.close();
+    relay?.close();
   }
 }
 

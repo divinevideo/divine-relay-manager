@@ -156,20 +156,31 @@ describe('RelatedReportsCard', () => {
     expect(screen.queryByText(/0\+/)).not.toBeInTheDocument();
   });
 
-  it('does not crash on a report with a valueless p tag, and does not count it', async () => {
-    // getReportTarget keeps a malformed report visible (a bare ["p"] gives a
-    // pubkey target with no value), and the read still returns it because its
-    // second p tag names the account.
-    const malformed: NostrEvent = { ...userReport(1), tags: [['p'], ['p', USER]] };
+  it('does not crash on a report whose only p tag is valueless, and does not count it', async () => {
+    // With no valid id among its p tags, getReportTarget keeps the report
+    // visible under a pubkey target with no value. A by-account read should not
+    // return it, but if one does, the card must skip it rather than crash.
+    const malformed: NostrEvent = { ...userReport(1), tags: [['p']] };
     fetchReportsByTarget.mockResolvedValue({ events: [malformed, userReport(2)], truncated: false });
     renderCard();
 
     expect(await screen.findByText(/Related Reports \(1 more on this account and its posts\)/)).toBeInTheDocument();
   });
 
+  it('counts a report whose valueless p tag comes before one naming the account', async () => {
+    // The first valid id of a report's type is its target (#160), so this
+    // report is about the account, as the read that returned it says.
+    const malformed: NostrEvent = { ...userReport(1), tags: [['p'], ['p', USER]] };
+    fetchReportsByTarget.mockResolvedValue({ events: [malformed, userReport(2)], truncated: false });
+    renderCard();
+
+    expect(await screen.findByText(/Related Reports \(2 more on this account and its posts\)/)).toBeInTheDocument();
+  });
+
   it('does not count a report whose first p tag is another account', async () => {
-    // The target is the first p tag; the read returns the report only because
-    // a later p tag names this account.
+    // The target is the first p tag holding a valid id, here another
+    // account's; the read returns the report only because a later p tag names
+    // this account.
     const other: NostrEvent = { ...userReport(1), tags: [['p', 'f'.repeat(64)], ['p', USER]] };
     fetchReportsByTarget.mockResolvedValue({ events: [other, userReport(2)], truncated: false });
     renderCard();
@@ -311,5 +322,21 @@ describe('RelatedReportsCard', () => {
 
     expect(await screen.findByText(/Related Reports \(1 more on this account and its posts\)/)).toBeInTheDocument();
     expect(fetchReportsByTarget).toHaveBeenCalledWith('https://api-b.example', { pubkey: USER });
+  });
+
+  it("shows a list report on the account's events by its list address, never as a note id", async () => {
+    // Fails if the card names the report's own p or e target: a p-only list report
+    // would show the account's pubkey encoded as a note id.
+    const listReport: NostrEvent = {
+      ...userReport(7),
+      id: '7'.repeat(64),
+      tags: [['p', USER, 'spam'], ['a', `30005:${USER}:show`]],
+    };
+    fetchReportsByTarget.mockResolvedValue({ events: [listReport], truncated: false });
+    renderCard();
+
+    expect(await screen.findByText(/Reports on their Events \(1\)/)).toBeInTheDocument();
+    expect(screen.getByText(/^naddr1/)).toBeInTheDocument();
+    expect(screen.queryByText(/^note1/)).not.toBeInTheDocument();
   });
 });

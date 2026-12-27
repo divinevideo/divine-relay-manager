@@ -82,6 +82,18 @@ describe('DivineSessionProvider / useDivineSession', () => {
     expect(screen.getByTestId('pubkey')).toHaveTextContent('none');
   });
 
+  it.each([
+    ['63 characters', 'a'.repeat(63)],
+    ['65 characters', 'a'.repeat(65)],
+    ['a non-hex character', 'g' + 'a'.repeat(63)],
+  ])('ignores a pubkey of %s from getPublicKey', async (_shape, pk) => {
+    getSession.mockResolvedValue({ bunkerUrl: 'bunker://x', accessToken: 'tok' });
+    getPublicKey.mockResolvedValue(pk);
+    renderProbe();
+    await waitFor(() => expect(screen.getByTestId('resolving')).toHaveTextContent('false'));
+    expect(screen.getByTestId('pubkey')).toHaveTextContent('none');
+  });
+
   it('normalizes an uppercase/whitespace pubkey to canonical lowercase', async () => {
     getSession.mockResolvedValue({ bunkerUrl: 'bunker://x', accessToken: 'tok' });
     getPublicKey.mockResolvedValue(`  ${'A'.repeat(64)}  `);

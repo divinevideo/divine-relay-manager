@@ -36,6 +36,7 @@ import { SuspensionEndLine } from "@/components/SuspensionEndLine";
 import { AccountHistory } from "@/components/AccountHistory";
 import { SuspensionDurationDialog } from "@/components/SuspensionDurationDialog";
 import { UnbanSuspensionDialog } from "@/components/UnbanSuspensionDialog";
+import { isHex64 } from "@/lib/constants";
 import { canonicalHex64 } from "../../shared/hex-id";
 import type { UnbanSuspensionChoice } from "../../shared/suspension";
 import { accountProfilePubkey } from "@/lib/searchInput";
@@ -399,7 +400,7 @@ export function UserManagement({ selectedPubkey }: UserManagementProps) {
         toast({ title: "Invalid npub", description: "Could not decode npub — check the value and try again", variant: "destructive" });
         return;
       }
-    } else if (!/^[0-9a-f]{64}$/i.test(raw)) {
+    } else if (!isHex64(raw)) {
       toast({ title: "Invalid pubkey", description: "Enter a 64-character hex pubkey or an npub", variant: "destructive" });
       return;
     } else {

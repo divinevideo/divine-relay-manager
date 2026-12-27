@@ -1,7 +1,7 @@
 // ABOUTME: Pins that an old-build CSAM report (NIP-56 'illegal' plus a Reason line) gates media,
 // ABOUTME: styles the header as high priority, and that age review reads the worker's category.
 
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +9,7 @@ import { ReportDetail } from './ReportDetail';
 import type { NostrEvent } from '@nostrify/nostrify';
 import type { ModerationStatus } from '@/hooks/useModerationStatus';
 import { moderationStatusMock } from '@/test/moderationStatusMock';
+import { MIXED_TIER_REPORTS } from '@/test/mixedTierReport';
 
 const REPORTED_PUBKEY = 'd'.repeat(64);
 const MOD_PUBKEY = 'e'.repeat(64);
@@ -217,6 +218,37 @@ describe('ReportDetail for an old-build CSAM report', () => {
     );
     renderDetail(report);
     expect(screen.getByTestId('user-actions')).toHaveAttribute('data-report-category', 'NS-spam');
+  });
+});
+
+// The report type sits on the target's e tag (#160). A malformed e tag before
+// it must not let the post open with its media showing.
+describe('ReportDetail on a report whose type is on its target tag', () => {
+  it('hides media and the account images when a bare e tag comes before the target', () => {
+    renderDetail(makeReport([['e'], ['e', E, 'sexual_minors'], ['p', P]], 'bad'));
+    expect(screen.getAllByTestId('media').every(m => m.dataset.show === 'false')).toBe(true);
+    expect(screen.getByTestId('profile-card').dataset.hide).toBe('true');
+  });
+
+  // The card's half is in ThreadContext.test.tsx, on the same reports.
+  it.each(MIXED_TIER_REPORTS)('labels $name by its higher tier in the header badge', ({ tags, label, lowerLabel }) => {
+    renderDetail(makeReport(tags, 'bad'));
+    // The header row is the one holding the target-type badge.
+    const header = within(screen.getByText('Event').parentElement!);
+    expect(header.getByText(label).className).toContain('bg-destructive');
+    expect(screen.queryByText(lowerLabel)).not.toBeInTheDocument();
+  });
+
+  it('hides media when a Divine label names a lower category than the high-priority target', () => {
+    renderDetail(makeReport([['e', E, 'sexual_minors'], ['p', P], ['L', 'social.nos.ontology'], ['l', 'NS-spam', 'social.nos.ontology']], 'bad'));
+    expect(screen.getAllByTestId('media').every(m => m.dataset.show === 'false')).toBe(true);
+    expect(screen.getByTestId('profile-card').dataset.hide).toBe('true');
+  });
+
+  it('hides media when a high-priority type on the first e tag meets a spam type on the target', () => {
+    renderDetail(makeReport([['e', 'junk', 'sexual_minors'], ['e', E, 'spam'], ['p', P]], 'bad'));
+    expect(screen.getAllByTestId('media').every(m => m.dataset.show === 'false')).toBe(true);
+    expect(screen.getByTestId('profile-card').dataset.hide).toBe('true');
   });
 });
 

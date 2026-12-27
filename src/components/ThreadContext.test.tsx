@@ -5,7 +5,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NostrEvent } from '@nostrify/nostrify';
 import { ThreadContext } from './ThreadContext';
+import { nip19 } from 'nostr-tools';
 import { RELAY_PROFILE_BADGE } from '@/lib/constants';
+import { MIXED_TIER_REPORTS } from '@/test/mixedTierReport';
 
 // Author metadata is useAuthor's concern (tested elsewhere); stub it so these
 // tests exercise the comments section, not profile fetching.
@@ -222,5 +224,78 @@ describe('ThreadContext relay-profile globe (#132)', () => {
     authorState.result = { data: undefined, isLoading: true };
     renderThread({ replies: [], reportedPubkey: REPORTED_USER });
     expect(screen.queryByRole('img', { name: RELAY_PROFILE_BADGE.absent.label })).not.toBeInTheDocument();
+  });
+});
+
+// With the post unavailable, the card lists what the report's own tags say.
+// The account shown is the one the queue and the pane read (#160): the first
+// valid p tag, else the first p tag as written.
+describe('ThreadContext report-tag fallback account', () => {
+  const PK = 'cd'.repeat(32);
+  const npub = nip19.npubEncode(PK);
+
+  it('shows the valid p tag when a valueless one comes first', () => {
+    renderThread({ reportedEvent: null, reportTags: [['e', 'ab'.repeat(32)], ['p'], ['p', PK]] });
+    expect(screen.getByText('Account named in report:')).toBeInTheDocument();
+    expect(screen.getByText(npub)).toBeInTheDocument();
+  });
+
+  it('shows a lone malformed p tag as written', () => {
+    renderThread({ reportedEvent: null, reportTags: [['e', 'ab'.repeat(32)], ['p', 'not-a-key'], ['p']] });
+    expect(screen.getByText('not-a-key')).toBeInTheDocument();
+  });
+});
+
+describe('ThreadContext report-tag fallback relay hint', () => {
+  it("shows the target's e tag hint when a malformed e tag comes first", () => {
+    renderThread({
+      reportedEvent: null,
+      reportTags: [['e', 'junk', 'wss://a.example'], ['e', 'ab'.repeat(32), 'wss://b.example']],
+    });
+    expect(screen.getByText('wss://b.example')).toBeInTheDocument();
+    expect(screen.queryByText('wss://a.example')).not.toBeInTheDocument();
+  });
+});
+
+// The card's category is the badge's: the shared classifier's category, under
+// its label (#160).
+describe('ThreadContext report-tag fallback category', () => {
+  const ID = 'ab'.repeat(32);
+  const PK = 'cd'.repeat(32);
+  it.each([
+    { name: 'a bare e before the target', tags: [['e'], ['e', ID, 'sexual_minors']], shown: 'CSAM', hidden: undefined },
+    { name: 'a typed malformed e before the target', tags: [['e', 'junk', 'spam'], ['e', ID, 'sexual_minors']], shown: 'CSAM', hidden: 'Spam' },
+    { name: 'a type only on a malformed first e', tags: [['e', 'junk', 'sexual_minors'], ['e', ID]], shown: 'CSAM', hidden: undefined },
+    { name: 'a relay hint and marker on the target', tags: [['e', 'junk', 'spam'], ['e', ID, 'wss://relay.example', 'root']], shown: 'Spam', hidden: 'root' },
+    { name: 'a type only on the p tag', tags: [['e', ID], ['p', PK, 'spam']], shown: 'Spam', hidden: undefined },
+    { name: 'no type at all', tags: [['e', ID]], shown: 'Other', hidden: undefined },
+    // The badge reads CSAM here; a card on its own reading would say Spam.
+    { name: 'a high-priority first e and a spam target', tags: [['e', 'junk', 'sexual_minors'], ['e', ID, 'spam']], shown: 'CSAM', hidden: 'Spam' },
+  ])('shows $shown for $name', ({ tags, shown, hidden }) => {
+    renderThread({ reportedEvent: null, reportTags: tags });
+    expect(screen.getByText(shown)).toBeInTheDocument();
+    if (hidden) expect(screen.queryByText(hidden)).not.toBeInTheDocument();
+  });
+});
+
+// The header badge's half is in ReportDetail.csam.test.tsx, on the same reports.
+describe('ThreadContext report-tag fallback category on a mixed-tier report', () => {
+  it.each(MIXED_TIER_REPORTS)('labels $name by its higher tier, as the header badge does', ({ tags, label, lowerLabel }) => {
+    renderThread({ reportedEvent: null, reportTags: tags });
+    expect(screen.getByText(label)).toBeInTheDocument();
+    expect(screen.queryByText(lowerLabel)).not.toBeInTheDocument();
+  });
+});
+
+// A relay hint keeps its row whatever its case or spacing, and is never shown
+// as the category.
+describe('ThreadContext report-tag fallback relay hint spelling', () => {
+  const ID = 'ab'.repeat(32);
+  const PK = 'cd'.repeat(32);
+  it.each(['WSS://relay.example', ' wss://relay.example'])('shows %j as the relay hint', hint => {
+    renderThread({ reportedEvent: null, reportTags: [['e', ID, hint], ['p', PK, 'spam']] });
+    expect(screen.getByText('Relay hint:')).toBeInTheDocument();
+    expect(screen.getByText(hint.trim())).toBeInTheDocument();
+    expect(screen.getByText('Spam')).toBeInTheDocument();
   });
 });

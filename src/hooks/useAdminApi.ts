@@ -4,6 +4,7 @@
 import { useMemo } from 'react';
 import { useAppContext } from '@/hooks/useAppContext';
 import * as adminApi from '@/lib/adminApi';
+import { noteAccountAction } from '@/lib/accountNoticeRefresh';
 import type { SuspensionDuration, UnbanSuspensionChoice } from '../../shared/suspension';
 import type { SuspensionMessage } from '../../shared/suspension-message';
 
@@ -35,6 +36,8 @@ export function useAdminApi(): PlainAdminApi {
 
   // Memoize bound functions to prevent unnecessary re-renders
   return useMemo(() => ({
+    // Which environment these calls go to; keys the shared event audit queue.
+    apiUrl,
     ...buildReadApi(apiUrl, relayUrl),
     // Sends no login header. Kept for reads; see the hook doc.
     callRelayRpc: buildAttributionApi(apiUrl).callRelayRpc,
@@ -57,6 +60,7 @@ export type ModeratorApi = ReadApi & AttributionApi;
 
 /** What `useAdminApi()` returns: the reads, callRelayRpc, and asModerator. */
 export type PlainAdminApi = ReadApi & Pick<AttributionApi, 'callRelayRpc'> & {
+  apiUrl: string;
   asModerator: (loginToken: string | undefined) => ModeratorApi;
 };
 
@@ -77,6 +81,18 @@ export function buildAdminApi(apiUrl: string, relayUrl: string, loginToken?: str
  * plain api. useAdminApi.attribution.test.ts holds a row per call; a new one
  * belongs there too.
  */
+// Relay methods that can send the account a message (see the worker's runRelayRpc).
+const ACCOUNT_MESSAGE_RPC_METHODS = new Set(['banpubkey', 'unbanpubkey', 'suspendpubkey', 'unsuspendpubkey']);
+
+/**
+ * Tells open account-message lists that this account was acted on once the request settles,
+ * success or not: a request that failed in the browser may still have run on the worker.
+ */
+function afterAccountAction<T>(pubkey: string | undefined, request: Promise<T>): Promise<T> {
+  if (!pubkey) return request;
+  return request.finally(() => noteAccountAction(pubkey));
+}
+
 function buildAttributionApi(apiUrl: string, loginToken?: string) {
   const login: adminApi.LoginOpts = { loginToken };
   return {
@@ -98,7 +114,10 @@ function buildAttributionApi(apiUrl: string, loginToken?: string) {
 
     // Moderation actions
     moderateAction: (params: Parameters<typeof adminApi.moderateAction>[1]) =>
-      adminApi.moderateAction(apiUrl, params, login),
+      afterAccountAction(
+        params.action === 'ban_pubkey' || params.action === 'allow_pubkey' ? params.pubkey : undefined,
+        adminApi.moderateAction(apiUrl, params, login),
+      ),
     deleteEvent: (eventId: string, reason?: string, pubkey?: string) =>
       adminApi.deleteEvent(apiUrl, eventId, reason, pubkey, login),
     hideEvent: (eventId: string, reason?: string) =>
@@ -106,14 +125,17 @@ function buildAttributionApi(apiUrl: string, loginToken?: string) {
     restoreEvent: (eventId: string, reason?: string) =>
       adminApi.restoreEvent(apiUrl, eventId, reason, login),
     banPubkey: (pubkey: string, reason?: string) =>
-      adminApi.banPubkey(apiUrl, pubkey, reason, login),
+      afterAccountAction(pubkey, adminApi.banPubkey(apiUrl, pubkey, reason, login)),
     allowPubkey: (pubkey: string) =>
-      adminApi.allowPubkey(apiUrl, pubkey, login),
+      afterAccountAction(pubkey, adminApi.allowPubkey(apiUrl, pubkey, login)),
 
     // NIP-86 RPC. /api/relay-rpc records the verified moderator for account
     // actions, so the raw call carries the login as well.
     callRelayRpc: <T = unknown>(method: string, params?: (string | number | undefined)[]) =>
-      adminApi.callRelayRpc<T>(apiUrl, method, params, login),
+      afterAccountAction(
+        ACCOUNT_MESSAGE_RPC_METHODS.has(method) && params?.[0] !== undefined ? String(params[0]) : undefined,
+        adminApi.callRelayRpc<T>(apiUrl, method, params, login),
+      ),
     banEvent: (eventId: string, reason?: string) =>
       adminApi.banEvent(apiUrl, eventId, reason, login),
     allowEvent: (eventId: string) =>
@@ -122,19 +144,22 @@ function buildAttributionApi(apiUrl: string, loginToken?: string) {
     // undefined sends no field; the version's null (no timer shown) and
     // suspendPubkey's null (an explicit open end) are sent.
     unbanPubkey: (pubkey: string, suspensionChoice?: UnbanSuspensionChoice, suspensionVersion?: number | null) =>
-      adminApi.unbanPubkey(apiUrl, pubkey, { ...login, suspensionChoice, suspensionVersion }),
+      afterAccountAction(pubkey, adminApi.unbanPubkey(apiUrl, pubkey, { ...login, suspensionChoice, suspensionVersion })),
     suspendPubkey: (pubkey: string, reason?: string, duration?: SuspensionDuration | null, message?: SuspensionMessage) =>
-      adminApi.suspendPubkey(apiUrl, pubkey, reason, { ...login, duration, message }),
+      afterAccountAction(pubkey, adminApi.suspendPubkey(apiUrl, pubkey, reason, { ...login, duration, message })),
     changeSuspensionEnd: (pubkey: string, duration: SuspensionDuration) =>
-      adminApi.changeSuspensionEnd(apiUrl, pubkey, duration, login),
+      afterAccountAction(pubkey, adminApi.changeSuspensionEnd(apiUrl, pubkey, duration, login)),
     unsuspendPubkey: (pubkey: string) =>
-      adminApi.unsuspendPubkey(apiUrl, pubkey, login),
+      afterAccountAction(pubkey, adminApi.unsuspendPubkey(apiUrl, pubkey, login)),
 
     // Labels
     publishLabel: (params: adminApi.LabelParams) =>
       adminApi.publishLabel(apiUrl, params, login),
     publishLabelAndBan: (params: adminApi.LabelParams & { shouldBan?: boolean }) =>
-      adminApi.publishLabelAndBan(apiUrl, params, login),
+      afterAccountAction(
+        params.shouldBan && params.targetType === 'pubkey' ? params.targetValue : undefined,
+        adminApi.publishLabelAndBan(apiUrl, params, login),
+      ),
     markAsReviewed: (
       targetType: 'event' | 'pubkey',
       targetValue: string,
@@ -149,6 +174,8 @@ function buildAttributionApi(apiUrl: string, loginToken?: string) {
       adminApi.confirmAutoHide(apiUrl, params, login),
 
     // Age review
+    removeAgeReviewNote: (caseId: string, id: number) =>
+      adminApi.removeAgeReviewNote(apiUrl, caseId, id, login),
     updateAgeReviewCase: (caseId: string, updates: Record<string, unknown>) =>
       adminApi.updateAgeReviewCase(apiUrl, caseId, updates, login),
     updateAgeReviewConfig: (config: Partial<adminApi.AgeReviewConfig>) =>
@@ -166,7 +193,7 @@ function buildAttributionApi(apiUrl: string, loginToken?: string) {
       adminApi.unblockMedia(apiUrl, sha256, reason, login),
 
     // Decision log cleanup and AI detection: writes, so they carry the login too.
-    deleteDecisions: (targetId: string, targetType?: 'event' | 'pubkey') =>
+    deleteDecisions: (targetId: string, targetType?: 'event' | 'pubkey' | 'address') =>
       adminApi.deleteDecisions(apiUrl, targetId, targetType, login),
     submitAIDetection: (videoUrl: string, sha256: string, eventId?: string) =>
       adminApi.submitAIDetection(apiUrl, videoUrl, sha256, eventId, login),
@@ -226,10 +253,12 @@ function buildReadApi(apiUrl: string, relayUrl: string) {
       adminApi.readMediaStatus(apiUrl, sha256),
 
     // Decision log
-    getDecisions: (targetId: string) =>
-      adminApi.getDecisions(apiUrl, targetId),
+    getDecisions: (targetId: string, targetType?: 'event' | 'pubkey' | 'address') =>
+      adminApi.getDecisions(apiUrl, targetId, targetType),
     getAllDecisions: (opts?: { timeoutMs?: number }) =>
       adminApi.getAllDecisions(apiUrl, opts),
+    getAccountNotices: (pubkey: string) =>
+      adminApi.getAccountNotices(apiUrl, pubkey),
 
     // Classifier data (scene classification + topic profile)
     getClassifierData: (sha256: string) =>
@@ -262,6 +291,8 @@ function buildReadApi(apiUrl: string, relayUrl: string) {
       adminApi.getAgeReviewCaseCounts(apiUrl, params),
     searchAgeReviewCases: (query: string) =>
       adminApi.searchAgeReviewCases(apiUrl, query),
+    getAgeReviewActivity: (caseId: string) =>
+      adminApi.getAgeReviewActivity(apiUrl, caseId),
     getAgeReviewCase: (caseId: string) =>
       adminApi.getAgeReviewCase(apiUrl, caseId),
     getActiveAgeReviewCase: (pubkey: string) =>

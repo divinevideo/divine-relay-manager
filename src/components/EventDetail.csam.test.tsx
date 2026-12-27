@@ -52,7 +52,7 @@ vi.mock('@/hooks/useAuthor', () => ({
 }));
 vi.mock('@/hooks/useUserStats', () => ({ useUserStats: () => ({ data: undefined, isLoading: false }) }));
 vi.mock('@/hooks/useAgeReviewGuardRedirect', () => ({
-  useAgeReviewGuardRedirect: () => ({ redirectIfGuarded: () => false }),
+  useAgeReviewGuardRedirect: () => () => false,
 }));
 
 const modStatus = vi.hoisted(() => ({

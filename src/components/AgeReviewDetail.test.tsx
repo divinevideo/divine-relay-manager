@@ -48,7 +48,11 @@ const moderateMedia = vi.fn().mockResolvedValue({ success: true });
 const logDecision = vi.fn().mockResolvedValue(undefined);
 
 const MOD_TOKEN = 'moderator-login-token';
+const getAgeReviewActivity = vi.fn().mockResolvedValue({ activity: [] });
+const removeAgeReviewNote = vi.fn().mockResolvedValue({ success: true });
 const moderatorApi = withAsModerator({
+  getAgeReviewActivity,
+  removeAgeReviewNote,
   updateAgeReviewCase,
   getAgeReviewConfig,
   getAccountStatus,
@@ -128,6 +132,43 @@ function renderDetail(caseData: AgeReviewCase) {
 }
 
 describe('AgeReviewDetail', () => {
+  it('keeps an unconfirmed deadline visible after reloading the case', () => {
+    const deadline = '2027-01-01T00:00:00Z';
+    renderDetail(makeCase({ state: 'restricted_pending_support_email', deadline_at: deadline, pending_notice_deadline: deadline }));
+    expect(screen.getByText(/Confirm the corrected date with the person through support/)).toBeInTheDocument();
+  });
+
+  it('warns when the corrected notice after undo fails', async () => {
+    updateAgeReviewCase.mockResolvedValueOnce({ success: true, enforcement: { notice: 'failed' } });
+    renderDetail(makeCase({ state: 'restricted_pending_user_response', clock_paused: 1,
+      appeal_pause_from: 'restricted_pending_user_response', remaining_days_when_paused: 15, appeal_deadline_at: '2026-01-01T00:00:00Z' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Undo appeal' }));
+    expect(await screen.findByText(/send the updated deadline/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm undo' }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      description: expect.stringContaining('not confirmed'),
+    })));
+  });
+
+  it('shows escaped appeal activity, lets a moderator remove a note and confirms versioned undo', async () => {
+    const text = '<b>deny</b>';
+    const created_at = '2020-01-01T00:00:00Z';
+    getAgeReviewActivity.mockResolvedValueOnce({ activity: [
+      { id: 2, kind: 'note', actor: 'intake', content: text, created_at },
+      { id: 1, kind: 'appealed', actor: 'intake', content: 'https://support.example/t/1', created_at },
+    ] });
+    renderDetail(makeCase({ clock_paused: 1, version: 9, appeal_deadline_at: created_at }));
+    expect(await screen.findByText(text)).toBeInTheDocument();
+    expect(screen.getByText('https://support.example/t/1')).toBeInTheDocument();
+    expect(screen.getByText(/Appeal overdue/)).toBeInTheDocument();
+    expect(screen.queryByText('Resume Clock')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove note' }));
+    await waitFor(() => expect(removeAgeReviewNote).toHaveBeenCalledWith('case-1', 2));
+    fireEvent.click(screen.getByRole('button', { name: 'Undo appeal' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm undo' }));
+    await waitFor(() => expect(updateAgeReviewCase).toHaveBeenCalledWith('case-1', { undo_appeal: true, expected_version: 9 }));
+  });
+
   it.each(['greenlight_application', 'report'])('identifies the family consent request on a %s case', (created_via) => {
     renderDetail(makeCase({ created_via, greenlight_requested_at: '2026-10-01T00:00:00Z' }));
     expect(screen.getByText('Family requested Greenlight')).toBeInTheDocument();
@@ -135,6 +176,25 @@ describe('AgeReviewDetail', () => {
 
   const PRIVATE_REPORT_LABEL = 'Private DM report: the reporter named this account in an encrypted message. '
     + 'It is an unverified allegation, and nothing was published.';
+
+  // The worker approves only a lowercase 64-hex pubkey, so the Approve button
+  // is offered for that shape alone; anything else gets the explanation.
+  it('offers Approve as protected minor for a lowercase 64-hex pubkey', () => {
+    renderDetail(makeCase({ pubkey: 'a'.repeat(64), suspected_age_band: 'age_13_15' }));
+    expect(screen.getByRole('button', { name: /Approve as protected minor/ })).toBeInTheDocument();
+    expect(screen.queryByText(/is not lowercase 64-character hex/)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['uppercase', 'A'.repeat(64)],
+    ['63 characters', 'a'.repeat(63)],
+    ['65 characters', 'a'.repeat(65)],
+    ['a non-hex character', 'g' + 'a'.repeat(63)],
+  ])('withholds Approve as protected minor for a pubkey of %s', (_shape, pubkey) => {
+    renderDetail(makeCase({ pubkey, suspected_age_band: 'age_13_15' }));
+    expect(screen.queryByRole('button', { name: /Approve as protected minor/ })).not.toBeInTheDocument();
+    expect(screen.getByText(/is not lowercase 64-character hex/)).toBeInTheDocument();
+  });
 
   it('marks a case opened by a private DM report as an unverified, unpublished allegation', () => {
     // A private report has no public report event, so no report_id.
@@ -189,6 +249,17 @@ describe('AgeReviewDetail', () => {
     });
     // The PATCH goes through asModerator(token) (#178).
     expect(tokensFor(moderatorApi, 'updateAgeReviewCase')).toEqual([MOD_TOKEN]);
+  });
+
+  it('offers Restrict Account on a reported case, beside Begin Review, so restricting is one click', async () => {
+    renderDetail(makeCase({ state: 'open_reported' }));
+
+    expect(screen.getByRole('button', { name: 'Begin Review' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Restrict Account' }));
+
+    await waitFor(() => {
+      expect(updateAgeReviewCase).toHaveBeenCalledWith('case-1', { state: 'restricted_pending_user_response', expected_version: 0 });
+    });
   });
 
   it('toasts when relay or bulk enforcement fails even if Keycast succeeds', async () => {
@@ -482,6 +553,29 @@ describe('AgeReviewDetail', () => {
     renderDetail(makeCase());
     expect(screen.getByRole('button', { name: /Deny.*Close/ })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Deny.*Delete/ })).not.toBeInTheDocument();
+  });
+
+  it.each([/Deny.*Delete/, /Approve as protected minor/])('dismisses %s confirmation when an appeal arrives', async name => {
+    getAgeReviewConfig.mockResolvedValue({ auto_delete_on_deny: true });
+    const { rerender, queryClient } = renderDetail(makeCase({ version: 2 }));
+    fireEvent.click(await screen.findByRole('button', { name }));
+    expect(await screen.findByRole('alertdialog')).toBeInTheDocument();
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <AgeReviewDetail caseData={makeCase({ version: 3, clock_paused: 1, appeal_deadline_at: '2026-12-27T00:00:00Z' })} />
+      </QueryClientProvider>
+    );
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(updateAgeReviewCase).not.toHaveBeenCalled();
+  });
+
+  it('acknowledges the displayed appeal in a moderator decision', async () => {
+    const due = '2020-01-01T00:00:00Z';
+    renderDetail(makeCase({ version: 3, clock_paused: 1, appeal_deadline_at: due }));
+    fireEvent.click(screen.getByRole('button', { name: /Deny.*Close/ }));
+    await waitFor(() => expect(updateAgeReviewCase).toHaveBeenCalledWith('case-1', expect.objectContaining({
+      state: 'denied_closed', expected_version: 3, expected_appeal_deadline_at: due,
+    })));
   });
 
   it('shows Deny & Delete with confirmation when auto-delete is on', async () => {

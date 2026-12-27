@@ -1,6 +1,7 @@
 import { renderHook } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { useAdminApi } from './useAdminApi';
+import { useAdminApi, type ModeratorApi } from './useAdminApi';
+import { onAccountAction } from '@/lib/accountNoticeRefresh';
 
 // useAdminApi binds apiUrl onto each adminApi function. That binding is a hand
 // written argument list per function, so an argument added downstream is
@@ -16,6 +17,7 @@ vi.mock('@/hooks/useAppContext', () => ({
 }));
 
 const deleteDecisions = vi.hoisted(() => vi.fn());
+const getDecisions = vi.hoisted(() => vi.fn());
 const fetchResolutionState = vi.hoisted(() => vi.fn());
 const fetchResolutionLabelTargets = vi.hoisted(() => vi.fn());
 const listSuspendedPubkeys = vi.hoisted(() => vi.fn());
@@ -28,9 +30,20 @@ const getAgeReviewBulkNotesJob = vi.hoisted(() => vi.fn());
 const fetchReportsNeedingAttention = vi.hoisted(() => vi.fn());
 const fetchResolvedReportsPage = vi.hoisted(() => vi.fn());
 const searchAgeReviewCases = vi.hoisted(() => vi.fn());
+const getAccountNotices = vi.hoisted(() => vi.fn());
+const banPubkey = vi.hoisted(() => vi.fn());
+const allowPubkey = vi.hoisted(() => vi.fn());
+const unbanPubkey = vi.hoisted(() => vi.fn());
+const suspendPubkey = vi.hoisted(() => vi.fn());
+const changeSuspensionEnd = vi.hoisted(() => vi.fn());
+const unsuspendPubkey = vi.hoisted(() => vi.fn());
+const callRelayRpc = vi.hoisted(() => vi.fn());
+const moderateAction = vi.hoisted(() => vi.fn());
+const publishLabelAndBan = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/adminApi', async (orig) => ({
   ...(await orig<typeof import('@/lib/adminApi')>()),
   deleteDecisions,
+  getDecisions,
   fetchResolutionState,
   fetchResolutionLabelTargets,
   listSuspendedPubkeys,
@@ -43,6 +56,16 @@ vi.mock('@/lib/adminApi', async (orig) => ({
   fetchReportsNeedingAttention,
   fetchResolvedReportsPage,
   searchAgeReviewCases,
+  getAccountNotices,
+  banPubkey,
+  allowPubkey,
+  unbanPubkey,
+  suspendPubkey,
+  changeSuspensionEnd,
+  unsuspendPubkey,
+  callRelayRpc,
+  moderateAction,
+  publishLabelAndBan,
 }));
 
 describe('useAdminApi', () => {
@@ -64,6 +87,14 @@ describe('useAdminApi', () => {
 
     // The account, too: dropped, the worker's account check never runs.
     expect(moderateMedia).toHaveBeenCalledWith(API_URL, 'f'.repeat(64), 'SAFE', 'r', 'QUARANTINE', 'a'.repeat(64), { loginToken: 'tok' });
+  });
+
+  it('forwards the pubkey to getAccountNotices', () => {
+    const { result } = renderHook(() => useAdminApi());
+
+    result.current.getAccountNotices('d'.repeat(64));
+
+    expect(getAccountNotices).toHaveBeenCalledWith(API_URL, 'd'.repeat(64));
   });
 
   it('forwards the query to the age-review case search', () => {
@@ -97,6 +128,22 @@ describe('useAdminApi', () => {
     result.current.asModerator('tok').deleteDecisions('abc', 'pubkey');
 
     expect(deleteDecisions).toHaveBeenCalledWith(API_URL, 'abc', 'pubkey', { loginToken: 'tok' });
+  });
+
+  it('forwards an address target type on reopen', () => {
+    const { result } = renderHook(() => useAdminApi());
+
+    result.current.asModerator('tok').deleteDecisions('30005:x:d', 'address');
+
+    expect(deleteDecisions).toHaveBeenCalledWith(API_URL, '30005:x:d', 'address', { loginToken: 'tok' });
+  });
+
+  it('forwards the target type on a decisions read', () => {
+    const { result } = renderHook(() => useAdminApi());
+
+    result.current.getDecisions('30005:x:d', 'address');
+
+    expect(getDecisions).toHaveBeenCalledWith(API_URL, '30005:x:d', 'address');
   });
 
   it('leaves the target type undefined when the caller omits it', () => {
@@ -174,4 +221,80 @@ describe('useAdminApi', () => {
     expect(fetchReportsNeedingAttention).toHaveBeenCalledWith(API_URL);
   });
 
+
+  // The worker records each account message after its response, so an open messages list re-reads
+  // for a while after every action that can send one (useAccountNotices).
+  describe('account actions that send a message', () => {
+    const PK = 'AB'.repeat(32);
+    const pk = PK.toLowerCase();
+    const cases: [string, (api: ModeratorApi) => Promise<unknown>][] = [
+      ['banPubkey', api => api.banPubkey(PK, 'r')],
+      ['allowPubkey', api => api.allowPubkey(PK)],
+      ['unbanPubkey', api => api.unbanPubkey(PK)],
+      ['suspendPubkey', api => api.suspendPubkey(PK, 'r', null)],
+      ['changeSuspensionEnd', api => api.changeSuspensionEnd(PK, '7d' as never)],
+      ['unsuspendPubkey', api => api.unsuspendPubkey(PK)],
+      ['callRelayRpc banpubkey', api => api.callRelayRpc('banpubkey', [PK, 'r'])],
+      ['callRelayRpc unbanpubkey', api => api.callRelayRpc('unbanpubkey', [PK])],
+      ['callRelayRpc suspendpubkey', api => api.callRelayRpc('suspendpubkey', [PK])],
+      ['callRelayRpc unsuspendpubkey', api => api.callRelayRpc('unsuspendpubkey', [PK])],
+      ['moderateAction ban_pubkey', api => api.moderateAction({ action: 'ban_pubkey', pubkey: PK })],
+      ['moderateAction allow_pubkey', api => api.moderateAction({ action: 'allow_pubkey', pubkey: PK })],
+      ['publishLabelAndBan with a ban', api => api.publishLabelAndBan({
+        targetType: 'pubkey', targetValue: PK, namespace: 'n', labels: ['l'], shouldBan: true,
+      })],
+    ];
+
+    it.each(cases)('%s says the account was acted on once it settles', async (_name, call) => {
+      for (const f of [banPubkey, allowPubkey, unbanPubkey, suspendPubkey, changeSuspensionEnd, unsuspendPubkey,
+        callRelayRpc, moderateAction, publishLabelAndBan]) f.mockResolvedValue({});
+      const listener = vi.fn();
+      const stop = onAccountAction(listener);
+      const { result } = renderHook(() => useAdminApi());
+      try {
+        const pending = call(result.current.asModerator('tok'));
+        expect(listener).not.toHaveBeenCalled();
+        await pending;
+        expect(listener).toHaveBeenCalledWith(pk);
+      } finally {
+        stop();
+      }
+    });
+
+    // A request that failed in the browser may still have run on the worker.
+    it('says so after a failed action too, and still rejects', async () => {
+      const boom = new Error('boom');
+      banPubkey.mockRejectedValue(boom);
+      const listener = vi.fn();
+      const stop = onAccountAction(listener);
+      const { result } = renderHook(() => useAdminApi());
+      try {
+        await expect(result.current.asModerator('tok').banPubkey(PK)).rejects.toBe(boom);
+        expect(listener).toHaveBeenCalledWith(pk);
+      } finally {
+        stop();
+      }
+    });
+
+    it.each([
+      ['a relay read', (api: ModeratorApi) => api.callRelayRpc('listbannedpubkeys')],
+      ['an event action', (api: ModeratorApi) => api.moderateAction({ action: 'delete_event', eventId: 'e'.repeat(64) })],
+      ['a label without a ban', (api: ModeratorApi) => api.publishLabelAndBan({
+        targetType: 'pubkey', targetValue: PK, namespace: 'n', labels: ['l'],
+      })],
+    ])('%s does not', async (_name, call) => {
+      callRelayRpc.mockResolvedValue({});
+      moderateAction.mockResolvedValue({});
+      publishLabelAndBan.mockResolvedValue({});
+      const listener = vi.fn();
+      const stop = onAccountAction(listener);
+      const { result } = renderHook(() => useAdminApi());
+      try {
+        await call(result.current.asModerator('tok'));
+        expect(listener).not.toHaveBeenCalled();
+      } finally {
+        stop();
+      }
+    });
+  });
 });

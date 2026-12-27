@@ -194,7 +194,7 @@ export function deriveResponseClock(
 }
 
 export const VALID_TRANSITIONS: Record<AgeReviewState, readonly AgeReviewState[]> = {
-  open_reported: ['under_moderator_review', 'cleared', 'denied_closed'],
+  open_reported: ['under_moderator_review', 'restricted_pending_user_response', 'restricted_pending_support_email', 'cleared', 'denied_closed'],
   under_moderator_review: ['restricted_pending_user_response', 'restricted_pending_support_email', 'needs_follow_up', 'cleared', 'denied_closed'],
   restricted_pending_user_response: ['restricted_pending_parental_consent', 'restricted_pending_support_email', 'submitted_for_review', 'needs_follow_up', 'cleared', 'denied_closed'],
   restricted_pending_parental_consent: ['submitted_for_review', 'needs_follow_up', 'cleared', 'denied_closed'],
@@ -204,6 +204,29 @@ export const VALID_TRANSITIONS: Record<AgeReviewState, readonly AgeReviewState[]
   cleared: [],
   denied_closed: [],
 };
+
+/** The restricted state a moderator's Restrict enters for a band: a 13-15 account is
+ * asked to respond in the app; an under-13 or claimed 16+ account goes to support. */
+export function restrictionStateForBand(
+  band: AgeBand,
+): 'restricted_pending_user_response' | 'restricted_pending_support_email' {
+  switch (band) {
+    case 'under_13':
+    case 'age_16_plus_claimed':
+      return 'restricted_pending_support_email';
+    case 'age_13_15':
+      return 'restricted_pending_user_response';
+  }
+}
+
+/** The decision rows a moderator's restrict, clear and deny write on the account. The Reports
+ * queue counts them as a person handling the account's under-16 reports. */
+export const AGE_REVIEW_DECISION_ACTION = {
+  restricted: 'age_review_restricted',
+  cleared: 'age_review_cleared',
+  denied: 'age_review_denied',
+} as const;
+export const AGE_REVIEW_DECISION_ACTIONS: readonly string[] = Object.values(AGE_REVIEW_DECISION_ACTION);
 
 export const RESOLUTION_TYPES = [
   'support_email_only',
@@ -222,6 +245,9 @@ export const AGE_REVIEW_ACTION = {
 
 export const DEADLINE_DAYS = 15;
 
+/** Where a person under age review contacts Divine: the app's moderation status and the restriction message. */
+export const AGE_REVIEW_SUPPORT_EMAIL = 'contact@divine.video';
+
 export function defaultResolutionForBand(band: AgeBand): ResolutionType {
   switch (band) {
     case 'under_13': return 'support_email_only';
@@ -238,6 +264,31 @@ export function getDaysRemaining(c: AgeReviewCase): number | null {
   return (new Date(c.deadline_at).getTime() - Date.now()) / (24 * 60 * 60 * 1000);
 }
 
+// An appeal pauses the person's response clock, never the moderator's.
+export function moderatorDaysRemaining(c: AgeReviewCase, now = Date.now()): number | null {
+  return c.appeal_deadline_at
+    ? (Date.parse(c.appeal_deadline_at) - now) / 86400000
+    : getDaysRemaining(c);
+}
+
+// An older Worker can take parent contact during rollback without knowing
+// about appeals. Recognize that pause without a second write to its case.
+export function appealOwnsPause(c: AgeReviewCase): boolean {
+  return c.appeal_pause_from === c.state;
+}
+
+export function needsDeadlineNotice(c: AgeReviewCase): boolean {
+  return !!c.pending_notice_deadline && c.pending_notice_deadline === c.deadline_at
+    && !c.clock_paused && !c.appeal_deadline_at && isAccountRestrictedAgeReviewState(c.state);
+}
+
+// Undo can give a restricted person a new date to act by. A separate pause
+// or an already exhausted window does not start a new response period.
+export function undoRestartsResponse(c: AgeReviewCase): boolean {
+  return appealOwnsPause(c) && isAccountRestrictedAgeReviewState(c.state)
+    && (c.remaining_days_when_paused ?? 0) > 0;
+}
+
 export interface AgeReviewCase {
   id: string;
   pubkey: string;
@@ -248,6 +299,9 @@ export interface AgeReviewCase {
   allowed_resolution: ResolutionType;
   parent_contact_email: string | null;
   deadline_at: string | null;
+  appeal_deadline_at?: string | null;
+  appeal_pause_from?: AgeReviewState | null;
+  pending_notice_deadline?: string | null;
   clock_paused: number;
   clock_paused_at: string | null;
   remaining_days_when_paused: number | null;
@@ -317,6 +371,14 @@ export interface AgeReviewEnforcement {
   bulkFailures?: string[];
   keycast: EnforcementLegStatus;
   keycastError?: string;
+  /** The message telling the person their account is restricted and what to do. 'ok' only when
+   * moderation-service confirmed it was sent. Not an enforcement leg: it never makes
+   * enforcementComplete false. Optional so payloads from an older worker still type-check. */
+  notice?: EnforcementLegStatus;
+  /** The moderator decision row on the account (AGE_REVIEW_DECISION_ACTION) that lets the Reports
+   * queue count the account's under-16 reports as handled. Not an enforcement leg. Optional so
+   * payloads from an older worker still type-check. */
+  decision?: EnforcementLegStatus;
   /** Keycast verified_minor clear on revoke/deny (issue #147). Optional so
    * payloads from an older worker still type-check. */
   keycastMinorClear?: EnforcementLegStatus;

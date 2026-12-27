@@ -3,11 +3,11 @@
 
 import { readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { QueryClient } from '@tanstack/react-query';
+import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { describe, expect, it, vi } from 'vitest';
 import { sourceFiles } from '@/test/sourceFiles';
 import { DIRECT_CALL, hasDisallowedDirectCall } from '@/test/resolutionStateScan';
-import { invalidateResolutionState, RESOLVED_HISTORY_KEY_ROOT } from './queueInvalidation';
+import { invalidateDecisionReads, invalidateResolutionState, RESOLVED_HISTORY_KEY_ROOT } from './queueInvalidation';
 
 describe('invalidateResolutionState', () => {
   it('refreshes the resolution state, the needs-attention feed and resolved history', () => {
@@ -23,6 +23,31 @@ describe('invalidateResolutionState', () => {
     ]);
     expect(RESOLVED_HISTORY_KEY_ROOT).toBe('reports-resolved');
   });
+});
+
+describe('invalidateDecisionReads', () => {
+  it.each([['decisions', 'a'.repeat(64)], ['resolution-state'], ['reports'], ['reports-resolved']])(
+    'replaces a pending first %s read that started before the decision', async (...queryKey) => {
+      const client = new QueryClient();
+      let finishOldRead!: (rows: string[]) => void;
+      const oldRead = new Promise<string[]>((resolve) => { finishOldRead = resolve; });
+      const queryFn = vi.fn().mockReturnValueOnce(oldRead).mockResolvedValue(['new decision']);
+      const observer = new QueryObserver(client, { queryKey, queryFn, staleTime: 30_000 });
+      const unsubscribe = observer.subscribe(() => {});
+      try {
+        expect(queryFn).toHaveBeenCalledTimes(1);
+        await invalidateDecisionReads(client);
+        await vi.waitFor(() => expect(client.getQueryData(queryKey)).toEqual(['new decision']));
+        finishOldRead([]);
+        await oldRead;
+        expect(queryFn).toHaveBeenCalledTimes(2);
+        expect(client.getQueryData(queryKey)).toEqual(['new decision']);
+      } finally {
+        unsubscribe();
+        client.clear();
+      }
+    },
+  );
 });
 
 // Fixtures keep the matcher's formatting and exemption rules testable

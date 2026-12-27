@@ -222,6 +222,25 @@ describe('UserManagement age-review guard wiring', () => {
     expect(tokensFor(moderatorApi, 'callRelayRpc')).toEqual([MOD_TOKEN]);
   });
 
+  // The hex check is exactly 64 characters of 0-9/a-f in either case (the
+  // uppercase case is pinned above). Anything else is refused before any relay
+  // call, with the message naming what the box accepts.
+  it.each([
+    ['63 characters', PUBKEY.slice(1)],
+    ['65 characters', PUBKEY + 'a'],
+    ['a non-hex character', 'g' + PUBKEY.slice(1)],
+  ])('refuses a pubkey of %s without calling the relay', async (_shape, value) => {
+    renderWithProvider();
+    fireEvent.click(await screen.findByRole('button', { name: /Add User/i }));
+    fireEvent.change(await screen.findByPlaceholderText(/hex pubkey or npub1/i), {
+      target: { value },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /^Ban User$/i }));
+
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Invalid pubkey' }));
+    expect(api.banPubkey).not.toHaveBeenCalled();
+  });
+
   it('routes a ban through the moderation endpoint helper', async () => {
     renderWithProvider();
     fireEvent.click(await screen.findByRole('button', { name: /Add User/i }));

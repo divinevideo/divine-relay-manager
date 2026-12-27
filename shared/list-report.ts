@@ -42,20 +42,59 @@ export function isListKind(kind: number): kind is ListKind {
 }
 
 /**
- * The list a report names in its `a` tag, or `null` when the report names no
- * list. Only the first two colons separate fields; a `d` tag may contain more.
+ * The raw value of an event's first d tag that has a value, or undefined when
+ * none does. This is the d of the event's coordinate as the relay reads it
+ * (funnelcake's get_d_tag takes the first d tag with a value, so a bare `["d"]`
+ * is skipped). Raw: trimming would miss a d that starts or ends with a space.
  */
+export function firstValuedD(tags: unknown): string | undefined {
+  if (!Array.isArray(tags)) return undefined;
+  const d = tags.find((t): t is [unknown, string] => Array.isArray(t) && t[0] === 'd' && typeof t[1] === 'string');
+  return d?.[1];
+}
+
+/**
+ * Whether an event is a version of a list: the same kind, author (any case)
+ * and coordinate d (firstValuedD; none is '', as the relay reads it). A report
+ * names a list in its `a` tag and a version in its `e` tag, and nothing makes
+ * the two agree; a relay's `#d` filter matches any d tag, not the first. So
+ * this, not a tag match, decides whether an event belongs to a list.
+ */
+export function isVersionOf(
+  event: { kind: number; pubkey: string; tags?: unknown },
+  list: ReportedList,
+): boolean {
+  if (event.kind !== list.kind || typeof event.pubkey !== 'string' || event.pubkey.toLowerCase() !== list.pubkey) return false;
+  return (firstValuedD(event.tags) ?? '') === list.d;
+}
+
+/**
+ * The list a coordinate `<kind>:<pubkey>:<d>` names, or `null` when it is not a
+ * Divine list coordinate. Only the first two colons separate fields; a `d` tag
+ * may contain more.
+ */
+export function parseListAddress(coordinate: string): ReportedList | null {
+  const first = coordinate.indexOf(':');
+  const second = first < 0 ? -1 : coordinate.indexOf(':', first + 1);
+  if (second < 0) return null;
+  const kindText = coordinate.slice(0, first);
+  const kind = Number(kindText);
+  const pubkey = coordinate.slice(first + 1, second);
+  if (!DECIMAL_KIND.test(kindText) || !isListKind(kind) || !HEX_PUBKEY.test(pubkey)) return null;
+  return { kind, pubkey: pubkey.toLowerCase(), d: coordinate.slice(second + 1) };
+}
+
+/** The canonical `<kind>:<pubkey>:<d>` coordinate of a list; the pubkey is already lowercase. */
+export function listAddressValue(list: ReportedList): string {
+  return `${list.kind}:${list.pubkey}:${list.d}`;
+}
+
+/** The list a report names in its `a` tag, or `null` when the report names no list. */
 export function getReportedList(report: { tags: string[][] }): ReportedList | null {
   for (const tag of report.tags) {
     if (tag[0] !== 'a' || typeof tag[1] !== 'string') continue;
-    const first = tag[1].indexOf(':');
-    const second = first < 0 ? -1 : tag[1].indexOf(':', first + 1);
-    if (second < 0) continue;
-    const kindText = tag[1].slice(0, first);
-    const kind = Number(kindText);
-    const pubkey = tag[1].slice(first + 1, second);
-    if (!DECIMAL_KIND.test(kindText) || !isListKind(kind) || !HEX_PUBKEY.test(pubkey)) continue;
-    return { kind, pubkey: pubkey.toLowerCase(), d: tag[1].slice(second + 1) };
+    const list = parseListAddress(tag[1]);
+    if (list) return list;
   }
   return null;
 }

@@ -1,10 +1,10 @@
 // ABOUTME: Pins how a report against a Divine list reads to a moderator: the
 // ABOUTME: heading names the list type and a card shows its title and description.
 
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, within, fireEvent } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReportDetail } from './ReportDetail';
 import type { NostrEvent } from '@nostrify/nostrify';
 import type { ModerationStatus } from '@/hooks/useModerationStatus';
@@ -79,6 +79,22 @@ vi.mock('@/hooks/useModerationStatus', () => ({
 }));
 vi.mock('@/hooks/useBannedEvent', () => ({ useBannedEvent: () => ({ data: null, isLoading: false }) }));
 vi.mock('@/hooks/useUserSummary', () => ({ useUserSummary: () => ({ data: null, isLoading: false }) }));
+const panelProps = vi.hoisted(() => ({ calls: [] as Record<string, unknown>[] }));
+vi.mock('@/components/SeriesPanel', async (orig) => {
+  const real = await orig<typeof import('@/components/SeriesPanel')>();
+  return {
+    SeriesPanel: (props: React.ComponentProps<typeof real.SeriesPanel>) => {
+      panelProps.calls.push(props as unknown as Record<string, unknown>);
+      return <real.SeriesPanel {...props} />;
+    },
+  };
+});
+const seriesRead = vi.hoisted(() => ({ value: { status: 'error' } as { status: string } }));
+vi.mock('@/hooks/useSeries', () => ({ useSeries: () => seriesRead.value }));
+vi.mock('@/hooks/useRelayBanLists', async (orig) => ({
+  ...(await orig<typeof import('@/hooks/useRelayBanLists')>()),
+  useBannedEvents: () => ({ isError: false, data: [] }),
+}));
 vi.mock('@/hooks/useMediaStatus', () => ({ useMediaStatus: () => ({ results: [] }) }));
 
 const reportTarget = vi.hoisted(() => ({
@@ -121,14 +137,17 @@ const REPORT: NostrEvent = {
   sig: 'b'.repeat(128),
 };
 
-function renderDetail() {
+function renderDetail(
+  groupTarget?: React.ComponentProps<typeof ReportDetail>['groupTarget'],
+  extra: Partial<React.ComponentProps<typeof ReportDetail>> = {},
+) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   return render(
     <QueryClientProvider client={qc}>
       <TooltipProvider>
-        <ReportDetail report={REPORT} />
+        <ReportDetail report={REPORT} groupTarget={groupTarget} {...extra} />
       </TooltipProvider>
     </QueryClientProvider>,
   );
@@ -140,6 +159,7 @@ describe('ReportDetail for a reported list', () => {
     status.value = moderationStatusMock({ isUserBanned: false, isEventGone: false });
     decisionRows.value = [];
     decisionRows.handling = false;
+    panelProps.calls = [];
   });
 
   it("names the moderator's action, not a list report's skip logged after it", () => {
@@ -199,5 +219,105 @@ describe('ReportDetail for a reported list', () => {
     const card = within(screen.getByRole('region', { name: 'Reported list' }));
     expect(card.getByText('Best skate clips')).toBeInTheDocument();
     expect(card.getByText('Only the good ones')).toBeInTheDocument();
+  });
+
+  it('a people list keeps the list card', () => {
+    // Fails if a people list (30000) renders the series panel.
+    const original = LIST_EVENT.value;
+    LIST_EVENT.value = { ...original, kind: 30000, tags: [['d', 'crew'], ['title', 'Crew'], ['p', '1'.repeat(64)]] };
+    try {
+      renderDetail();
+      const card = within(screen.getByRole('region', { name: 'Reported list' }));
+      expect(card.getByText('1 person')).toBeInTheDocument();
+      expect(screen.queryByText(/the newest version couldn't be read/)).not.toBeInTheDocument();
+    } finally {
+      LIST_EVENT.value = original;
+    }
+  });
+
+  it('renders the series panel for a video list and hands it the list address and completion callback', () => {
+    // Fails if 30005 renders ReportedListCard, or ReportDetail stops passing seriesAddress / onActionComplete.
+    const address = `30005:${REPORTED_PUBKEY}:faves`;
+    renderDetail({ type: 'address', value: address });
+    const props = panelProps.calls.at(-1)!;
+    expect(props.seriesAddress).toBe(address);
+    expect(typeof props.onActionComplete).toBe('function');
+    expect(props.list).toEqual({ kind: 30005, pubkey: REPORTED_PUBKEY, d: 'faves' });
+    expect((props.reportedVersion as NostrEvent).id).toBe(LIST_EVENT_ID);
+    expect(screen.getByText(/the newest version couldn't be read/)).toBeInTheDocument();
+  });
+
+  it('a people list does not render the series panel', () => {
+    const original = LIST_EVENT.value;
+    LIST_EVENT.value = { ...original, kind: 30000, tags: [['d', 'crew']] };
+    try {
+      renderDetail();
+      expect(panelProps.calls).toEqual([]);
+    } finally {
+      LIST_EVENT.value = original;
+    }
+  });
+
+  describe('episode banner', () => {
+    const SERIES_ADDRESS = `30005:${REPORTED_PUBKEY}:show`;
+    const withVideo = (tags: string[][]) => {
+      LIST_EVENT.value = { ...LIST_EVENT.value, kind: 34236, tags };
+    };
+    let original: NostrEvent;
+    beforeEach(() => {
+      original = LIST_EVENT.value;
+      seriesRead.value = { status: 'error' };
+    });
+    afterEach(() => {
+      LIST_EVENT.value = original;
+    });
+
+    it('shows no banner for a video with no series marker', () => {
+      // Fails if the banner renders on every video.
+      withVideo([['d', 'vid-1']]);
+      renderDetail();
+      expect(screen.queryByText(/episode of/i)).not.toBeInTheDocument();
+    });
+
+    it('shows the banner for a video marked as an episode', () => {
+      withVideo([['d', 'vid-1'], ['a', SERIES_ADDRESS, '', 'series']]);
+      renderDetail();
+      expect(screen.getByText(/episode of a series that couldn't be found/)).toBeInTheDocument();
+    });
+
+    it("opens the series' queue item through the queue's map", () => {
+      // Fails if ReportDetail drops seriesItems / onOpenReport or looks the item up by another key.
+      withVideo([['d', 'vid-1'], ['a', SERIES_ADDRESS, '', 'series']]);
+      seriesRead.value = {
+        status: 'ready', items: [], moreCount: 0,
+        version: { id: 'e'.repeat(64), pubkey: REPORTED_PUBKEY, created_at: 2, kind: 30005, content: '', sig: 'b'.repeat(128), tags: [['d', 'show'], ['title', 'My Show'], ['series', 'true']] },
+      } as unknown as { status: string };
+      const queueItem = { ...REPORT, id: '7'.repeat(64) };
+      const onOpenReport = vi.fn();
+      renderDetail(undefined, { seriesItems: new Map([[SERIES_ADDRESS, queueItem]]), onOpenReport });
+      fireEvent.click(screen.getByRole('button', { name: 'Open series item' }));
+      expect(onOpenReport).toHaveBeenCalledWith(queueItem);
+    });
+
+    it("hands the banner's inline panel the pane's refresh after an action", () => {
+      // Fails if ReportDetail mounts the banner without onActionComplete: the
+      // inline panel's ban list and media status would stay stale after an action.
+      withVideo([['d', 'vid-1'], ['a', SERIES_ADDRESS, '', 'series']]);
+      seriesRead.value = {
+        status: 'ready', items: [], moreCount: 0,
+        version: { id: 'e'.repeat(64), pubkey: REPORTED_PUBKEY, created_at: 2, kind: 30005, content: '', sig: 'b'.repeat(128), tags: [['d', 'show'], ['title', 'My Show'], ['series', 'true']] },
+      } as unknown as { status: string };
+      const invalidate = vi.spyOn(QueryClient.prototype, 'invalidateQueries');
+      try {
+        renderDetail();
+        fireEvent.click(screen.getByRole('button', { name: /Show episodes/ }));
+        const onActionComplete = panelProps.calls.at(-1)!.onActionComplete as () => void;
+        invalidate.mockClear();
+        onActionComplete();
+        expect(invalidate).toHaveBeenCalledWith({ queryKey: ['media-status'] });
+      } finally {
+        invalidate.mockRestore();
+      }
+    });
   });
 });
