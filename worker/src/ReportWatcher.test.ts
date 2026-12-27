@@ -3265,7 +3265,7 @@ describe('ReportWatcher', () => {
       await vi.waitFor(() => {
         const prepareCalls = (ageEnv.DB!.prepare as ReturnType<typeof vi.fn>).mock.calls;
         const insertCall = prepareCalls.find(
-          (c: unknown[]) => typeof c[0] === 'string' && c[0].includes('age_review_cases') && c[0].includes('INSERT')
+          (c: unknown[]) => typeof c[0] === 'string' && c[0].includes('INSERT INTO age_review_cases')
         );
         expect(insertCall).toBeDefined();
       }, { timeout: 2000 });
@@ -3291,7 +3291,7 @@ describe('ReportWatcher', () => {
 
       await vi.waitFor(() => {
         expect((ageEnv.DB!.prepare as ReturnType<typeof vi.fn>).mock.calls.some(
-          (c: unknown[]) => typeof c[0] === 'string' && c[0].includes('age_review_cases') && c[0].includes('INSERT')
+          (c: unknown[]) => typeof c[0] === 'string' && c[0].includes('INSERT INTO age_review_cases')
         )).toBe(true);
       }, { timeout: 2000 });
     });
@@ -3326,7 +3326,7 @@ describe('ReportWatcher', () => {
       }]));
       await vi.waitFor(() => {
         expect((ageEnv.DB!.prepare as ReturnType<typeof vi.fn>).mock.calls.some(
-          (c: unknown[]) => typeof c[0] === 'string' && c[0].includes('age_review_cases') && c[0].includes('INSERT')
+          (c: unknown[]) => typeof c[0] === 'string' && c[0].includes('INSERT INTO age_review_cases')
         )).toBe(true);
       }, { timeout: 2000 });
     }
@@ -3587,7 +3587,7 @@ describe('ReportWatcher', () => {
       await vi.waitFor(() => {
         const prepareCalls = (ageEnv.DB!.prepare as ReturnType<typeof vi.fn>).mock.calls;
         const insertCall = prepareCalls.find(
-          (c: unknown[]) => typeof c[0] === 'string' && c[0].includes('age_review_cases') && c[0].includes('INSERT')
+          (c: unknown[]) => typeof c[0] === 'string' && c[0].includes('INSERT INTO age_review_cases')
         );
         expect(insertCall).toBeDefined();
         expect(insertCall![0]).toContain('cleared');

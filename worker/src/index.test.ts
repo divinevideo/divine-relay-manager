@@ -113,10 +113,11 @@ describe('age-review update lifetime', () => {
       MODERATION_API: { fetch: notify },
     } as never, { waitUntil: vi.fn() } as unknown as ExecutionContext);
 
-    const send = update.mock.calls[0][5];
-    expect(send).toBeTypeOf('function');
+    const prepare = update.mock.calls[0][5];
+    expect(prepare).toBeTypeOf('function');
+    const send = await prepare!();
     const suspension = { reason: 'other' as const, note: 'We got a report that you may be under 16.' };
-    expect(await send!('a'.repeat(64), { action: 'ACCOUNT_SUSPENDED', suspension })).toBe(true);
+    expect(await send('a'.repeat(64), suspension)).toBe(true);
     const req = notify.mock.calls[0][0];
     expect(req.url).toBe('https://moderation-api.divine.video/api/v1/notify');
     expect(await req.json()).toEqual({
@@ -145,7 +146,8 @@ describe('age-review update lifetime', () => {
       SERVICE_API_TOKEN: 'test-token',
       MODERATION_API: { fetch: () => new Promise<Response>(() => {}) },
     } as never, { waitUntil } as unknown as ExecutionContext);
-    const send = update.mock.calls[0][5]!;
+    expect(update.mock.calls[0][7]).toMatchObject({ skipBanNotices: true });
+    const send = update.mock.calls[0][6]!;
     waitUntil.mockClear();
     vi.useFakeTimers();
     try {
@@ -187,6 +189,31 @@ describe('caseNoticeSender', () => {
     await expect(send('a'.repeat(64), { action: 'ACCOUNT_BANNED' })).rejects.toMatchObject({ name: 'TimeoutError' });
     expect(binds).toHaveLength(1);
     expect(binds[0]).toEqual(['a'.repeat(64), 'ACCOUNT_BANNED', 'timer', null, 'unconfirmed', expect.any(String), expect.any(String)]);
+  });
+
+  it('records a stalled moderator attempt before the background lifetime ends', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => {}));
+      const binds: unknown[][] = [];
+      const DB = { prepare: () => ({ bind: (...b: unknown[]) => { binds.push(b); return { run: async () => ({}) }; } }) };
+      const send = caseNoticeSender({ ...env, DB } as never, 'moderator', () => {}, { answerWithinMs: 20 });
+      const answer = send('a'.repeat(64), { action: 'ACCOUNT_RESTORED' });
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(await answer).toBe('pending');
+      expect(binds[0]?.[4]).toBe('unconfirmed');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('records an unconfirmed restriction when the required note is absent', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ success: true, dm_sent: true }));
+    const binds: unknown[][] = [];
+    const DB = { prepare: () => ({ bind: (...b: unknown[]) => { binds.push(b); return { run: async () => ({}) }; } }) };
+    const send = caseNoticeSender({ ...env, DB } as never, 'moderator', () => {});
+    expect(await send('a'.repeat(64), { action: 'ACCOUNT_SUSPENDED', suspension: { reason: 'other', note: 'Instructions' } })).toBe(false);
+    expect(binds[0]?.[4]).toBe('unconfirmed');
   });
 
   // The moderator's sender: a send still going after its budget is left to finish
@@ -3471,31 +3498,13 @@ describe('scheduled cron — timed-suspension tick', () => {
     vi.restoreAllMocks();
   });
 
-  // An under-13 account closed at its deadline is told it was banned.
-  it('hands the deadline check a sender for the banned message', async () => {
+  it('keeps generic ban messages off the deadline job', async () => {
     const check = vi.spyOn(ageReview, 'checkAgeReviewDeadlines').mockResolvedValue(undefined);
     vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
 
     await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, cronEnv(recordingDb().db), ctx);
 
-    expect(check).toHaveBeenCalledWith(expect.anything(), expect.any(Function), expect.any(Function));
-  });
-
-  // The deadline job's messages are handed to waitUntil, so a stalled one holds up
-  // none of the cron's later jobs, such as a due timed-suspension lift.
-  it('runs the timed-suspension tick while the deadline messages are still sending', async () => {
-    const stalled = new Promise<void>(() => {});
-    vi.spyOn(ageReview, 'checkAgeReviewDeadlines').mockImplementation(async (_env, _send, keepAlive) => {
-      keepAlive?.(stalled);
-    });
-    const tick = vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
-    const waitUntil = vi.fn();
-
-    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, cronEnv(recordingDb().db),
-      { ...ctx, waitUntil } as unknown as ExecutionContext);
-
-    expect(waitUntil).toHaveBeenCalledWith(stalled);
-    expect(tick).toHaveBeenCalledOnce();
+    expect(check).toHaveBeenCalledWith(expect.anything());
   });
 
   it('runs the tick even when the age-review deadline check throws', async () => {

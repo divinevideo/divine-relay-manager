@@ -15,6 +15,7 @@ export type CaseNotice =
  * (notifyAndRecord in index.ts). 'pending': the sender stopped waiting and the send carries on
  * without the caller; the message log shows how it ended.
  */
+export type SendRestrictionNotice = (pubkey: string, suspension: SuspensionNotice) => Promise<boolean | 'pending'>;
 export type SendCaseNotice = (pubkey: string, notice: CaseNotice) => Promise<boolean | 'pending'>;
 
 // "9 January 2027 (UTC)": a date with no time, in UTC so it reads the same wherever the worker ran.
@@ -34,7 +35,10 @@ function deadlineText(deadlineAt: string | null): string | null {
  * 13-15 or claimed 16+ account will be closed, because those go to a moderator when the deadline
  * passes (checkAgeReviewDeadlines).
  */
-export function ageReviewRestrictionNotice(band: AgeBand, deadlineAt: string | null): SuspensionNotice & { note: string } {
+export function ageReviewRestrictionNotice(band: AgeBand, deadlineAt: string | null, appealed = false): SuspensionNotice & { note: string } {
+  if (appealed) {
+    return { reason: 'other', note: "Your account is restricted for age review. We've received your appeal. A moderator will review it." };
+  }
   const by = deadlineText(deadlineAt);
   const contact = `contact Divine support at ${AGE_REVIEW_SUPPORT_EMAIL}${by ? ` by ${by}` : ''}`;
   const note = band === 'under_13'

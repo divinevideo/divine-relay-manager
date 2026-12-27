@@ -140,6 +140,11 @@ const noHold = (recordType: string, recordKey: string, stage: string) => `NOT EX
     AND (h.expires_at IS NULL OR datetime(h.expires_at) > datetime('now'))
 )`;
 
+// Removing an intake note disposes of case detail outside the scheduled sweep.
+export const AGE_REVIEW_NOTE_DISPOSABLE = `
+  ${noHold('age_review_case', 'age_review_activity.case_id', 'redaction')}
+  AND ${noHold('age_review_case', 'age_review_activity.case_id', 'deletion')}`;
+
 // Whether a suspension note's year is up, for a query that calls its moderation_decisions row `d`.
 // The account history uses it too, so a late run never shows a note past its year.
 export const SUSPENSION_NOTE_EXPIRED = `datetime(d.created_at) <= datetime('now', '-${RETENTION_DAYS.suspensionNote} days')`;
@@ -215,8 +220,9 @@ export async function runRetentionDisposal(env: RetentionEnv): Promise<Retention
         WHERE closed_at IS NOT NULL AND redacted_at IS NULL
           AND datetime(closed_at) <= datetime('now', '-${RETENTION_DAYS.ageReviewDetail} days')
           AND ${noHold('age_review_case', 'age_review_cases.id', 'redaction')}
-        LIMIT ${BATCH_LIMIT})`).run();
-    result.casesRedacted = redacted.meta.changes;
+        LIMIT ${BATCH_LIMIT}) RETURNING id`).all();
+    // D1's change count includes the activity rows removed by the trigger.
+    result.casesRedacted = redacted.results.length;
   });
 
   await runStage('projection-delete', async () => {
@@ -363,10 +369,10 @@ export async function runRetentionDisposal(env: RetentionEnv): Promise<Retention
     });
     // BATCH_LIMIT (100) ids stay within D1's 100 bound parameters.
     const cases = db.prepare(`DELETE FROM age_review_cases
-      WHERE id IN (SELECT c.id FROM age_review_cases c WHERE c.id IN (${ids.map(() => '?').join(', ')}) AND ${due})`)
+      WHERE id IN (SELECT c.id FROM age_review_cases c WHERE c.id IN (${ids.map(() => '?').join(', ')}) AND ${due}) RETURNING id`)
       .bind(...ids);
     const outcomes = await db.batch([...notes, cases]);
-    result.casesDeleted = outcomes[outcomes.length - 1].meta.changes;
+    result.casesDeleted = outcomes[outcomes.length - 1].results.length;
   });
 
   // A private report's reporter link follows its age-review case: once the

@@ -264,6 +264,31 @@ export function getDaysRemaining(c: AgeReviewCase): number | null {
   return (new Date(c.deadline_at).getTime() - Date.now()) / (24 * 60 * 60 * 1000);
 }
 
+// An appeal pauses the person's response clock, never the moderator's.
+export function moderatorDaysRemaining(c: AgeReviewCase, now = Date.now()): number | null {
+  return c.appeal_deadline_at
+    ? (Date.parse(c.appeal_deadline_at) - now) / 86400000
+    : getDaysRemaining(c);
+}
+
+// An older Worker can take parent contact during rollback without knowing
+// about appeals. Recognize that pause without a second write to its case.
+export function appealOwnsPause(c: AgeReviewCase): boolean {
+  return c.appeal_pause_from === c.state;
+}
+
+export function needsDeadlineNotice(c: AgeReviewCase): boolean {
+  return !!c.pending_notice_deadline && c.pending_notice_deadline === c.deadline_at
+    && !c.clock_paused && !c.appeal_deadline_at && isAccountRestrictedAgeReviewState(c.state);
+}
+
+// Undo can give a restricted person a new date to act by. A separate pause
+// or an already exhausted window does not start a new response period.
+export function undoRestartsResponse(c: AgeReviewCase): boolean {
+  return appealOwnsPause(c) && isAccountRestrictedAgeReviewState(c.state)
+    && (c.remaining_days_when_paused ?? 0) > 0;
+}
+
 export interface AgeReviewCase {
   id: string;
   pubkey: string;
@@ -274,6 +299,9 @@ export interface AgeReviewCase {
   allowed_resolution: ResolutionType;
   parent_contact_email: string | null;
   deadline_at: string | null;
+  appeal_deadline_at?: string | null;
+  appeal_pause_from?: AgeReviewState | null;
+  pending_notice_deadline?: string | null;
   clock_paused: number;
   clock_paused_at: string | null;
   remaining_days_when_paused: number | null;
@@ -330,7 +358,7 @@ export type EnforcementLegStatus = 'not_attempted' | 'ok' | 'failed' | 'not_appl
  * What became of a case's message to the person (AgeReviewEnforcement.noticeOutcome):
  * - sent: moderation-service confirmed it was sent.
  * - unconfirmed: it was sent for, but not confirmed; it may have gone out.
- * - pending: still sending when the response went. The account history shows how it ended.
+ * - pending: still sending when the response went. Check account history for confirmation.
  * - skipped: nothing was sent, because it would not have been true (the account is not
  *   restored, or the deny made no new ban).
  * - unchecked: nothing was sent, because the relay could not be read to tell which.

@@ -1877,6 +1877,7 @@ describe('case messages through the relay fake', () => {
         clearEnv(),
         cors,
         undefined,
+        undefined,
         send,
       );
       const json = await res.json() as { enforcement: { relay: string; notice: string } };
@@ -1902,6 +1903,7 @@ describe('case messages through the relay fake', () => {
       'suspended-clear',
       clearEnv(),
       cors,
+      undefined,
       undefined,
       send,
     );
@@ -1935,6 +1937,7 @@ describe('case messages through the relay fake', () => {
       clearEnv(),
       cors,
       undefined,
+      undefined,
       send,
     );
     const json = await res.json() as { enforcement: { relay: string; keycast: string; notice: string } };
@@ -1964,6 +1967,7 @@ describe('case messages through the relay fake', () => {
       clearEnv(),
       cors,
       undefined,
+      undefined,
       send,
     );
     const json = await res.json() as { enforcement: { keycast: string; notice: string } };
@@ -1990,6 +1994,7 @@ describe('case messages through the relay fake', () => {
       'banned-clear',
       clearEnv(),
       cors,
+      undefined,
       undefined,
       send,
     );
@@ -2018,7 +2023,9 @@ describe('case messages through the relay fake', () => {
       clearEnv(),
       cors,
       undefined,
+      undefined,
       send,
+      { skipBanNotices: false },
     );
     const json = await res.json() as { enforcement: { relay: string; noticeOutcome?: string } };
 
@@ -2042,7 +2049,9 @@ describe('case messages through the relay fake', () => {
       clearEnv(),
       cors,
       undefined,
+      undefined,
       send,
+      { skipBanNotices: false },
     );
     const json = await res.json() as { enforcement: { noticeOutcome?: string } };
 
@@ -2085,7 +2094,9 @@ describe('case messages through the relay fake', () => {
       clearEnv(),
       cors,
       undefined,
+      undefined,
       send,
+      { skipBanNotices: false },
     );
     const json = await res.json() as { enforcement: { relay: string; notice: string } };
 

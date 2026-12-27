@@ -153,7 +153,7 @@ describe('useAgeReviewCaseUpdate', () => {
   it.each([
     ['skipped', 'No message was sent to the person.'],
     ['unchecked', 'No message was sent to the person: the relay could not be read'],
-    ['pending', 'still sending; the account history shows whether it went'],
+    ['pending', 'still sending. Check the account history for confirmation'],
   ] as const)('says what became of the message when its outcome is %s', async (noticeOutcome, line) => {
     updateAgeReviewCase.mockResolvedValue({
       success: true, enforcementComplete: true,

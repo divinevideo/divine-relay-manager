@@ -60,7 +60,7 @@ export interface AgeReviewCaseUpdateOptions {
 const NOTICE_LINES: Record<CaseNoticeOutcome, string> = {
   sent: 'Message sent to the person.',
   unconfirmed: 'The message to the person was not confirmed; check the account history before contacting them another way.',
-  pending: 'The message to the person was still sending; the account history shows whether it went.',
+  pending: 'The message to the person was still sending. Check the account history for confirmation.',
   skipped: 'No message was sent to the person.',
   unchecked: "No message was sent to the person: the relay could not be read to confirm the account's state.",
 };
@@ -81,7 +81,11 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
     mutationFn: (updates: Record<string, unknown>) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       pendingStateRef.current = updates.state as string | undefined;
-      return act.updateAgeReviewCase(c.id, { ...updates, expected_version: c.version });
+      const deciding = TERMINAL_STATES.includes(updates.state as AgeReviewState);
+      return act.updateAgeReviewCase(c.id, {
+        ...updates, expected_version: c.version,
+        ...(deciding && c.appeal_deadline_at ? { expected_appeal_deadline_at: c.appeal_deadline_at } : {}),
+      });
     },
     // Capture the mutated case's identity at mutate time: onSuccess/onError
     // fire with the LATEST render's closure, so after a mid-flight case
@@ -177,6 +181,9 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
       if (requestedState === 'denied_closed' && enforcement?.keycast === 'ok'
         && (noticeOutcome === 'sent' || noticeOutcome === 'pending' || noticeOutcome === 'unconfirmed')) {
         noticeLine = `${noticeLine} ${BANNED_LOGIN_LINE}`;
+      }
+      if (updates.undo_appeal && noticeLine) {
+        toast({ title: 'Appeal undone', description: noticeLine });
       }
       // An approval is only real once the worker reports it recorded the
       // protected subject. A worker that predates approvals (Pages deployed

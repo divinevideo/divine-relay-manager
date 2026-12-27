@@ -13,7 +13,7 @@ import { SettingsDashboard } from "@/components/SettingsDashboard";
 import { AgeReview } from "@/components/AgeReview";
 import { SexualQuarantine } from "@/components/SexualQuarantine";
 import { EnvironmentSelector } from "@/components/EnvironmentSelector";
-import { getEnvironmentById } from "@/lib/environments";
+import { getCurrentEnvironment, getEnvironmentById } from "@/lib/environments";
 import { Card } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Server, FileText, Users, Settings, Flag, Tag, Bug, GripVertical, Clock } from "lucide-react";
@@ -76,6 +76,26 @@ function getTabFromPath(pathname: string): string {
   if (pathname.startsWith('/settings')) return 'settings';
   if (pathname.startsWith('/debug')) return 'debug';
   return 'reports'; // default
+}
+
+// Buzz links to the bare production queue. Never silently switch the
+// moderator's environment or load a saved staging queue as production.
+function AgeReviewLanding() {
+  const { config } = useAppContext();
+  const { search } = useLocation();
+  const [confirmed, setConfirmed] = useState(false);
+  const environment = getCurrentEnvironment(config.relayUrl, config.apiUrl);
+  if (!search && !confirmed && environment?.id !== 'production') {
+    return (
+      <div role="alert" className="space-y-3 p-4">
+        <p>For a Buzz alert, select Production above to see the appeal queue.</p>
+        <button className="underline" onClick={() => setConfirmed(true)}>
+          Continue in {environment?.name ?? 'Custom'}
+        </button>
+      </div>
+    );
+  }
+  return <AgeReview />;
 }
 
 export function RelayManager() {
@@ -299,7 +319,7 @@ export function RelayManager() {
           </TabsContent>
 
           <TabsContent value="age-review" className="flex-1 min-h-0 mt-4">
-            <AgeReview />
+            {!environmentChanged && <AgeReviewLanding key={environmentKey} />}
           </TabsContent>
 
           <TabsContent value="sexual-quarantine" className="flex-1 min-h-0 mt-4">
