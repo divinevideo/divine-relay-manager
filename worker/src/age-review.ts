@@ -1194,8 +1194,13 @@ export async function handleUpdateAgeReviewCase(
     && updated?.state === existing.state && updated.deadline_at === responseDeadline && !updated.clock_paused;
   if ((enteredRestrictedState || restarted) && prepareRestrictionNotice) {
     try {
+      // Give the restriction message's credential lookup its own fixed bound rather
+      // than shrinking it against noticeDeadline: slow bulk media work can pass
+      // the 25s response budget, and this message is the person's only deadline
+      // and instructions. Once prepared, caseNoticeSender answers 'pending' when
+      // the response budget is spent and finishes the send under waitUntil.
       const sendRestrictionNotice = await withTimeLimit('Prepare restriction notice',
-        Math.max(1, Math.min(NOTICE_READ_TIMEOUT_MS, noticeDeadline - Date.now())), prepareRestrictionNotice);
+        NOTICE_READ_TIMEOUT_MS, prepareRestrictionNotice);
       // Enforcement can outlast an appeal or undo. An undo restoring the
       // deadline sends its own notice. Never follow it with the older one.
       const latest = await env.DB.prepare(`SELECT *, EXISTS (
@@ -1223,6 +1228,7 @@ export async function handleUpdateAgeReviewCase(
       }
     } catch (error) {
       notice = 'failed';
+      noticeOutcome = 'unconfirmed';
       console.error('[age-review] Restriction message failed:', error);
     }
   }

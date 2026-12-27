@@ -4996,6 +4996,34 @@ describe('restricting a case', () => {
     expect(body.enforcement.notice).toBe('failed');
   });
 
+  it('still prepares and sends the restriction message when enforcement outlasted the response budget', async () => {
+    const reviewCase = makeCase({ state: 'open_reported' });
+    const { db } = recordingDb(reviewCase);
+    const send = vi.fn().mockResolvedValue('pending' as const);
+    const prepare = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return send;
+    };
+    const res = await handleUpdateAgeReviewCase(
+      patch({ state: 'restricted_pending_user_response' }),
+      'case-1',
+      makeEnv(db),
+      corsHeaders,
+      undefined,
+      prepare,
+      undefined,
+      { noticeDeadline: Date.now() - 1_000 },
+    );
+    const body = await res.json() as { success: boolean; enforcement: { notice?: string; noticeOutcome?: string } };
+    expect(res.status).toBe(200);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledWith(reviewCase.pubkey, {
+      reason: 'other', note: expect.stringContaining('under 16'),
+    });
+    expect(body.enforcement.noticeOutcome).toBe('pending');
+    expect(body.enforcement.notice).toBe('failed');
+  });
+
   it('names no date in the DM while the clock is paused, since nothing enforces the stored deadline', async () => {
     // A consent or parent reply pauses the clock on submitted_for_review, and Re-review does not
     // resume it, so restricting again from review can land here.
