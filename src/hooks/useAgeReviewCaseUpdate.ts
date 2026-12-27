@@ -9,6 +9,7 @@ import { useAdminApi } from "@/hooks/useAdminApi";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useToast } from "@/hooks/useToast";
 import { invalidateAccountStatus } from "@/lib/accountStatusCache";
+import { invalidateDecisionReads } from "@/lib/queueInvalidation";
 import { ApiError, type BulkNote } from "@/lib/adminApi";
 import { reconcileCaseIntoList, type AgeReviewListParams } from "@/lib/ageReviewCache";
 import { countIssues } from "../../shared/bulk-moderation";
@@ -67,7 +68,11 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
     mutationFn: (updates: Record<string, unknown>) => {
       const act = api.asModerator(getModeratorToken()); // take the login at the click
       pendingStateRef.current = updates.state as string | undefined;
-      return act.updateAgeReviewCase(c.id, { ...updates, expected_version: c.version });
+      const deciding = TERMINAL_STATES.includes(updates.state as AgeReviewState);
+      return act.updateAgeReviewCase(c.id, {
+        ...updates, expected_version: c.version,
+        ...(deciding && c.appeal_deadline_at ? { expected_appeal_deadline_at: c.appeal_deadline_at } : {}),
+      });
     },
     // Capture the mutated case's identity at mutate time: onSuccess/onError
     // fire with the LATEST render's closure, so after a mid-flight case
@@ -157,6 +162,9 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
         : enforcement?.notice === 'failed'
           ? 'The message to the person was not confirmed; check the account history before contacting them another way.'
           : null;
+      if (updates.undo_appeal && noticeLine) {
+        toast({ title: 'Appeal undone', description: noticeLine });
+      }
       // An approval is only real once the worker reports it recorded the
       // protected subject. A worker that predates approvals (Pages deployed
       // before it) clears the case and never mentions subjectActivate, so absent
@@ -246,6 +254,9 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
       const conflict = error instanceof ApiError && error.code === 'version_conflict';
       if (updates.state === undefined && !conflict) return;
       void invalidateAccountStatus(queryClient, ctx.casePubkey);
+      // Restrict, clear and deny write a decision row on the account, which
+      // answers its under-16 reports in the Reports queue (reportHandling).
+      void invalidateDecisionReads(queryClient);
       // The viewer uses the relay's suspended list (#437). A deny can also
       // ban the account and run Delete All Content, even if the response is lost.
       const relayLists = [['suspended-pubkeys']];

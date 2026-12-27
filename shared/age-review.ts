@@ -219,6 +219,15 @@ export function restrictionStateForBand(
   }
 }
 
+/** The decision rows a moderator's restrict, clear and deny write on the account. The Reports
+ * queue counts them as a person handling the account's under-16 reports. */
+export const AGE_REVIEW_DECISION_ACTION = {
+  restricted: 'age_review_restricted',
+  cleared: 'age_review_cleared',
+  denied: 'age_review_denied',
+} as const;
+export const AGE_REVIEW_DECISION_ACTIONS: readonly string[] = Object.values(AGE_REVIEW_DECISION_ACTION);
+
 export const RESOLUTION_TYPES = [
   'support_email_only',
   'parent_video_or_email',
@@ -255,6 +264,31 @@ export function getDaysRemaining(c: AgeReviewCase): number | null {
   return (new Date(c.deadline_at).getTime() - Date.now()) / (24 * 60 * 60 * 1000);
 }
 
+// An appeal pauses the person's response clock, never the moderator's.
+export function moderatorDaysRemaining(c: AgeReviewCase, now = Date.now()): number | null {
+  return c.appeal_deadline_at
+    ? (Date.parse(c.appeal_deadline_at) - now) / 86400000
+    : getDaysRemaining(c);
+}
+
+// An older Worker can take parent contact during rollback without knowing
+// about appeals. Recognize that pause without a second write to its case.
+export function appealOwnsPause(c: AgeReviewCase): boolean {
+  return c.appeal_pause_from === c.state;
+}
+
+export function needsDeadlineNotice(c: AgeReviewCase): boolean {
+  return !!c.pending_notice_deadline && c.pending_notice_deadline === c.deadline_at
+    && !c.clock_paused && !c.appeal_deadline_at && isAccountRestrictedAgeReviewState(c.state);
+}
+
+// Undo can give a restricted person a new date to act by. A separate pause
+// or an already exhausted window does not start a new response period.
+export function undoRestartsResponse(c: AgeReviewCase): boolean {
+  return appealOwnsPause(c) && isAccountRestrictedAgeReviewState(c.state)
+    && (c.remaining_days_when_paused ?? 0) > 0;
+}
+
 export interface AgeReviewCase {
   id: string;
   pubkey: string;
@@ -265,6 +299,9 @@ export interface AgeReviewCase {
   allowed_resolution: ResolutionType;
   parent_contact_email: string | null;
   deadline_at: string | null;
+  appeal_deadline_at?: string | null;
+  appeal_pause_from?: AgeReviewState | null;
+  pending_notice_deadline?: string | null;
   clock_paused: number;
   clock_paused_at: string | null;
   remaining_days_when_paused: number | null;
@@ -338,6 +375,10 @@ export interface AgeReviewEnforcement {
    * moderation-service confirmed it was sent. Not an enforcement leg: it never makes
    * enforcementComplete false. Optional so payloads from an older worker still type-check. */
   notice?: EnforcementLegStatus;
+  /** The moderator decision row on the account (AGE_REVIEW_DECISION_ACTION) that lets the Reports
+   * queue count the account's under-16 reports as handled. Not an enforcement leg. Optional so
+   * payloads from an older worker still type-check. */
+  decision?: EnforcementLegStatus;
   /** Keycast verified_minor clear on revoke/deny (issue #147). Optional so
    * payloads from an older worker still type-check. */
   keycastMinorClear?: EnforcementLegStatus;

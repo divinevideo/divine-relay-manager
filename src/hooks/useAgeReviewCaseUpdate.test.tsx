@@ -30,8 +30,8 @@ const reviewCase = {
   version: 2,
 } as AgeReviewCase;
 
+let client: QueryClient;
 function wrapper({ children }: { children: ReactNode }) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 
@@ -52,6 +52,16 @@ async function restrictWith(enforcement: AgeReviewEnforcement) {
 describe('useAgeReviewCaseUpdate', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  });
+
+  // The decision row the worker wrote moves the account's under-16 reports out of
+  // the queue, so the queue's reads must be fetched again, not served from cache.
+  it("refreshes the queue's decision reads after a decision", async () => {
+    const invalidate = vi.spyOn(client, 'invalidateQueries');
+    await restrictWith({ ...allOk, notice: 'ok', decision: 'ok' });
+    await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ['resolution-state'] }));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['decisions'] });
   });
 
   it('sends the case version with the update', async () => {

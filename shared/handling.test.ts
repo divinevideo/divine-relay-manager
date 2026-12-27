@@ -333,3 +333,14 @@ describe('address handling', () => {
     expect(pairs).toEqual([pair(V1)]);
   });
 });
+
+// Age-review decisions answer only the account's under-16 reports, which the
+// screen applies itself (src/lib/reportResolution.ts). As handling they would
+// answer every report on the account, CSAM included.
+describe('age-review decisions are not handling in themselves', () => {
+  it.each(['age_review_restricted', 'age_review_cleared', 'age_review_denied'])('does not count %s as handling', (action) => {
+    expect(isHumanHandling({ action, moderator_pubkey: 'c'.repeat(64) })).toBe(false);
+    const map = handlingByTarget([{ target_type: 'pubkey', target_id: 'a'.repeat(64), action, moderator_pubkey: null, at: 200 }], []);
+    expect(map.has(`pubkey:${'a'.repeat(64)}`)).toBe(false);
+  });
+});

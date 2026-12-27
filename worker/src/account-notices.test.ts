@@ -126,7 +126,7 @@ describe('attemptAccountNotice outcomes', () => {
     const out = await attemptAccountNotice(envWith(f), PK, 'ACCOUNT_SUSPENSION_CHANGED', 'r', {
       end: { withdrawn: true }, suspension: { reason: 'x' } as never,
     });
-    expect(out).toEqual({ state: 'sent', action: 'ACCOUNT_SUSPENSION_CHANGED' });
+    expect(out).toEqual({ state: 'sent', action: 'ACCOUNT_SUSPENSION_CHANGED', noteConfirmed: false });
     expect(f).toHaveBeenCalledTimes(2);
   });
 
@@ -138,7 +138,7 @@ describe('attemptAccountNotice outcomes', () => {
     const out = await attemptAccountNotice(envWith(f), PK, 'ACCOUNT_SUSPENDED', 'r', {
       end: { withdrawn: true }, suspension: { reason: 'x' } as never,
     });
-    expect(out).toEqual({ state: 'sent', action: 'ACCOUNT_SUSPENSION_CHANGED' });
+    expect(out).toEqual({ state: 'sent', action: 'ACCOUNT_SUSPENSION_CHANGED', noteConfirmed: false });
   });
 
   it('reports the retry action when a non-withdrawn suspension retry keeps the action', async () => {
@@ -147,7 +147,7 @@ describe('attemptAccountNotice outcomes', () => {
       .mockResolvedValueOnce(json({}, 400))
       .mockResolvedValueOnce(json({ dm_sent: false, reason: 'Rate limited' }));
     const out = await attemptAccountNotice(envWith(f), PK, 'ACCOUNT_SUSPENDED', 'r', { suspension: { reason: 'x' } as never });
-    expect(out).toEqual({ state: 'failed', action: 'ACCOUNT_SUSPENDED' });
+    expect(out).toEqual({ state: 'failed', action: 'ACCOUNT_SUSPENDED', noteConfirmed: false });
   });
 
   it('is unconfirmed on another non-2xx', async () => {
@@ -252,6 +252,39 @@ describe('notifyAndRecord', () => {
     expect(sent).toBe(true);
     expect(binds).toHaveLength(1);
     expect(binds[0]).toEqual([PK, 'ACCOUNT_SUSPENSION_CHANGED', 'moderator', null, 'sent', expect.any(String), expect.any(String)]);
+  });
+
+  // The age-review restriction message is only useful with its note: without it the
+  // person is told they are suspended and not what to do.
+  describe('requireNote', () => {
+    const note = { reason: 'other', note: 'Confirm your age with support.' } as never;
+
+    it('counts a send as sent only when moderation-service confirmed the note', async () => {
+      quiet();
+      const { env } = withDb(vi.fn().mockResolvedValue(json({ dm_sent: true, suspension_message: true })));
+      expect(await notifyAndRecord(env, PK, 'ACCOUNT_SUSPENDED', 'r', { source: 'moderator', suspension: note, requireNote: true })).toBe(true);
+    });
+
+    it('returns false when the note was not confirmed, though a message went out', async () => {
+      quiet();
+      const { env, binds } = withDb(vi.fn().mockResolvedValue(json({ dm_sent: true })));
+      expect(await notifyAndRecord(env, PK, 'ACCOUNT_SUSPENDED', 'r', { source: 'moderator', suspension: note, requireNote: true })).toBe(false);
+      // The account history still records the message that was sent.
+      expect(binds[0][4]).toBe('sent');
+    });
+
+    it('returns false when a 400 made it resend the plain notice without the note', async () => {
+      quiet();
+      const f = vi.fn().mockResolvedValueOnce(json({}, 400)).mockResolvedValueOnce(json({ dm_sent: true }));
+      const { env } = withDb(f);
+      expect(await notifyAndRecord(env, PK, 'ACCOUNT_SUSPENDED', 'r', { source: 'moderator', suspension: note, requireNote: true })).toBe(false);
+    });
+
+    it('leaves callers that do not ask for it as they were', async () => {
+      quiet();
+      const { env } = withDb(vi.fn().mockResolvedValue(json({ dm_sent: true })));
+      expect(await notifyAndRecord(env, PK, 'ACCOUNT_SUSPENDED', 'r', { source: 'moderator', suspension: note })).toBe(true);
+    });
   });
 
   it('records the row and still rethrows when the send threw', async () => {

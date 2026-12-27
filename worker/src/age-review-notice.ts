@@ -27,7 +27,10 @@ function deadlineText(deadlineAt: string | null): string | null {
  * 13-15 or claimed 16+ account will be closed, because those go to a moderator when the deadline
  * passes (checkAgeReviewDeadlines).
  */
-export function ageReviewRestrictionNotice(band: AgeBand, deadlineAt: string | null): SuspensionNotice & { note: string } {
+export function ageReviewRestrictionNotice(band: AgeBand, deadlineAt: string | null, appealed = false): SuspensionNotice & { note: string } {
+  if (appealed) {
+    return { reason: 'other', note: "Your account is restricted for age review. We've received your appeal. A moderator will review it." };
+  }
   const by = deadlineText(deadlineAt);
   const contact = `contact Divine support at ${AGE_REVIEW_SUPPORT_EMAIL}${by ? ` by ${by}` : ''}`;
   const note = band === 'under_13'

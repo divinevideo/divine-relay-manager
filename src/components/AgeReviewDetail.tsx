@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useAdminApi } from "@/hooks/useAdminApi";
 import { useAccountStatus } from "@/hooks/useAccountStatus";
 import { useAgeReviewCaseUpdate } from "@/hooks/useAgeReviewCaseUpdate";
@@ -49,7 +50,10 @@ import { UserIdentifier } from "@/components/UserIdentifier";
 import {
   AGE_BANDS,
   TERMINAL_STATES,
-  getDaysRemaining,
+  moderatorDaysRemaining,
+  needsDeadlineNotice,
+  appealOwnsPause,
+  undoRestartsResponse,
   restrictionStateForBand,
   type AgeReviewCase,
   type AgeReviewState,
@@ -136,7 +140,14 @@ export function AgeReviewDetail({ caseData: c }: Props) {
   }, [c.id]);
 
   const isTerminal = TERMINAL_STATES.includes(c.state);
-  const daysRemaining = getDaysRemaining(c);
+  const daysRemaining = moderatorDaysRemaining(c);
+  const { getModeratorToken } = useCurrentUser();
+  const activity = useQuery({
+    queryKey: ['age-review-activity', api.apiUrl, c.id, c.version],
+    queryFn: () => api.getAgeReviewActivity(c.id),
+    gcTime: 0,
+    refetchInterval: 30_000,
+  });
   const claimLinkExpired = c.claim_link_expires_at != null && new Date(c.claim_link_expires_at).getTime() < Date.now();
 
   const updateCase = useAgeReviewCaseUpdate(c, {
@@ -274,6 +285,7 @@ export function AgeReviewDetail({ caseData: c }: Props) {
               <Badge variant="outline">{CLEAR_RESOLUTION_LABELS[c.clear_resolution]}</Badge>
             )}
             <Badge className={bandColor(c.suspected_age_band)}>{BAND_LABELS[c.suspected_age_band]}</Badge>
+            {c.appeal_deadline_at && <Badge>Appealed</Badge>}
             {c.clock_paused ? (
               <Badge variant="outline" className="gap-1">
                 <Pause className="h-3 w-3" /> Clock Paused
@@ -304,6 +316,12 @@ export function AgeReviewDetail({ caseData: c }: Props) {
               </span>
             ) : null}
           </div>
+
+          {needsDeadlineNotice(c) && (
+            <p role="alert" className="text-sm text-destructive">
+              Delivery of the restored deadline is unconfirmed. Confirm the corrected date with the person through support. A sent suspension message may omit the date.
+            </p>
+          )}
 
           <AccountTypeIndicator
             accountStatus={accountStatus}
@@ -386,7 +404,7 @@ export function AgeReviewDetail({ caseData: c }: Props) {
             }`}>
               <Clock className="h-3.5 w-3.5" />
               {daysRemaining <= 0
-                ? "Deadline expired"
+                ? (c.appeal_deadline_at ? "Appeal overdue" : "Deadline expired")
                 : `${Math.ceil(daysRemaining)} day${Math.ceil(daysRemaining) !== 1 ? 's' : ''} remaining`}
             </div>
           )}
@@ -455,6 +473,28 @@ export function AgeReviewDetail({ caseData: c }: Props) {
 
         <Separator />
 
+        {activity.isError && <p className="text-xs text-destructive">Could not load appeal history and notes.</p>}
+        {activity.data?.activity.map(entry => (
+          <div key={entry.id} className="rounded-md border p-2 text-xs break-words">
+            <div className="font-medium">
+              {{ appealed: 'Appeal opened', undo: 'Appeal undone', note: 'Agent note' }[entry.kind]}
+              {' · '}{entry.actor}{' · '}{new Date(entry.created_at).toLocaleString()}
+            </div>
+            {entry.content && <p className="whitespace-pre-wrap break-all">{entry.content}</p>}
+            {entry.kind === 'note' && (
+              <Button size="sm" variant="outline" className="mt-1 h-7 text-xs" onClick={async () => {
+                try {
+                  await api.asModerator(getModeratorToken()).removeAgeReviewNote(c.id, entry.id);
+                  await activity.refetch();
+                } catch (error) {
+                  toast({ title: 'Could not remove note', variant: 'destructive',
+                    description: error instanceof ApiError ? error.message : undefined });
+                }
+              }}>Remove note</Button>
+            )}
+          </div>
+        ))}
+
         {/* Timestamps */}
         <div className="grid grid-cols-2 gap-2 text-xs">
           <div>
@@ -465,7 +505,9 @@ export function AgeReviewDetail({ caseData: c }: Props) {
             <span className="text-muted-foreground">Updated:</span>{" "}
             {new Date(c.updated_at).toLocaleDateString()}
           </div>
-          {c.deadline_at && (
+          {c.appeal_deadline_at ? (
+            <div>Appeal deadline {new Date(c.appeal_deadline_at).toLocaleString()}</div>
+          ) : c.deadline_at && (
             <div>
               <span className="text-muted-foreground">Deadline:</span>{" "}
               {new Date(c.deadline_at).toLocaleDateString()}
@@ -529,7 +571,21 @@ export function AgeReviewDetail({ caseData: c }: Props) {
                 )}
 
                 {/* Clock controls */}
-                {!c.clock_paused ? (
+                {c.appeal_deadline_at ? (
+                  <ConfirmDialog
+                    key={`${c.id}:${c.version}`}
+                    trigger={<Button size="sm" variant="outline" disabled={updateCase.isPending}>Undo appeal</Button>}
+                    title="Undo this appeal?"
+                    summary={undoRestartsResponse(c)
+                      ? "The response clock will resume. We’ll send the updated deadline to the person."
+                      : appealOwnsPause(c)
+                        ? "The response clock will resume. If time has run out, an under-13 case may be closed and deleted on the next check."
+                        : "The separate pause on the response clock will stay in place."}
+                    confirmLabel="Confirm undo"
+                    isPending={updateCase.isPending}
+                    onConfirm={() => updateCase.mutate({ undo_appeal: true })}
+                  />
+                ) : !c.clock_paused ? (
                   <Button
                     size="sm"
                     variant="outline"
@@ -592,7 +648,9 @@ export function AgeReviewDetail({ caseData: c }: Props) {
                   This case's pubkey is not lowercase 64-character hex, so it cannot be approved as a protected minor. "Clear without approval" is still available.
                 </p>
               )}
-              <div className="flex gap-2 pt-1">
+              {/* A poll can bring in an appeal while a confirmation is open. Never
+                  transfer a prior confirmation to the newly loaded version. */}
+              <div key={`${c.id}:${c.version}`} className="flex gap-2 pt-1">
                 {c.suspected_age_band === 'age_13_15' && isApprovablePubkey(c.pubkey) && (
                   <ConfirmDialog
                     trigger={

@@ -1,6 +1,7 @@
 // ABOUTME: When a report counts as handled: only if a person handled its target
 // ABOUTME: after the report arrived. Shared so the worker feed and the queue agree.
 
+import { AGE_REVIEW_DECISION_ACTIONS } from './age-review';
 import { AUTO_HIDE_ACTIONS } from './autohide';
 import { isAutomatedDecision } from './automated-decision';
 import { getGroupTarget, getVersionKey, reportTargetKey } from './report-target';
@@ -50,9 +51,16 @@ export type ReportStatus = 'new' | 'handled' | 'handled_before';
 // Automatic entries do not (issue #332): the system acting on a target says
 // nothing about whether a person has read its reports. Auto-hide actions are
 // excluded here even when the fallback marker is missing from the row.
+//
+// An age-review decision (restrict, clear, deny) is a person's, but it answers
+// only the account's under-16 reports, which the screen applies itself
+// (ageReviewDecided in src/lib/reportResolution.ts). As handling it would answer
+// every report on the account, CSAM included, so it is not counted here, and
+// the worker's feed keeps those reports.
 export function isHumanHandling(row: { action: string; moderator_pubkey?: string | null }): boolean {
   if (row.action === REOPENED_ACTION) return false;
   if ((AUTO_HIDE_ACTIONS as readonly string[]).includes(row.action)) return false;
+  if (AGE_REVIEW_DECISION_ACTIONS.includes(row.action)) return false;
   return !isAutomatedDecision(row);
 }
 
