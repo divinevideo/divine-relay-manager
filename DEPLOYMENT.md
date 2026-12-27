@@ -43,38 +43,47 @@ Before enabling the workflow, Platform must confirm the following.
 
 - Create the GitHub `production` environment with a deployment branch policy
   restricted to `main` only (custom branch policy, not "protected branches").
-  Store `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`,
-  `RELAY_ADMIN_UI_ACCESS_CLIENT_ID`, and `RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET`
-  in that `production` environment and remove broader repository- or
-  organization-scoped copies of those deploy credentials from this repository so
-  same-repository pull requests cannot read them.
-- Confirm `CLOUDFLARE_API_TOKEN` can manage both Workers and their bound
-  resources, and read and deploy the Pages project.
-- Set `RELAY_ADMIN_UI_ACCESS_CLIENT_ID` and `RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET`
-  to the dedicated frontend service token accepted by both Worker APIs. The
-  frontend build maps these to `VITE_CF_ACCESS_CLIENT_ID` and
-  `VITE_CF_ACCESS_CLIENT_SECRET`. The workflow verifies that this token can
-  complete an authenticated read against the staging Worker API before promoting
-  to production, against the production Worker API right after it deploys, and
-  against both Worker APIs before uploading Pages.
+  Store `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` in that `production`
+  environment and remove broader repository- or organization-scoped copies of
+  those deploy credentials from this repository so same-repository pull
+  requests cannot read them.
+- Confirm `CLOUDFLARE_API_TOKEN` can manage both Workers, their bound
+  resources, and their routes on `divine.video`
+  (`relay.admin.divine.video/api/*`, `/media/*`, `/staging-api/*`), and read
+  and deploy the Pages project.
+- Confirm `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` are set to the
+  Access service token accepted by both Worker APIs for CI health and deploy
+  probes. The workflow verifies that this token can complete an authenticated
+  read against the staging Worker API before promoting to production, against
+  the production Worker API right after it deploys, and against both Worker
+  APIs before uploading Pages. Production frontend builds receive no Access
+  service token: on `relay.admin.divine.video`, each moderator's own Cloudflare
+  Access session authenticates same-origin API calls, and both `preflight` and
+  `deploy-pages` run `node scripts/check-bundle-for-shared-auth.ts dist` (also
+  checking `RELAY_ADMIN_UI_ACCESS_CLIENT_*` while those retired secrets still
+  exist in GitHub) to fail if any shared credential appears in `dist/`.
 - The Cloudflare Pages production branch is `main`. Direct Upload is enabled
   and no Git integration automatically deploys pushes or PRs.
 - Cloudflare Access protects the frontend's custom hostname
   (`relay.admin.divine.video`), the Pages production hostname
   (`divine-relay-admin.pages.dev`), and per-deployment hostnames
   (`*.divine-relay-admin.pages.dev`). The workflow checks that unauthenticated
-  requests to all three redirect to Cloudflare Access before uploading.
+  requests to all three redirect to Cloudflare Access before uploading. Also
+  complete the `relay.admin.divine.video` Access policy and cookie checks in
+  [Same-origin API on the admin UI hostname](#same-origin-api-on-the-admin-ui-hostname)
+  below before the first automatic deploy.
 - Confirm that live staging, production, and Pages match `main` (or that any
   undeployed commits on `main` are intended to ship). The merge itself pushes
   to `main` and triggers the first deployment.
 
 ### Manual Pages deploy
 
-Set the dedicated frontend build variables (`VITE_CF_ACCESS_CLIENT_ID` and
-`VITE_CF_ACCESS_CLIENT_SECRET`) in `.env.local`. Endpoints come from the tracked
-`.env.production`, but local overrides in `.env.local` take precedence over them
-(`src/App.tsx`, `src/lib/environments.ts`, `src/lib/adminApi.ts`), so blank
-those overrides and chain the upload to a successful build:
+Endpoints and `VITE_ADMIN_UI_HOST` come from the tracked `.env.production` (no
+Cloudflare Access service token is built into the frontend). Local overrides in
+`.env.local` still take precedence over `.env.production` (`src/App.tsx`,
+`src/lib/environments.ts`), so blank those overrides and chain the upload to a
+successful build (`npm run build` also runs
+`node scripts/check-bundle-for-shared-auth.ts dist`):
 
 ```bash
 (cd worker && npm ci --legacy-peer-deps) && \
@@ -83,7 +92,7 @@ those overrides and chain the upload to a successful build:
 ```
 
 The Worker lockfile supplies Wrangler. Install it before building the Pages
-bundle, which contains the frontend Access credential.
+bundle.
 
 ### Frontend artifact path
 
@@ -106,7 +115,7 @@ The admin UI is moving off the shared Access service token compiled into its bun
 - **Worker.** Both Workers accept a token for the admin UI's Access application (`UI_ACCESS_AUD`) alongside the API application's (`API_ACCESS_AUD`). The tag comes from the login redirect for `relay.admin.divine.video` and identifies the application, not a person.
 - **Writes authenticated by the UI session must come from the UI origin.** That session is a browser cookie, so a request admitted by the UI audience with any method other than GET, HEAD or OPTIONS must carry `Origin: https://` + `UI_HOSTNAME` exactly, and, when the browser sends `Sec-Fetch-Site`, `same-origin`. Otherwise it gets 403. Without `UI_HOSTNAME`, no such write is accepted. Requests admitted by the API audience (the service token), `X-Admin-Key`, the moderation-service binding, NIP-98 routes and server callers are unaffected; they send no `Origin`.
 - **Frontend.** With `VITE_ADMIN_UI_HOST=relay.admin.divine.video` (`.env.production`), the app maps the configured production and staging addresses to its own origin (`src/lib/sameOriginApi.ts`). Same-origin calls send no service token and no admin key. If the Access session has expired, a request fails with "Your sign-in has expired. Reload the page to sign in again." instead of a network error.
-- **Other hosts.** pages.dev previews and local dev still call the API hostnames cross-origin, with the service token or the local admin key. A Worker route cannot be added on `*.pages.dev`, which is not our zone.
+- **Other hosts.** Local dev (`import.meta.env.DEV`) calls the local worker cross-origin with `VITE_ADMIN_API_KEY`; production builds strip that branch and compile no shared Access service token into the bundle. A Worker route cannot be added on `*.pages.dev`, which is not our zone.
 
 **Unverified until the first staging deploy:** that a Worker route on `relay.admin.divine.video/...` takes precedence over the Pages custom domain on the same hostname. Check it before deploying the production Worker or the new Pages bundle: after deploying the staging Worker, open `https://relay.admin.divine.video/staging-api/api/info` while signed in and confirm it answers JSON from the staging Worker rather than the Pages site's `404.html`.
 
@@ -123,7 +132,7 @@ Steps marked **(human)** need someone with Cloudflare dashboard access.
    - From the browser console on `relay.admin.divine.video`, send one same-origin write (for example `fetch('/staging-api/api/relay-rpc', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })`) and confirm it passes Access and the UI-origin guard (400 validation error from the Worker, not 401/403 or `404.html`).
 4. Deploy the production Worker, which adds the `/api/*` and `/media/*` routes, then deploy Pages with this frontend.
 5. **(human)** Do a UI click-through on `relay.admin.divine.video` with Staging selected (and then Production): load reports, take an action, then sign out of Access in another tab and confirm the next action shows the sign-in-expired message.
-6. **(human)** Once Access logs show no service-token requests from the admin UI for about a week, revoke and rotate the admin UI's service token on the API applications and delete its GitHub secrets (`RELAY_ADMIN_UI_ACCESS_CLIENT_ID`, `RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET`). Then remove `scripts/require-access-token.ts` and the `VITE_CF_ACCESS_*` build values, and run `node scripts/check-bundle-for-shared-auth.ts dist` after every build.
+6. **(human)** Once Access logs show no service-token requests from the admin UI for about a week, revoke and rotate the retired admin UI service token on the API applications and delete its GitHub secrets (`RELAY_ADMIN_UI_ACCESS_CLIENT_ID`, `RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET`). The legacy `scripts/require-access-token.ts` build guard and `VITE_CF_ACCESS_*` injection are already removed, and `node scripts/check-bundle-for-shared-auth.ts dist` runs on every `npm run build` and before Pages upload in `.github/workflows/deploy.yml`.
 
 Rollback: the API hostnames and the service-token path are unchanged, so redeploying the previous Pages bundle restores cross-origin calls. Any browser that switched environments while on the new bundle will have the same-origin API URL saved in `localStorage` and will show "Custom" until the moderator re-selects an environment in the selector.
 
