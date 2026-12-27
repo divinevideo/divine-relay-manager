@@ -64,14 +64,25 @@ describe('findBundleCredentials', () => {
 
 describe('the command line', () => {
   const script = join(dirname(fileURLToPath(import.meta.url)), 'check-bundle-for-shared-auth.ts');
-  const run = (entry: string, dir: string) =>
-    spawnSync(process.execPath, [entry, dir], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+  const run = (entry: string, dir: string, extraEnv: Record<string, string> = {}) =>
+    spawnSync(process.execPath, [entry, dir], { encoding: 'utf8', env: { PATH: process.env.PATH, ...extraEnv } });
 
   it('exits 1 on a bundle carrying a credential', () => {
     add('chunk.js', 'h["CF-Access-Client-Secret"]=x');
     const result = run(script, dist);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('CF-Access-Client-Secret header');
+  });
+
+  it.each([
+    ['RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET', 'retired-ui-token-value'],
+    ['CF_ACCESS_CLIENT_SECRET', 'api-probe-token-value'],
+  ])('exits 1 when %s appears in the bundle without printing the secret', (envVar, secret) => {
+    add('chunk.js', `const x="${secret}";`);
+    const result = run(script, dist, { [envVar]: secret });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('a known secret value');
+    expect(result.stderr).not.toContain(secret);
   });
 
   it('still checks when run through a symlink', () => {

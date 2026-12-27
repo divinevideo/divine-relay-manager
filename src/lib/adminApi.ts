@@ -84,24 +84,19 @@ export const viewSuspendedPost = (apiUrl: string, body: SuspendedEventRequest, o
 export const viewSuspendedAccount = (apiUrl: string, body: SuspendedAccountRequest, opts?: LoginOpts) =>
   apiRequest<SuspendedAccountResponse>(apiUrl, '/api/suspended-content/account', 'POST', body, { ...opts, prompt: false });
 
-// Headers for an admin API request to `apiUrl`. A cross-origin call carries the
-// CF Access service token, which authenticates the frontend to the Access
-// policies on the api-relay-* hostnames. A same-origin call, on the admin UI's
-// own hostname, is authenticated by the moderator's own Access session, so it
-// carries no shared credential at all.
+// Headers for an admin API request to `apiUrl`. In production on the admin UI's
+// own hostname, calls are same-origin and authenticated by each moderator's own
+// Cloudflare Access session, so no shared credential is compiled into the
+// bundle or sent. In local Vite dev (`import.meta.env.DEV`), cross-origin calls
+// to the local worker may attach `X-Admin-Key` from `VITE_ADMIN_API_KEY`;
+// production builds statically drop that branch (`import.meta.env.DEV === false`).
 export function getApiHeaders(apiUrl: string, contentType = 'application/json'): Record<string, string> {
   const headers: Record<string, string> = {};
   if (contentType) {
     headers['Content-Type'] = contentType;
   }
   if (isSameOriginApi(apiUrl)) return headers;
-  if (import.meta.env.VITE_CF_ACCESS_CLIENT_ID) {
-    headers['CF-Access-Client-Id'] = import.meta.env.VITE_CF_ACCESS_CLIENT_ID;
-  }
-  if (import.meta.env.VITE_CF_ACCESS_CLIENT_SECRET) {
-    headers['CF-Access-Client-Secret'] = import.meta.env.VITE_CF_ACCESS_CLIENT_SECRET;
-  }
-  if (import.meta.env.VITE_ADMIN_API_KEY) {
+  if (import.meta.env.DEV && import.meta.env.VITE_ADMIN_API_KEY) {
     headers['X-Admin-Key'] = import.meta.env.VITE_ADMIN_API_KEY;
   }
   return headers;

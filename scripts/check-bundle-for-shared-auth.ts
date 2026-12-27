@@ -1,13 +1,11 @@
 // ABOUTME: Fails when a built admin UI bundle carries a shared admin credential, so a
 // ABOUTME: service token or admin key cannot ship to every browser that loads the page.
 //
-// Run after `vite build`: `node scripts/check-bundle-for-shared-auth.ts dist`. In CI,
-// pass the real values through RELAY_ADMIN_UI_ACCESS_CLIENT_ID and
-// RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET too, which is the strongest check; a
-// finding names the file and the reason, never the value.
-//
-// Not yet wired into the build: the bundle still carries the Access service
-// token until the admin UI stops sending it cross-origin.
+// Run after `vite build`: `node scripts/check-bundle-for-shared-auth.ts dist`.
+// Wired into `npm run build` and `.github/workflows/deploy.yml`. In CI, pass
+// any known Access service-token values through RELAY_ADMIN_UI_ACCESS_CLIENT_*
+// and CF_ACCESS_CLIENT_* too, which is the strongest check; a finding names the
+// file and the reason, never the value.
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -70,6 +68,8 @@ if (runAsScript) {
   const secretValues = [
     process.env.RELAY_ADMIN_UI_ACCESS_CLIENT_ID ?? '',
     process.env.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET ?? '',
+    process.env.CF_ACCESS_CLIENT_ID ?? '',
+    process.env.CF_ACCESS_CLIENT_SECRET ?? '',
   ];
   let findings: BundleFinding[];
   try {
