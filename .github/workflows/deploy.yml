@@ -51,26 +51,19 @@ jobs:
           done
           exit "$missing"
 
-      # Matches scripts/require-access-token.ts (.trim()) so whitespace-only
-      # credentials (spaces, tabs, newlines, Unicode whitespace) fail here
-      # rather than in deploy-pages after both Workers have deployed.
-      - &check-frontend-access
-        name: Check frontend Access credentials
+      # Fail before any Worker deploys if the Access service token used by the
+      # post-deploy Worker API smoke probes is missing or whitespace-only.
+      - &check-api-probe-access
+        name: Check Worker API probe credentials
         env:
-          RELAY_ADMIN_UI_ACCESS_CLIENT_ID: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_ID }}
-          RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET }}
-          HEALTH_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: |
           node -e '
-            const id = (process.env.RELAY_ADMIN_UI_ACCESS_CLIENT_ID ?? "").trim();
-            const secret = (process.env.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET ?? "").trim();
-            const healthId = (process.env.HEALTH_ACCESS_CLIENT_ID ?? "").trim();
+            const id = (process.env.CF_ACCESS_CLIENT_ID ?? "").trim();
+            const secret = (process.env.CF_ACCESS_CLIENT_SECRET ?? "").trim();
             if (!id || !secret) {
-              console.error("::error::Set RELAY_ADMIN_UI_ACCESS_CLIENT_ID and RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET for the frontend build");
-              process.exit(1);
-            }
-            if (id === healthId) {
-              console.error("::error::Configure a dedicated frontend Access service token");
+              console.error("::error::Set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET for Worker API probes");
               process.exit(1);
             }
           '
@@ -96,7 +89,7 @@ jobs:
 
       # Confirm Cloudflare Access intercepts unauthenticated requests to the
       # custom hostname, production pages.dev hostname, and per-deployment
-      # pages.dev hostnames before uploading a token-bearing bundle.
+      # pages.dev hostnames before uploading Pages.
       - &check-pages-access
         name: Check Pages Access protection
         run: |
@@ -126,15 +119,21 @@ jobs:
       - name: Clean install dependencies
         run: npm ci
 
-      # Exercise the production build before either Worker deploys. The app
-      # only checks that these build inputs are present.
+      # Exercise the production build and verify dist/ contains no shared admin
+      # credentials before either Worker deploys.
       - name: Production build check
-        env:
-          VITE_CF_ACCESS_CLIENT_ID: preflight-placeholder
-          VITE_CF_ACCESS_CLIENT_SECRET: preflight-placeholder
         run: |
           npx vite build
           cp dist/index.html dist/404.html
+
+      - &check-bundle-shared-auth
+        name: Verify bundle has no shared credentials
+        env:
+          RELAY_ADMIN_UI_ACCESS_CLIENT_ID: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_ID }}
+          RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: node scripts/check-bundle-for-shared-auth.ts dist
 
   deploy-staging:
     needs: preflight
@@ -203,14 +202,13 @@ jobs:
             exit 1
           fi
 
-      # Confirm the frontend Access service token can reach the staging Worker
-      # through Cloudflare Access and pass verifyAdminAccess() before promoting
-      # to production.
+      # Confirm the staging Worker answers authenticated reads through
+      # Cloudflare Access and verifyAdminAccess() before promoting to production.
       - name: Verify staging Worker API access
         if: steps.freshness.outputs.superseded != 'true'
         env:
-          RELAY_ADMIN_UI_ACCESS_CLIENT_ID: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_ID }}
-          RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           API_ENV_KEY: VITE_STAGING_API_URL
         run: &probe-worker-api |
           api_url=$(grep -E "^${API_ENV_KEY}=" .env.production | head -n1 | cut -d= -f2-)
@@ -219,9 +217,9 @@ jobs:
             exit 1
           fi
           resp=$(printf 'header = "CF-Access-Client-Id: %s"\nheader = "CF-Access-Client-Secret: %s"\n' \
-            "$RELAY_ADMIN_UI_ACCESS_CLIENT_ID" "$RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET" |
+            "$CF_ACCESS_CLIENT_ID" "$CF_ACCESS_CLIENT_SECRET" |
             curl -fsS --max-time 20 --retry 3 --retry-all-errors --retry-delay 3 -K - "${api_url}/api/age-review/config") || {
-            echo "::error::Authenticated read failed for ${api_url}/api/age-review/config with frontend Access token"
+            echo "::error::Authenticated read failed for ${api_url}/api/age-review/config with Access service token"
             exit 1
           }
           if ! jq -e '.auto_delete_on_deny | type == "boolean"' <<<"$resp" >/dev/null; then
@@ -283,8 +281,8 @@ jobs:
 
       - name: Verify production Worker API access
         env:
-          RELAY_ADMIN_UI_ACCESS_CLIENT_ID: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_ID }}
-          RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           API_ENV_KEY: VITE_PROD_API_URL
         run: *probe-worker-api
 
@@ -305,8 +303,8 @@ jobs:
       - name: Clean install dependencies
         run: npm ci
 
-      # Installs the worker's locked Wrangler before building dist/ so install
-      # scripts never run while the token-bearing bundle is on disk.
+      # Installs the worker's locked Wrangler before building dist/ so no
+      # dependency install runs after the production bundle is written to disk.
       - name: Worker install
         working-directory: worker
         run: npm ci --legacy-peer-deps
@@ -315,7 +313,7 @@ jobs:
         working-directory: worker
         run: npx --no-install wrangler --version
 
-      - *check-frontend-access
+      - *check-api-probe-access
 
       # Rerunning only failed jobs may skip the staging job's freshness check.
       - name: Refuse stale rerun
@@ -327,35 +325,32 @@ jobs:
       - *check-pages-target
       - *check-pages-access
 
-      # Confirm the frontend Access token works against both Worker APIs before
-      # publishing the single Pages bundle that talks to both.
+      # Confirm both Worker APIs answer authenticated reads before publishing
+      # the single Pages bundle that talks to both.
       - name: Verify staging Worker API access
         env:
-          RELAY_ADMIN_UI_ACCESS_CLIENT_ID: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_ID }}
-          RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           API_ENV_KEY: VITE_STAGING_API_URL
         run: *probe-worker-api
 
       - name: Verify production Worker API access
         env:
-          RELAY_ADMIN_UI_ACCESS_CLIENT_ID: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_ID }}
-          RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           API_ENV_KEY: VITE_PROD_API_URL
         run: *probe-worker-api
 
-      # The Access service token is compiled into the bundle (src/lib/adminApi.ts)
-      # and the build refuses to run without it (scripts/require-access-token.ts).
-      # Same steps as `npm run build`, minus its `npm i`, which could rewrite the
-      # lockfile. Built here rather than in an earlier job: the bundle holds the
-      # token in plain text, and an uploaded artifact on this public repository
-      # can be downloaded by anyone signed in to GitHub.
+      # Production builds carry no shared Access token: on relay.admin.divine.video,
+      # each moderator's own Cloudflare Access session authenticates same-origin
+      # API calls (src/lib/sameOriginApi.ts). Same steps as `npm run build` minus
+      # `npm i`, followed by the shared-auth bundle check below.
       - name: Build frontend
-        env:
-          VITE_CF_ACCESS_CLIENT_ID: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_ID }}
-          VITE_CF_ACCESS_CLIENT_SECRET: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET }}
         run: |
           npx vite build
           cp dist/index.html dist/404.html
+
+      - *check-bundle-shared-auth
 
       - name: Deploy Pages site
         id: deploy

@@ -63,8 +63,8 @@ function extractStepRunScript(stepName: string): string {
   return bodyLines.join('\n');
 }
 
-function runCheckFrontendAccess(envOverrides: Record<string, string>): { ok: boolean; stderr: string } {
-  const script = extractStepRunScript('Check frontend Access credentials');
+function runCheckApiProbeAccess(envOverrides: Record<string, string>): { ok: boolean; stderr: string } {
+  const script = extractStepRunScript('Check Worker API probe credentials');
   try {
     execFileSync('bash', ['-euo', 'pipefail', '-c', script], {
       env: {
@@ -147,13 +147,50 @@ describe('.github/workflows/deploy.yml', () => {
     }
   });
 
-  it('installs Worker dependencies before building the token-bearing frontend bundle in deploy-pages', () => {
+  it('installs Worker dependencies before building the frontend bundle in deploy-pages', () => {
     const pagesJob = extractJobBlock('deploy-pages');
     const workerInstallPos = pagesJob.indexOf('name: Worker install');
     const buildFrontendPos = pagesJob.indexOf('name: Build frontend');
     expect(workerInstallPos).toBeGreaterThan(-1);
     expect(buildFrontendPos).toBeGreaterThan(-1);
     expect(workerInstallPos).toBeLessThan(buildFrontendPos);
+  });
+
+  it('never passes shared credentials into the frontend build', () => {
+    expect(WORKFLOW_SOURCE).not.toMatch(/VITE_CF_ACCESS_/);
+    expect(WORKFLOW_SOURCE).not.toMatch(/VITE_ADMIN_API_KEY/);
+    const pages = extractJobBlock('deploy-pages');
+    const buildStep = extractStep(pages, 'Build frontend');
+    expect(buildStep).not.toMatch(/^\s+env:/m);
+    const preflight = extractJobBlock('preflight');
+    const preflightBuildStep = extractStep(preflight, 'Production build check');
+    expect(preflightBuildStep).not.toMatch(/^\s+env:/m);
+  });
+
+  it('verifies the built bundle contains no shared credentials in preflight and before Pages upload', () => {
+    const preflight = extractJobBlock('preflight');
+    const preflightBuildPos = preflight.indexOf('- name: Production build check');
+    const preflightBundleCheckPos = preflight.indexOf('- &check-bundle-shared-auth');
+    expect(preflightBuildPos).toBeGreaterThan(-1);
+    expect(preflightBundleCheckPos).toBeGreaterThan(preflightBuildPos);
+
+    expect(preflight).toContain('run: node scripts/check-bundle-for-shared-auth.ts dist');
+    for (const secretName of [
+      'RELAY_ADMIN_UI_ACCESS_CLIENT_ID',
+      'RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET',
+      'CF_ACCESS_CLIENT_ID',
+      'CF_ACCESS_CLIENT_SECRET',
+    ]) {
+      expect(preflight).toContain(`${secretName}: \${{ secrets.${secretName} }}`);
+    }
+
+    const pages = extractJobBlock('deploy-pages');
+    const buildPos = pages.indexOf('- name: Build frontend');
+    const bundleCheckPos = pages.indexOf('- *check-bundle-shared-auth');
+    const uploadPos = pages.indexOf('- name: Deploy Pages site');
+    expect(buildPos).toBeGreaterThan(-1);
+    expect(bundleCheckPos).toBeGreaterThan(buildPos);
+    expect(uploadPos).toBeGreaterThan(bundleCheckPos);
   });
 
   it('verifies Pages Access protection in preflight and deploy-pages', () => {
@@ -164,7 +201,7 @@ describe('.github/workflows/deploy.yml', () => {
     expect(preflight).toContain('00000000.${PAGES_PROJECT}.pages.dev');
   });
 
-  it('probes each Worker API with the frontend Access token after each Worker deploy and before Pages', () => {
+  it('probes each Worker API with the Access service token after each Worker deploy and before Pages', () => {
     const probes: Array<[string, string, string]> = [
       ['deploy-staging', 'Verify staging Worker API access', 'VITE_STAGING_API_URL'],
       ['deploy-production', 'Verify production Worker API access', 'VITE_PROD_API_URL'],
@@ -175,7 +212,10 @@ describe('.github/workflows/deploy.yml', () => {
       const step = extractStep(extractJobBlock(job), stepName);
       expect(step, `${job}: ${stepName}`).toContain(`API_ENV_KEY: ${envKey}`);
       expect(step, `${job}: ${stepName}`).toContain(
-        'RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: ${{ secrets.RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET }}',
+        'CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}',
+      );
+      expect(step, `${job}: ${stepName}`).toContain(
+        'CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}',
       );
       expect(step, `${job}: ${stepName}`).toMatch(/run: [&*]probe-worker-api\b/);
       expect(ENV_PRODUCTION, `.env.production must define ${envKey}`).toMatch(new RegExp(`^${envKey}=https://\\S+$`, 'm'));
@@ -185,11 +225,13 @@ describe('.github/workflows/deploy.yml', () => {
   it('runs every Pages pre-upload check before the bundle is built and uploaded', () => {
     const pages = extractJobBlock('deploy-pages');
     const build = pages.indexOf('- name: Build frontend');
+    const bundleCheck = pages.indexOf('- *check-bundle-shared-auth');
     const upload = pages.indexOf('- name: Deploy Pages site');
     expect(build).toBeGreaterThan(-1);
-    expect(upload).toBeGreaterThan(build);
+    expect(bundleCheck).toBeGreaterThan(build);
+    expect(upload).toBeGreaterThan(bundleCheck);
     for (const check of [
-      '- *check-frontend-access',
+      '- *check-api-probe-access',
       '- *check-pages-target',
       '- *check-pages-access',
       '- name: Verify staging Worker API access',
@@ -240,32 +282,22 @@ describe('.github/workflows/deploy.yml', () => {
     expect(pages).toMatch(/curl\s+-fsS\s+--max-time\s+\d+\s+--retry\s+\d+\s+--retry-all-errors/);
   });
 
-  describe('Check frontend Access credentials parity with requireAccessToken (.trim())', () => {
+  describe('Check Worker API probe credentials (.trim())', () => {
     it.each([
-      ['empty id', { RELAY_ADMIN_UI_ACCESS_CLIENT_ID: '', RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: 'secret' }],
-      ['space-only id', { RELAY_ADMIN_UI_ACCESS_CLIENT_ID: '   ', RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: 'secret' }],
-      ['tab-only id', { RELAY_ADMIN_UI_ACCESS_CLIENT_ID: '\t', RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: 'secret' }],
-      ['newline-only secret', { RELAY_ADMIN_UI_ACCESS_CLIENT_ID: 'id.access', RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: '\n' }],
-      ['mixed whitespace secret', { RELAY_ADMIN_UI_ACCESS_CLIENT_ID: 'id.access', RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: ' \t\r\n ' }],
+      ['empty id', { CF_ACCESS_CLIENT_ID: '', CF_ACCESS_CLIENT_SECRET: 'secret' }],
+      ['space-only id', { CF_ACCESS_CLIENT_ID: '   ', CF_ACCESS_CLIENT_SECRET: 'secret' }],
+      ['tab-only id', { CF_ACCESS_CLIENT_ID: '\t', CF_ACCESS_CLIENT_SECRET: 'secret' }],
+      ['newline-only secret', { CF_ACCESS_CLIENT_ID: 'id.access', CF_ACCESS_CLIENT_SECRET: '\n' }],
+      ['mixed whitespace secret', { CF_ACCESS_CLIENT_ID: 'id.access', CF_ACCESS_CLIENT_SECRET: ' \t\r\n ' }],
     ])('rejects %s before any Worker deploys', (_label, env) => {
-      const result = runCheckFrontendAccess({ HEALTH_ACCESS_CLIENT_ID: 'health.access', ...env });
+      const result = runCheckApiProbeAccess(env);
       expect(result.ok).toBe(false);
     });
 
-    it('rejects reusing the health Access service token', () => {
-      const result = runCheckFrontendAccess({
-        RELAY_ADMIN_UI_ACCESS_CLIENT_ID: 'same.access',
-        RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: 'secret',
-        HEALTH_ACCESS_CLIENT_ID: 'same.access',
-      });
-      expect(result.ok).toBe(false);
-    });
-
-    it('accepts a dedicated non-blank frontend Access service token', () => {
-      const result = runCheckFrontendAccess({
-        RELAY_ADMIN_UI_ACCESS_CLIENT_ID: 'frontend.access',
-        RELAY_ADMIN_UI_ACCESS_CLIENT_SECRET: 'frontend-secret',
-        HEALTH_ACCESS_CLIENT_ID: 'health.access',
+    it('accepts non-blank Worker API probe credentials', () => {
+      const result = runCheckApiProbeAccess({
+        CF_ACCESS_CLIENT_ID: 'probe.access',
+        CF_ACCESS_CLIENT_SECRET: 'probe-secret',
       });
       expect(result.ok).toBe(true);
     });
