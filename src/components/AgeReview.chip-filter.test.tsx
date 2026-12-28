@@ -84,6 +84,8 @@ describe('AgeReview drill-down chips', () => {
     expect(within(chips).getByRole('button', { name: /Pending User\s*99/ })).toBeInTheDocument();
     // needs_follow_up is absent from by_state → rendered as 0, not hidden.
     expect(within(chips).getByRole('button', { name: /Follow-up\s*0/ })).toBeInTheDocument();
+    // Greenlight is retired, so its consent state is labelled as a legacy one.
+    expect(within(chips).getByRole('button', { name: /Pending Parent \(retired\)\s*0/ })).toBeInTheDocument();
     // Terminal states are Closed-only, never chips under Active.
     expect(within(chips).queryByRole('button', { name: /Cleared/ })).not.toBeInTheDocument();
     expect(within(chips).queryByRole('button', { name: /Denied/ })).not.toBeInTheDocument();
