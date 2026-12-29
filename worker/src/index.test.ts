@@ -41,6 +41,24 @@ describe('account-status route', () => {
 
     expect(handler).toHaveBeenCalledWith(pubkey, expect.anything(), expect.anything(), expect.any(Function));
   });
+
+  it('catches a rejected handler in the router and returns JSON 500 with CORS headers', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(accountStatus, 'handleAccountStatus')
+      .mockRejectedValue(new Error('unexpected failure'));
+    const pubkey = 'a'.repeat(64);
+
+    const response = await worker.fetch(new Request(`https://worker.test/api/account-status/${pubkey}`, {
+      headers: {
+        Origin: 'https://app.divine.video',
+        'X-Admin-Key': 'test-admin-key',
+      },
+    }), { ALLOWED_ORIGINS: 'https://app.divine.video', ADMIN_API_KEY: 'test-admin-key' } as never, ctx);
+
+    expect(response.status).toBe(500);
+    expect(response.headers.get('Access-Control-Allow-Origin')).toBe('https://app.divine.video');
+    expect(await response.json()).toEqual({ success: false, error: 'Internal error' });
+  });
 });
 
 describe('age-review search route', () => {
