@@ -2432,7 +2432,7 @@ export class ReportWatcher implements DurableObject {
       { kind: 'report', reportEventId: event.id, reporterPubkey: event.pubkey },
       (decision) => this.logDecision(decision),
       '[ReportWatcher]',
-      retry ? { keycastTimeoutMs: REPORT_RETRY_KEYCAST_TIMEOUT_MS } : {},
+      { reportedAtMs: event.created_at * 1000, keycastTimeoutMs: retry ? REPORT_RETRY_KEYCAST_TIMEOUT_MS : undefined },
     );
   }
 

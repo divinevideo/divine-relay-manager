@@ -167,6 +167,7 @@ async function openAgeReview(db: D1Database, env: PrivateReportEnv, report: Priv
       { kind: 'private_report', reportId: report.reportId, reporterPubkey: report.reporterPubkey },
       (decision) => logDecision(db, decision),
       '[private-reports]',
+      { reportedAtMs: Date.parse(report.reportedAt) },
     );
     // An approved minor's case opens already cleared; it is still a new case.
     if (result.outcome !== 'exists') return { ok: true, outcome: 'age_review_opened', caseId: result.caseId };

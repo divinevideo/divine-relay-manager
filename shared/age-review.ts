@@ -290,6 +290,8 @@ export function undoRestartsResponse(c: AgeReviewCase): boolean {
 }
 
 export interface AgeReviewCase {
+  age_check_status?: 'queued' | 'unknown' | 'sent' | 'not_sent' | 'manual' | null;
+  age_check_at?: string | null;
   id: string;
   pubkey: string;
   reporter_pubkey: string | null;

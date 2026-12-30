@@ -38,6 +38,7 @@ import {
   needsFreshModeratorLogin,
   SUSPENDED_READ_REFUSED,
 } from './suspended-content';
+import { processAgeCheck } from './age-check';
 import type { KeycastEnv } from './keycast-client';
 import { suspendUser, unsuspendUser, banUser } from './keycast-client';
 import {
@@ -376,10 +377,11 @@ export async function moderationNoticeOutcome(
   reason: string,
   end?: NoticeEnd,
   signal?: AbortSignal,
+  preparedHeaders?: Record<string, string> | null,
 ): Promise<NoticeOutcome> {
   let notifyRequest: Request | null;
   try {
-    notifyRequest = await buildNotifyRequest(env, recipientPubkey, action, reason, { end, signal });
+    notifyRequest = await buildNotifyRequest(env, recipientPubkey, action, reason, { end, signal, preparedHeaders });
   } catch (error) {
     console.error('[moderationNoticeOutcome] not sent, request not built:', error instanceof Error ? error.message : String(error));
     return 'not_sent';
@@ -1637,6 +1639,20 @@ export default {
         await checkAgeReviewDeadlines(env);
       } catch (error) {
         console.error('[scheduled] Age review deadline check failed:', error);
+      }
+
+      if (env.AGE_CHECK_FROM) {
+        const db = env.DB;
+        ctx.waitUntil((async () => {
+          await ensureSchemaOnce(db);
+          await processAgeCheck(db, env, async () => {
+            const headers = await buildModerationServiceHeaders(env);
+            if (!headers) return null;
+            return (pk, signal) => moderationNoticeOutcome(
+              env, pk, 'ACCOUNT_AGE_CHECK', '', undefined, signal, headers,
+            );
+          });
+        })().catch(() => console.error('[age-check] Check the first contact queue')));
       }
 
       // Deliver the committed appeal changes independently of Slack and enforcement.

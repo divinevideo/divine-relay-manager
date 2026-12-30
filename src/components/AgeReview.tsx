@@ -45,6 +45,14 @@ const BAND_LABELS: Record<AgeBand, string> = {
   age_16_plus_claimed: "16+",
 };
 
+const CONTACT_LABELS = {
+  queued: 'Age question queued',
+  sent: 'Age question sent',
+  not_sent: 'Age question not sent',
+  unknown: 'Check age question delivery',
+  manual: 'Manual age review',
+} as const;
+
 const STATE_SHORT: Record<AgeReviewState, string> = {
   open_reported: "Open",
   under_moderator_review: "In Review",
@@ -603,6 +611,11 @@ export function AgeReview() {
                         <Badge variant="outline" className="text-[10px] h-4 px-1">
                           {BAND_LABELS[c.suspected_age_band]}
                         </Badge>
+                        {c.age_check_status && (
+                          <Badge variant={c.age_check_status === 'unknown' || c.age_check_status === 'not_sent' ? 'destructive' : 'outline'}>
+                            {CONTACT_LABELS[c.age_check_status]}
+                          </Badge>
+                        )}
                         {needsDeadlineNotice(c) && <Badge variant="destructive">Check notice</Badge>}
                         {c.appeal_deadline_at ? (
                           <Badge className="text-[10px] h-4 px-1">Appealed</Badge>
