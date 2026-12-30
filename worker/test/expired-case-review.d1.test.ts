@@ -1,7 +1,7 @@
 // ABOUTME: An expired restricted age-review case goes to a moderator instead of
 // ABOUTME: being closed (2026-12-16); only an under-13 case still closes itself.
 import { Miniflare } from 'miniflare';
-import worker from '../src/index';
+import worker, { CASE_NOTICE_ANSWER_WITHIN_MS } from '../src/index';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgeReviewCase, ModerationStatusResponse } from '../../shared/age-review';
 import { ensureSchema } from '../src/db';
@@ -301,6 +301,35 @@ describe('age review agent', () => {
     expect((Date.parse(undone!.deadline_at!) - Date.now()) / 864e5).toBeCloseTo(4, 3);
     expect(await history()).toMatchObject([{ kind: 'appealed' }, { kind: 'undo', actor: 'f'.repeat(64) }]);
     expect(banUser).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('settles a slow corrected deadline notice on undo (note confirmed: %s)', async confirmed => {
+    await insert('a', 'under_13');
+    await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '+4 days')").run();
+    expect((await mark()).status).toBe(200);
+    const kept: Promise<unknown>[] = [];
+    const notify = vi.fn(async () => {
+      await vi.advanceTimersByTimeAsync(CASE_NOTICE_ANSWER_WITHIN_MS + 100);
+      return Response.json({ success: true, dm_sent: true, suspension_message: confirmed });
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const response = await worker.fetch(new Request('https://worker.test/api/age-review/cases/a', {
+        method: 'PATCH', headers: adminHeaders, body: JSON.stringify({ undo_appeal: true, expected_version: 3 }),
+      }), partialEnv<Parameters<typeof worker.fetch>[1]>({
+        DB, ADMIN_API_KEY: 'test-admin-key', SERVICE_API_TOKEN: 'test-token',
+        MODERATION_ADMIN_URL: 'https://moderation.example.test', MODERATION_API: { fetch: notify } as unknown as Fetcher,
+      }), { waitUntil: (task: Promise<unknown>) => kept.push(task) } as unknown as ExecutionContext);
+      await Promise.all(kept);
+      expect(notify).toHaveBeenCalledOnce();
+      const resumed = (await row('a'))!;
+      expect(resumed.pending_notice_deadline).toBe(confirmed ? null : resumed.deadline_at);
+      expect(await response.json()).toMatchObject({
+        enforcement: { noticeOutcome: confirmed ? 'sent' : 'unconfirmed' },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('leaves a separate pause intact, and a human decision ends the appeal', async () => {

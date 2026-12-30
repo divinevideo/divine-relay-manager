@@ -1634,14 +1634,17 @@ export default {
         // legs. Keep those legs alive if the moderator disconnects mid-request.
         // Entering a restricted state sends the person the restriction message, recorded in
         // the account's message log like a moderator's suspend notice.
-        const sender = (preparedHeaders?: Record<string, string> | null) =>
+        const sender = (preparedHeaders?: Record<string, string> | null, waitForConfirmation = false) =>
           caseNoticeSender(env, 'moderator', pending => ctx.waitUntil(pending),
-            { answerWithinMs: CASE_NOTICE_ANSWER_WITHIN_MS, deadline: noticeDeadline, preparedHeaders });
-        const prepareRestrictionNotice = async (): Promise<SendRestrictionNotice> => {
+            // Undo must settle its corrected deadline marker. It still has the
+            // send timeout and the bounded history write, even on disconnect.
+            { answerWithinMs: waitForConfirmation ? undefined : CASE_NOTICE_ANSWER_WITHIN_MS,
+              deadline: noticeDeadline, preparedHeaders });
+        const prepareRestrictionNotice = async ({ waitForConfirmation = false } = {}): Promise<SendRestrictionNotice> => {
           // Resolve the binding before the final case read. A mark or undo
           // while it loads can change the message or supersede it entirely.
           const preparedHeaders = await buildModerationServiceHeaders(env).catch(() => null);
-          const send = sender(preparedHeaders);
+          const send = sender(preparedHeaders, waitForConfirmation);
           return (pk, suspension) => send(pk, { action: 'ACCOUNT_SUSPENDED', suspension });
         };
         return await surviveDisconnect(

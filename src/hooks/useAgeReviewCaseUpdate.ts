@@ -275,7 +275,11 @@ export function useAgeReviewCaseUpdate(c: AgeReviewCase, opts: AgeReviewCaseUpda
     onSettled: async (data, error, updates, ctx) => {
       if (!ctx) return;
       const conflict = error instanceof ApiError && error.code === 'version_conflict';
-      if (updates.state === undefined && !conflict) return;
+      if (updates.state === undefined && !conflict) {
+        // Undo may send a corrected deadline without changing account status.
+        if (updates.undo_appeal) noteAccountAction(ctx.casePubkey);
+        return;
+      }
       void invalidateAccountStatus(queryClient, ctx.casePubkey);
       // Restrict, clear and deny can each message the person, recorded as the
       // message goes, so an open account history reads again for a while.

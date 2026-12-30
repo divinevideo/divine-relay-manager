@@ -147,6 +147,23 @@ describe('useAgeReviewCaseUpdate', () => {
     }
   });
 
+  it('refreshes message history when undo sends a corrected deadline without a state change', async () => {
+    const restricted = { ...reviewCase, state: 'restricted_pending_user_response' as const };
+    updateAgeReviewCase.mockResolvedValue({
+      success: true, case: { ...restricted, version: 3 }, enforcement: { noticeOutcome: 'sent' },
+    });
+    const acted: string[] = [];
+    const stop = onAccountAction(pubkey => acted.push(pubkey));
+    try {
+      const { result } = renderHook(() => useAgeReviewCaseUpdate(restricted), { wrapper });
+      act(() => { result.current.mutate({ undo_appeal: true }); });
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      expect(acted).toEqual([restricted.pubkey]);
+    } finally {
+      stop();
+    }
+  });
+
   // The worker says what became of the message (noticeOutcome), so the toast can
   // tell a message that was not needed, or could not be checked, from one that
   // may have arrived, rather than send the moderator to an empty history.

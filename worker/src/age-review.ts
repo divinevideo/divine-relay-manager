@@ -633,7 +633,7 @@ export async function handleUpdateAgeReviewCase(
   moderator: string | undefined,
   // Sends the person the restriction message (age-review-notice.ts). Without one, no message is
   // sent and the response reports the notice as not attempted.
-  prepareRestrictionNotice?: () => Promise<SendRestrictionNotice>,
+  prepareRestrictionNotice?: (options?: { waitForConfirmation: boolean }) => Promise<SendRestrictionNotice>,
   sendCaseNotice?: SendCaseNotice,
   { noticeDeadline = Date.now() + 25_000, skipBanNotices = true } = {},
 ): Promise<Response> {
@@ -1210,7 +1210,7 @@ export async function handleUpdateAgeReviewCase(
       // and instructions. Once prepared, caseNoticeSender answers 'pending' when
       // the response budget is spent and finishes the send under waitUntil.
       const sendRestrictionNotice = await withTimeLimit('Prepare restriction notice',
-        NOTICE_READ_TIMEOUT_MS, prepareRestrictionNotice);
+        NOTICE_READ_TIMEOUT_MS, () => prepareRestrictionNotice({ waitForConfirmation: restarted }));
       // Enforcement can outlast an appeal or undo. An undo restoring the
       // deadline sends its own notice. Never follow it with the older one.
       const latest = await env.DB.prepare(`SELECT *, EXISTS (
