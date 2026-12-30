@@ -199,3 +199,28 @@ describe('AgeReview report hand-off (?pubkey=)', () => {
     expect(getActiveAgeReviewCase).not.toHaveBeenCalled();
   });
 });
+
+it.each([
+  ['sent', 'Age question sent'],
+  ['unknown', 'Check age question delivery'],
+  ['manual', 'Manual age review'],
+  ['not_sent', 'Age question not sent'],
+  ['queued', 'Age question queued'],
+] as const)('shows %s contact independently of the case state', async (age_check_status, label) => {
+  getAgeReviewCases.mockResolvedValue({ success: true, cases: [makeCase({ age_check_status })] });
+  renderPage('/age-review');
+  const badge = await screen.findByText(label);
+  expect(badge.closest('button')).toHaveTextContent('Open');
+});
+
+it.each([
+  [null, 'Check Support · 48h without a match'],
+  [123, 'Check Support #123'],
+] as const)('shows a Support lead or follow-up for an open contact (%s)', async (age_check_ticket_id, label) => {
+  getAgeReviewCases.mockResolvedValue({ success: true, cases: [
+    makeCase({ age_check_status: 'sent', age_check_ticket_id, age_check_followup: 1 }),
+  ] });
+  renderPage('/age-review');
+  expect((await screen.findByText(label)).closest('button')).toHaveTextContent('Open');
+  if (age_check_ticket_id) expect(screen.queryByText(/48h without/)).toBeNull();
+});

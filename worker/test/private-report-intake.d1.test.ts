@@ -486,6 +486,14 @@ describe('POST /api/internal/private-reports: under-16 reports', () => {
     ZENDESK_SUBDOMAIN: 'test-only-subdomain', ZENDESK_EMAIL: 'agent@example.test', ZENDESK_API_TOKEN: 'test-only-token',
   });
 
+  it.each([true, false, undefined, 'true'])('only queues confirmed source times (%s)', async directAgeReport => {
+    const body = report({ reportType: 'underage_user', reportedAt: new Date().toISOString(), hasExcerpt: false, directAgeReport });
+    const res = await post(body, testEnv({ AGE_CHECK_FROM: '2026-01-01T00:00:00Z' }));
+    expect(res.status).toBe(200);
+    expect(await DB.prepare('SELECT state, age_check_status FROM age_review_cases').first())
+      .toEqual({ state: 'open_reported', age_check_status: directAgeReport === true ? 'queued' : null });
+  });
+
   it('opens an age-review case for the reported account, and calls neither Coop nor Zendesk', async () => {
     const body = report({ reportType: 'underage_user' });
     const res = await post(body, zendeskEnv());

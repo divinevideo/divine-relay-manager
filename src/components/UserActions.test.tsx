@@ -1689,6 +1689,22 @@ describe('UserActions timed suspensions', () => {
       expect(screen.queryByText(/Suspended until|Checking suspension end date/)).not.toBeInTheDocument();
     });
 
+    it('shows the retired-consent moderator decision line on an underage report', async () => {
+      api.getActiveAgeReviewCase.mockResolvedValue({
+        success: true,
+        case: {
+          ...OPEN_AGE_CASE,
+          state: 'restricted_pending_parental_consent',
+          clock_paused: 1,
+          remaining_days_when_paused: 4,
+        },
+      });
+      renderWithProvider(
+        <UserActions pubkey={PUBKEY} context="report" reportCategory="NS-underageUser" isSuspended />, client());
+      expect(await screen.findByText('Restricted; Greenlight is retired, a moderator needs to decide')).toBeInTheDocument();
+      expect(screen.queryByText(/waiting for the person|clock paused/i)).not.toBeInTheDocument();
+    });
+
     // St7: only a confirmed suspension shows an end. An unconfirmed status
     // (null) shows neither an end nor Change end date.
     it.each([[null], [false]] as const)('shows no end line or Change end date when isSuspended is %s', async (isSuspended) => {

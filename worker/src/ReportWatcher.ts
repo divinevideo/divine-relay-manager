@@ -48,7 +48,7 @@ import {
   type AutoHideTier,
 } from '../../shared/autohide';
 import { getReportedList } from '../../shared/list-report';
-import { ageReviewCategory } from '../../shared/report-classification';
+import { ageReviewCategory, classifyReport, UNDERAGE_REPORT_CATEGORY } from '../../shared/report-classification';
 import { AUTOMATED_MODERATOR } from '../../shared/automated-decision';
 import { isLowerHex64 } from './hex';
 import { canonicalHex64 } from '../../shared/hex-id';
@@ -66,6 +66,7 @@ const UNRESOLVED_HUMAN_HIDE_VISIBILITY = 'hide-unresolved';
  */
 export interface ReportWatcherEnv extends Nip86Env, KeycastEnv, SexualQuarantineEnv {
   DB?: D1Database;
+  AGE_CHECK_FROM?: string;
   AUTO_HIDE_ENABLED?: string;
   TRUSTED_CLIENTS?: string;
   SLACK_WEBHOOK_URL?: string;
@@ -225,6 +226,9 @@ export class ReportWatcher implements DurableObject {
   // Runtime state (not persisted across restarts)
   private schemaReady: boolean = false;
   private ws: WebSocket | null = null;
+  // Ephemeral generation for the two ends of a scheduled inventory read.
+  private intakeGeneration: string | null = null;
+  private pendingCoverageGap = false;
   // True once the catch-up window for this connection is saved. Until then the
   // health alarm must not stamp watcher_last_alive_at: a stamp taken before the
   // window is saved would hide the gap from the next restart.
@@ -349,13 +353,28 @@ export class ReportWatcher implements DurableObject {
       // Its public report-watcher proxy refuses the /internal/ namespace.
       if (path === '/internal/sexual-quarantine-maintenance' && request.method === 'POST') {
         await this.ensureSexualRecoveryAlarm();
-        return this.handleStatus();
+        const quarantine = await this.sexualQuarantine().reviewSummary().catch(() => null);
+        return Response.json({ success: true, status: this.getStatus(), quarantine });
       }
 
       // Same caller and the same refusal as above: the cron resumes pending
       // restart catch-up windows here.
       if (path === '/internal/report-catchup' && request.method === 'POST') {
-        return Response.json(await this.runCatchUp());
+        // An empty list of windows can also mean this connection has not
+        // saved its plan yet. Require the same acknowledged, planned socket
+        // on both sides of the pass before Today can rely on its result.
+        const socket = this.readyIntakeSocket();
+        const summary = await this.runCatchUp();
+        const partial = await this.hasCoverageGap().catch(() => true);
+        const stable = !!socket && socket === this.readyIntakeSocket() && summary.complete;
+        return Response.json({ ...summary, intakeReady: stable && !partial, partial, status: this.getStatus(),
+          generation: stable ? this.intakeGeneration : null });
+      }
+
+      if (path === '/internal/report-coverage' && request.method === 'GET') {
+        const partial = await this.hasCoverageGap().catch(() => true);
+        return Response.json({ status: this.getStatus(), partial,
+          generation: this.readyIntakeSocket() ? this.intakeGeneration : null });
       }
 
       if (path === '/config' && request.method === 'GET') {
@@ -887,9 +906,34 @@ export class ReportWatcher implements DurableObject {
     };
   }
 
-  /**
-   * Build status object
-   */
+  // These markers affect inventory confidence only. A live write failure
+  // marks the whole UTC day so a prolonged outage needs one key per day.
+  private async noteCoverageGap(key: string): Promise<void> {
+    try {
+      await this.state.storage.put('today-incomplete-' + key, true);
+    } catch {
+      this.pendingCoverageGap = true;
+      console.error('[ReportWatcher] Could not persist Today coverage warning');
+    }
+  }
+
+  private async hasCoverageGap(): Promise<boolean> {
+    if (this.pendingCoverageGap) {
+      // Lost details require a wider reconciliation. Never replay reports.
+      this.pendingCoverageGap = false;
+      await this.noteCoverageGap('unknown');
+      return true;
+    }
+    const gaps = await this.state.storage.list({ prefix: 'today-incomplete-', limit: 1 });
+    return gaps.size !== 0 || this.pendingCoverageGap;
+  }
+
+  // Both the heartbeat and the inventory depend on this connection.
+  private readyIntakeSocket(): WebSocket | null {
+    return this.running && this.catchUpPlannedForConnection && this.liveSubscriptionAcked
+      && this.ws?.readyState === WebSocket.OPEN ? this.ws : null;
+  }
+
   private getStatus(): ReportWatcherStatus {
     return {
       running: this.running,
@@ -932,6 +976,7 @@ export class ReportWatcher implements DurableObject {
     try {
       const socket = new WebSocket(relayUrl);
       this.ws = socket;
+      this.intakeGeneration = crypto.randomUUID();
 
       this.ws.addEventListener('open', () => {
         // A replaced or orphaned socket's late open must not subscribe, arm a
@@ -1150,6 +1195,7 @@ export class ReportWatcher implements DurableObject {
           db,
           relayUrl: this.env.RELAY_URL,
           storage: this.state.storage,
+          noteCoverageGap: second => this.noteCoverageGap('second:' + second),
           claim: (id) => this.claimReport(id),
           unclaim: (id) => this.unclaimReport(id),
           canBatch: (report, handlerEnabled) => this.canBatchCatchUpReport(report, handlerEnabled),
@@ -1481,6 +1527,17 @@ export class ReportWatcher implements DurableObject {
           this.eventsProcessed -= 1;
           throw error;
         }
+        await this.noteCoverageGap('live-' + new Date().toISOString().slice(0, 10));
+      }
+    } else if (source === 'live') {
+      // A first connection without a binding leaves no heartbeat to plan a
+      // later catch-up from. Record only a coverage warning for verified input.
+      try {
+        if (verifyEvent(event as unknown as NostrEvent)) {
+          await this.noteCoverageGap('live-' + new Date().toISOString().slice(0, 10));
+        }
+      } catch {
+        console.error('[ReportWatcher] Could not verify arrival for coverage check');
       }
     }
 
@@ -1494,7 +1551,7 @@ export class ReportWatcher implements DurableObject {
         .bind(event.id, targetEventId, AUTO_HIDE_ACTION.hidden, AUTO_HIDE_ACTION.failed, AUTO_HIDE_ACTION.unresolved,
           AUTO_HIDE_ACTION.restoreFailed, AUTO_HIDE_ACTION.reversed).first();
       const ageReviewDeferred = await this.runReportSideEffects(
-        event, category, recordedHideOutcome ? null : targetEventId, targetPubkeyTag, opts.retry === true);
+        event, category, recordedHideOutcome ? null : targetEventId, targetPubkeyTag, opts.retry === true, recorded);
       // Another report was opening this account's case and may not finish (a
       // retry's Keycast lookup can time out). Leave this one unstamped, and
       // claimed as a retry so the retry runs it again rather than skipping it.
@@ -1542,6 +1599,7 @@ export class ReportWatcher implements DurableObject {
     targetEventId: string | null,
     targetPubkeyTag: string[] | undefined,
     retry = false,
+    verifiedAndRecorded = false,
   ): Promise<boolean> {
     // Process auto-hide if enabled and category qualifies
     if (targetEventId) {
@@ -1558,7 +1616,7 @@ export class ReportWatcher implements DurableObject {
     // category: a child-safety label elsewhere in the report must not
     // suppress the age review.
     const reportedPubkey = canonicalHex64(targetPubkeyTag?.[1]);
-    const isUnderageReport = ageReviewCategory(event) === 'NS-underageUser';
+    const isUnderageReport = ageReviewCategory(event) === UNDERAGE_REPORT_CATEGORY;
     if (isUnderageReport && targetPubkeyTag && !reportedPubkey) {
       console.log('[ReportWatcher] Report p tag is not a 64-character hex id, skipping age review');
     }
@@ -1566,7 +1624,19 @@ export class ReportWatcher implements DurableObject {
     if (isUnderageReport && reportedPubkey) {
       this.pendingAgeReviewPubkeys.add(reportedPubkey);
       try {
-        await this.createAgeReviewCase(event, reportedPubkey, retry);
+        // Preserve the manual case even for an unverified arrival or a mixed
+        // signal. Only a verified, unambiguous account report can prompt contact.
+        // Mobile and web use the coarse NIP-56 'other' alongside the age label.
+        // Allow only age-specific reasons, even on tags the classifier skips.
+        const direct = verifiedAndRecorded && event.kind === 1984 && category === UNDERAGE_REPORT_CATEGORY
+          && event.tags.filter(t => t[0] === 'p').length === 1
+          && event.tags.filter(t => t[0] === 'report').length <= 1
+          && event.tags.every(([name, value, type]) => {
+            if (name === 'p') return !type || type === 'other' || type === UNDERAGE_REPORT_CATEGORY;
+            if (name === 'l' || name === 'report') return value === UNDERAGE_REPORT_CATEGORY;
+            return name !== 'e' && name !== 'a' && name !== 'report_type';
+          }) && !classifyReport(event).csamSignal;
+        await this.createAgeReviewCase(event, reportedPubkey, retry, direct);
       } catch (error) {
         // A retry whose Keycast lookup timed out stays unprocessed for its next try.
         if (error instanceof KeycastLookupTimeoutError) throw error;
@@ -2346,7 +2416,7 @@ export class ReportWatcher implements DurableObject {
     return `event-visibility:${eventId}`;
   }
 
-  private async createAgeReviewCase(event: ReportEvent, reportedPubkey: string, retry = false): Promise<void> {
+  private async createAgeReviewCase(event: ReportEvent, reportedPubkey: string, retry = false, direct = false): Promise<void> {
     // Every case lookup is by lowercase pubkey (#313). handleReportEvent
     // lowercases the tag; this holds any other caller to the same form.
     if (!isLowerHex64(reportedPubkey)) {
@@ -2376,7 +2446,7 @@ export class ReportWatcher implements DurableObject {
       { kind: 'report', reportEventId: event.id, reporterPubkey: event.pubkey },
       (decision) => this.logDecision(decision),
       '[ReportWatcher]',
-      retry ? { keycastTimeoutMs: REPORT_RETRY_KEYCAST_TIMEOUT_MS } : {},
+      { reportedAtMs: direct ? event.created_at * 1000 : undefined, keycastTimeoutMs: retry ? REPORT_RETRY_KEYCAST_TIMEOUT_MS : undefined },
     );
   }
 
@@ -2409,10 +2479,7 @@ export class ReportWatcher implements DurableObject {
     // advance it. Without EOSE the relay may be delivering nothing, and a stamp
     // would move the next catch-up window past reports filed meanwhile.
     // Non-critical, so its own try/catch.
-    if (
-      this.running && this.catchUpPlannedForConnection && this.liveSubscriptionAcked && this.env.DB
-      && this.ws && this.ws.readyState === WebSocket.OPEN
-    ) {
+    if (this.env.DB && this.readyIntakeSocket()) {
       try {
         await metaStatement(this.env.DB, 'watcher_last_alive_at', Math.floor(Date.now() / 1000)).run();
       } catch (error) {

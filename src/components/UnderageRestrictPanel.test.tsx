@@ -176,6 +176,35 @@ describe('UnderageRestrictPanel', () => {
     expect(screen.getByRole('link', { name: 'View case' })).toBeInTheDocument();
   });
 
+  it('tells the moderator to decide a paused retired-consent case instead of waiting for the person', async () => {
+    api.getActiveAgeReviewCase.mockResolvedValue({
+      success: true,
+      case: makeCase({
+        state: 'restricted_pending_parental_consent',
+        clock_paused: 1,
+        remaining_days_when_paused: 6,
+      }),
+    });
+    renderPanel();
+    expect(await screen.findByText('Restricted; Greenlight is retired, a moderator needs to decide')).toBeInTheDocument();
+    expect(screen.queryByText(/waiting for the person|clock paused|6 days left/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'View case' })).toBeInTheDocument();
+  });
+
+  it('keeps the running deadline on an unpaused retired-consent case without saying waiting for the person', async () => {
+    api.getActiveAgeReviewCase.mockResolvedValue({
+      success: true,
+      case: makeCase({
+        state: 'restricted_pending_parental_consent',
+        clock_paused: 0,
+        deadline_at: new Date(Date.now() + 5 * DAY_MS - 60_000).toISOString(),
+      }),
+    });
+    renderPanel();
+    expect(await screen.findByText('Restricted; Greenlight is retired, a moderator needs to decide · 5 days left')).toBeInTheDocument();
+    expect(screen.queryByText(/waiting for the person/i)).not.toBeInTheDocument();
+  });
+
   it('says when there is no open case and links to Age Review', async () => {
     api.getActiveAgeReviewCase.mockResolvedValue({ success: true, case: null });
     renderPanel();

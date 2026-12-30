@@ -4,7 +4,8 @@
 import { AGE_REVIEW_DECISION_ACTIONS } from './age-review';
 import { AUTO_HIDE_ACTIONS } from './autohide';
 import { isAutomatedDecision } from './automated-decision';
-import { getGroupTarget, getVersionKey, reportTargetKey } from './report-target';
+import { ageReviewCategory, UNDERAGE_REPORT_CATEGORY } from './report-classification';
+import { getGroupTarget, getVersionKey, reportTargetKey, type ReportTarget } from './report-target';
 
 // Written when a moderator reopens a target. It ends the handling before it, so
 // reports that arrived earlier stop reading as handled.
@@ -53,8 +54,8 @@ export type ReportStatus = 'new' | 'handled' | 'handled_before';
 // excluded here even when the fallback marker is missing from the row.
 //
 // An age-review decision (restrict, clear, deny) is a person's, but it answers
-// only the account's under-16 reports, which the screen applies itself
-// (ageReviewDecided in src/lib/reportResolution.ts). As handling it would answer
+// only the account's under-16 reports, which the queue and Today
+// evaluate separately with answeredByAgeReview. As handling it would answer
 // every report on the account, CSAM included, so it is not counted here, and
 // the worker's feed keeps those reports.
 export function isHumanHandling(row: { action: string; moderator_pubkey?: string | null }): boolean {
@@ -62,6 +63,63 @@ export function isHumanHandling(row: { action: string; moderator_pubkey?: string
   if ((AUTO_HIDE_ACTIONS as readonly string[]).includes(row.action)) return false;
   if (AGE_REVIEW_DECISION_ACTIONS.includes(row.action)) return false;
   return !isAutomatedDecision(row);
+}
+
+// The decision rows that record an account ban. UserActions, UserManagement
+// and DebugPanel log `ban_user`; `ban` is an older spelling. EventDetail and
+// Labels ban without a decision row (EventDetail logs only its `unban_user`),
+// and so do the relay call (`banpubkey`) and the moderate route's `ban_pubkey`.
+const BAN_DECISION_ACTIONS: readonly string[] = ['ban_user', 'ban'];
+export const UNBAN_DECISION_ACTION = 'unban_user';
+// UserActions, EventDetail and DebugPanel log `unban_user`; UserManagement's
+// Allow action calls `unbanpubkey` and logs `allow_user`.
+const UNBAN_DECISION_ACTIONS: readonly string[] = [UNBAN_DECISION_ACTION, 'allow_user'];
+
+export function isBanDecision(action: string): boolean {
+  return BAN_DECISION_ACTIONS.includes(action);
+}
+
+export function isUnbanDecision(action: string): boolean {
+  return UNBAN_DECISION_ACTIONS.includes(action);
+}
+
+// When a person last decided each account's age-review case (restrict, clear or
+// deny), by the account's pubkey in lower case (reportHandling looks it up so),
+// unix seconds. Only a decision after
+// the account's latest dated reopen counts: a reopen ends what came before it,
+// as it does for every other handling. An undated row predates every dated one,
+// so an undated decision never counts and an undated reopen ends none.
+export function ageReviewDecisionTimes(rows: readonly HandlingRow[]): Map<string, number> {
+  const decided = new Map<string, number>();
+  const reopened = new Map<string, number>();
+  for (const row of rows) {
+    if (row.target_type !== 'pubkey' || row.at === null) continue;
+    const latest = row.action === REOPENED_ACTION ? reopened
+      : AGE_REVIEW_DECISION_ACTIONS.includes(row.action) ? decided : null;
+    const pubkey = row.target_id.toLowerCase();
+    if (latest) latest.set(pubkey, Math.max(latest.get(pubkey) ?? -Infinity, row.at));
+  }
+  for (const [pubkey, at] of decided) {
+    if (at <= (reopened.get(pubkey) ?? -Infinity)) decided.delete(pubkey);
+  }
+  return decided;
+}
+
+// An under-16 report is about the account, though it usually names a post: a
+// person's age-review decision on that account (an account report's target, or
+// a post report's author) after the report answers it. Only under-16 reports:
+// any other report on the account or its posts keeps its own handling
+// (isHumanHandling leaves these decisions out of every target's entry).
+export function answeredByAgeReview(
+  report: { target: ReportTarget; authorPubkey?: string; tags?: unknown },
+  decided: ReadonlyMap<string, number> | undefined,
+  time: number,
+): boolean {
+  const account = report.target.type === 'pubkey' ? report.target.value
+    : report.target.type === 'event' ? report.authorPubkey : undefined;
+  if (!account || ageReviewCategory(report) !== UNDERAGE_REPORT_CATEGORY) return false;
+  const decidedAt = decided?.get(account.toLowerCase());
+  return decidedAt !== undefined && decidedAt > time;
 }
 
 interface Pending {

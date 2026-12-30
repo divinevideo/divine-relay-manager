@@ -133,6 +133,10 @@ function caseStatusLine(c: AgeReviewCase): string {
   const left = days == null ? null
     : days <= 0 ? 'deadline passed'
     : `${Math.ceil(days)} day${Math.ceil(days) === 1 ? '' : 's'} left${c.clock_paused ? ' (clock paused)' : ''}`;
+  if (c.state === 'restricted_pending_parental_consent') {
+    const retired = 'Restricted; Greenlight is retired, a moderator needs to decide';
+    return !c.clock_paused && left ? `${retired} · ${left}` : retired;
+  }
   const status = isAccountRestrictedAgeReviewState(c.state) ? 'Restricted, waiting for the person'
     : c.state === 'submitted_for_review' ? 'The person responded; a moderator needs to review it'
     : c.state === 'needs_follow_up' ? 'Restricted; a moderator needs to follow up'

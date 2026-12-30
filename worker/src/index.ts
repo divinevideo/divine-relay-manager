@@ -15,6 +15,10 @@ import {
   type SecretStoreSecret,
 } from './nip86';
 import { ensureSchema } from './db';
+import { collectToday, readBrief, readToday, type WatcherCheck } from './today';
+import { followUpLanes } from '../../shared/today';
+import { readFollowUps } from './today-obligations';
+import { acknowledgeTodayAlert } from './today-alerts';
 import { backfillProtectedMinorSubjects, handleProtectedMinorServiceRoute } from './protected-minors';
 import { reportsMode } from './reports-filter';
 import {
@@ -34,6 +38,7 @@ import {
   needsFreshModeratorLogin,
   SUSPENDED_READ_REFUSED,
 } from './suspended-content';
+import { processAgeCheck } from './age-check';
 import type { KeycastEnv } from './keycast-client';
 import { suspendUser, unsuspendUser, banUser } from './keycast-client';
 import {
@@ -49,6 +54,7 @@ import {
   handleGetModerationStatus,
   handleParentContact,
   handleAgeReviewReplyWebhook,
+  matchAgeCheckTicket,
   checkAgeReviewDeadlines,
   sendDbUnavailableAlert,
   getAgeReviewConfig,
@@ -165,6 +171,7 @@ interface Env extends AppealQueueEnv, KeycastEnv, ConsentVideoEnv, PrivateReport
   ZENDESK_JWT_SECRET?: string;
   ZENDESK_PREAUTH_SECRET?: string;
   ZENDESK_PARSE_REPORT_SECRET?: string;
+  ZENDESK_AGE_CHECK_WEBHOOK_SECRET?: string | SecretStoreSecret;
   ZENDESK_AGE_REVIEW_WEBHOOK_SECRET?: string | SecretStoreSecret;  // For /api/zendesk/age-review-reply
   ZENDESK_API_TOKEN?: string | SecretStoreSecret;
   ZENDESK_EMAIL?: string | SecretStoreSecret;
@@ -202,6 +209,9 @@ interface Env extends AppealQueueEnv, KeycastEnv, ConsentVideoEnv, PrivateReport
   PROTECTED_MINOR_TOMBSTONE_KEY?: string | SecretStoreSecret;
   // Slack webhook for age review deadline alerts
   SLACK_WEBHOOK_URL?: string;
+  TODAY_ALERTS_ENABLED?: string;
+  TODAY_BACKUP_WEBHOOK_URL?: string;
+  TODAY_READ_KEY?: string | SecretStoreSecret;
   // Environment identifier for deep links (e.g., "production", "staging")
   ENVIRONMENT?: string;
   // Cloudflare Access team domain and the audience (AUD) tag of the Access
@@ -369,10 +379,11 @@ export async function moderationNoticeOutcome(
   reason: string,
   end?: NoticeEnd,
   signal?: AbortSignal,
+  preparedHeaders?: Record<string, string> | null,
 ): Promise<NoticeOutcome> {
   let notifyRequest: Request | null;
   try {
-    notifyRequest = await buildNotifyRequest(env, recipientPubkey, action, reason, { end, signal });
+    notifyRequest = await buildNotifyRequest(env, recipientPubkey, action, reason, { end, signal, preparedHeaders });
   } catch (error) {
     console.error('[moderationNoticeOutcome] not sent, request not built:', error instanceof Error ? error.message : String(error));
     return 'not_sent';
@@ -953,12 +964,12 @@ export default {
     try {
       // Route handling
       if (path === '/api/info' && request.method === 'GET') {
-        return handleInfo(env, corsHeaders);
+        return await handleInfo(env, corsHeaders);
       }
 
       // Zendesk endpoints have their own auth (HMAC, NIP-98, JWT) — skip admin gate
       if (path.startsWith('/api/zendesk/')) {
-        return handleZendeskRoutes(request, path, env, corsHeaders);
+        return await handleZendeskRoutes(request, path, env, corsHeaders);
       }
 
       // A separate service credential, never accepted by verifyAdminAccess.
@@ -970,7 +981,7 @@ export default {
       // Dedicated service boundary: moderator/browser credentials must never
       // authorize protected-subject lifecycle calls.
       if (path.startsWith('/api/internal/protected-minors/')) {
-        return handleProtectedMinorServiceRoute(request, path, env, corsHeaders, ensureSchemaOnce);
+        return await handleProtectedMinorServiceRoute(request, path, env, corsHeaders, ensureSchemaOnce);
       }
 
       // Mobile-facing endpoints: NIP-98 user auth, not admin auth
@@ -978,7 +989,7 @@ export default {
         const authResult = await verifyNip98Auth(request, request.url, getNip98AllowedHosts(env));
         if (!authResult.valid || !authResult.pubkey) return jsonResponse({ success: false, error: authResult.error ?? 'Unauthorized' }, 401, corsHeaders);
         if (env.DB) await ensureSchemaOnce(env.DB);
-        return handleGetModerationStatus(authResult.pubkey, env, corsHeaders);
+        return await handleGetModerationStatus(authResult.pubkey, env, corsHeaders);
       }
 
       // Divine Greenlight is retired: accounts are for people 16 and older
@@ -999,7 +1010,7 @@ export default {
           if (!env.DB) return jsonResponse({ success: false, error: 'Database not configured' }, 503, corsHeaders);
           await ensureSchemaOnce(env.DB);
           if (await isClaimed16PlusCase(env.DB, contactCaseId, authResult.pubkey)) {
-            return handleParentContact(request, contactCaseId, authResult.pubkey, env, corsHeaders);
+            return await handleParentContact(request, contactCaseId, authResult.pubkey, env, corsHeaders);
           }
         }
         return greenlightRetiredResponse(corsHeaders);
@@ -1014,7 +1025,19 @@ export default {
         const receiptId = path.slice('/api/age-review/consent-video/'.length);
         if (!receiptId || receiptId.includes('/')) return jsonResponse({ success: false, error: 'Invalid receipt' }, 400, corsHeaders);
         if (env.DB) await ensureSchemaOnce(env.DB);
-        return handleConsentVideo(request, receiptId, env, corsHeaders);
+        return await handleConsentVideo(request, receiptId, env, corsHeaders);
+      }
+
+      // A dedicated service binding caller can read this fixed aggregate only.
+      // The briefing key is never accepted by verifyAdminAccess.
+      if (path === '/api/internal/today' && request.method === 'GET') {
+        const supplied = request.headers.get('X-Today-Key');
+        const expected = supplied ? await resolveSecret(env.TODAY_READ_KEY).catch(() => null) : null;
+        const headers = { 'Cache-Control': 'private, no-store' };
+        if (!supplied || !expected || !secretsMatch(supplied, expected)) {
+          return Response.json({ error: 'Unauthorized' }, { status: 401, headers });
+        }
+        return Response.json(await readBrief(env.DB, Date.now()), { headers });
       }
 
       // All other /api/* endpoints require admin access (CF Access or API key).
@@ -1055,7 +1078,7 @@ export default {
       // needsFreshModeratorLogin. Still one check per request.
       const moderator: string | undefined = request.headers.has(MODERATOR_LOGIN_HEADER)
         ? await verifyModeratorLogin(env, request.headers.get(MODERATOR_LOGIN_HEADER), {
-          fresh: needsFreshModeratorLogin(request.method, url),
+          fresh: path === '/api/today/ack' || path === '/api/today/follow-ups' || needsFreshModeratorLogin(request.method, url),
         })
         : undefined;
 
@@ -1068,6 +1091,40 @@ export default {
       if (adminAuth.via === 'access' && moderatorLoginRequired(env) && await needsModeratorLogin(request, path)) {
         const gate = requireVerifiedModerator(moderator, corsHeaders);
         if (gate instanceof Response) return gate;
+      }
+
+      if (path === '/api/today' && request.method === 'GET') {
+        return Response.json(await readToday(env, Date.now()), {
+          headers: { ...corsHeaders, 'Cache-Control': 'private, no-store' },
+        });
+      }
+      if (path === '/api/today/follow-ups' && request.method === 'GET') {
+        const gate = requireVerifiedModerator(moderator, corsHeaders);
+        if (gate instanceof Response) return gate;
+        const lane = followUpLanes.find(key => key === url.searchParams.get('lane'));
+        const offset = Number(url.searchParams.get('offset') ?? 0);
+        if (!lane || !Number.isSafeInteger(offset) || offset < 0) {
+          return jsonResponse({ success: false, error: 'Invalid follow-up filter' }, 400, corsHeaders);
+        }
+        const headers = { ...corsHeaders, 'Cache-Control': 'private, no-store' };
+        try {
+          if (env.DB) return Response.json(await readFollowUps(env.DB, Date.now(), lane, offset), { headers });
+        } catch {
+          // A missing source must not look like a successful empty list.
+        }
+        return Response.json({ error: 'Follow-up unavailable' }, { status: 503, headers });
+      }
+      if (path === '/api/today/ack' && request.method === 'POST') {
+        const gate = requireVerifiedModerator(moderator, corsHeaders);
+        if (gate instanceof Response) return gate;
+        const id = url.searchParams.get('id');
+        if (!id || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)) {
+          return jsonResponse({ success: false, error: 'Invalid alert' }, 400, corsHeaders);
+        }
+        if (!env.DB) return jsonResponse({ success: false, error: 'Alert store unavailable' }, 503, corsHeaders);
+        const applied = await acknowledgeTodayAlert(env.DB, id, gate.pubkey, Date.now());
+        return applied ? jsonResponse({ success: true }, 200, corsHeaders)
+          : jsonResponse({ success: false, error: 'Alert changed. Refresh Today.' }, 409, corsHeaders);
       }
 
       // Standalone media viewer, linked from a Coop review card. Behind the same
@@ -1106,11 +1163,11 @@ export default {
       // Moderator-facing account status (keycast verified_minor + registry protected_minor for the age-review view).
       if (path.startsWith('/api/account-status/') && request.method === 'GET') {
         const targetPubkey = path.replace('/api/account-status/', '');
-        return handleAccountStatus(targetPubkey, env, corsHeaders, ensureSchemaOnce);
+        return await handleAccountStatus(targetPubkey, env, corsHeaders, ensureSchemaOnce);
       }
 
       if (path === '/api/publish' && request.method === 'POST') {
-        return handlePublish(request, env, corsHeaders, moderator, receivedAt, ctx);
+        return await handlePublish(request, env, corsHeaders, moderator, receivedAt, ctx);
       }
 
       if (path === '/api/admin/protected-minors/backfill' && request.method === 'POST') {
@@ -1121,11 +1178,11 @@ export default {
       }
 
       if (path === '/api/moderate' && request.method === 'POST') {
-        return handleModerate(request, env, corsHeaders, ctx, moderator, receivedAt);
+        return await handleModerate(request, env, corsHeaders, ctx, moderator, receivedAt);
       }
 
       if (path === '/api/relay-rpc' && request.method === 'POST') {
-        return handleRelayRpc(request, env, corsHeaders, ctx, moderator);
+        return await handleRelayRpc(request, env, corsHeaders, ctx, moderator);
       }
 
       // Timed suspensions: the list, and changing an end date. The POST is gated by the moderator
@@ -1143,10 +1200,10 @@ export default {
               return jsonResponse({ success: false, error: 'Database not ready' }, 503, corsHeaders);
             }
           }
-          if (isList) return handleListSuspensions(env, corsHeaders);
+          if (isList) return await handleListSuspensions(env, corsHeaders);
           const io = liveSuspensionIo(env, (pk, action, text, end) =>
             notifyAndRecord(env, pk, action, text, { end, source: 'moderator', keepAlive: pending => ctx.waitUntil(pending) }));
-          return handleChangeSuspensionEnd(request, env, corsHeaders, ctx, moderator, io);
+          return await handleChangeSuspensionEnd(request, env, corsHeaders, ctx, moderator, io);
         }
       }
 
@@ -1161,7 +1218,7 @@ export default {
             return previewUnavailable({ cause: 'database' }, corsHeaders, err);
           }
         }
-        return handleSuspensionMessagePreview(request, env, corsHeaders, {
+        return await handleSuspensionMessagePreview(request, env, corsHeaders, {
           // A token that resolves empty is no credential either.
           headers: () => buildModerationServiceHeaders(env).catch((err) => {
             if (err instanceof ServiceTokenEmptyError) return null;
@@ -1175,45 +1232,45 @@ export default {
       // login verified fresh (needsFreshModeratorLogin) and write an audit row
       // before answering; the audit read needs only the access gate.
       if (path === '/api/suspended-content/event' && request.method === 'POST') {
-        return handleViewSuspendedEvent(request, env, corsHeaders, moderator);
+        return await handleViewSuspendedEvent(request, env, corsHeaders, moderator);
       }
       if (path === '/api/suspended-content/account' && request.method === 'POST') {
-        return handleViewSuspendedAccount(request, env, corsHeaders, moderator);
+        return await handleViewSuspendedAccount(request, env, corsHeaders, moderator);
       }
       if (path === '/api/suspended-content/views' && request.method === 'GET') {
-        return handleListSuspendedContentViews(url, env, corsHeaders);
+        return await handleListSuspendedContentViews(url, env, corsHeaders);
       }
 
       if (path === '/api/summarize-user' && request.method === 'POST') {
-        return handleSummarizeUser(request, env, corsHeaders);
+        return await handleSummarizeUser(request, env, corsHeaders);
       }
 
       if (path === '/api/moderate-media' && request.method === 'POST') {
-        return handleModerateMedia(request, env, corsHeaders);
+        return await handleModerateMedia(request, env, corsHeaders);
       }
 
       if (path === '/api/moderate-media/lift-check' && request.method === 'POST') {
-        return handleMediaLiftCheck(request, env, corsHeaders);
+        return await handleMediaLiftCheck(request, env, corsHeaders);
       }
 
       if (path === '/api/internal/private-reports' && request.method === 'POST') {
-        return handlePrivateReport(request, env, corsHeaders, ensureSchemaOnce);
+        return await handlePrivateReport(request, env, corsHeaders, ensureSchemaOnce);
       }
 
       if (path === '/api/decisions' && request.method === 'POST') {
-        return handleLogDecision(request, env, corsHeaders, moderator);
+        return await handleLogDecision(request, env, corsHeaders, moderator);
       }
 
       if (path === '/api/confirm-auto-hide' && request.method === 'POST') {
-        return handleConfirmAutoHide(request, env, corsHeaders, moderator);
+        return await handleConfirmAutoHide(request, env, corsHeaders, moderator);
       }
 
       if (path === '/api/decisions' && request.method === 'GET') {
-        return handleGetAllDecisions(env, corsHeaders);
+        return await handleGetAllDecisions(env, corsHeaders);
       }
 
       if (path === '/api/resolution-state' && request.method === 'GET') {
-        return handleGetResolutionState(env, corsHeaders);
+        return await handleGetResolutionState(env, corsHeaders);
       }
 
       // Linked Zendesk tickets for a report target (admin-gated: MUST stay here,
@@ -1221,7 +1278,7 @@ export default {
       if (path === '/api/tickets' && request.method === 'GET') {
         const eventId = url.searchParams.get('event') ?? undefined;
         const pubkey = url.searchParams.get('pubkey') ?? undefined;
-        return handleGetLinkedTickets(env, { eventId, pubkey }, corsHeaders);
+        return await handleGetLinkedTickets(env, { eventId, pubkey }, corsHeaders);
       }
 
       if (path.startsWith('/api/tickets/') && path.endsWith('/close') && request.method === 'POST') {
@@ -1239,7 +1296,7 @@ export default {
         const ticketId = Number(idStr);
         // The body is not read: the closer is the verified login, never a pubkey a
         // client names, so a moderatorPubkey from an old tab is simply ignored.
-        return handleCloseTicket(env, ticketId, moderator, corsHeaders);
+        return await handleCloseTicket(env, ticketId, moderator, corsHeaders);
       }
 
       // A hex id in the path is canonicalized, the form decisions are now
@@ -1261,9 +1318,9 @@ export default {
           if (url.searchParams.get('targetType') === 'address') {
             const address = canonicalListAddress(rawId);
             if (address === null) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
-            return handleGetDecisions(address, env, corsHeaders, 'address');
+            return await handleGetDecisions(address, env, corsHeaders, 'address');
           }
-          return handleGetDecisions(canonicalHex64(rawId) ?? rawId, env, corsHeaders);
+          return await handleGetDecisions(canonicalHex64(rawId) ?? rawId, env, corsHeaders);
         }
 
         // Reopen (#324): records a `reopened` row; the method and path are kept
@@ -1286,39 +1343,39 @@ export default {
           if (address === null) return jsonResponse({ success: false, error: 'Invalid list address' }, 400, corsHeaders);
           targetId = address;
         }
-        return handleReopenTarget(targetId, env, corsHeaders, moderator, targetType);
+        return await handleReopenTarget(targetId, env, corsHeaders, moderator, targetType);
       }
 
       // The messages sent to an account. A sibling of /api/decisions/, not part of it: the
       // decision log feeds handled, deleted and auto-hide state, and message rows would change it.
       if (path.startsWith('/api/account-notices/') && request.method === 'GET') {
-        return handleGetAccountNotices(path.slice('/api/account-notices/'.length), env, corsHeaders);
+        return await handleGetAccountNotices(path.slice('/api/account-notices/'.length), env, corsHeaders);
       }
 
       if (path.startsWith('/api/check-result/') && request.method === 'GET') {
         const sha256 = path.replace('/api/check-result/', '');
-        return handleCheckResult(sha256, env, corsHeaders);
+        return await handleCheckResult(sha256, env, corsHeaders);
       }
 
       // Media proxy for blocked content preview (Blossom admin bypass)
       if (path.startsWith('/api/media-proxy/') && request.method === 'GET') {
         const sha256 = path.replace('/api/media-proxy/', '').replace(/\.[^.]+$/, '');
-        return handleMediaProxy(request, sha256, env, corsHeaders);
+        return await handleMediaProxy(request, sha256, env, corsHeaders);
       }
 
       // Realness API proxy (for AI detection behind CF Access)
       if (path.startsWith('/api/realness/')) {
-        return handleRealnessProxy(request, path, env, corsHeaders);
+        return await handleRealnessProxy(request, path, env, corsHeaders);
       }
 
       // Report watcher management endpoints
       if (path.startsWith('/api/report-watcher/')) {
-        return handleReportWatcherRoutes(request, path, env, corsHeaders, moderator);
+        return await handleReportWatcherRoutes(request, path, env, corsHeaders, moderator);
       }
 
       // Funnelcake REST API proxy -- fast ClickHouse-backed reads
       if (path.startsWith('/api/funnelcake/')) {
-        return handleFunnelcakeProxy(path, env, corsHeaders);
+        return await handleFunnelcakeProxy(path, env, corsHeaders);
       }
 
       // Server-side reads for reports and resolution labels.
@@ -1433,7 +1490,7 @@ export default {
       }
 
       if (path === '/api/resolution-label-targets' && request.method === 'GET') {
-        return handleGetResolutionLabelTargets(env, corsHeaders);
+        return await handleGetResolutionLabelTargets(env, corsHeaders);
       }
 
       // Bulk moderation (server-side iteration for batch operations)
@@ -1470,19 +1527,19 @@ export default {
             { failClosed });
           if (guarded) return guarded;
         }
-        return handleBulkModerateEnqueue(request, env, corsHeaders, moderator);
+        return await handleBulkModerateEnqueue(request, env, corsHeaders, moderator);
       }
 
       // Bulk-moderate job status: the UI polls this until status is terminal.
       const bulkStatusMatch = path.match(/^\/api\/bulk-moderate\/status\/([^/]+)$/);
       if (bulkStatusMatch && request.method === 'GET') {
-        return handleBulkJobStatus(decodeURIComponent(bulkStatusMatch[1]), env, corsHeaders);
+        return await handleBulkJobStatus(decodeURIComponent(bulkStatusMatch[1]), env, corsHeaders);
       }
 
       // A finished job's notes for a person (#299), a page at a time.
       const bulkNotesMatch = path.match(/^\/api\/bulk-moderate\/notes\/([^/]+)$/);
       if (bulkNotesMatch && request.method === 'GET') {
-        return handleBulkJobNotes(
+        return await handleBulkJobNotes(
           decodeURIComponent(bulkNotesMatch[1]), url.searchParams.get('after'), url.searchParams.get('limit'), env, corsHeaders,
         );
       }
@@ -1490,13 +1547,13 @@ export default {
       // The notes key of an age-review case's latest transition that kept any.
       const caseNotesMatch = path.match(/^\/api\/bulk-moderate\/case-notes\/([^/]+)$/);
       if (caseNotesMatch && request.method === 'GET') {
-        return handleCaseBulkNotesJob(decodeURIComponent(caseNotesMatch[1]), env, corsHeaders);
+        return await handleCaseBulkNotesJob(decodeURIComponent(caseNotesMatch[1]), env, corsHeaders);
       }
 
       // Per-kind event counts for an account, from a paged listing (the by-kind
       // delete dialog). A lower bound when `complete` is false.
       if (path === '/api/bulk-moderate/kind-counts' && request.method === 'GET') {
-        return handleBulkKindCounts(url.searchParams.get('pubkey'), env, corsHeaders);
+        return await handleBulkKindCounts(url.searchParams.get('pubkey'), env, corsHeaders);
       }
 
       // Age review config
@@ -1523,7 +1580,7 @@ export default {
       // Age review case management
       if (path === '/api/age-review/funnel' && request.method === 'GET') {
         if (env.DB) await ensureSchemaOnce(env.DB);
-        return handleGetAgeReviewFunnel(request, env, corsHeaders);
+        return await handleGetAgeReviewFunnel(request, env, corsHeaders);
       }
       const note = /^\/api\/age-review\/activity\/([^/]+)\/(\d+)$/.exec(path);
       if (note && request.method === 'DELETE') {
@@ -1550,25 +1607,25 @@ export default {
       }
       if (path === '/api/age-review/cases' && request.method === 'GET') {
         if (env.DB) await ensureSchemaOnce(env.DB);
-        return handleGetAgeReviewCases(request, env, corsHeaders);
+        return await handleGetAgeReviewCases(request, env, corsHeaders);
       }
       if (path === '/api/age-review/counts' && request.method === 'GET') {
         if (env.DB) await ensureSchemaOnce(env.DB);
-        return handleGetAgeReviewCaseCounts(request, env, corsHeaders);
+        return await handleGetAgeReviewCaseCounts(request, env, corsHeaders);
       }
       if (path === '/api/age-review/search' && request.method === 'POST') {
         if (env.DB) await ensureSchemaOnce(env.DB);
-        return handleSearchAgeReviewCases(request, env, corsHeaders);
+        return await handleSearchAgeReviewCases(request, env, corsHeaders);
       }
       if (path === '/api/age-review/active-case' && request.method === 'GET') {
         if (env.DB) await ensureSchemaOnce(env.DB);
         const pubkey = new URL(request.url).searchParams.get('pubkey') || '';
-        return handleGetActiveAgeReviewCase(pubkey, env, corsHeaders);
+        return await handleGetActiveAgeReviewCase(pubkey, env, corsHeaders);
       }
       if (path.startsWith('/api/age-review/cases/') && request.method === 'GET') {
         if (env.DB) await ensureSchemaOnce(env.DB);
         const caseId = path.replace('/api/age-review/cases/', '');
-        return handleGetAgeReviewCase(caseId, env, corsHeaders);
+        return await handleGetAgeReviewCase(caseId, env, corsHeaders);
       }
       if (path.startsWith('/api/age-review/cases/') && request.method === 'PATCH') {
         if (env.DB) await ensureSchemaOnce(env.DB);
@@ -1587,14 +1644,14 @@ export default {
           const send = sender(preparedHeaders);
           return (pk, suspension) => send(pk, { action: 'ACCOUNT_SUSPENDED', suspension });
         };
-        return surviveDisconnect(
+        return await surviveDisconnect(
           // Ban notices stay off until age-specific wording and a shared claim with Reports exist.
           handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator, prepareRestrictionNotice,
             sender(), { noticeDeadline, skipBanNotices: true }), ctx);
       }
       if (path === '/api/age-review/create-minor-account' && request.method === 'POST') {
         if (env.DB) await ensureSchemaOnce(env.DB);
-        return handleCreateMinorAccount(request, env, corsHeaders);
+        return await handleCreateMinorAccount(request, env, corsHeaders);
       }
 
       // 404 for unknown routes
@@ -1614,13 +1671,16 @@ export default {
   // case-recovery alarm, including on an already-resident DO with watching and
   // new admission disabled.
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+    const checkedAt = Date.now();
+    let watcherCheck: WatcherCheck | null = null;
     if (env.REPORT_WATCHER) {
       try {
         const id = env.REPORT_WATCHER.idFromName('singleton');
         const stub = env.REPORT_WATCHER.get(id);
         const response = await stub.fetch(new Request('https://do/internal/sexual-quarantine-maintenance', { method: 'POST' }));
         if (!response.ok) throw new Error(`ReportWatcher maintenance failed (${response.status})`);
-        const status = await response.json() as { status?: { running: boolean } };
+        const status = await response.json() as WatcherCheck;
+        watcherCheck = status;
         console.log(`[scheduled] ReportWatcher status: running=${status?.status?.running}`);
       } catch (error) {
         console.error('[scheduled] Failed to check ReportWatcher:', error);
@@ -1650,6 +1710,20 @@ export default {
         await checkAgeReviewDeadlines(env);
       } catch (error) {
         console.error('[scheduled] Age review deadline check failed:', error);
+      }
+
+      if (env.AGE_CHECK_FROM) {
+        const db = env.DB;
+        ctx.waitUntil((async () => {
+          await ensureSchemaOnce(db);
+          await processAgeCheck(db, env, async () => {
+            const headers = await buildModerationServiceHeaders(env);
+            if (!headers) return null;
+            return (pk, signal) => moderationNoticeOutcome(
+              env, pk, 'ACCOUNT_AGE_CHECK', '', undefined, signal, headers,
+            );
+          });
+        })().catch(() => console.error('[age-check] Check the first contact queue')));
       }
 
       // Deliver the committed appeal changes independently of Slack and enforcement.
@@ -1740,12 +1814,39 @@ export default {
         const stub = env.REPORT_WATCHER.get(env.REPORT_WATCHER.idFromName('singleton'));
         const response = await stub.fetch(new Request('https://do/internal/report-catchup', { method: 'POST' }));
         if (!response.ok) throw new Error(`ReportWatcher catch-up failed (${response.status})`);
-        const summary = await response.json() as { ran?: boolean; found?: number; handled?: number; complete?: boolean };
+        const summary = await response.json() as {
+          ran?: boolean; found?: number; handled?: number; complete?: boolean; intakeReady?: boolean; partial?: boolean;
+          status?: WatcherCheck['status']; generation?: string | null;
+        };
+        // A stop or restart may have happened during maintenance. Use the
+        // status sampled with the readiness verdict for this connection.
+        watcherCheck = {
+          ...watcherCheck, status: summary.status ?? watcherCheck?.status,
+          caughtUp: (summary.intakeReady === true || summary.partial === true)
+            && summary.complete === true && !!summary.generation,
+          confirm: async () => {
+            const response = await stub.fetch(new Request('https://do/internal/report-coverage'));
+            if (!response.ok) throw new Error('Report coverage unavailable');
+            const end = await response.json() as { status: NonNullable<WatcherCheck['status']>; generation: string | null; partial?: boolean };
+            return { status: end.status, same: !!end.generation && end.generation === summary.generation,
+              partial: summary.partial !== false || end.partial !== false };
+          },
+        };
         if (summary.ran) {
           console.log(`[scheduled] Report catch-up: found=${summary.found} handled=${summary.handled} complete=${summary.complete}`);
         }
       } catch (error) {
         console.error('[scheduled] Report catch-up failed:', error);
+      }
+    }
+
+    // Observe after the timer and catch-up work, even if either failed. This
+    // task may only record aggregate state and deliver configured alerts.
+    if (env.DB) {
+      try {
+        await collectToday(env, watcherCheck, checkedAt);
+      } catch (error) {
+        console.error('[scheduled] Today collection failed:', errorNameOnly(error));
       }
     }
 
@@ -4968,6 +5069,30 @@ async function handleZendeskRoutes(
   corsHeaders: Record<string, string>
 ): Promise<Response> {
   const subPath = path.replace('/api/zendesk', '');
+
+  // Dedicated opt-in trigger for first-contact tickets. Never return case data.
+  if (subPath === '/age-check-reply' && request.method === 'POST') {
+    const body = await request.text();
+    const secret = await resolveSecret(env.ZENDESK_AGE_CHECK_WEBHOOK_SECRET);
+    if (!secret || !await verifyZendeskWebhook(request, body, secret)) {
+      return jsonResponse({ success: false }, 401, corsHeaders);
+    }
+    let raw: unknown;
+    try { raw = JSON.parse(body)?.ticket_id; } catch { /* handled below */ }
+    const id = typeof raw === 'string' && /^[1-9][0-9]*$/.test(raw) ? Number(raw) : raw;
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) {
+      return jsonResponse({ success: false }, 400, corsHeaders);
+    }
+    try {
+      if (!env.DB) throw new Error('Database unavailable');
+      await ensureSchemaOnce(env.DB);
+      await matchAgeCheckTicket(env.DB, env, id);
+      return jsonResponse({ success: true }, 200, corsHeaders);
+    } catch {
+      console.error('[age-check-reply] Support ticket match failed');
+      return jsonResponse({ success: false }, 503, corsHeaders);
+    }
+  }
 
   // Age review: parent replied to Zendesk ticket
   if (subPath === '/age-review-reply' && request.method === 'POST') {

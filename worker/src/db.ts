@@ -200,6 +200,9 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     `appeal_pause_from TEXT`,
     `pending_notice_deadline TEXT`,
     `alert_claimed_at TEXT`,
+    `age_check_status TEXT`,
+    `age_check_at TEXT`,
+    `age_check_ticket_id INTEGER`,
     `clear_resolution TEXT CHECK (clear_resolution IN ('approved_minor', 'not_minor'))`,
   ]) {
     try {
@@ -210,6 +213,9 @@ export async function ensureSchema(db: D1Database): Promise<void> {
       if (!String(error).includes('duplicate column name')) throw error;
     }
   }
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_age_check_queue ON age_review_cases(age_check_status, created_at, id)').run();
+  await db.prepare('CREATE INDEX IF NOT EXISTS idx_age_check_at ON age_review_cases(age_check_at)').run();
+  await db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_age_check_ticket ON age_review_cases(age_check_ticket_id)').run();
   // Appeal history follows case redaction, holds and deletion (0030).
   await db.prepare(`CREATE TABLE IF NOT EXISTS age_review_activity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -639,6 +645,10 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     state_at TEXT NOT NULL
   )`).run();
   await db.prepare(`CREATE INDEX IF NOT EXISTS idx_account_notices_pubkey_created ON account_notices (pubkey, created_at)`).run();
+
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_today_notice_failures ON account_notices(julianday(created_at))
+    WHERE state IN ('failed','unconfirmed')`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_today_decision_action ON moderation_decisions(action, target_type, target_id)`).run();
 
   // The relay suspension a lift targets, so the lift removes only that one. Keep in sync with migration 0024.
   try {

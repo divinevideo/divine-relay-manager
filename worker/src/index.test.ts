@@ -7,6 +7,7 @@ import * as ageReview from './age-review';
 import * as accountStatus from './account-status';
 import * as retention from './retention';
 import * as timedSuspensions from './timed-suspensions';
+import * as today from './today';
 import * as reportCleanup from './report-cleanup';
 import * as labelIndex from './resolution-label-index';
 import { __clearModeratorLoginCache } from './moderator-identity';
@@ -40,6 +41,24 @@ describe('account-status route', () => {
 
     expect(handler).toHaveBeenCalledWith(pubkey, expect.anything(), expect.anything(), expect.any(Function));
   });
+
+  it('catches a rejected handler in the router and returns JSON 500 with CORS headers', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(accountStatus, 'handleAccountStatus')
+      .mockRejectedValue(new Error('unexpected failure'));
+    const pubkey = 'a'.repeat(64);
+
+    const response = await worker.fetch(new Request(`https://worker.test/api/account-status/${pubkey}`, {
+      headers: {
+        Origin: 'https://app.divine.video',
+        'X-Admin-Key': 'test-admin-key',
+      },
+    }), { ALLOWED_ORIGINS: 'https://app.divine.video', ADMIN_API_KEY: 'test-admin-key' } as never, ctx);
+
+    expect(response.status).toBe(500);
+    expect(response.headers.get('Access-Control-Allow-Origin')).toBe('https://app.divine.video');
+    expect(await response.json()).toEqual({ success: false, error: 'Internal error' });
+  });
 });
 
 describe('age-review search route', () => {
@@ -71,6 +90,22 @@ describe('age-review search route', () => {
 
 describe('age-review update lifetime', () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it('returns the router JSON error with CORS when a case update rejects', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(ageReview, 'handleUpdateAgeReviewCase').mockRejectedValue(new Error('unexpected failure'));
+    const origin = 'https://app.divine.video';
+    const response = await worker.fetch(new Request('https://worker.test/api/age-review/cases/test-case', {
+      method: 'PATCH',
+      headers: { Origin: origin, 'X-Admin-Key': 'test-admin-key', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: 'cleared' }),
+    }), { ALLOWED_ORIGINS: origin, ADMIN_API_KEY: 'test-admin-key' } as never,
+    { waitUntil: vi.fn() } as unknown as ExecutionContext);
+
+    expect(response.status).toBe(500);
+    expect(response.headers.get('Access-Control-Allow-Origin')).toBe(origin);
+    expect(await response.json()).toEqual({ success: false, error: 'Internal error' });
+  });
 
   it('keeps pending enforcement alive while still awaiting its response', async () => {
     let finish!: (response: Response) => void;
@@ -3304,6 +3339,61 @@ describe('scheduled cron — restart catch-up', () => {
 
     expect(order).toEqual(['/internal/sexual-quarantine-maintenance', 'tick', 'cleanup', '/internal/report-catchup', 'labels']);
     expect(paths).toEqual(['POST /internal/sexual-quarantine-maintenance', 'POST /internal/report-catchup']);
+  });
+
+  it('observes a deliberate stop that landed during the other scheduled jobs', async () => {
+    vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+    vi.spyOn(reportCleanup, 'maybeRunReportCleanup').mockResolvedValue(null);
+    const collect = vi.spyOn(today, 'collectToday').mockResolvedValue(undefined);
+    const status = { running: false, connected: false, deliberatelyStoppedAt: Date.now() };
+    const { binding } = watcherCalls(async () => Response.json({ ran: false, intakeReady: false, status }));
+    const env = { DB: tolerantDb(), REPORT_WATCHER: binding } as never;
+    await worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent, env, ctx);
+    expect(collect.mock.calls[0][1]).toMatchObject({ status, caughtUp: false });
+  });
+
+  it('trusts report counts only while the relay connection that caught up is still the current one', async () => {
+    vi.spyOn(timedSuspensions, 'runTimedSuspensionTick').mockResolvedValue(zeroSummary);
+    vi.spyOn(reportCleanup, 'maybeRunReportCleanup').mockResolvedValue(null);
+    const collect = vi.spyOn(today, 'collectToday').mockResolvedValue(undefined);
+    const status = { running: true, connected: true };
+    let catchUpGeneration: string | null = 'connection-1';
+    let coverageGeneration: string | null = 'connection-1';
+    let coveragePartial = false;
+    const paths: string[] = [];
+    const doFetch = vi.fn(async (request: Request) => {
+      const path = new URL(request.url).pathname;
+      paths.push(`${request.method} ${path}`);
+      if (path === '/internal/report-catchup') {
+        return Response.json({ ran: false, complete: true, intakeReady: true, partial: false, status, generation: catchUpGeneration });
+      }
+      if (path === '/internal/report-coverage') {
+        return Response.json({ status, generation: coverageGeneration, partial: coveragePartial });
+      }
+      return Response.json({ status });
+    });
+    const binding = { idFromName: vi.fn().mockReturnValue('singleton-id'), get: vi.fn().mockReturnValue({ fetch: doFetch }) };
+    const run = () => worker.scheduled({ scheduledTime: Date.UTC(2026, 10, 20, 14, 5) } as ScheduledEvent,
+      { DB: tolerantDb(), REPORT_WATCHER: binding } as never, ctx);
+
+    await run();
+    const check = collect.mock.calls[0][1]!;
+    expect(check.caughtUp).toBe(true);
+    expect(await check.confirm!()).toEqual({ status, same: true, partial: false });
+    expect(paths).toContain('GET /internal/report-coverage');
+    // A coverage warning recorded during the D1 read makes the counts partial.
+    coveragePartial = true;
+    expect(await check.confirm!()).toMatchObject({ same: true, partial: true });
+    coveragePartial = false;
+    coverageGeneration = 'connection-2';
+    expect(await check.confirm!()).toMatchObject({ same: false });
+    coverageGeneration = null;
+    expect(await check.confirm!()).toMatchObject({ same: false });
+
+    // A ready verdict without a generation cannot be confirmed later.
+    catchUpGeneration = null;
+    await run();
+    expect(collect.mock.calls[1][1]).toMatchObject({ caughtUp: false });
   });
 
   it('claims the daily report cleanup at the cron scheduled time, not the later wall clock', async () => {

@@ -84,7 +84,7 @@ npm run typecheck    # tsc over src/ (tsconfig.json), then test/ (tsconfig.test.
 
 For the full local stack (Worker + Caddy HTTPS proxy + Vite), run `./scripts/dev-local.sh`.
 It requires `mkcert` and `caddy` (`brew install mkcert caddy`, then `sudo mkcert -install`)
-and reads local CF Access and admin-key values from `.env.local` and `worker/.dev.vars`. The
+and reads local endpoint overrides and admin-key values from `.env.local` and `worker/.dev.vars`. The
 HTTPS proxy exists because the frontend runs over TLS and browsers block an HTTPS page from
 fetching an HTTP endpoint.
 
@@ -92,16 +92,18 @@ fetching an HTTP endpoint.
 
 There are two separate variable systems; they must stay in sync.
 
-**Frontend (Vite).** Non-secret production and staging URLs are committed in `.env.production`
-(`VITE_PROD_RELAY_URL`, `VITE_PROD_API_URL`, `VITE_STAGING_RELAY_URL`, `VITE_STAGING_API_URL`).
-Copy `.env.example` to `.env.local` (gitignored) for secrets and local overrides:
+**Frontend (Vite).** Non-secret production and staging URLs plus `VITE_ADMIN_UI_HOST` are
+committed in `.env.production` (`VITE_PROD_RELAY_URL`, `VITE_PROD_API_URL`,
+`VITE_STAGING_RELAY_URL`, `VITE_STAGING_API_URL`, `VITE_ADMIN_UI_HOST`). Production builds carry
+no Cloudflare Access service token (on `relay.admin.divine.video`, each moderator's own Access
+session authenticates same-origin API calls, and `npm run build` runs
+`scripts/check-bundle-for-shared-auth.ts` to verify no shared credential is bundled). Copy
+`.env.example` to `.env.local` (gitignored) for local overrides:
 
 | Variable | Purpose |
 |----------|---------|
-| `VITE_CF_ACCESS_CLIENT_ID` | CF Access service-token ID for reaching Access-protected APIs |
-| `VITE_CF_ACCESS_CLIENT_SECRET` | CF Access service-token secret |
 | `VITE_LOCAL_RELAY_URL` / `VITE_LOCAL_API_URL` | Optional local-dev endpoint overrides |
-| `VITE_ADMIN_API_KEY` | Optional; local admin auth for `./scripts/dev-local.sh` |
+| `VITE_ADMIN_API_KEY` | Optional; local dev admin auth for `./scripts/dev-local.sh` (stripped from production builds) |
 
 `VITE_` values must be plaintext at build time, so they come from env files, not the encrypted
 Pages dashboard secrets.
@@ -125,23 +127,29 @@ and has no asset binding.
 Deploy the Worker first, then the frontend back-to-back, because the two version independently
 and there is no version negotiation between them:
 
-```bash
-# 1. Worker (staging, verify, then prod)
-cd worker
-npx wrangler deploy --config wrangler.staging.toml
-npx wrangler deploy --config wrangler.prod.toml
+1. Install the Worker lockfile's Wrangler, then deploy and verify the staging Worker:
 
-# 2. Frontend (Cloudflare Pages)
-npx vite build
-npx wrangler pages deploy dist --project-name divine-relay-admin --branch main
+```bash
+(cd worker && npm ci --legacy-peer-deps && npx --no-install wrangler deploy --config wrangler.staging.toml)
+```
+
+2. Once staging is verified, deploy the production Worker, build the frontend from the repo root
+   with local overrides blanked, and deploy Pages (chained with `&&` so any failure stops the
+   sequence):
+
+```bash
+(cd worker && npx --no-install wrangler deploy --config wrangler.prod.toml) && \
+  VITE_RELAY_URL= VITE_WORKER_URL= VITE_LOCAL_RELAY_URL= VITE_LOCAL_API_URL= VITE_ADMIN_API_KEY= npm run build && \
+  (cd worker && npx --no-install wrangler pages deploy ../dist --project-name divine-relay-admin --branch main)
 ```
 
 Bulk moderation depends on a Cloudflare Queue that must exist before the first Worker deploy —
-see `DEPLOYMENT.md` for queue creation, deploy ordering, and rollback details.
+see `DEPLOYMENT.md` for automatic deploys, queue creation, deploy ordering, and rollback details.
 
 CI (`.github/workflows/test.yml`) runs the root test suite plus the Worker typecheck and tests
-on every push and pull request to `main`. A separate workflow enforces Conventional Commit PR
-titles.
+on pull requests and manual dispatches. Pushes to `main` run the same suite through
+`.github/workflows/deploy.yml` before deploying staging, production, and Pages. A separate
+workflow enforces Conventional Commit PR titles.
 
 ---
 
