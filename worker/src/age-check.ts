@@ -1,5 +1,7 @@
 // First contact is a question, never an age determination or enforcement action.
 import { getUserStatus, type KeycastEnv } from './keycast-client';
+import { readPubkeyBan, type Nip86Env } from './nip86';
+import { readSuspensionEntry } from './suspended-content';
 import type { NoticeOutcome } from './timed-suspensions';
 
 function activation(value?: string): number | null {
@@ -39,7 +41,7 @@ const eligible = `state = 'open_reported' AND version = 0
 // One oldest case per five-minute tick. A durable unknown claim *before* the
 // network operation makes a crash or lost response a human follow-up, not a resend.
 export async function processAgeCheck(
-  db: D1Database, env: KeycastEnv & { AGE_CHECK_FROM?: string },
+  db: D1Database, env: KeycastEnv & Nip86Env & { AGE_CHECK_FROM?: string },
   prepare: () => Promise<Send | null>,
 ): Promise<void> {
   const start = activation(env.AGE_CHECK_FROM);
@@ -62,10 +64,17 @@ export async function processAgeCheck(
     const status = await getUserStatus(row.pubkey, env, { timeoutMs: 5000, requireMinorClassification: true });
     if (!status.success || status.verified_minor !== false || status.status !== 'active') return manual();
     send = await prepare();
+    if (!send) return manual();
+    // Keycast can lag a relay action. Read both lists fresh, after any slow
+    // credential lookup and immediately before the local eligibility claim.
+    const [ban, suspension] = await Promise.all([
+      readPubkeyBan(row.pubkey, env),
+      readSuspensionEntry(row.pubkey, env),
+    ]);
+    if (ban !== false || suspension === 'unknown' || suspension.suspended !== false) return manual();
   } catch {
     return manual();
   }
-  if (!send) return manual();
   const claim = await db.prepare(`UPDATE age_review_cases SET age_check_status = 'unknown', age_check_at = datetime('now')
     WHERE ${target} AND ${eligible}
       AND NOT EXISTS (SELECT 1 FROM age_review_cases WHERE age_check_at > datetime('now','-4 minutes'))`)

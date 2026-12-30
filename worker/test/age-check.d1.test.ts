@@ -3,15 +3,20 @@ import { Miniflare } from 'miniflare';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { ensureSchema } from '../src/db';
 import { processAgeCheck, queueAgeCheck } from '../src/age-check';
+import { readPubkeyBan } from '../src/nip86';
+import { readSuspensionEntry } from '../src/suspended-content';
+import { partialEnv } from '../src/test-helpers/partial-env';
 import { getUserStatus } from '../src/keycast-client';
 import { openReportedAgeReviewCase } from '../src/reported-age-review';
 
 vi.mock('../src/relay-profile', () => ({ fetchAccountIdentity: async () => ({ completed: true, profile: null }) }));
+vi.mock('../src/nip86', () => ({ readPubkeyBan: vi.fn() }));
+vi.mock('../src/suspended-content', () => ({ readSuspensionEntry: vi.fn() }));
 vi.mock('../src/keycast-client', () => ({ getUserStatus: vi.fn() }));
 
 const pk = 'ab'.repeat(32);
 const reporterPubkey = 'cd'.repeat(32);
-const env = { AGE_CHECK_FROM: '2026-01-01T00:00:00Z' };
+const env = partialEnv<Parameters<typeof processAgeCheck>[1]>({ AGE_CHECK_FROM: '2026-01-01T00:00:00Z' });
 const send = vi.fn(async () => 'sent' as const);
 let mf: Miniflare;
 let db: D1Database;
@@ -28,6 +33,8 @@ beforeEach(async () => {
   await db.prepare('DELETE FROM protected_minor_subjects').run();
   await db.prepare('DELETE FROM age_review_cases').run();
   send.mockClear();
+  vi.mocked(readPubkeyBan).mockResolvedValue(false);
+  vi.mocked(readSuspensionEntry).mockResolvedValue({ suspended: false });
   vi.mocked(getUserStatus).mockResolvedValue({ success: true, verified_minor: false, status: 'active' });
 });
 
@@ -45,7 +52,7 @@ it('fails closed without a valid activation time and never replays older reports
   }
   expect(queueAgeCheck(env.AGE_CHECK_FROM, Date.now() - 86401000)).toBe(false);
   expect(queueAgeCheck(env.AGE_CHECK_FROM, Date.now() + 60000)).toBe(false);
-  await open(false, pk, { AGE_CHECK_FROM: '' });
+  await open(false, pk, { ...env, AGE_CHECK_FROM: '' });
   await tick();
   expect(await status()).toBeNull();
   expect(send).not.toHaveBeenCalled();
@@ -57,7 +64,7 @@ it.each([true, false])('sends once across duplicate intake and concurrent ticks,
   const read = () => db.prepare('SELECT state, version, deadline_at, clock_paused FROM age_review_cases').first();
   const before = await read();
   expect(await status()).toBe('queued');
-  await processAgeCheck(db, {}, async () => send);
+  await processAgeCheck(db, { ...env, AGE_CHECK_FROM: undefined }, async () => send);
   expect(send).not.toHaveBeenCalled();
   await Promise.all([tick(), tick()]);
   await tick();
@@ -154,3 +161,18 @@ it('hands off a preparation failure without blocking the next case', async () =>
   await tick();
   expect(send).toHaveBeenCalledExactlyOnceWith('12'.repeat(32), expect.anything());
 });
+
+it.each(['ban', 'suspension', 'unknown ban', 'unknown suspension'])(
+  'leaves a relay %s for review even if Keycast is active', async conflict => {
+    await open();
+    if (conflict === 'ban') vi.mocked(readPubkeyBan).mockResolvedValue(true);
+    if (conflict === 'suspension') vi.mocked(readSuspensionEntry).mockResolvedValue({
+      suspended: true, reason: null, suspendedAt: null,
+    });
+    if (conflict === 'unknown ban') vi.mocked(readPubkeyBan).mockResolvedValue('unknown');
+    if (conflict === 'unknown suspension') vi.mocked(readSuspensionEntry).mockResolvedValue('unknown');
+    await tick();
+    expect(send).not.toHaveBeenCalled();
+    expect(await status()).toBe('manual');
+  },
+);
