@@ -20,6 +20,7 @@ import {
   CLEAR_RESOLUTIONS,
   isClearResolution,
   type ClearResolution,
+  type CaseNoticeOutcome,
   type EnforcementLegStatus,
   type AgeReviewEnforcement,
   type AgeReviewCaseResponse,
@@ -36,8 +37,10 @@ import { nip19 } from 'nostr-tools';
 import { resolveZendeskCreds } from './zendesk-sync';
 import { ageReviewNotesJobId, autoDeletePendingWarning, bulkLegStoppedWarning, MAX_NOTES_PER_WRITE, notSavedWarning, type AccountBulkAction, type BulkNote } from '../../shared/bulk-moderation';
 import { suspendUser, unsuspendUser, banUser, clearVerifiedMinor, setVerifiedMinor, createMinorAccount, HEX_64, type KeycastEnv, type KeycastReason, type KeycastResult } from './keycast-client';
-import { suspendPubkey, unsuspendPubkey, banPubkey, type BanPubkeyResult, type SecretStoreSecret } from './nip86';
-import { ageReviewRestrictionNotice, type SendRestrictionNotice } from './age-review-notice';
+import { suspendPubkey, unsuspendPubkey, banPubkey, readPubkeyBan, type BanPubkeyResult, type SecretStoreSecret } from './nip86';
+import { readSuspensionEntry, type SuspensionEntry } from './suspended-content';
+import { ageReviewRestrictionNotice, type CaseNotice, type SendCaseNotice, type SendRestrictionNotice } from './age-review-notice';
+import { withTimeLimit } from './timed-suspensions-io';
 import { markHumanReviewed } from './human-decision';
 import { buildAgeReviewIdentityBlock, buildClaimedParentName, toNpub } from './report-note';
 import {
@@ -81,8 +84,38 @@ import {
 // nip86.ts for what funnelcake's modes mean here.
 function failUnlessPurgeConfirmed(result: BanPubkeyResult): { success: boolean; error?: string } {
   return result.contentRemovalUnconfirmed
-    ? { success: false, error: `Ban applied; content removal not confirmed: ${result.relayError}` }
+    ? { success: false, error: `${BAN_APPLIED_PREFIX} content removal not confirmed: ${result.relayError}` }
     : result;
+}
+
+const BAN_APPLIED_PREFIX = 'Ban applied;';
+
+// Whether a denial's relay ban is in effect: the leg succeeded, or only its
+// content purge went unconfirmed (failUnlessPurgeConfirmed). The person is
+// banned either way.
+function banApplied(succeeded: boolean, error: string | undefined): boolean {
+  return succeeded || (error?.startsWith(BAN_APPLIED_PREFIX) ?? false);
+}
+
+// How long a relay read that only decides a case's message may take, as a
+// whole. callNip86Rpc awaits the signing key (a Secrets Store lookup in
+// production) before its own 5s fetch timeout starts, so without this a stalled
+// lookup would hold up the enforcement legs after the read. 1s over that fetch
+// timeout, for the key.
+const NOTICE_READ_TIMEOUT_MS = 6_000;
+
+// A relay read for a case's message, bounded by NOTICE_READ_TIMEOUT_MS. A read
+// that throws or takes longer answers 'unknown', so no message is sent and
+// enforcement carries on.
+async function noticeRead<T>(what: string, read: () => Promise<T>, deadline = Infinity): Promise<T | 'unknown'> {
+  const budget = Math.min(NOTICE_READ_TIMEOUT_MS, deadline - Date.now());
+  if (budget <= 0) return 'unknown';
+  try {
+    return await withTimeLimit(what, budget, () => read());
+  } catch (error) {
+    console.error(`[age-review] ${what} for the case message failed:`, errorNameOnly(error));
+    return 'unknown';
+  }
 }
 
 // Runs convergeProjection after a keycast projection landed (#192). The
@@ -600,7 +633,9 @@ export async function handleUpdateAgeReviewCase(
   moderator: string | undefined,
   // Sends the person the restriction message (age-review-notice.ts). Without one, no message is
   // sent and the response reports the notice as not attempted.
-  prepareRestrictionNotice?: () => Promise<SendRestrictionNotice>,
+  prepareRestrictionNotice?: (options?: { waitForConfirmation: boolean }) => Promise<SendRestrictionNotice>,
+  prepareCaseNotice?: () => Promise<SendCaseNotice>,
+  { noticeDeadline = Date.now() + 25_000, skipBanNotices = true } = {},
 ): Promise<Response> {
   if (!env.DB) return json({ success: false, error: 'Database not configured' }, 500, corsHeaders);
 
@@ -909,6 +944,8 @@ export async function handleUpdateAgeReviewCase(
   let bulkActionTriggered: string | undefined;
   let relay: EnforcementLegStatus = 'not_attempted';
   let relayError: string | undefined;
+  let priorSuspension: SuspensionEntry | 'unknown' | null = null;
+  let priorBan: boolean | 'unknown' | null = null;
   let keycast: EnforcementLegStatus = 'not_attempted';
   let keycastError: string | undefined;
   let keycastMinorClear: EnforcementLegStatus = 'not_attempted';
@@ -950,6 +987,21 @@ export async function handleUpdateAgeReviewCase(
   };
 
   if (requestedState !== undefined) {
+    // Plain unsuspendpubkey is an unconditional delete that answers ok whether
+    // or not the pubkey was suspended. Read the suspended list before lifting
+    // so a clear only sends ACCOUNT_RESTORED when a suspension was actually in
+    // place.
+    if (clearedCase && prepareCaseNotice) {
+      priorSuspension = await noticeRead('Suspended-list read', () => readSuspensionEntry(existing.pubkey, env), noticeDeadline);
+    }
+    // banpubkey answers ok for an account already on the ban list, such as one
+    // Reports banned (which sends its own ACCOUNT_BANNED) while this case was
+    // open. Read the ban list before banning so a deny only sends ACCOUNT_BANNED
+    // for a ban it made.
+    if (deniedCase && prepareCaseNotice && !skipBanNotices) {
+      priorBan = await noticeRead('Ban-list read', () => readPubkeyBan(existing.pubkey, env), noticeDeadline);
+    }
+
     // Relay-level pubkey enforcement: suspendpubkey (reversible) hides the user's
     // existing events AND blocks new writes regardless of key custody (Keycast
     // suspend does not stop a self-custody / local-key signer); unsuspendpubkey
@@ -1147,11 +1199,18 @@ export async function handleUpdateAgeReviewCase(
   // the transition or counts towards enforcementComplete. Awaited, not
   // fire-and-forget, so the response says whether it was sent.
   let notice: EnforcementLegStatus = 'not_attempted';
+  let noticeOutcome: CaseNoticeOutcome | undefined;
   const restarted = undoAppeal && undoRestartsResponse(existing)
     && updated?.state === existing.state && updated.deadline_at === responseDeadline && !updated.clock_paused;
   if ((enteredRestrictedState || restarted) && prepareRestrictionNotice) {
     try {
-      const sendRestrictionNotice = await prepareRestrictionNotice();
+      // Give the restriction message's credential lookup its own fixed bound rather
+      // than shrinking it against noticeDeadline: slow bulk media work can pass
+      // the 25s response budget, and this message is the person's only deadline
+      // and instructions. Once prepared, caseNoticeSender answers 'pending' when
+      // the response budget is spent and finishes the send under waitUntil.
+      const sendRestrictionNotice = await withTimeLimit('Prepare restriction notice',
+        NOTICE_READ_TIMEOUT_MS, () => prepareRestrictionNotice({ waitForConfirmation: restarted }));
       // Enforcement can outlast an appeal or undo. An undo restoring the
       // deadline sends its own notice. Never follow it with the older one.
       const latest = await env.DB.prepare(`SELECT *, EXISTS (
@@ -1166,8 +1225,9 @@ export async function handleUpdateAgeReviewCase(
           const deadline = subject.clock_paused ? null : subject.deadline_at;
           const sent = await sendRestrictionNotice(existing.pubkey,
             ageReviewRestrictionNotice(subject.suspected_age_band as AgeBand, deadline, !!subject.appeal_deadline_at));
-          notice = sent ? 'ok' : 'failed';
-          if (sent && restarted) {
+          noticeOutcome = sent === 'pending' ? 'pending' : sent ? 'sent' : 'unconfirmed';
+          notice = sent === true ? 'ok' : 'failed';
+          if (sent === true && restarted) {
             await env.DB.prepare(`UPDATE age_review_cases SET pending_notice_deadline = NULL
               WHERE id = ? AND pending_notice_deadline = ? AND deadline_at = ? AND clock_paused = 0`)
               .bind(caseId, deadline, deadline).run();
@@ -1178,7 +1238,85 @@ export async function handleUpdateAgeReviewCase(
       }
     } catch (error) {
       notice = 'failed';
+      noticeOutcome = 'unconfirmed';
       console.error('[age-review] Restriction message failed:', error);
+    }
+  }
+  if (prepareCaseNotice && (clearedCase || deniedCase)) {
+    let sendCaseNotice: SendCaseNotice | 'unknown' = 'unknown';
+    let caseNotice: CaseNotice | null = null;
+    if (clearedCase) {
+      if (relay !== 'ok' || (keycast !== 'ok' && keycast !== 'not_applicable')) {
+        // Keycast too: an account whose Divine login stays suspended is not
+        // restored. not_applicable is a self-custody account, which has no
+        // Keycast login, so the relay lift is its whole restore.
+        noticeOutcome = 'skipped';
+      } else if (priorSuspension === 'unknown') {
+        noticeOutcome = 'unchecked';
+        console.error('[age-review] Suspension list unreadable before a clear: no restored message sent');
+      } else if (!priorSuspension?.suspended) {
+        noticeOutcome = 'skipped';
+      } else {
+        // Resolve credentials before the final reads. A moderator may have
+        // suspended or banned this account again while the binding loaded.
+        sendCaseNotice = await noticeRead('Prepare restoration notice', prepareCaseNotice, noticeDeadline);
+        // A banned account can still be on the suspended list, so a lifted
+        // suspension does not make it restored: as a manual Unsuspend does
+        // (restoreAfterManualUnsuspend), send it only on a confirmed "not banned".
+        // And only while it is still unsuspended: another moderator can suspend
+        // it again while the legs above run, and the relay's unsuspend deletes
+        // synchronously, so a fresh read answers for now. A banned or
+        // re-suspended account gets nothing; an unreadable list sends nothing
+        // and reports the message not sent.
+        const [ban, current] = await Promise.all([
+          noticeRead('Ban-list read', () => readPubkeyBan(existing.pubkey, env), noticeDeadline),
+          noticeRead('Suspended-list read', () => readSuspensionEntry(existing.pubkey, env), noticeDeadline),
+        ]);
+        if (ban === true || (current !== 'unknown' && current.suspended)) {
+          noticeOutcome = 'skipped';
+        } else if (ban === 'unknown' || current === 'unknown') {
+          noticeOutcome = 'unchecked';
+          console.error('[age-review] Ban or suspension list unreadable after a clear: no restored message sent');
+        } else {
+          caseNotice = { action: 'ACCOUNT_RESTORED' };
+        }
+      }
+    } else if (deniedCase) {
+      if (skipBanNotices || !banApplied(relay === 'ok', relayError) || priorBan === true) {
+        noticeOutcome = 'skipped';
+      } else if (priorBan === 'unknown') {
+        noticeOutcome = 'unchecked';
+        console.error('[age-review] Ban list unreadable before a denial: no banned message sent');
+      } else {
+        sendCaseNotice = await noticeRead('Prepare ban notice', prepareCaseNotice, noticeDeadline);
+        const current = await noticeRead('Ban-list read', () => readPubkeyBan(existing.pubkey, env), noticeDeadline);
+        if (current === 'unknown') {
+          noticeOutcome = 'unchecked';
+          console.error('[age-review] Ban list unreadable after a denial: no banned message sent');
+        } else if (current) {
+          caseNotice = { action: 'ACCOUNT_BANNED' };
+        } else {
+          noticeOutcome = 'skipped';
+        }
+      }
+    }
+    if (caseNotice && sendCaseNotice === 'unknown') {
+      noticeOutcome = 'unconfirmed';
+    } else if (caseNotice && sendCaseNotice !== 'unknown') {
+      try {
+        const sent = await sendCaseNotice(existing.pubkey, caseNotice);
+        noticeOutcome = sent === 'pending' ? 'pending' : sent ? 'sent' : 'unconfirmed';
+        if (sent === 'pending') console.log(`[age-review] ${caseNotice.action} message still sending; answered without it`);
+        else if (!sent) console.error(`[age-review] ${caseNotice.action} message was not confirmed as sent`);
+      } catch (error) {
+        noticeOutcome = 'unconfirmed';
+        console.error(`[age-review] ${caseNotice.action} message failed:`, error);
+      }
+    }
+    // `notice` as an older client reads it: 'failed' tells the moderator the
+    // person may not know, which holds for every outcome but sent and skipped.
+    if (noticeOutcome !== undefined) {
+      notice = noticeOutcome === 'sent' ? 'ok' : noticeOutcome === 'skipped' ? 'not_attempted' : 'failed';
     }
   }
 
@@ -1194,6 +1332,7 @@ export async function handleUpdateAgeReviewCase(
   }
   const enforcement: AgeReviewEnforcement = {
     relay, relayError, bulk, bulkError, keycast, keycastError, notice, decision,
+    ...(noticeOutcome ? { noticeOutcome } : {}),
     keycastMinorClear, keycastMinorClearError, subjectClear, subjectClearError,
     subjectActivate, subjectActivateError, keycastMinorSet, keycastMinorSetError,
     ...(keycastMinorSetUnclaimed ? { keycastMinorSetUnclaimed: true } : {}),
@@ -3213,6 +3352,9 @@ export async function handleAgeReviewReplyWebhook(
 // Cron: deadline checker + Slack alerts
 // ---------------------------------------------------------------------------
 
+// How many expired under-13 cases one deadline tick closes (checkAgeReviewDeadlines).
+const AUTO_CLOSE_BATCH_LIMIT = 10;
+
 // The note the expiry cron's close writes. One constant, so the close and the
 // re-read after a close that threw (cronCloseOutcome) cannot drift apart.
 const AUTO_CLOSE_NOTE = 'Auto-closed: deadline expired with no response';
@@ -3244,7 +3386,14 @@ async function cronCloseOutcome(
   return 'changed';
 }
 
-export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> {
+export async function checkAgeReviewDeadlines(
+  env: AgeReviewEnv,
+  // Tells an account closed at its deadline that it is banned (age-review-notice.ts).
+  sendCaseNotice?: SendCaseNotice,
+  // The cron's waitUntil. Given one, the banned messages are handed to it and
+  // this returns without waiting for them; without one, it waits for them last.
+  keepAlive?: (pending: Promise<unknown>) => void,
+): Promise<void> {
   if (!env.DB) return;
 
   // Alert on cases approaching deadline (within 2 days), skip if alerted in last 12h.
@@ -3296,6 +3445,7 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
       AND appeal_deadline_at IS NULL
       AND deadline_at IS NOT NULL
       AND datetime(deadline_at) < datetime('now')
+    ORDER BY julianday(deadline_at), id
   `).bind(...ACCOUNT_RESTRICTED_AGE_REVIEW_STATES).all<AgeReviewCase>();
 
   // An open appeal always wins, even if another writer reset clock_paused.
@@ -3304,7 +3454,7 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
   const autoClosing: AgeReviewCase[] = [];
   for (const row of expired.results) {
     if (row.suspected_age_band === 'under_13') {
-      autoClosing.push(row);
+      if (autoClosing.length < AUTO_CLOSE_BATCH_LIMIT) autoClosing.push(row);
       continue;
     }
     try {
@@ -3326,6 +3476,8 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
   // Two passes: every expired case is closed and banned first, and only then
   // auto-deleted (see the second pass for why).
   const closedRows: AgeReviewCase[] = [];
+  // Accounts to tell they were banned, sent after the auto-deletes (below).
+  const bannedToTell: string[] = [];
   // Whether to keep a pending auto-delete line for each case closed below
   // (keepAutoDeletePending). Read once for the tick; if it cannot be read, no
   // line is kept, and the second pass reads the config again for each case.
@@ -3351,6 +3503,11 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     // as closed if the cron's close landed (cronCloseOutcome). Residual: if
     // the re-read fails too and the close had committed, the case is closed
     // but gets no bans or delete from this or any later tick; the log says so.
+    // Whether this tick's own compare-and-swap is known to have closed the case.
+    // A close recovered through cronCloseOutcome may be an overlapping tick's,
+    // which sends its own banned message, so it sends none: a missed message
+    // rather than a second one.
+    let ownClose = true;
     try {
       const closeResult = await env.DB.prepare(`
         UPDATE age_review_cases
@@ -3378,6 +3535,7 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
         continue;
       }
       console.log('[age-review] Close threw but had committed; continuing as closed');
+      ownClose = false;
     }
     console.log('[age-review] Auto-closed expired case');
     // Before the bans: from here on the case is closed, and only the second
@@ -3425,6 +3583,15 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
       }
     }
 
+    // banpubkey answers ok for an account already on the ban list, such as one
+    // Reports banned (and messaged) while the case was open, so as on a
+    // moderator's deny, only a ban list read before it tells a new ban.
+    const priorBan = sendCaseNotice && ownClose
+      ? await noticeRead('Ban-list read', () => readPubkeyBan(row.pubkey, env))
+      : null;
+    if (priorBan === true) console.log('[age-review] Expired case was already banned; no banned message');
+    else if (priorBan === 'unknown') console.error('[age-review] Ban list unreadable before an expired case\'s ban; no banned message');
+
     // purge the user's events at the relay (one-way) -- the case is closed
     // by deadline, matching the deny outcome. Best-effort; logged on failure.
     // Runs even when a newer approval kept the subject active: as on inline
@@ -3436,6 +3603,7 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
       } else {
         console.error(`[age-review] Relay banpubkey failed for expired case: ${relayBan.error}`);
       }
+      if (priorBan === false && banApplied(relayBan.success, relayBan.error)) bannedToTell.push(row.pubkey);
     } catch (error) {
       console.error('[age-review] Relay banpubkey failed for expired case:', error);
     }
@@ -3489,6 +3657,17 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
       console.error('[age-review] Auto-delete failed for expired case:', error);
     }
   }
+
+  // The person was told the account would be closed at its deadline; tell them
+  // it was. Started after every case's bans and auto-delete, so a message that
+  // hangs holds up none of them: a closed case is never picked up again by a
+  // later tick. Not awaited here: the retry passes below, and with a keepAlive
+  // the cron's later jobs (the timed-suspension lifts among them), run alongside
+  // it. Never rejects: a failed message never stops the tick.
+  const delivery = sendCaseNotice
+    ? deliverDeadlineBanNotices(env, sendCaseNotice, bannedToTell)
+    : Promise.resolve();
+  keepAlive?.(delivery);
 
   // A terminal denial is itself the durable retry source if the subject update
   // failed before it could create a projection job.
@@ -3569,6 +3748,8 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
     }
   }
 
+  if (!keepAlive) await delivery;
+
   if (closedRows.length > 0 && env.SLACK_WEBHOOK_URL) {
     await sendSlackAlert(env.SLACK_WEBHOOK_URL, 'expired', closedRows);
   }
@@ -3602,6 +3783,34 @@ export async function checkAgeReviewDeadlines(env: AgeReviewEnv): Promise<void> 
       last_alerted_at = CASE WHEN ? THEN datetime('now') ELSE last_alerted_at END
       WHERE id = ? AND alert_claimed_at = ? AND appeal_deadline_at IS ?`)
       .bind(sent ? 1 : 0, row.id, row.alert_claimed_at, row.appeal_deadline_at).run();
+  }
+
+}
+
+// Sends ACCOUNT_BANNED to each account the deadline job closed and newly
+// banned, one at a time. A moderator can unban a closed case's account before
+// its message goes, so each is sent only while the ban list still shows the
+// account banned; an unreadable list sends nothing. Each read is bounded
+// (noticeRead) and the live sender gives up after TICK_NOTICE_TIMEOUT_MS, so
+// the whole run is bounded by the batch (AUTO_CLOSE_BATCH_LIMIT). Never rejects.
+async function deliverDeadlineBanNotices(env: AgeReviewEnv, send: SendCaseNotice, pubkeys: string[]): Promise<void> {
+  for (const pubkey of pubkeys) {
+    try {
+      const banned = await noticeRead('Ban-list read', () => readPubkeyBan(pubkey, env));
+      if (banned === 'unknown') {
+        console.error('[age-review] Ban list unreadable before an expired case\'s banned message; not sent');
+        continue;
+      }
+      if (!banned) {
+        console.log('[age-review] Expired case\'s account no longer banned; no banned message');
+        continue;
+      }
+      if (!await send(pubkey, { action: 'ACCOUNT_BANNED' })) {
+        console.error('[age-review] Banned message for expired case was not confirmed as sent');
+      }
+    } catch (error) {
+      console.error('[age-review] Banned message for expired case failed:', error);
+    }
   }
 }
 

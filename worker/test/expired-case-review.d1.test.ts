@@ -1,7 +1,7 @@
 // ABOUTME: An expired restricted age-review case goes to a moderator instead of
 // ABOUTME: being closed (2026-12-16); only an under-13 case still closes itself.
 import { Miniflare } from 'miniflare';
-import worker from '../src/index';
+import worker, { CASE_NOTICE_ANSWER_WITHIN_MS } from '../src/index';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgeReviewCase, ModerationStatusResponse } from '../../shared/age-review';
 import { ensureSchema } from '../src/db';
@@ -62,6 +62,24 @@ async function insert(id: string, band: string, opts: { pubkey?: string; paused?
 const row = (id: string) => DB.prepare('SELECT * FROM age_review_cases WHERE id = ?').bind(id).first<AgeReviewCase>();
 const patch = (id: string, body: Record<string, unknown>) => handleUpdateAgeReviewCase(
   new Request('https://api.test/case', { method: 'PATCH', body: JSON.stringify(body) }), id, env, {}, 'f'.repeat(64));
+
+it('closes the oldest deadlines first across states despite new arrivals', async () => {
+  for (let i = 0; i < 11; i++) {
+    await insert(i.toString(16), 'under_13');
+  }
+  await insert('bb', 'under_13', { state: 'restricted_pending_support_email' });
+  await DB.prepare("UPDATE age_review_cases SET deadline_at = '2021-01-01' WHERE id = 'bb'").run();
+  await checkAgeReviewDeadlines(env);
+  expect((await row('9'))?.state).toBe('denied_closed');
+  expect((await row('a'))?.state).toBe('restricted_pending_user_response');
+  for (let i = 0; i < 10; i++) {
+    await insert('cc' + i, 'under_13', { state: 'restricted_pending_support_email' });
+  }
+  await DB.prepare("UPDATE age_review_cases SET deadline_at = '2022-01-01' WHERE id LIKE 'cc%'").run();
+  await checkAgeReviewDeadlines(env);
+  expect((await row('a'))?.state).toBe('denied_closed');
+  expect((await row('bb'))?.state).toBe('denied_closed');
+});
 
 describe('an expired restricted 13-15 or claimed 16+ case', () => {
   it.each(['age_13_15', 'age_16_plus_claimed'])('%s: goes to a moderator with no ban, no deletion and no protection change', async (band) => {
@@ -283,6 +301,35 @@ describe('age review agent', () => {
     expect((Date.parse(undone!.deadline_at!) - Date.now()) / 864e5).toBeCloseTo(4, 3);
     expect(await history()).toMatchObject([{ kind: 'appealed' }, { kind: 'undo', actor: 'f'.repeat(64) }]);
     expect(banUser).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('settles a slow corrected deadline notice on undo (note confirmed: %s)', async confirmed => {
+    await insert('a', 'under_13');
+    await DB.prepare("UPDATE age_review_cases SET deadline_at = datetime('now', '+4 days')").run();
+    expect((await mark()).status).toBe(200);
+    const kept: Promise<unknown>[] = [];
+    const notify = vi.fn(async () => {
+      await vi.advanceTimersByTimeAsync(CASE_NOTICE_ANSWER_WITHIN_MS + 100);
+      return Response.json({ success: true, dm_sent: true, suspension_message: confirmed });
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const response = await worker.fetch(new Request('https://worker.test/api/age-review/cases/a', {
+        method: 'PATCH', headers: adminHeaders, body: JSON.stringify({ undo_appeal: true, expected_version: 3 }),
+      }), partialEnv<Parameters<typeof worker.fetch>[1]>({
+        DB, ADMIN_API_KEY: 'test-admin-key', SERVICE_API_TOKEN: 'test-token',
+        MODERATION_ADMIN_URL: 'https://moderation.example.test', MODERATION_API: { fetch: notify } as unknown as Fetcher,
+      }), { waitUntil: (task: Promise<unknown>) => kept.push(task) } as unknown as ExecutionContext);
+      await Promise.all(kept);
+      expect(notify).toHaveBeenCalledOnce();
+      const resumed = (await row('a'))!;
+      expect(resumed.pending_notice_deadline).toBe(confirmed ? null : resumed.deadline_at);
+      expect(await response.json()).toMatchObject({
+        enforcement: { noticeOutcome: confirmed ? 'sent' : 'unconfirmed' },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('leaves a separate pause intact, and a human decision ends the appeal', async () => {

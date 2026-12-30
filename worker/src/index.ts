@@ -113,14 +113,14 @@ import {
 } from './timed-suspensions';
 import { maybeRunReportCleanup } from './report-cleanup';
 import { liveCleanupIo } from './report-cleanup-io';
-import { awaitBestEffortWrite, liveSuspensionIo, MESSAGE_LOG_WRITE_TIMEOUT_MS, tickSuspensionIo } from './timed-suspensions-io';
+import { awaitBestEffortWrite, liveSuspensionIo, MESSAGE_LOG_WRITE_TIMEOUT_MS, TICK_NOTICE_TIMEOUT_MS, tickSuspensionIo, withTimeLimit } from './timed-suspensions-io';
 import {
   checkSuspensionDuration, DURATION_ERROR, isUnbanSuspensionChoice, SUSPENSION_ACTIONS, suspensionEndsAt,
   type SuspensionDuration, type UnbanSuspensionChoice, type UnbanSuspensionState,
 } from '../../shared/suspension';
 import { checkSuspensionMessage, describeSuspensionMessage, type SuspensionMessage } from '../../shared/suspension-message';
 import { suspendNotice, type SuspensionNotice } from './suspend-notice';
-import type { SendRestrictionNotice } from './age-review-notice';
+import type { CaseNotice, SendCaseNotice, SendRestrictionNotice } from './age-review-notice';
 import { handleSuspensionMessagePreview, previewUnavailable } from './suspension-preview';
 
 const COORDINATED_AUTO_HIDE_ACTIONS = new Set<string>(AUTO_HIDE_STATE_ACTIONS);
@@ -523,18 +523,79 @@ export async function notifyAndRecord(
     // message whose point is the note, a plain suspension notice is not the message.
     requireNote?: boolean;
     preparedHeaders?: Record<string, string> | null;
+    // Stop waiting for the send after this long: recorded as unconfirmed (it may still have gone
+    // out), and its TimeoutError rethrown. The response budget is independent.
+    timeoutMs?: number;
   },
 ): Promise<boolean> {
   const startedAt = new Date().toISOString();
-  const r = await attemptAccountNotice(env, pubkey, action, reason, {
-    end: o.end, suspension: o.suspension, preparedHeaders: o.preparedHeaders,
-  });
+  const attempt = (signal?: AbortSignal) =>
+    attemptAccountNotice(env, pubkey, action, reason, { end: o.end, suspension: o.suspension, preparedHeaders: o.preparedHeaders, signal });
+  const r = o.timeoutMs === undefined
+    ? await attempt()
+    : await withTimeLimit(`${action} message`, o.timeoutMs, attempt)
+      .catch((error: unknown) => ({ state: 'unconfirmed' as const, action, error }));
   await awaitBestEffortWrite('[notifyAndRecord] message log write', MESSAGE_LOG_WRITE_TIMEOUT_MS,
     () => recordAccountNotice(env.DB, {
-      pubkey, kind: r.action as AccountNoticeAction, source: o.source, state: r.state, startedAt,
+      pubkey, kind: r.action as AccountNoticeAction, source: o.source,
+      state: o.requireNote && r.state === 'sent' && !('noteConfirmed' in r && r.noteConfirmed) ? 'unconfirmed' : r.state,
+      startedAt,
     }), o.keepAlive);
   if ('error' in r) throw r.error;
   return r.state === 'sent' && (!o.requireNote || r.noteConfirmed === true);
+}
+
+const CASE_NOTICE_REASONS: Record<CaseNotice['action'], string> = {
+  ACCOUNT_SUSPENDED: 'Account restricted for age review',
+  ACCOUNT_RESTORED: 'Age review cleared',
+  ACCOUNT_BANNED: 'Age review denied',
+};
+
+// How long a moderator's case update waits for its message before answering without it. The
+// browser gives the whole request 30s (API_TIMEOUT_MS in src/lib/adminApi.ts), the enforcement legs
+// before the message use much of that, and a decision whose response is lost cannot be retried (the
+// case is closed), so the message gets a short budget of its own.
+export const CASE_NOTICE_ANSWER_WITHIN_MS = 5_000;
+
+/**
+ * Sends an age-review case's message through moderation-service and records it in the account's
+ * message log. The restriction counts as sent only with its note confirmed (requireNote).
+ * `source`: 'moderator' for a moderator's case decision, 'timer' for the deadline close.
+ * `limits.timeoutMs`: give up on the send after this long (notifyAndRecord); the deadline close's.
+ * `limits.answerWithinMs`: answer 'pending' after this long and leave the send to finish, kept
+ * alive by `keepAlive`, which records it in the message log as it ends; a moderator's.
+ */
+export function caseNoticeSender(
+  env: Env,
+  source: AccountNoticeSource,
+  keepAlive: (pending: Promise<unknown>) => void,
+  limits: {
+    timeoutMs?: number;
+    answerWithinMs?: number;
+    deadline?: number;
+    preparedHeaders?: Record<string, string> | null;
+  } = {},
+): SendCaseNotice {
+  return async (pk, notice) => {
+    const sending = notifyAndRecord(env, pk, notice.action, CASE_NOTICE_REASONS[notice.action], {
+      source, keepAlive, timeoutMs: limits.timeoutMs ?? TICK_NOTICE_TIMEOUT_MS, preparedHeaders: limits.preparedHeaders,
+      ...(notice.action === 'ACCOUNT_SUSPENDED' && { suspension: notice.suspension, requireNote: true }),
+    });
+    if (limits.answerWithinMs === undefined) return sending;
+    let timer!: ReturnType<typeof setTimeout>;
+    const remaining = Math.max(0, Math.min(limits.answerWithinMs, (limits.deadline ?? Infinity) - Date.now()));
+    const late = new Promise<'pending'>((resolve) => { timer = setTimeout(() => resolve('pending'), remaining); });
+    try {
+      const first = await Promise.race([sending, late]);
+      if (first === 'pending') {
+        keepAlive(sending.catch((error: unknown) =>
+          console.error(`[caseNoticeSender] ${notice.action} message failed after the response:`, errorNameOnly(error))));
+      }
+      return first;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 }
 
 /**
@@ -882,6 +943,8 @@ function withoutUiPathPrefix(request: Request, env: Env): Request {
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    // Reserve five seconds of the client's 30-second budget for the response.
+    const noticeDeadline = Date.now() + 25_000;
     request = withoutUiPathPrefix(request, env);
     // When this request arrived, for work that must answer the moderator before
     // the admin UI gives up on it (the Zendesk sync's deadline).
@@ -1571,15 +1634,24 @@ export default {
         // legs. Keep those legs alive if the moderator disconnects mid-request.
         // Entering a restricted state sends the person the restriction message, recorded in
         // the account's message log like a moderator's suspend notice.
-        const prepareRestrictionNotice = async (): Promise<SendRestrictionNotice> => {
+        const prepareSender = async (waitForConfirmation = false) => {
+          const preparedHeaders = await buildModerationServiceHeaders(env).catch(() => null);
+          return caseNoticeSender(env, 'moderator', pending => ctx.waitUntil(pending),
+            // Undo must settle its corrected deadline marker. It still has the
+            // send timeout and the bounded history write, even on disconnect.
+            { answerWithinMs: waitForConfirmation ? undefined : CASE_NOTICE_ANSWER_WITHIN_MS,
+              deadline: noticeDeadline, preparedHeaders });
+        };
+        const prepareRestrictionNotice = async ({ waitForConfirmation = false } = {}): Promise<SendRestrictionNotice> => {
           // Resolve the binding before the final case read. A mark or undo
           // while it loads can change the message or supersede it entirely.
-          const preparedHeaders = await buildModerationServiceHeaders(env).catch(() => null);
-          return (pk, suspension) => notifyAndRecord(env, pk, 'ACCOUNT_SUSPENDED', 'Account restricted for age review',
-            { suspension, preparedHeaders, source: 'moderator', requireNote: true, keepAlive: pending => ctx.waitUntil(pending) });
+          const send = await prepareSender(waitForConfirmation);
+          return (pk, suspension) => send(pk, { action: 'ACCOUNT_SUSPENDED', suspension });
         };
         return await surviveDisconnect(
-          handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator, prepareRestrictionNotice), ctx);
+          // Ban notices stay off until age-specific wording and a shared claim with Reports exist.
+          handleUpdateAgeReviewCase(request, caseId, env, corsHeaders, moderator, prepareRestrictionNotice,
+            () => prepareSender(), { noticeDeadline, skipBanNotices: true }), ctx);
       }
       if (path === '/api/age-review/create-minor-account' && request.method === 'POST') {
         if (env.DB) await ensureSchemaOnce(env.DB);
@@ -1638,6 +1710,7 @@ export default {
       // close expired under-13 cases
       try {
         await ensureSchemaOnce(env.DB);
+        // Do not send a generic ban message for an age deadline.
         await checkAgeReviewDeadlines(env);
       } catch (error) {
         console.error('[scheduled] Age review deadline check failed:', error);

@@ -269,8 +269,8 @@ describe('notifyAndRecord', () => {
       quiet();
       const { env, binds } = withDb(vi.fn().mockResolvedValue(json({ dm_sent: true })));
       expect(await notifyAndRecord(env, PK, 'ACCOUNT_SUSPENDED', 'r', { source: 'moderator', suspension: note, requireNote: true })).toBe(false);
-      // The account history still records the message that was sent.
-      expect(binds[0][4]).toBe('sent');
+      // The account history must not imply the required instructions arrived.
+      expect(binds[0][4]).toBe('unconfirmed');
     });
 
     it('returns false when a 400 made it resend the plain notice without the note', async () => {
