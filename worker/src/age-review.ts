@@ -139,6 +139,10 @@ interface ZendeskClientConfig {
 // Admin API handlers (behind verifyAdminAccess)
 // ---------------------------------------------------------------------------
 
+const AGE_CHECK_CONTACTED_SQL = `state = 'open_reported' AND created_via IN ('report','private_report')
+  AND age_check_status = 'sent' AND closed_at IS NULL AND redacted_at IS NULL`;
+const AGE_CHECK_FOLLOWUP_SQL = `(${AGE_CHECK_CONTACTED_SQL} AND age_check_ticket_id IS NULL AND age_check_at <= datetime('now','-48 hours')) IS TRUE AS age_check_followup`;
+
 export async function handleGetAgeReviewCases(
   request: Request,
   env: AgeReviewEnv,
@@ -173,9 +177,15 @@ export async function handleGetAgeReviewCases(
   const due = 'datetime(COALESCE(appeal_deadline_at, CASE WHEN clock_paused = 0 THEN deadline_at END))';
   // Keep urgent cases first. Within each group show appeals before
   // ordinary cases so the generic Buzz link works even at the list cap.
-  const result = await env.DB.prepare(`SELECT * FROM age_review_cases${where}
+  // Classify before the cap, without changing any enforcement deadlines.
+  const result = await env.DB.prepare(`SELECT *,
+    ${AGE_CHECK_FOLLOWUP_SQL}
+    FROM age_review_cases${where}
     ORDER BY (${due} <= datetime('now', '+2 days')) IS TRUE DESC,
-      appeal_deadline_at IS NOT NULL DESC, ${due} IS NULL, ${due} ASC LIMIT 500`).bind(...binds).all<AgeReviewCase>();
+      appeal_deadline_at IS NOT NULL DESC,
+      CASE WHEN (${due} <= datetime('now', '+2 days')) IS TRUE THEN ${due} END ASC,
+      (${AGE_CHECK_CONTACTED_SQL} AND age_check_ticket_id IS NOT NULL) DESC,
+      age_check_followup DESC, ${due} IS NULL, ${due} ASC, id ASC LIMIT 500`).bind(...binds).all<AgeReviewCase>();
   const counts = stateFilter === 'active' && result.results.length === 500
     ? await env.DB.prepare(`SELECT COUNT(*) AS total,
         COUNT(CASE WHEN ${due} <= datetime('now', '+2 days') THEN 1 END) AS urgent
@@ -396,7 +406,7 @@ export async function handleSearchAgeReviewCases(
   const terminal = TERMINAL_STATES.map(() => '?').join(',');
   const db = env.DB;
   const select = (whereSql: string, whereBinds: string[]) => db.prepare(
-    `SELECT * FROM age_review_cases WHERE ${whereSql}
+    `SELECT *, ${AGE_CHECK_FOLLOWUP_SQL} FROM age_review_cases WHERE ${whereSql}
      ORDER BY (state IN (${terminal})) ASC, created_at DESC, id ASC
      LIMIT ${AGE_REVIEW_SEARCH_LIMIT + 1}`,
   ).bind(...whereBinds, ...TERMINAL_STATES).all<AgeReviewCase>();
@@ -3053,6 +3063,51 @@ async function upgradeParentContactName(
   } catch (error) {
     console.error('[age-review] Failed to rename parent contact:', error);
   }
+}
+
+// A Support lead only. Keep it outside zendesk_ticket_id, whose consumers
+// can send private case updates and advance the parent response workflow.
+export async function matchAgeCheckTicket(db: D1Database, env: AgeReviewEnv, id: number): Promise<void> {
+  const config = await getZendeskClientConfig(env);
+  if (!config) throw new Error('Support unavailable');
+  const signal = AbortSignal.timeout(8000);
+  const read = async (path: string) => {
+    const response = await fetch(`${config.baseUrl}/${path}`, {
+      headers: { Authorization: `Basic ${config.auth}` }, redirect: 'manual', signal,
+    });
+    if (!response.ok) throw new Error('Support lookup failed');
+    return response.json() as Promise<Record<string, Record<string, unknown>>>;
+  };
+
+  const { ticket } = await read(`tickets/${id}`);
+  if (!ticket || ticket.id !== id || ticket.is_public !== true ||
+      !Array.isArray(ticket.tags) || !ticket.tags.includes('age_check_response') ||
+      typeof ticket.requester_id !== 'number' || !Number.isSafeInteger(ticket.requester_id) ||
+      ticket.requester_id <= 0 || ticket.requester_id !== ticket.submitter_id ||
+      typeof ticket.created_at !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(ticket.created_at)) return;
+  const created = Date.parse(ticket.created_at);
+  if (!Number.isFinite(created) || created > Date.now() ||
+      new Date(created).toISOString() !== ticket.created_at.replace('Z', '.000Z')) return;
+
+  const { user } = await read(`users/${ticket.requester_id}`);
+  if (!user || user.id !== ticket.requester_id || user.role !== 'end-user' ||
+      typeof user.external_id !== 'string' || !/^npub1[a-z0-9]{58}$/.test(user.external_id)) return;
+  let key: string;
+  try {
+    const decoded = nip19.decode(user.external_id);
+    if (decoded.type !== 'npub' || nip19.npubEncode(decoded.data) !== user.external_id) return;
+    key = decoded.data;
+  } catch { return; }
+
+  // Recheck in the write after both reads. A replay cannot replace the
+  // first candidate or invalidate a moderator's version a second time.
+  await db.prepare(`UPDATE age_review_cases SET age_check_ticket_id = ?, version = version + 1
+    WHERE pubkey = ? AND state = 'open_reported' AND created_via IN ('report','private_report')
+      AND closed_at IS NULL AND redacted_at IS NULL AND age_check_status = 'sent'
+      AND age_check_at < datetime(?) AND age_check_ticket_id IS NULL AND zendesk_ticket_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM age_review_cases WHERE zendesk_ticket_id = ? OR age_check_ticket_id = ?)
+      AND (SELECT count(*) FROM age_review_cases WHERE pubkey = ? AND closed_at IS NULL) = 1`)
+    .bind(id, key, ticket.created_at, id, id, key).run();
 }
 
 export async function handleAgeReviewReplyWebhook(

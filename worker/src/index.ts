@@ -54,6 +54,7 @@ import {
   handleGetModerationStatus,
   handleParentContact,
   handleAgeReviewReplyWebhook,
+  matchAgeCheckTicket,
   checkAgeReviewDeadlines,
   sendDbUnavailableAlert,
   getAgeReviewConfig,
@@ -170,6 +171,7 @@ interface Env extends AppealQueueEnv, KeycastEnv, ConsentVideoEnv, PrivateReport
   ZENDESK_JWT_SECRET?: string;
   ZENDESK_PREAUTH_SECRET?: string;
   ZENDESK_PARSE_REPORT_SECRET?: string;
+  ZENDESK_AGE_CHECK_WEBHOOK_SECRET?: string | SecretStoreSecret;
   ZENDESK_AGE_REVIEW_WEBHOOK_SECRET?: string | SecretStoreSecret;  // For /api/zendesk/age-review-reply
   ZENDESK_API_TOKEN?: string | SecretStoreSecret;
   ZENDESK_EMAIL?: string | SecretStoreSecret;
@@ -4998,6 +5000,30 @@ async function handleZendeskRoutes(
   corsHeaders: Record<string, string>
 ): Promise<Response> {
   const subPath = path.replace('/api/zendesk', '');
+
+  // Dedicated opt-in trigger for first-contact tickets. Never return case data.
+  if (subPath === '/age-check-reply' && request.method === 'POST') {
+    const body = await request.text();
+    const secret = await resolveSecret(env.ZENDESK_AGE_CHECK_WEBHOOK_SECRET);
+    if (!secret || !await verifyZendeskWebhook(request, body, secret)) {
+      return jsonResponse({ success: false }, 401, corsHeaders);
+    }
+    let raw: unknown;
+    try { raw = JSON.parse(body)?.ticket_id; } catch { /* handled below */ }
+    const id = typeof raw === 'string' && /^[1-9][0-9]*$/.test(raw) ? Number(raw) : raw;
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) {
+      return jsonResponse({ success: false }, 400, corsHeaders);
+    }
+    try {
+      if (!env.DB) throw new Error('Database unavailable');
+      await ensureSchemaOnce(env.DB);
+      await matchAgeCheckTicket(env.DB, env, id);
+      return jsonResponse({ success: true }, 200, corsHeaders);
+    } catch {
+      console.error('[age-check-reply] Support ticket match failed');
+      return jsonResponse({ success: false }, 503, corsHeaders);
+    }
+  }
 
   // Age review: parent replied to Zendesk ticket
   if (subPath === '/age-review-reply' && request.method === 'POST') {

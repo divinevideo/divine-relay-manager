@@ -616,6 +616,11 @@ export function AgeReview() {
                             {CONTACT_LABELS[c.age_check_status]}
                           </Badge>
                         )}
+                        {c.state === 'open_reported' && c.age_check_status === 'sent' && (
+                          c.age_check_ticket_id
+                            ? <Badge>Check Support #{c.age_check_ticket_id}</Badge>
+                            : c.age_check_followup === 1 && <Badge>Check Support · 48h without a match</Badge>
+                        )}
                         {needsDeadlineNotice(c) && <Badge variant="destructive">Check notice</Badge>}
                         {c.appeal_deadline_at ? (
                           <Badge className="text-[10px] h-4 px-1">Appealed</Badge>

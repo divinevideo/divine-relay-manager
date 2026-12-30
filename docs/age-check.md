@@ -26,3 +26,15 @@ FROM age_review_cases
 WHERE created_via IN ('report', 'private_report') AND state = 'open_reported'
 GROUP BY 1;
 ```
+
+## Support follow-up
+
+In Age review, **Check Support #123** points to a possible reply. Verify the requester and read the ticket in Support before acting. **Check Support · 48h without a match** means there is no matching ticket on file after 48 hours. Check email and other channels too. Either badge moves a case ahead of routine work in the list, after urgent cases and appeals. Search keeps its existing order. The 48 hours is a queue preference only. Nothing sends another message or changes an account, deadline or moderation decision.
+
+### Optional ticket matching
+
+1. Apply migration 0032 after 0031 or use the Worker's schema bootstrap. Do not apply the same column twice. Leave the new Worker secret `ZENDESK_AGE_CHECK_WEBHOOK_SECRET` unset to disable matching. The 48-hour cue works without a webhook.
+2. In staging, configure a separate webhook for new Support tickets classified as responses to the age question. Use the dedicated `age_check_response` tag and exclude parent, consent and general abuse tickets. On creation or when Support adds the tag, send a POST to `/api/zendesk/age-check-reply` with `{"ticket_id":"{{ticket.id}}"}`. Set the webhook's `X-Webhook-Key` to the new environment-specific secret. Keep the parent webhook and its secret separate. Send no comment, email address or age in the webhook.
+3. Use a synthetic sent case and a later test ticket. Verify that one badge appears, duplicate delivery leaves the version unchanged, and an unrelated requester produces no match. Verify that the account, parent ticket, state and deadlines stay unchanged. Check the Support trigger and the dashboard before production rollout. Disable the trigger and remove its secret to stop new matching.
+
+The Worker reads the [ticket](https://developer.zendesk.com/api-reference/ticketing/tickets/tickets/) and [requester](https://developer.zendesk.com/api-reference/ticketing/users/users/) using the existing Support credentials. A candidate needs a public comment, a ticket opened by the end user after the recorded outreach attempt, and an exact requester external ID matching the account's npub on one open reported case with confirmed dispatch. The mapping is a lead only. Replies on older threads, missing identities and ambiguous matches need manual review. Only the first matching ticket number is saved. Case redaction removes it. A match increments the case version so a stale moderator action can be caught. A successful webhook response does not reveal whether an account has a case. Retry a 503 after checking the integration.

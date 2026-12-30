@@ -215,7 +215,7 @@ export async function runRetentionDisposal(env: RetentionEnv): Promise<Retention
         parent_contact_email = NULL, claim_link_url = NULL, claim_link_expires_at = NULL,
         account_name = NULL, account_nip05 = NULL, account_vine_username = NULL,
         identity_captured_at = NULL, resolution_note = NULL, reporter_pubkey = NULL,
-        moderator_pubkey = NULL, redacted_at = datetime('now')
+        age_check_ticket_id = NULL, moderator_pubkey = NULL, redacted_at = datetime('now')
       WHERE id IN (SELECT id FROM age_review_cases
         WHERE closed_at IS NOT NULL AND redacted_at IS NULL
           AND datetime(closed_at) <= datetime('now', '-${RETENTION_DAYS.ageReviewDetail} days')

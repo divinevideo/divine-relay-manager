@@ -202,6 +202,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     `alert_claimed_at TEXT`,
     `age_check_status TEXT`,
     `age_check_at TEXT`,
+    `age_check_ticket_id INTEGER`,
     `clear_resolution TEXT CHECK (clear_resolution IN ('approved_minor', 'not_minor'))`,
   ]) {
     try {
@@ -214,6 +215,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
   }
   await db.prepare('CREATE INDEX IF NOT EXISTS idx_age_check_queue ON age_review_cases(age_check_status, created_at, id)').run();
   await db.prepare('CREATE INDEX IF NOT EXISTS idx_age_check_at ON age_review_cases(age_check_at)').run();
+  await db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_age_check_ticket ON age_review_cases(age_check_ticket_id)').run();
   // Appeal history follows case redaction, holds and deletion (0030).
   await db.prepare(`CREATE TABLE IF NOT EXISTS age_review_activity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
