@@ -26,6 +26,7 @@ interface PrivateReport {
   reporterPubkey: string;
   reportType: string;
   reportedAt: string;
+  sourceTime: boolean;
   hasExcerpt: boolean;
   giftWrapId: string;
 }
@@ -102,6 +103,8 @@ function parseReport(raw: unknown): { report: PrivateReport } | { error: string 
       reporterPubkey: (reporterPubkey as string).toLowerCase(),
       reportType,
       reportedAt: new Date(reportedAt).toISOString(),
+      // Older producers may substitute receipt time even for a historical report.
+      sourceTime: body.sourceTime === true,
       hasExcerpt,
       giftWrapId: (giftWrapId as string).toLowerCase(),
     },
@@ -167,7 +170,7 @@ async function openAgeReview(db: D1Database, env: PrivateReportEnv, report: Priv
       { kind: 'private_report', reportId: report.reportId, reporterPubkey: report.reporterPubkey },
       (decision) => logDecision(db, decision),
       '[private-reports]',
-      { reportedAtMs: Date.parse(report.reportedAt) },
+      { reportedAtMs: report.sourceTime ? Date.parse(report.reportedAt) : undefined },
     );
     // An approved minor's case opens already cleared; it is still a new case.
     if (result.outcome !== 'exists') return { ok: true, outcome: 'age_review_opened', caseId: result.caseId };

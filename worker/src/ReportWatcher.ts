@@ -48,7 +48,7 @@ import {
   type AutoHideTier,
 } from '../../shared/autohide';
 import { getReportedList } from '../../shared/list-report';
-import { ageReviewCategory } from '../../shared/report-classification';
+import { ageReviewCategory, classifyReport, CSAM_CATEGORIES } from '../../shared/report-classification';
 import { AUTOMATED_MODERATOR } from '../../shared/automated-decision';
 import { isLowerHex64 } from './hex';
 import { canonicalHex64 } from '../../shared/hex-id';
@@ -66,6 +66,7 @@ const UNRESOLVED_HUMAN_HIDE_VISIBILITY = 'hide-unresolved';
  */
 export interface ReportWatcherEnv extends Nip86Env, KeycastEnv, SexualQuarantineEnv {
   DB?: D1Database;
+  AGE_CHECK_FROM?: string;
   AUTO_HIDE_ENABLED?: string;
   TRUSTED_CLIENTS?: string;
   SLACK_WEBHOOK_URL?: string;
@@ -1550,7 +1551,7 @@ export class ReportWatcher implements DurableObject {
         .bind(event.id, targetEventId, AUTO_HIDE_ACTION.hidden, AUTO_HIDE_ACTION.failed, AUTO_HIDE_ACTION.unresolved,
           AUTO_HIDE_ACTION.restoreFailed, AUTO_HIDE_ACTION.reversed).first();
       const ageReviewDeferred = await this.runReportSideEffects(
-        event, category, recordedHideOutcome ? null : targetEventId, targetPubkeyTag, opts.retry === true);
+        event, category, recordedHideOutcome ? null : targetEventId, targetPubkeyTag, opts.retry === true, recorded);
       // Another report was opening this account's case and may not finish (a
       // retry's Keycast lookup can time out). Leave this one unstamped, and
       // claimed as a retry so the retry runs it again rather than skipping it.
@@ -1598,6 +1599,7 @@ export class ReportWatcher implements DurableObject {
     targetEventId: string | null,
     targetPubkeyTag: string[] | undefined,
     retry = false,
+    verifiedAndRecorded = false,
   ): Promise<boolean> {
     // Process auto-hide if enabled and category qualifies
     if (targetEventId) {
@@ -1622,7 +1624,13 @@ export class ReportWatcher implements DurableObject {
     if (isUnderageReport && reportedPubkey) {
       this.pendingAgeReviewPubkeys.add(reportedPubkey);
       try {
-        await this.createAgeReviewCase(event, reportedPubkey, retry);
+        // Preserve the manual case even for an unverified arrival or a mixed
+        // signal. Only a verified, unambiguous account report can prompt contact.
+        const direct = verifiedAndRecorded && event.kind === 1984
+          && event.tags.filter(t => t[0] === 'p').length === 1
+          && !event.tags.some(t => t[0] === 'e' || t[0] === 'a')
+          && !CSAM_CATEGORIES.includes(category) && !classifyReport(event).csamSignal;
+        await this.createAgeReviewCase(event, reportedPubkey, retry, direct);
       } catch (error) {
         // A retry whose Keycast lookup timed out stays unprocessed for its next try.
         if (error instanceof KeycastLookupTimeoutError) throw error;
@@ -2402,7 +2410,7 @@ export class ReportWatcher implements DurableObject {
     return `event-visibility:${eventId}`;
   }
 
-  private async createAgeReviewCase(event: ReportEvent, reportedPubkey: string, retry = false): Promise<void> {
+  private async createAgeReviewCase(event: ReportEvent, reportedPubkey: string, retry = false, direct = false): Promise<void> {
     // Every case lookup is by lowercase pubkey (#313). handleReportEvent
     // lowercases the tag; this holds any other caller to the same form.
     if (!isLowerHex64(reportedPubkey)) {
@@ -2432,7 +2440,7 @@ export class ReportWatcher implements DurableObject {
       { kind: 'report', reportEventId: event.id, reporterPubkey: event.pubkey },
       (decision) => this.logDecision(decision),
       '[ReportWatcher]',
-      { reportedAtMs: event.created_at * 1000, keycastTimeoutMs: retry ? REPORT_RETRY_KEYCAST_TIMEOUT_MS : undefined },
+      { reportedAtMs: direct ? event.created_at * 1000 : undefined, keycastTimeoutMs: retry ? REPORT_RETRY_KEYCAST_TIMEOUT_MS : undefined },
     );
   }
 

@@ -3673,6 +3673,22 @@ describe('ReportWatcher', () => {
       await (w as unknown as { handleReportEvent(e: ReportEvent): Promise<void> }).handleReportEvent(event);
     }
 
+    it.each(['direct', 'unverified', 'mixed', 'post'])('limits automatic age contact to verified account reports (%s)', async mode => {
+      const { db, runSql } = arrivalDb();
+      const w = new ReportWatcher(createMockState(), createMockEnv({ DB: db, AGE_CHECK_FROM: '2026-01-01T00:00:00Z' }));
+      const tags = [['p', TARGET_PK], ['report', 'NS-underageUser']];
+      if (mode === 'mixed') tags.push(['l', 'NS-csam', 'social.nos.ontology']);
+      if (mode === 'post') tags.push(['e', 'ab'.repeat(32)]);
+      const event = JSON.parse(JSON.stringify(finalizeEvent(
+        { kind: 1984, created_at: Math.floor(Date.now() / 1000), content: '', tags }, generateSecretKey(),
+      )));
+      if (mode === 'unverified') event.sig = '0'.repeat(128);
+      await feed(w, event);
+      const insert = runSql.find(sql => sql.includes('INSERT INTO age_review_cases'));
+      expect(insert).toBeDefined();
+      expect(insert?.includes("'queued'")).toBe(mode === 'direct');
+    });
+
     it('records a verified report once, with its id and a seconds timestamp', async () => {
       const { db, arrivalBinds } = arrivalDb();
       const w = new ReportWatcher(createMockState(), createMockEnv({ DB: db }));
