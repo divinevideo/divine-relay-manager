@@ -7,12 +7,14 @@ import {
   TERMINAL_STATES,
   defaultResolutionForBand,
 } from '../../shared/age-review';
+import { queueAgeCheck } from './age-check';
 import { getUserStatus, type KeycastEnv } from './keycast-client';
 import { resolveByPubkey } from './protected-minors';
 import { fetchAccountIdentity } from './relay-profile';
 
 export interface ReportedAgeReviewEnv extends KeycastEnv {
   RELAY_URL?: string;
+  AGE_CHECK_FROM?: string;
 }
 
 /**
@@ -160,7 +162,7 @@ export async function openReportedAgeReviewCase(
   source: ReportedAgeReviewSource,
   logDecision: (decision: ReportedAgeReviewDecision) => Promise<boolean>,
   logPrefix: string,
-  options: { keycastTimeoutMs?: number } = {},
+  options: { keycastTimeoutMs?: number; reportedAtMs?: number } = {},
 ): Promise<ReportedAgeReviewResult> {
   // A restart can replay a report after its arrival write failed. Check its
   // original case before attaching it to any active family application.
@@ -265,11 +267,13 @@ export async function openReportedAgeReviewCase(
 
   // Another report can open a case during the identity lookup above. Check
   // inside the insert too, so concurrent reports keep one active case.
+  // Only these two fixed SQL literals can enter the insert. No backlog on activation.
+  const check = queueAgeCheck(env.AGE_CHECK_FROM, options.reportedAtMs) ? "'queued'" : 'NULL';
   const inserted = await db.prepare(`
     INSERT INTO age_review_cases
     (id, pubkey, reporter_pubkey, report_id, suspected_age_band, state, allowed_resolution, deadline_at,
-     account_name, account_nip05, account_vine_username, identity_captured_at, created_via)
-    SELECT ?, ?, ?, ?, ?, 'open_reported', ?, ?, ?, ?, ?, ?, ${CREATED_VIA_SQL[source.kind]}
+     account_name, account_nip05, account_vine_username, identity_captured_at, created_via, age_check_status)
+    SELECT ?, ?, ?, ?, ?, 'open_reported', ?, ?, ?, ?, ?, ?, ${CREATED_VIA_SQL[source.kind]}, ${check}
     WHERE NOT EXISTS (SELECT 1 FROM age_review_cases WHERE pubkey = ?
       AND state NOT IN (${TERMINAL_STATES.map(() => '?').join(',')}))
   `).bind(
