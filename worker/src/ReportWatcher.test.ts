@@ -3673,10 +3673,14 @@ describe('ReportWatcher', () => {
       await (w as unknown as { handleReportEvent(e: ReportEvent): Promise<void> }).handleReportEvent(event);
     }
 
-    it.each(['direct', 'unverified', 'mixed', 'post', 'child', 'threat', 'duplicate'])('limits automatic age contact to verified account reports (%s)', async mode => {
+    it.each(['direct', 'unverified', 'mixed', 'post', 'child', 'threat', 'duplicate', 'mixed-case', 'mobile'])('limits automatic age contact to verified account reports (%s)', async mode => {
       const { db, runSql } = arrivalDb();
       const w = new ReportWatcher(createMockState(), createMockEnv({ DB: db, AGE_CHECK_FROM: '2026-01-01T00:00:00Z' }));
       const tags = [['p', TARGET_PK], ['report', 'NS-underageUser']];
+      if (mode === 'mixed-case' || mode === 'mobile') {
+        tags[0].push(mode === 'mobile' ? 'other' : 'CSAM');
+        tags[1] = ['l', 'NS-underageUser', 'social.nos.ontology'];
+      }
       if (mode === 'mixed') tags.push(['l', 'NS-csam', 'social.nos.ontology']);
       if (mode === 'child') tags.push(['l', 'NS-childSafety', 'social.nos.ontology']);
       if (mode === 'threat') tags.push(['l', 'credible_threats', 'MOD']);
@@ -3689,7 +3693,7 @@ describe('ReportWatcher', () => {
       await feed(w, event);
       const insert = runSql.find(sql => sql.includes('INSERT INTO age_review_cases'));
       expect(insert).toBeDefined();
-      expect(insert?.includes("'queued'")).toBe(mode === 'direct');
+      expect(insert?.includes("'queued'")).toBe(mode === 'direct' || mode === 'mobile');
     });
 
     it('records a verified report once, with its id and a seconds timestamp', async () => {

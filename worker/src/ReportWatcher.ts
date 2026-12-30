@@ -48,7 +48,7 @@ import {
   type AutoHideTier,
 } from '../../shared/autohide';
 import { getReportedList } from '../../shared/list-report';
-import { ageReviewCategory, classifyReport, hasPriorityReason } from '../../shared/report-classification';
+import { ageReviewCategory, classifyReport, UNDERAGE_REPORT_CATEGORY } from '../../shared/report-classification';
 import { AUTOMATED_MODERATOR } from '../../shared/automated-decision';
 import { isLowerHex64 } from './hex';
 import { canonicalHex64 } from '../../shared/hex-id';
@@ -1616,7 +1616,7 @@ export class ReportWatcher implements DurableObject {
     // category: a child-safety label elsewhere in the report must not
     // suppress the age review.
     const reportedPubkey = canonicalHex64(targetPubkeyTag?.[1]);
-    const isUnderageReport = ageReviewCategory(event) === 'NS-underageUser';
+    const isUnderageReport = ageReviewCategory(event) === UNDERAGE_REPORT_CATEGORY;
     if (isUnderageReport && targetPubkeyTag && !reportedPubkey) {
       console.log('[ReportWatcher] Report p tag is not a 64-character hex id, skipping age review');
     }
@@ -1626,11 +1626,16 @@ export class ReportWatcher implements DurableObject {
       try {
         // Preserve the manual case even for an unverified arrival or a mixed
         // signal. Only a verified, unambiguous account report can prompt contact.
-        const direct = verifiedAndRecorded && event.kind === 1984
+        // Mobile and web use the coarse NIP-56 'other' alongside the age label.
+        // Allow only age-specific reasons, even on tags the classifier skips.
+        const direct = verifiedAndRecorded && event.kind === 1984 && category === UNDERAGE_REPORT_CATEGORY
           && event.tags.filter(t => t[0] === 'p').length === 1
-          && !event.tags.some(t => t[0] === 'e' || t[0] === 'a')
           && event.tags.filter(t => t[0] === 'report').length <= 1
-          && !hasPriorityReason(event, false, true) && !classifyReport(event).csamSignal;
+          && event.tags.every(([name, value, type]) => {
+            if (name === 'p') return !type || type === 'other' || type === UNDERAGE_REPORT_CATEGORY;
+            if (name === 'l' || name === 'report') return value === UNDERAGE_REPORT_CATEGORY;
+            return name !== 'e' && name !== 'a' && name !== 'report_type';
+          }) && !classifyReport(event).csamSignal;
         await this.createAgeReviewCase(event, reportedPubkey, retry, direct);
       } catch (error) {
         // A retry whose Keycast lookup timed out stays unprocessed for its next try.
