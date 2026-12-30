@@ -3673,11 +3673,14 @@ describe('ReportWatcher', () => {
       await (w as unknown as { handleReportEvent(e: ReportEvent): Promise<void> }).handleReportEvent(event);
     }
 
-    it.each(['direct', 'unverified', 'mixed', 'post'])('limits automatic age contact to verified account reports (%s)', async mode => {
+    it.each(['direct', 'unverified', 'mixed', 'post', 'child', 'threat', 'duplicate'])('limits automatic age contact to verified account reports (%s)', async mode => {
       const { db, runSql } = arrivalDb();
       const w = new ReportWatcher(createMockState(), createMockEnv({ DB: db, AGE_CHECK_FROM: '2026-01-01T00:00:00Z' }));
       const tags = [['p', TARGET_PK], ['report', 'NS-underageUser']];
       if (mode === 'mixed') tags.push(['l', 'NS-csam', 'social.nos.ontology']);
+      if (mode === 'child') tags.push(['l', 'NS-childSafety', 'social.nos.ontology']);
+      if (mode === 'threat') tags.push(['l', 'credible_threats', 'MOD']);
+      if (mode === 'duplicate') tags.push(['report', 'NS-childSafety']);
       if (mode === 'post') tags.push(['e', 'ab'.repeat(32)]);
       const event = JSON.parse(JSON.stringify(finalizeEvent(
         { kind: 1984, created_at: Math.floor(Date.now() / 1000), content: '', tags }, generateSecretKey(),

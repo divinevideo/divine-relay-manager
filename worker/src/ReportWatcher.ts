@@ -48,7 +48,7 @@ import {
   type AutoHideTier,
 } from '../../shared/autohide';
 import { getReportedList } from '../../shared/list-report';
-import { ageReviewCategory, classifyReport, CSAM_CATEGORIES } from '../../shared/report-classification';
+import { ageReviewCategory, classifyReport, hasPriorityReason } from '../../shared/report-classification';
 import { AUTOMATED_MODERATOR } from '../../shared/automated-decision';
 import { isLowerHex64 } from './hex';
 import { canonicalHex64 } from '../../shared/hex-id';
@@ -1629,7 +1629,8 @@ export class ReportWatcher implements DurableObject {
         const direct = verifiedAndRecorded && event.kind === 1984
           && event.tags.filter(t => t[0] === 'p').length === 1
           && !event.tags.some(t => t[0] === 'e' || t[0] === 'a')
-          && !CSAM_CATEGORIES.includes(category) && !classifyReport(event).csamSignal;
+          && event.tags.filter(t => t[0] === 'report').length <= 1
+          && !hasPriorityReason(event, false, true) && !classifyReport(event).csamSignal;
         await this.createAgeReviewCase(event, reportedPubkey, retry, direct);
       } catch (error) {
         // A retry whose Keycast lookup timed out stays unprocessed for its next try.
