@@ -17,15 +17,15 @@
   "dependencies": {
     "@noble/hashes": "^1.8.2",
     "@noble/secp256k1": "^2.1.0",
-    "nostr-tools": "^2.26.1"
+    "nostr-tools": "^2.27.0"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.23.0",
     "@cloudflare/workers-types": "^4.20260702.1",
     "@types/node": "22.20.8",
-    "miniflare": "^4.20260310.0",
+    "miniflare": "^4.20260730.0",
     "typescript": "^5.9.3",
     "vitest": "^4.0.18",
-    "wrangler": "^4.176.0"
+    "wrangler": "^4.177.0"
   }
 }
