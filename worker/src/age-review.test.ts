@@ -5095,7 +5095,7 @@ describe('restricting a case', () => {
       for (const [state, body] of cases) {
         const { db } = recordingDb(makeCase({ state }));
         const send = vi.fn().mockResolvedValue(true);
-        const res = await handleUpdateAgeReviewCase(patch(body), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send);
+        const res = await handleUpdateAgeReviewCase(patch(body), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send);
         const json = await res.json() as { enforcement?: { notice?: string } };
         expect(send).not.toHaveBeenCalled();
         expect(json.enforcement?.notice).toBe('not_attempted');
@@ -5109,7 +5109,7 @@ describe('restricting a case', () => {
     vi.mocked(readSuspensionEntry).mockResolvedValueOnce('unknown');
     const { db } = recordingDb(makeCase({ state: 'restricted_pending_user_response' }));
     const send = vi.fn().mockResolvedValue(true);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send);
     const json = await res.json() as { enforcement: { relay?: string; notice?: string } };
     expect(json.enforcement.relay).toBe('ok');
     expect(send).not.toHaveBeenCalled();
@@ -5124,7 +5124,7 @@ describe('restricting a case', () => {
       const reviewCase = makeCase({ state });
       const { db } = recordingDb(reviewCase);
       const send = vi.fn().mockResolvedValue(true);
-      const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send);
+      const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send);
       const json = await res.json() as { enforcement: { notice?: string } };
       expect(send).toHaveBeenCalledExactlyOnceWith(reviewCase.pubkey, { action: 'ACCOUNT_RESTORED' });
       expect(json.enforcement.notice).toBe('ok');
@@ -5136,7 +5136,7 @@ describe('restricting a case', () => {
     vi.mocked(readPubkeyBan).mockResolvedValueOnce(true);
     const { db } = recordingDb(makeCase({ state: 'restricted_pending_user_response' }));
     const send = vi.fn().mockResolvedValue(true);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send);
     const json = await res.json() as { enforcement: { notice?: string } };
     expect(send).not.toHaveBeenCalled();
     expect(json.enforcement.notice).toBe('not_attempted');
@@ -5146,7 +5146,7 @@ describe('restricting a case', () => {
     vi.mocked(readPubkeyBan).mockResolvedValueOnce('unknown');
     const { db } = recordingDb(makeCase({ state: 'restricted_pending_user_response' }));
     const send = vi.fn().mockResolvedValue(true);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send);
     const json = await res.json() as { enforcement: { notice?: string } };
     expect(send).not.toHaveBeenCalled();
     expect(json.enforcement.notice).toBe('failed');
@@ -5161,7 +5161,7 @@ describe('restricting a case', () => {
     });
     const { db } = recordingDb(makeCase({ state: 'restricted_pending_user_response' }));
     const send = vi.fn().mockResolvedValue(true);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send);
     const json = await res.json() as { enforcement: { relay?: string; notice?: string } };
     expect(json.enforcement.relay).toBe('ok');
     expect(send).not.toHaveBeenCalled();
@@ -5174,7 +5174,7 @@ describe('restricting a case', () => {
       .mockResolvedValueOnce('unknown');
     const { db } = recordingDb(makeCase({ state: 'restricted_pending_user_response' }));
     const send = vi.fn().mockResolvedValue(true);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send);
     const json = await res.json() as { enforcement: { notice?: string } };
     expect(send).not.toHaveBeenCalled();
     expect(json.enforcement.notice).toBe('failed');
@@ -5191,7 +5191,7 @@ describe('restricting a case', () => {
       vi.mocked(unsuspendPubkey).mockClear();
       const { db } = recordingDb(makeCase({ state: 'restricted_pending_user_response' }));
       const send = vi.fn().mockResolvedValue(true);
-      const pending = handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send);
+      const pending = handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send);
       await vi.advanceTimersByTimeAsync(6_000);
       const json = await (await pending).json() as { enforcement: { relay?: string; noticeOutcome?: string } };
       expect(unsuspendPubkey).toHaveBeenCalledOnce();
@@ -5214,7 +5214,7 @@ describe('restricting a case', () => {
       const { db } = recordingDb(makeCase({ state: 'restricted_pending_user_response' }));
       const send = vi.fn().mockResolvedValue(true);
       const pending = handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }),
-        'case-1', makeEnv(db), corsHeaders, undefined, undefined, send);
+        'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send);
       await vi.advanceTimersByTimeAsync(2_000);
       expect(await (await pending).json()).toMatchObject({ enforcement: { relay: 'ok', noticeOutcome: 'unchecked' } });
       expect(send).not.toHaveBeenCalled();
@@ -5227,7 +5227,7 @@ describe('restricting a case', () => {
     const { db } = recordingDb(makeCase({ state: 'under_moderator_review' }));
     const send = vi.fn();
     const response = await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }),
-      'case-1', makeEnv(db), corsHeaders, undefined, undefined, send, { skipBanNotices: true });
+      'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send, { skipBanNotices: true });
     expect(await response.json()).toMatchObject({ enforcement: { relay: 'ok', noticeOutcome: 'skipped' } });
     expect(send).not.toHaveBeenCalled();
   });
@@ -5238,7 +5238,7 @@ describe('restricting a case', () => {
       vi.mocked(readPubkeyBan).mockReturnValueOnce(new Promise(() => {}));
       const { db } = recordingDb(makeCase({ state: 'restricted_pending_user_response' }));
       const send = vi.fn().mockResolvedValue(true);
-      const pending = handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send);
+      const pending = handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send);
       await vi.advanceTimersByTimeAsync(6_000);
       const json = await (await pending).json() as { enforcement: { noticeOutcome?: string } };
       expect(send).not.toHaveBeenCalled();
@@ -5255,7 +5255,7 @@ describe('restricting a case', () => {
       vi.mocked(banPubkey).mockClear();
       const { db } = recordingDb(makeCase({ state: 'under_moderator_review' }));
       const send = vi.fn().mockResolvedValue(true);
-      const pending = handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send, { skipBanNotices: false });
+      const pending = handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send, { skipBanNotices: false });
       await vi.advanceTimersByTimeAsync(6_000);
       const json = await (await pending).json() as { enforcement: { relay?: string; noticeOutcome?: string } };
       expect(banPubkey).toHaveBeenCalledOnce();
@@ -5272,7 +5272,7 @@ describe('restricting a case', () => {
   it('reports a message still sending as pending', async () => {
     const { db } = recordingDb(makeCase({ state: 'restricted_pending_user_response' }));
     const send = vi.fn().mockResolvedValue('pending');
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send);
     const json = await res.json() as { success: boolean; enforcement: { relay?: string; notice?: string; noticeOutcome?: string } };
     expect(res.status).toBe(200);
     expect(json.enforcement.relay).toBe('ok');
@@ -5286,7 +5286,7 @@ describe('restricting a case', () => {
     vi.mocked(unsuspendUser).mockResolvedValueOnce({ success: false, error: 'HTTP 403' });
     const { db } = recordingDb(makeCase({ state: 'restricted_pending_user_response' }));
     const send = vi.fn().mockResolvedValue(true);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send);
     const json = await res.json() as { enforcement: { relay?: string; keycast?: string; notice?: string } };
     expect(json.enforcement.relay).toBe('ok');
     expect(json.enforcement.keycast).toBe('failed');
@@ -5301,7 +5301,7 @@ describe('restricting a case', () => {
     const reviewCase = makeCase({ state: 'restricted_pending_user_response' });
     const { db } = recordingDb(reviewCase);
     const send = vi.fn().mockResolvedValue(true);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send);
     const json = await res.json() as { enforcement: { keycast?: string; notice?: string } };
     expect(json.enforcement.keycast).toBe('not_applicable');
     expect(send).toHaveBeenCalledExactlyOnceWith(reviewCase.pubkey, { action: 'ACCOUNT_RESTORED' });
@@ -5312,7 +5312,7 @@ describe('restricting a case', () => {
     vi.mocked(unsuspendPubkey).mockResolvedValueOnce({ success: false, error: 'relay down' });
     const { db } = recordingDb(makeCase({ state: 'restricted_pending_user_response' }));
     const send = vi.fn().mockResolvedValue(true);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send);
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'cleared', resolution: 'not_minor' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send);
     const json = await res.json() as { enforcement: { notice?: string } };
     expect(send).not.toHaveBeenCalled();
     expect(json.enforcement.notice).toBe('not_attempted');
@@ -5322,7 +5322,7 @@ describe('restricting a case', () => {
     const reviewCase = makeCase({ state: 'under_moderator_review' });
     const { db } = recordingDb(reviewCase);
     const send = vi.fn().mockResolvedValue(true);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send, { skipBanNotices: false });
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send, { skipBanNotices: false });
     const json = await res.json() as { enforcement: { notice?: string } };
     expect(send).toHaveBeenCalledExactlyOnceWith(reviewCase.pubkey, { action: 'ACCOUNT_BANNED' });
     expect(json.enforcement.notice).toBe('ok');
@@ -5335,7 +5335,7 @@ describe('restricting a case', () => {
     });
     const { db } = recordingDb(makeCase({ state: 'under_moderator_review' }));
     const send = vi.fn().mockResolvedValue(true);
-    await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send, { skipBanNotices: false });
+    await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send, { skipBanNotices: false });
     expect(send).toHaveBeenCalledExactlyOnceWith(expect.any(String), { action: 'ACCOUNT_BANNED' });
   });
 
@@ -5343,7 +5343,7 @@ describe('restricting a case', () => {
     vi.mocked(banPubkey).mockResolvedValueOnce({ success: false, error: 'relay down' } as never);
     const { db } = recordingDb(makeCase({ state: 'under_moderator_review' }));
     const send = vi.fn().mockResolvedValue(true);
-    await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send, { skipBanNotices: false });
+    await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send, { skipBanNotices: false });
     expect(send).not.toHaveBeenCalled();
   });
 
@@ -5354,7 +5354,7 @@ describe('restricting a case', () => {
     relayBanned = true;
     const { db } = recordingDb(makeCase({ state: 'under_moderator_review' }));
     const send = vi.fn().mockResolvedValue(true);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send, { skipBanNotices: false });
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send, { skipBanNotices: false });
     const json = await res.json() as { enforcement: { relay?: string; notice?: string; noticeOutcome?: string } };
     expect(banPubkey).toHaveBeenCalled();
     expect(json.enforcement.relay).toBe('ok');
@@ -5367,7 +5367,7 @@ describe('restricting a case', () => {
     vi.mocked(readPubkeyBan).mockResolvedValueOnce('unknown');
     const { db } = recordingDb(makeCase({ state: 'under_moderator_review' }));
     const send = vi.fn().mockResolvedValue(true);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send, { skipBanNotices: false });
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send, { skipBanNotices: false });
     const json = await res.json() as { enforcement: { relay?: string; noticeOutcome?: string } };
     expect(banPubkey).toHaveBeenCalled();
     expect(json.enforcement.relay).toBe('ok');
@@ -5381,7 +5381,7 @@ describe('restricting a case', () => {
     vi.mocked(banUser).mockImplementationOnce(async () => { relayBanned = false; return { success: true }; });
     const { db } = recordingDb(makeCase({ state: 'under_moderator_review' }));
     const send = vi.fn().mockResolvedValue(true);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send, { skipBanNotices: false });
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send, { skipBanNotices: false });
     const json = await res.json() as { enforcement: { noticeOutcome?: string } };
     expect(send).not.toHaveBeenCalled();
     expect(json.enforcement.noticeOutcome).toBe('skipped');
@@ -5391,7 +5391,7 @@ describe('restricting a case', () => {
     vi.mocked(readPubkeyBan).mockResolvedValueOnce(false).mockResolvedValueOnce('unknown');
     const { db } = recordingDb(makeCase({ state: 'under_moderator_review' }));
     const send = vi.fn().mockResolvedValue(true);
-    const res = await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, send, { skipBanNotices: false });
+    const res = await handleUpdateAgeReviewCase(patch({ state: 'denied_closed' }), 'case-1', makeEnv(db), corsHeaders, undefined, undefined, async () => send, { skipBanNotices: false });
     const json = await res.json() as { enforcement: { noticeOutcome?: string } };
     expect(send).not.toHaveBeenCalled();
     expect(json.enforcement.noticeOutcome).toBe('unchecked');

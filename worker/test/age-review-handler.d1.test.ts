@@ -1878,7 +1878,7 @@ describe('case messages through the relay fake', () => {
         cors,
         undefined,
         undefined,
-        send,
+        async () => send,
       );
       const json = await res.json() as { enforcement: { relay: string; notice: string } };
 
@@ -1887,6 +1887,28 @@ describe('case messages through the relay fake', () => {
       expect(send).not.toHaveBeenCalled();
     },
   );
+
+  it('rechecks the relay after loading the restoration sender', async () => {
+    const state = emptyManagementState();
+    state.suspended.set(PK, suspension('age_review'));
+    const fake = managementFake(state);
+    await seedCase('resuspended', 'needs_follow_up');
+    const get = vi.fn(async () => {
+      // A moderator suspended the account again while credentials loaded.
+      state.suspended.set(PK, suspension('other'));
+      return 'test-token';
+    });
+    const response = await worker.fetch(new Request('https://api.test/api/age-review/cases/resuspended', {
+      method: 'PATCH', headers: { 'X-Admin-Key': 'test-admin-key' },
+      body: JSON.stringify({ state: 'cleared', resolution: 'not_minor' }),
+    }), partialEnv<Parameters<typeof worker.fetch>[1]>({
+      ...clearEnv(), ADMIN_API_KEY: 'test-admin-key', MODERATION_ADMIN_URL: 'https://moderation.test',
+      SERVICE_API_TOKEN: { get },
+    }), { waitUntil: vi.fn() } as unknown as ExecutionContext);
+    expect(get).toHaveBeenCalledOnce();
+    expect(fake.notifies).toEqual([]);
+    expect(await response.json()).toMatchObject({ enforcement: { relay: 'ok', noticeOutcome: 'skipped' } });
+  });
 
   it('sends ACCOUNT_RESTORED when the relay had suspended the account and it is not banned', async () => {
     const state = emptyManagementState();
@@ -1905,7 +1927,7 @@ describe('case messages through the relay fake', () => {
       cors,
       undefined,
       undefined,
-      send,
+      async () => send,
     );
     const json = await res.json() as { enforcement: { relay: string; notice: string } };
 
@@ -1938,7 +1960,7 @@ describe('case messages through the relay fake', () => {
       cors,
       undefined,
       undefined,
-      send,
+      async () => send,
     );
     const json = await res.json() as { enforcement: { relay: string; keycast: string; notice: string } };
 
@@ -1968,7 +1990,7 @@ describe('case messages through the relay fake', () => {
       cors,
       undefined,
       undefined,
-      send,
+      async () => send,
     );
     const json = await res.json() as { enforcement: { keycast: string; notice: string } };
 
@@ -1996,7 +2018,7 @@ describe('case messages through the relay fake', () => {
       cors,
       undefined,
       undefined,
-      send,
+      async () => send,
     );
     const json = await res.json() as { enforcement: { relay: string; notice: string } };
 
@@ -2024,7 +2046,7 @@ describe('case messages through the relay fake', () => {
       cors,
       undefined,
       undefined,
-      send,
+      async () => send,
       { skipBanNotices: false },
     );
     const json = await res.json() as { enforcement: { relay: string; noticeOutcome?: string } };
@@ -2050,7 +2072,7 @@ describe('case messages through the relay fake', () => {
       cors,
       undefined,
       undefined,
-      send,
+      async () => send,
       { skipBanNotices: false },
     );
     const json = await res.json() as { enforcement: { noticeOutcome?: string } };
@@ -2095,7 +2117,7 @@ describe('case messages through the relay fake', () => {
       cors,
       undefined,
       undefined,
-      send,
+      async () => send,
       { skipBanNotices: false },
     );
     const json = await res.json() as { enforcement: { relay: string; notice: string } };

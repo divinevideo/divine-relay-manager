@@ -182,7 +182,7 @@ describe('age-review update lifetime', () => {
       MODERATION_API: { fetch: () => new Promise<Response>(() => {}) },
     } as never, { waitUntil } as unknown as ExecutionContext);
     expect(update.mock.calls[0][7]).toMatchObject({ skipBanNotices: true });
-    const send = update.mock.calls[0][6]!;
+    const send = await update.mock.calls[0][6]!();
     waitUntil.mockClear();
     vi.useFakeTimers();
     try {

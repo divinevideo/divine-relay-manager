@@ -634,7 +634,7 @@ export async function handleUpdateAgeReviewCase(
   // Sends the person the restriction message (age-review-notice.ts). Without one, no message is
   // sent and the response reports the notice as not attempted.
   prepareRestrictionNotice?: (options?: { waitForConfirmation: boolean }) => Promise<SendRestrictionNotice>,
-  sendCaseNotice?: SendCaseNotice,
+  prepareCaseNotice?: () => Promise<SendCaseNotice>,
   { noticeDeadline = Date.now() + 25_000, skipBanNotices = true } = {},
 ): Promise<Response> {
   if (!env.DB) return json({ success: false, error: 'Database not configured' }, 500, corsHeaders);
@@ -991,14 +991,14 @@ export async function handleUpdateAgeReviewCase(
     // or not the pubkey was suspended. Read the suspended list before lifting
     // so a clear only sends ACCOUNT_RESTORED when a suspension was actually in
     // place.
-    if (clearedCase && sendCaseNotice) {
+    if (clearedCase && prepareCaseNotice) {
       priorSuspension = await noticeRead('Suspended-list read', () => readSuspensionEntry(existing.pubkey, env), noticeDeadline);
     }
     // banpubkey answers ok for an account already on the ban list, such as one
     // Reports banned (which sends its own ACCOUNT_BANNED) while this case was
     // open. Read the ban list before banning so a deny only sends ACCOUNT_BANNED
     // for a ban it made.
-    if (deniedCase && sendCaseNotice && !skipBanNotices) {
+    if (deniedCase && prepareCaseNotice && !skipBanNotices) {
       priorBan = await noticeRead('Ban-list read', () => readPubkeyBan(existing.pubkey, env), noticeDeadline);
     }
 
@@ -1242,7 +1242,8 @@ export async function handleUpdateAgeReviewCase(
       console.error('[age-review] Restriction message failed:', error);
     }
   }
-  if (sendCaseNotice && (clearedCase || deniedCase)) {
+  if (prepareCaseNotice && (clearedCase || deniedCase)) {
+    let sendCaseNotice: SendCaseNotice | 'unknown' = 'unknown';
     let caseNotice: CaseNotice | null = null;
     if (clearedCase) {
       if (relay !== 'ok' || (keycast !== 'ok' && keycast !== 'not_applicable')) {
@@ -1256,6 +1257,9 @@ export async function handleUpdateAgeReviewCase(
       } else if (!priorSuspension?.suspended) {
         noticeOutcome = 'skipped';
       } else {
+        // Resolve credentials before the final reads. A moderator may have
+        // suspended or banned this account again while the binding loaded.
+        sendCaseNotice = await noticeRead('Prepare restoration notice', prepareCaseNotice, noticeDeadline);
         // A banned account can still be on the suspended list, so a lifted
         // suspension does not make it restored: as a manual Unsuspend does
         // (restoreAfterManualUnsuspend), send it only on a confirmed "not banned".
@@ -1284,6 +1288,7 @@ export async function handleUpdateAgeReviewCase(
         noticeOutcome = 'unchecked';
         console.error('[age-review] Ban list unreadable before a denial: no banned message sent');
       } else {
+        sendCaseNotice = await noticeRead('Prepare ban notice', prepareCaseNotice, noticeDeadline);
         const current = await noticeRead('Ban-list read', () => readPubkeyBan(existing.pubkey, env), noticeDeadline);
         if (current === 'unknown') {
           noticeOutcome = 'unchecked';
@@ -1295,7 +1300,9 @@ export async function handleUpdateAgeReviewCase(
         }
       }
     }
-    if (caseNotice) {
+    if (caseNotice && sendCaseNotice === 'unknown') {
+      noticeOutcome = 'unconfirmed';
+    } else if (caseNotice && sendCaseNotice !== 'unknown') {
       try {
         const sent = await sendCaseNotice(existing.pubkey, caseNotice);
         noticeOutcome = sent === 'pending' ? 'pending' : sent ? 'sent' : 'unconfirmed';
