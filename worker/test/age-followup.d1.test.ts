@@ -3,7 +3,7 @@ import { nip19 } from 'nostr-tools';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import worker from '../src/index';
 import { ensureSchema } from '../src/db';
-import { handleGetAgeReviewCases } from '../src/age-review';
+import { handleGetAgeReviewCases, handleSearchAgeReviewCases } from '../src/age-review';
 import { partialEnv } from '../src/test-helpers/partial-env';
 
 let mf: Miniflare;
@@ -57,6 +57,14 @@ it('links only a candidate once and leaves the parent flow and case clock alone'
   expect((await deliver()).status).toBe(200);
   expect((await deliver()).status).toBe(200);
   expect(await row()).toMatchObject({ ...before, age_check_ticket_id: 123, version: 1 });
+  expect(lookup).toHaveBeenCalledWith(
+    'https://example.zendesk.com/api/v2/tickets/123',
+    expect.objectContaining({ redirect: 'manual' }),
+  );
+  expect(lookup).toHaveBeenCalledWith(
+    'https://example.zendesk.com/api/v2/users/8',
+    expect.objectContaining({ redirect: 'manual' }),
+  );
 });
 
 it.each([
@@ -71,8 +79,12 @@ it.each([
   expect(await row()).toEqual(before);
 });
 
-it('leaves a failed lookup retryable', async () => {
+it('leaves a failed or redirected lookup retryable', async () => {
   lookup.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  expect((await deliver()).status).toBe(503);
+  expect((await row())?.age_check_ticket_id).toBeNull();
+
+  lookup.mockResolvedValueOnce(new Response(null, { status: 302, headers: { Location: 'https://other.example/' } }));
   expect((await deliver()).status).toBe(503);
   expect((await row())?.age_check_ticket_id).toBeNull();
 });
@@ -94,4 +106,14 @@ it('keeps urgent work first, then possible replies and older unmatched contacts 
   const { cases } = await response.json() as { cases: { id: string; age_check_followup: number }[] };
   expect(cases.map(c => c.id)).toEqual(['urgent','reply','first','new']);
   expect(cases.filter(c => c.age_check_followup).map(c => c.id)).toEqual(['first']);
+
+  const searchRes = await handleSearchAgeReviewCases(
+    new Request('https://example.test/search', { method: 'POST', body: JSON.stringify({ q: pk }) }),
+    partialEnv<Parameters<typeof handleSearchAgeReviewCases>[1]>({ DB }),
+    {},
+  );
+  const searched = await searchRes.json() as { cases: { id: string; age_check_followup: number }[] };
+  expect(searched.cases.map(c => ({ id: c.id, age_check_followup: c.age_check_followup }))).toEqual([
+    { id: 'first', age_check_followup: 1 },
+  ]);
 });

@@ -139,6 +139,10 @@ interface ZendeskClientConfig {
 // Admin API handlers (behind verifyAdminAccess)
 // ---------------------------------------------------------------------------
 
+const AGE_CHECK_CONTACTED_SQL = `state = 'open_reported' AND created_via IN ('report','private_report')
+  AND age_check_status = 'sent' AND closed_at IS NULL AND redacted_at IS NULL`;
+const AGE_CHECK_FOLLOWUP_SQL = `(${AGE_CHECK_CONTACTED_SQL} AND age_check_ticket_id IS NULL AND age_check_at <= datetime('now','-48 hours')) IS TRUE AS age_check_followup`;
+
 export async function handleGetAgeReviewCases(
   request: Request,
   env: AgeReviewEnv,
@@ -174,15 +178,13 @@ export async function handleGetAgeReviewCases(
   // Keep urgent cases first. Within each group show appeals before
   // ordinary cases so the generic Buzz link works even at the list cap.
   // Classify before the cap, without changing any enforcement deadlines.
-  const contacted = `state = 'open_reported' AND created_via IN ('report','private_report')
-    AND age_check_status = 'sent' AND closed_at IS NULL AND redacted_at IS NULL`;
   const result = await env.DB.prepare(`SELECT *,
-    (${contacted} AND age_check_ticket_id IS NULL AND age_check_at <= datetime('now','-48 hours')) IS TRUE AS age_check_followup
+    ${AGE_CHECK_FOLLOWUP_SQL}
     FROM age_review_cases${where}
     ORDER BY (${due} <= datetime('now', '+2 days')) IS TRUE DESC,
       appeal_deadline_at IS NOT NULL DESC,
       CASE WHEN (${due} <= datetime('now', '+2 days')) IS TRUE THEN ${due} END ASC,
-      (${contacted} AND age_check_ticket_id IS NOT NULL) DESC,
+      (${AGE_CHECK_CONTACTED_SQL} AND age_check_ticket_id IS NOT NULL) DESC,
       age_check_followup DESC, ${due} IS NULL, ${due} ASC, id ASC LIMIT 500`).bind(...binds).all<AgeReviewCase>();
   const counts = stateFilter === 'active' && result.results.length === 500
     ? await env.DB.prepare(`SELECT COUNT(*) AS total,
@@ -404,7 +406,7 @@ export async function handleSearchAgeReviewCases(
   const terminal = TERMINAL_STATES.map(() => '?').join(',');
   const db = env.DB;
   const select = (whereSql: string, whereBinds: string[]) => db.prepare(
-    `SELECT * FROM age_review_cases WHERE ${whereSql}
+    `SELECT *, ${AGE_CHECK_FOLLOWUP_SQL} FROM age_review_cases WHERE ${whereSql}
      ORDER BY (state IN (${terminal})) ASC, created_at DESC, id ASC
      LIMIT ${AGE_REVIEW_SEARCH_LIMIT + 1}`,
   ).bind(...whereBinds, ...TERMINAL_STATES).all<AgeReviewCase>();
@@ -3071,7 +3073,7 @@ export async function matchAgeCheckTicket(db: D1Database, env: AgeReviewEnv, id:
   const signal = AbortSignal.timeout(8000);
   const read = async (path: string) => {
     const response = await fetch(`${config.baseUrl}/${path}`, {
-      headers: { Authorization: `Basic ${config.auth}` }, redirect: 'error', signal,
+      headers: { Authorization: `Basic ${config.auth}` }, redirect: 'manual', signal,
     });
     if (!response.ok) throw new Error('Support lookup failed');
     return response.json() as Promise<Record<string, Record<string, unknown>>>;

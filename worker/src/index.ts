@@ -5020,6 +5020,7 @@ async function handleZendeskRoutes(
       await matchAgeCheckTicket(env.DB, env, id);
       return jsonResponse({ success: true }, 200, corsHeaders);
     } catch {
+      console.error('[age-check-reply] Support ticket match failed');
       return jsonResponse({ success: false }, 503, corsHeaders);
     }
   }
