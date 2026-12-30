@@ -92,6 +92,7 @@ describe('protected-record retention on real D1', () => {
         'Synthetic Name', 'synthetic@example.test', 'synthetic-user', ?, datetime('now', '-31 days')),
        ('case-delete', ?, NULL, 'cleared', NULL, NULL, NULL, NULL, NULL, NULL, NULL, datetime('now', '-366 days'))`)
       .bind(PUBKEY_A, PUBKEY_B, RECENT, PUBKEY_B).run();
+    await DB.prepare("UPDATE age_review_cases SET age_check_ticket_id = 123 WHERE id = 'case-redact'").run();
     await DB.prepare(`INSERT INTO age_review_activity (case_id, kind, actor, created_at)
       VALUES ('case-redact', 'appealed', 'service', CURRENT_TIMESTAMP),
              ('case-redact', 'undo', 'moderator', CURRENT_TIMESTAMP)`).run();
@@ -102,10 +103,10 @@ describe('protected-record retention on real D1', () => {
     // its detailed fields behind.
     expect(result.casesRedacted).toBe(2);
     expect(result.casesDeleted).toBe(1);
-    const redacted = await DB.prepare(`SELECT parent_contact_email, resolution_note, claim_link_url,
+    const redacted = await DB.prepare(`SELECT age_check_ticket_id, parent_contact_email, resolution_note, claim_link_url,
       account_name, account_nip05, account_vine_username, identity_captured_at, reporter_pubkey, redacted_at
       FROM age_review_cases WHERE id = 'case-redact'`).first<Record<string, unknown>>();
-    expect(redacted).toMatchObject({ parent_contact_email: null, resolution_note: null, claim_link_url: null,
+    expect(redacted).toMatchObject({ age_check_ticket_id: null, parent_contact_email: null, resolution_note: null, claim_link_url: null,
       account_name: null, account_nip05: null, account_vine_username: null, identity_captured_at: null,
       reporter_pubkey: null });
     expect(redacted?.redacted_at).not.toBeNull();
