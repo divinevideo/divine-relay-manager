@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
+import { z } from 'zod';
 import { useCurrentUser } from '@/hooks/useCurrentUser';
 import { useNostrPublish } from '@/hooks/useNostrPublish';
 import { useToast } from '@/hooks/useToast';
@@ -32,7 +33,10 @@ export const EditProfileForm: React.FC = () => {
 
   // Initialize the form with default values
   const form = useForm<NostrMetadata>({
-    resolver: zodResolver(n.metadata()),
+    // `n.metadata()` is declared as `z.ZodType<NostrMetadata>`, whose zod 4
+    // input type defaults to `unknown`. The form feeds it `NostrMetadata`
+    // values, so narrow the schema's input type for the resolver.
+    resolver: zodResolver(n.metadata() as z.ZodType<NostrMetadata, NostrMetadata>),
     defaultValues: {
       name: '',
       about: '',
